@@ -1,0 +1,49 @@
+# EXMACHINA 隔离任务工作台编排：
+# - 只使用命名卷，不挂载生产状态、宿主源码、docker.sock 或宿主工具；
+# - 工作区、运行状态、entities 和用户级缓存分别归属；
+# - 镜像必须预先用 Dockerfile 的 --target workbench 或 rust-workbench 构建。
+name: exmachina-workbench
+
+services:
+  exmachina-workbench:
+    image: ${EXM_WORKBENCH_IMAGE:-exmachina-workbench:dev}
+    container_name: exmachina-workbench
+    user: "911:911"
+    working_dir: /workspace
+    ports:
+      - "${EXM_WORKBENCH_PORT:-4175}:4173"
+    environment:
+      EXM_HOST: 0.0.0.0
+      EXM_PORT: 4173
+      EXM_LANG: ${EXM_LANG:-zh}
+      EXM_WORKSPACE_ROOT: /workspace
+      EXM_AGENTS_DIR: /app/entities
+      EXM_WEBUI_DIST: /app/webui/dist
+      EXM_AUTH_KEY: ${EXM_AUTH_KEY:-}
+      EXM_LLM_BASE_URL: ${EXM_LLM_BASE_URL:-}
+      EXM_LLM_API_KEY: ${EXM_LLM_API_KEY:-}
+      EXM_LLM_MODEL_ORCH: ${EXM_LLM_MODEL_ORCH:-}
+      EXM_LLM_MODEL_UNIT: ${EXM_LLM_MODEL_UNIT:-}
+      HOME: /home/exm
+      NPM_CONFIG_CACHE: /home/exm/.cache/npm
+      PIP_CACHE_DIR: /home/exm/.cache/pip
+      CARGO_HOME: /home/exm/.cargo
+    volumes:
+      # 同一状态卷在兼容运行时路径和实际工作区状态路径各挂载一次；
+      # 工作区源码本身仍位于独立 workbench-project 卷。
+      - exmachina-workbench-state:/app/.exmachina
+      - exmachina-workbench-state:/workspace/.exmachina
+      - exmachina-workbench-project:/workspace
+      - exmachina-workbench-entities:/app/entities
+      - exmachina-workbench-npm-cache:/home/exm/.cache/npm
+      - exmachina-workbench-pip-cache:/home/exm/.cache/pip
+      - exmachina-workbench-cargo-cache:/home/exm/.cargo
+    restart: unless-stopped
+
+volumes:
+  exmachina-workbench-state:
+  exmachina-workbench-project:
+  exmachina-workbench-entities:
+  exmachina-workbench-npm-cache:
+  exmachina-workbench-pip-cache:
+  exmachina-workbench-cargo-cache:

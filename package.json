@@ -20,6 +20,8 @@
     "check:i18n": "node scripts/i18n-check.mjs",
     "check:docs": "node scripts/check-docs.mjs",
     "test:docs": "node --test scripts/check-docs.test.mjs",
+    "test:artifact-output": "node --import tsx --test scripts/artifact-output.test.ts",
+    "test:connection-directory": "tsx scripts/connection-directory-ui.ts",
     "setup:hooks": "git config core.hooksPath .githooks",
     "test:ui": "npm run build:desktop-ui && tsx scripts/ui-regression.ts",
     "test:operation-context": "node --import tsx --test scripts/operation-context.test.ts",

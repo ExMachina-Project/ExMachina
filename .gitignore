@@ -72,3 +72,5 @@ openspec/changes/
 /test-results/
 /playwright-report/
 *.tsbuildinfo
+__pycache__/
+*.py[cod]
