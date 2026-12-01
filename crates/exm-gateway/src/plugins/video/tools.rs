@@ -1,9 +1,9 @@
 //! 视频观看工具组（video__*）：智能体在观看会话内自主调用的工具面。
 //!
-//! - 观看工具（B站 7 + YouTube 5 同构）：summary/subtitle/danmaku/comments/uploader/related/search
+//! - 观看工具（B站 8 + YouTube 5 同构）：summary/subtitle/danmaku/comments/uploader/related/search/shots
 //! - 互动工具：video__act（评论/回复，系统硬闸门链：目标核验/清洗/配额/buvid/dry-run/审批）
 //! - 注册面：动态命名空间工具（ToolGateway::register_dynamic_tool），schema 随
-//!   function calling 下发；仅视频通道的观看会话注入（普通会话不注册）。
+//!   function calling 下发；全局点播合并名称，自动观看会话保持原通道绑定。
 //!
 //! 平台差异：同一工具名双平台同构，凭 Channel.kind 路由；YouTube 无弹幕，
 //! danmaku 返回「该平台无弹幕数据」。接口失败返回结构化错误（不中断轮次）。
@@ -13,7 +13,7 @@ use exm_core::config::CustomTool;
 use exm_core::tools::{dynamic_exec_images, DynamicToolExec};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// 单个观看会话的运行期状态（工具间共享：已见评论/视频/步数/配额引用）
@@ -83,7 +83,7 @@ pub(crate) fn drop_session(session_id: &str) {
 
 // ---------------------------------------------------------------- videoId 归一解析
 
-/// videoId 归一：裸号直通 / 长链正则抽取 / b23.tv 短链一层重定向展开。
+/// videoId 归一：裸号直通 / 平台长链路径抽取 / b23.tv 短链一层重定向展开。
 /// 解析失败原样返回（下游平台接口报「视频不存在」）。
 /// 同步部分纯字符串处理；短链展开是唯一的异步分支（调用方 await）。
 pub(crate) fn normalize_video_id(input: &str) -> String {
@@ -107,51 +107,239 @@ pub(crate) fn normalize_video_id(input: &str) -> String {
     raw.to_string()
 }
 
-/// 是否裸视频号形态（不含 URL 结构）
-fn is_bare_id(s: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum VideoPlatform {
+    Bilibili,
+    Youtube,
+}
+
+impl VideoPlatform {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Bilibili => "bilibili",
+            Self::Youtube => "youtube",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Bilibili => "B站",
+            Self::Youtube => "YouTube",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bilibili" | "bili" | "b站" => Some(Self::Bilibili),
+            "youtube" | "yt" => Some(Self::Youtube),
+            _ => None,
+        }
+    }
+}
+
+fn video_url(input: &str) -> Option<reqwest::Url> {
+    let raw = input.trim();
+    let url = if raw.contains("://") {
+        reqwest::Url::parse(raw).ok()?
+    } else {
+        reqwest::Url::parse(&format!("https://{}", raw.trim_start_matches("//"))).ok()?
+    };
+    (matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
+/// 只根据 URL 的受支持主机判断平台；不接受任意字符串中的域名片段。
+fn platform_from_url(input: &str) -> Option<VideoPlatform> {
+    let url = video_url(input)?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "bilibili.com" | "www.bilibili.com" | "m.bilibili.com" | "b23.tv"
+    ) {
+        Some(VideoPlatform::Bilibili)
+    } else if matches!(
+        host.as_str(),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtu.be"
+    ) {
+        Some(VideoPlatform::Youtube)
+    } else {
+        None
+    }
+}
+
+fn is_bare_bilibili_id(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
-    if lower.starts_with("bv") && s.len() >= 8 {
-        return true; // BV1xxxx…
-    }
-    if let Some(num) = lower.strip_prefix("av") {
-        return !num.is_empty() && num.chars().all(|c| c.is_ascii_digit());
-    }
-    // YouTube videoId：恰 11 位、字母数字-_、非 URL
+    (lower.starts_with("bv") && s.len() >= 8)
+        || lower
+            .strip_prefix("av")
+            .is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn is_valid_bilibili_id(s: &str) -> bool {
+    (s.len() == 12
+        && s.get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bv1"))
+        && s.bytes().all(|c| c.is_ascii_alphanumeric()))
+        || s.to_ascii_lowercase()
+            .strip_prefix("av")
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit()))
+}
+
+fn is_bare_youtube_id(s: &str) -> bool {
     s.len() == 11
         && !s.contains('/')
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// 返回视频标识本身能确定的平台；普通查询词/上传者 id 不会被猜测。
+fn platform_from_video_input(input: &str) -> Option<VideoPlatform> {
+    let input = input.trim();
+    platform_from_url(input).or_else(|| {
+        match (is_valid_bilibili_id(input), is_bare_youtube_id(input)) {
+            (true, false) => Some(VideoPlatform::Bilibili),
+            (false, true) => Some(VideoPlatform::Youtube),
+            // av + 9 位数字也满足 YouTube 标识规则，存在歧义时必须明确平台。
+            _ => None,
+        }
+    })
+}
+
+fn requested_platform(name: &str, args: &Value) -> anyhow::Result<Option<VideoPlatform>> {
+    let explicit = match args.get("platform") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .and_then(VideoPlatform::parse)
+                .ok_or_else(|| anyhow::anyhow!("platform 必须是 bilibili 或 youtube"))?,
+        ),
+    };
+    let input = args
+        .get("videoId")
+        .and_then(Value::as_str)
+        .filter(|_| !matches!(name, "video__search" | "video__uploader"));
+    if let Some(input) = input.filter(|input| input.contains('/') || input.contains("://")) {
+        anyhow::ensure!(
+            platform_from_url(input).is_some(),
+            "videoId 不是受支持的视频平台链接"
+        );
+    }
+    let inferred = input.and_then(platform_from_video_input);
+    if let (Some(explicit), Some(inferred)) = (explicit, inferred) {
+        anyhow::ensure!(
+            explicit == inferred,
+            "platform={} 与 videoId 所指平台={} 冲突，已拒绝路由",
+            explicit.kind(),
+            inferred.kind()
+        );
+    }
+    Ok(explicit.or(inferred))
+}
+
+fn enabled_ondemand_channels(core: &Core) -> Vec<Channel> {
+    if !super::plugin_enabled(core) {
+        return Vec::new();
+    }
+    let mut by_kind = BTreeMap::<String, Channel>::new();
+    for ch in platform::load_channels(core) {
+        if ch.enabled && super::is_video_platform(&ch.kind) {
+            by_kind.entry(ch.kind.clone()).or_insert(ch);
+        }
+    }
+    by_kind.into_values().collect()
+}
+
+/// 纯路由选择：全局点播工具只从当前仍启用的每个平台首通道中选取。
+/// 该函数不执行网络请求，便于对冲突、歧义和注册顺序做确定性验收。
+fn select_ondemand_channel(
+    channels: &[Channel],
+    name: &str,
+    args: &Value,
+) -> anyhow::Result<Channel> {
+    anyhow::ensure!(
+        !channels.is_empty(),
+        "无可用视频通道（视频插件或通道已停用）"
+    );
+    let requested = requested_platform(name, args)?;
+    let selected = match requested {
+        Some(platform) => channels.iter().find(|ch| ch.kind == platform.kind()),
+        None if channels.len() == 1 => channels.first(),
+        None => None,
+    };
+    let Some(channel) = selected else {
+        if requested.is_none() {
+            let kinds = channels
+                .iter()
+                .map(|ch| ch.kind.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!("平台不明确；当前可用平台为 {kinds}，请在调用中提供 platform");
+        }
+        let platform = requested.unwrap();
+        anyhow::bail!("平台 {} 当前没有启用的视频通道", platform.label());
+    };
+    Ok(channel.clone())
+}
+
+/// 是否裸视频号形态（不含 URL 结构）
+fn is_bare_id(s: &str) -> bool {
+    is_bare_bilibili_id(s) || is_bare_youtube_id(s)
+}
+
 /// 从 B 站 URL 抽取 BV 号（bilibili.com/video/BV…；容忍查询串/锚点）
 fn extract_bili_from_url(url: &str) -> Option<String> {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| {
-        regex::Regex::new(r"(?:bilibili\.com|b23\.tv)/video/(BV[0-9A-Za-z]{8,})").unwrap()
-    });
-    re.captures(url)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
+    let parsed = video_url(url)?;
+    if platform_from_url(url) != Some(VideoPlatform::Bilibili) {
+        return None;
+    }
+    let mut segments = parsed.path_segments()?;
+    if segments.next()? != "video" {
+        return None;
+    }
+    let id = segments.next()?;
+    (id.len() >= 8
+        && id
+            .get(..2)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bv"))
+        && id.bytes().all(|c| c.is_ascii_alphanumeric()))
+    .then(|| id.to_string())
 }
 
 /// 从 YouTube URL 抽取 videoId（watch?v= / youtu.be/ / shorts/ / live/）
 fn extract_yt_from_url(url: &str) -> Option<String> {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| {
-        regex::Regex::new(
-            r#"(?:youtube\.com/(?:watch\?v=|shorts/|live/)|youtu\.be/)([0-9A-Za-z_-]{11})"#,
-        )
-        .unwrap()
-    });
-    re.captures(url)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
+    let parsed = video_url(url)?;
+    if platform_from_url(url) != Some(VideoPlatform::Youtube) {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let id = if host == "youtu.be" || host.ends_with(".youtu.be") {
+        parsed.path_segments()?.next()?.to_string()
+    } else if parsed
+        .path_segments()
+        .and_then(|mut segments| segments.next())
+        .is_some_and(|segment| matches!(segment, "shorts" | "live"))
+    {
+        parsed.path_segments()?.nth(1)?.to_string()
+    } else {
+        parsed
+            .query_pairs()
+            .find(|(key, _)| key == "v")
+            .map(|(_, value)| value.into_owned())?
+    };
+    is_bare_youtube_id(&id).then_some(id)
 }
 
-/// b23.tv 短链一层重定向展开（GET 跟随一次 Location；失败返回 None 原样透传）
+/// b23.tv 短链一层重定向展开（GET 只读 Location，不请求目标；失败返回 None 原样透传）
 pub(crate) async fn expand_b23(input: &str) -> Option<String> {
     let short = input.trim();
-    if !short.contains("b23.tv") {
+    if video_url(short).and_then(|url| {
+        url.host_str()
+            .map(|host| host.eq_ignore_ascii_case("b23.tv"))
+    }) != Some(true)
+    {
         return None;
     }
     // 归一短链形态（无协议头补 https://）
@@ -162,13 +350,12 @@ pub(crate) async fn expand_b23(input: &str) -> Option<String> {
 }
 
 fn b23_url(short: &str) -> String {
-    if let Some(rest) = short.strip_prefix("http://") {
-        format!("https://{rest}")
-    } else if short.starts_with("https://") {
-        short.to_string()
-    } else {
-        format!("https://{short}")
-    }
+    video_url(short)
+        .and_then(|mut url| {
+            url.set_scheme("https").ok()?;
+            Some(url.to_string())
+        })
+        .unwrap_or_else(|| short.to_string())
 }
 
 /// 分发入口的归一收口：同步归一 + 短链展开 + 会话缓存
@@ -182,7 +369,12 @@ async fn resolve_video_id(st: &Arc<Mutex<WatchSession>>, input: &str) -> String 
         return hit.clone();
     }
     let mut id = normalize_video_id(&raw);
-    if id == raw && raw.contains("b23.tv") {
+    if id == raw
+        && video_url(&raw).and_then(|url| {
+            url.host_str()
+                .map(|host| host.eq_ignore_ascii_case("b23.tv"))
+        }) == Some(true)
+    {
         if let Some(expanded) = expand_b23(&raw).await {
             id = expanded;
         }
@@ -211,7 +403,10 @@ fn spec(name: &str, desc: &str, params: Value) -> CustomTool {
 fn video_id_param(desc: &str) -> Value {
     json!({
         "type": "object",
-        "properties": { "videoId": { "type": "string", "description": format!("{desc}；可直接传完整链接或 b23.tv 短链（系统自动归一）") } },
+        "properties": {
+            "videoId": { "type": "string", "description": format!("{desc}；可直接传完整链接或 b23.tv 短链（系统自动归一）") },
+            "platform": { "type": "string", "enum": ["bilibili", "youtube"], "description": "多平台同时启用且标识无法唯一判断时必填；与链接/标识冲突会拒绝" }
+        },
         "required": ["videoId"]
     })
 }
@@ -231,6 +426,7 @@ pub(crate) fn watch_tool_specs(kind: &str) -> Vec<CustomTool> {
                 "type": "object",
                 "properties": {
                     "videoId": { "type": "string", "description": "视频标识" },
+                    "platform": { "type": "string", "enum": ["bilibili", "youtube"], "description": "多平台时用于明确平台" },
                     "page": { "type": "integer", "description": "页码（从 1 起；缺省第 1 页；续页须已取同一 videoId 的第 1 页）" }
                 },
                 "required": ["videoId"]
@@ -243,6 +439,7 @@ pub(crate) fn watch_tool_specs(kind: &str) -> Vec<CustomTool> {
                 "type": "object",
                 "properties": {
                     "videoId": { "type": "string", "description": "视频标识" },
+                    "platform": { "type": "string", "enum": ["bilibili", "youtube"], "description": "多平台时用于明确平台" },
                     "page": { "type": "integer", "description": "页码（从 1 起）" },
                     "sort": { "type": "string", "enum": ["hot", "time"], "description": "排序（缺省 hot）" }
                 },
@@ -254,7 +451,10 @@ pub(crate) fn watch_tool_specs(kind: &str) -> Vec<CustomTool> {
             "UP主/频道公开信息与近期投稿（限量）",
             json!({
                 "type": "object",
-                "properties": { "uploaderId": { "type": "string", "description": "UP主 mid / 频道 channelId" } },
+                "properties": {
+                    "uploaderId": { "type": "string", "description": "UP主 mid / 频道 channelId" },
+                    "platform": { "type": "string", "enum": ["bilibili", "youtube"], "description": "多平台同时启用时必填" }
+                },
                 "required": ["uploaderId"]
             }),
         ),
@@ -263,7 +463,10 @@ pub(crate) fn watch_tool_specs(kind: &str) -> Vec<CustomTool> {
             "平台内搜索视频（结果结构同候选清单：标识/标题/作者/数据）",
             json!({
                 "type": "object",
-                "properties": { "query": { "type": "string", "description": "搜索词（可用兴趣词）" } },
+                "properties": {
+                    "query": { "type": "string", "description": "搜索词（可用兴趣词）" },
+                    "platform": { "type": "string", "enum": ["bilibili", "youtube"], "description": "多平台同时启用时必填，不能静默选择平台" }
+                },
                 "required": ["query"]
             }),
         ),
@@ -276,6 +479,7 @@ pub(crate) fn watch_tool_specs(kind: &str) -> Vec<CustomTool> {
                 "type": "object",
                 "properties": {
                     "videoId": { "type": "string", "description": "视频标识（bvid）" },
+                    "platform": { "type": "string", "enum": ["bilibili", "youtube"], "description": "多平台时用于明确平台" },
                     "segment": { "type": "integer", "description": "时间分段序号（0 起，每段约 6 分钟；缺省 = 全片概览）" }
                 },
                 "required": ["videoId"]
@@ -294,6 +498,7 @@ pub(crate) fn watch_tool_specs(kind: &str) -> Vec<CustomTool> {
                 "type": "object",
                 "properties": {
                     "videoId": { "type": "string", "description": "视频标识（bvid）；可直接传完整链接或 b23.tv 短链（系统自动归一）" },
+                    "platform": { "type": "string", "enum": ["bilibili", "youtube"], "description": "多平台时用于明确平台" },
                     "startSec": { "type": "integer", "description": "起始时间（秒；缺省 = 开头）" },
                     "count": { "type": "integer", "description": "抽帧数 1-8（缺省 4；每帧间隔约 10-60 秒，覆盖视频不同阶段）" }
                 },
@@ -313,6 +518,7 @@ pub(crate) fn act_tool_spec() -> CustomTool {
             "type": "object",
             "properties": {
                 "videoId": { "type": "string", "description": "视频标识" },
+                "platform": { "type": "string", "enum": ["bilibili", "youtube"], "description": "多平台时用于明确平台；与 videoId 冲突会拒绝" },
                 "comment": { "type": "string", "description": "评论文本（对视频直接评论；与 replyText 二选一）。写法：短、具体、口语化——说一个真实的点（画面/台词/细节），不要面面俱到，不要「总的来说」类套话，不要排比与感叹号轰炸，纯文本无 Markdown" },
                 "replyText": { "type": "string", "description": "回复文本（与 comment 二选一，需同时给 replyTo）。写法同 comment：短、具体、像聊天" },
                 "replyTo": { "type": "string", "description": "回复目标评论 id（须为本会话已见评论的 id）" }
@@ -334,24 +540,20 @@ fn ondemand_fp() -> &'static Mutex<Option<OndemandRegistration>> {
     F.get_or_init(|| Mutex::new(None))
 }
 
-/// 维护全局点播工具面：存在启用的视频通道 → 注册 video__* 为全局动态工具
-/// （全体个体可见）；全部停用/删除 → 注销。多平台时按平台各绑首个启用通道。
-/// 与 reconcile() 同周期调用（10s 内收敛）。
+/// 维护全局点播工具面：存在启用的视频通道 → 每个 video__* 只注册一次，
+/// 调用时根据参数从当前仍启用的平台通道中选路；全部停用/删除 → 注销。
+/// 自动观看不走这里，仍由 build_watch_injections 绑定原始通道。
 pub(crate) fn reconcile_ondemand(core: &Arc<Core>) {
-    // 各平台取首个启用通道（与 push_channel_text 取 first 同口径）
-    let mut by_kind: std::collections::BTreeMap<String, Channel> =
-        std::collections::BTreeMap::new();
-    if super::plugin_enabled(core) {
-        for ch in platform::load_channels(core) {
-            if ch.enabled && super::is_video_platform(&ch.kind) && !by_kind.contains_key(&ch.kind) {
-                by_kind.insert(ch.kind.clone(), ch);
-            }
-        }
-    }
+    let channels = enabled_ondemand_channels(core);
     // 注册指纹：平台 → 通道 fingerprint（凭据/配置变化即重建闭包）
-    let fp: Vec<(String, String)> = by_kind
+    let fp: Vec<(String, String)> = channels
         .iter()
-        .map(|(k, ch)| (k.clone(), format!("{}:{}", ch.id, super::fingerprint(ch))))
+        .map(|ch| {
+            (
+                ch.kind.clone(),
+                format!("{}:{}", ch.id, super::fingerprint(ch)),
+            )
+        })
         .collect();
     let gateway = core.orchestrator().tools.clone();
     {
@@ -375,31 +577,57 @@ pub(crate) fn reconcile_ondemand(core: &Arc<Core>) {
         "video__shots",
         "video__act",
     ] {
-        gateway.unregister_dynamic_tool(name);
+        core.unregister_dynamic_tool_ephemeral(name);
     }
-    for ch in by_kind.values() {
-        for (mut spec, exec) in build_injections(core, ch) {
-            // 点播纪律段（spec.md「点播评论真实发送边界」）：随工具面注册注入，
-            // 与通道启停同生命周期——评论必须经 video__act 真实发送或如实报告失败，
-            // 禁止把评论文本写进最终回复冒充已发布；dry-run 结果转述时必须标注未发送。
-            spec.description = format!(
-                "{desc}\n\n[使用纪律] 评论必须经 video__act 提交才算完成评论任务；\
-                 video__* 工具结果里的拟发文案若标注 [dry-run] 即未实际发送，转述时必须\
-                 告知用户「未实际发送」；本工具组不可用时如实报告无法评论，不得以文本交差。",
-                desc = spec.description
-            );
-            gateway.register_dynamic_tool(spec, exec);
-        }
+    for mut spec in merged_ondemand_specs(&channels) {
+        // 点播纪律段（spec.md「点播评论真实发送边界」）：随工具面注册注入，
+        // 与通道启停同生命周期——评论必须经 video__act 真实发送或如实报告失败，
+        // 禁止把评论文本写进最终回复冒充已发布；dry-run 结果转述时必须标注未发送。
+        spec.description = format!(
+            "{desc}\n\n[使用纪律] 评论必须经 video__act 提交才算完成评论任务；\
+             video__* 工具结果里的拟发文案若标注 [dry-run] 即未实际发送，转述时必须\
+             告知用户「未实际发送」；本工具组不可用时如实报告无法评论，不得以文本交差。",
+            desc = spec.description
+        );
+        let name = spec.name.clone();
+        core.register_dynamic_tool_ephemeral(spec, build_ondemand_exec(core, &channels, name));
     }
     *ondemand_fp().lock() = Some((Arc::downgrade(&gateway), fp));
 }
 
+fn merged_ondemand_specs(channels: &[Channel]) -> Vec<CustomTool> {
+    let mut specs = BTreeMap::<String, CustomTool>::new();
+    for channel in channels {
+        for spec in watch_tool_specs(&channel.kind)
+            .into_iter()
+            .chain(std::iter::once(act_tool_spec()))
+        {
+            specs.entry(spec.name.clone()).or_insert(spec);
+        }
+    }
+    let platforms: Vec<_> = channels
+        .iter()
+        .map(|ch| ch.kind.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    specs.into_values().map(|mut spec| {
+        spec.description.push_str(&format!(
+            "\n[点播路由] 已启用平台：{}。按 platform 或视频链接/合法标识选路；依据冲突会拒绝。多平台搜索/上传者查询必须指定 platform。弹幕/相关推荐/抽帧仅支持 B站。",
+            platforms.join(", ")
+        ));
+        spec.parameters["properties"]["platform"]["enum"] = json!(platforms);
+        if platforms.len() > 1 && matches!(spec.name.as_str(), "video__search" | "video__uploader") {
+            spec.parameters["required"].as_array_mut().unwrap().push(json!("platform"));
+        }
+        spec
+    }).collect()
+}
+
 // ---------------------------------------------------------------- 执行面注册
 
-/// 构建观看会话的完整注入集（观看工具组 + act 互动工具）。
-/// 每工具绑定通道快照（kind/凭据），执行闭包路由到 dispatch_tool。
-/// 观看轮次经 inject_session_tools 注入专属会话；全局点播经 register_dynamic_tool
-/// 注册全体可见——执行面同一闭包，会话内注入优先于全局注册。
+/// 单通道点播闭包用于旧边界回归；全局点播改由 build_ondemand_exec 合并选路。
+#[cfg(test)]
 pub(crate) fn build_injections(
     core: &Arc<Core>,
     ch: &Channel,
@@ -422,7 +650,8 @@ fn build_injections_for(
     let mut out: Vec<(CustomTool, DynamicToolExec)> = watch_tool_specs(&ch.kind)
         .into_iter()
         .chain(std::iter::once(act_tool_spec()))
-        .map(|s| {
+        .map(|mut s| {
+            s.parameters["properties"]["platform"]["enum"] = json!([ch.kind]);
             let exec = build_exec(core.clone(), ch.clone(), s.name.clone(), trigger);
             (s, exec)
         })
@@ -453,6 +682,49 @@ fn build_exec(
     })
 }
 
+/// 下发时记录可选平台和通道身份；快照不构成授权，调用前重读选中通道。
+/// 原通道停用/删除时旧调用失败，不静默切换同平台备用账号或其他平台。
+fn build_ondemand_exec(core: &Arc<Core>, channels: &[Channel], name: String) -> DynamicToolExec {
+    let core = Arc::downgrade(core);
+    let channels = channels.to_vec();
+    dynamic_exec_images(move |_agent, session, args| {
+        let core = core.clone();
+        let channels = channels.clone();
+        let name = name.clone();
+        let session = session.to_string();
+        async move {
+            let core = core
+                .upgrade()
+                .ok_or_else(|| anyhow::anyhow!("视频运行时已释放"))?;
+            anyhow::ensure!(
+                !act_gates().lock().contains_key(&session)
+                    && !core
+                        .orchestrator()
+                        .tools
+                        .session_tool_specs(&session)
+                        .iter()
+                        .any(|spec| spec.name.starts_with("video__")),
+                "观看会话仅允许调用绑定原通道的会话工具，不能回落到全局点播"
+            );
+            let ch = select_ondemand_channel(&channels, &name, &args)?;
+            with_live_guard(&core, &ch, WatchTrigger::OnDemand, async {
+                let st = session_state(&session);
+                dispatch_tool(
+                    &core,
+                    &name,
+                    &ch,
+                    &session,
+                    &st,
+                    WatchTrigger::OnDemand,
+                    args,
+                )
+                .await
+            })
+            .await
+        }
+    })
+}
+
 /// 工具分发（单点：新增工具在此路由）
 /// 分发返回：(文本, 图像路径列表)。图像非空时经 DynamicToolOutput.images 视觉回灌。
 async fn dispatch_tool(
@@ -466,6 +738,14 @@ async fn dispatch_tool(
 ) -> anyhow::Result<(String, Vec<String>)> {
     let ch = live_channel(core, ch, trigger)?;
     let ch = &ch;
+    if let Some(requested) = requested_platform(name, &args)? {
+        anyhow::ensure!(
+            requested.kind() == ch.kind,
+            "请求平台 {} 与绑定通道平台 {} 冲突，已拒绝；自动观看不能切换通道",
+            requested.kind(),
+            ch.kind
+        );
+    }
     // videoId 归一收口：所有吃 videoId 的工具统一过 resolve（裸号/长链/短链 → 归一 id）
     let vid =
         |k: &str| -> Option<String> { args.get(k).and_then(|v| v.as_str()).map(str::to_string) };
@@ -828,7 +1108,13 @@ mod manual_watch_tests {
 
     #[test]
     fn manual_b23_url_协议头不重复且裸短链补齐() {
-        for input in ["b23.tv/abc", "http://b23.tv/abc", "https://b23.tv/abc"] {
+        for input in [
+            "b23.tv/abc",
+            "http://b23.tv/abc",
+            "https://b23.tv/abc",
+            "//b23.tv/abc",
+            "HTTPS://B23.TV/abc",
+        ] {
             assert_eq!(b23_url(input), "https://b23.tv/abc");
         }
     }
@@ -2265,6 +2551,12 @@ pub(crate) async fn execute_act_payload(core: &Arc<Core>, payload: &str) -> anyh
         .and_then(|x| x.as_str())
         .unwrap_or_default()
         .to_string();
+    if let Some(expected) = requested_platform("video__act", &v)? {
+        anyhow::ensure!(
+            expected.kind() == ch.kind,
+            "视频审批的平台与当前通道冲突，已拒绝代发"
+        );
+    }
     let text = v
         .get("text")
         .and_then(|x| x.as_str())
@@ -2366,6 +2658,7 @@ async fn create_act_approval(
     live_act_channel(core, ch, trigger, target.is_some())?;
     let payload = serde_json::json!({
         "channelId": ch.id,
+        "platform": ch.kind,
         "videoId": video_id,
         "text": text,
         "replyTo": target,
@@ -2386,15 +2679,18 @@ async fn create_act_approval(
         meta_json: None,
     };
     core.store.add_approval(&req)?;
-    let _ = core.events.send(exm_core::types::CoreEvent {
-        kind: "approval.required".into(),
-        session_id: session.to_string(),
-        payload: serde_json::json!({
-            "approvalId": req.id,
-            "agentId": "video",
-            "command": format!("[video] 拟{kind}《{}》：{}", item.title, text),
-        }),
-    });
+    exm_core::types::broadcast_core_event(
+        &core.events,
+        exm_core::types::CoreEvent {
+            kind: "approval.required".into(),
+            session_id: session.to_string(),
+            payload: serde_json::json!({
+                "approvalId": req.id,
+                "agentId": "video",
+                "command": format!("[video] 拟{kind}《{}》：{}", item.title, text),
+            }),
+        },
+    );
     // 轮询裁决（与命令审批闸门同口径：等待窗口 = 全局 approval_wait_secs）
     let wait = core.config().security.approval_wait_secs;
     if wait == 0 {
@@ -2868,3 +3164,7 @@ mod act_approval_tests {
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
 }
+
+#[cfg(test)]
+#[path = "tools_ondemand_tests.rs"]
+mod ondemand_tests;

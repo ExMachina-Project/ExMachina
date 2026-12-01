@@ -64,6 +64,11 @@ fn message_json(m: &ChatMessage, opts: &TrajectoryOptions) -> Value {
         .map(|s| s.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
+    let content = if m.role == MessageRole::User {
+        content
+    } else {
+        crate::tools::redact_str(&content)
+    };
     let mut obj = json!({
         "id": m.id,
         "role": role_key(m.role),
@@ -76,7 +81,10 @@ fn message_json(m: &ChatMessage, opts: &TrajectoryOptions) -> Value {
     }
     if opts.include_thinking {
         if let Some(t) = m.thinking.as_deref().filter(|t| !t.trim().is_empty()) {
-            obj["thinking"] = json!(truncate(t, opts.max_tool_chars.max(500)));
+            obj["thinking"] = json!(truncate(
+                &crate::tools::redact_str(t),
+                opts.max_tool_chars.max(500)
+            ));
         }
     }
     if !m.tool_calls.is_empty() {
@@ -90,10 +98,14 @@ fn message_json(m: &ChatMessage, opts: &TrajectoryOptions) -> Value {
                     "tool": t.tool,
                     "ok": t.ok,
                     "durationMs": t.duration_ms,
-                    "summary": truncate(&t.summary, opts.max_tool_chars),
+                    "summary": truncate(
+                        &crate::tools::redact_str(&t.summary),
+                        opts.max_tool_chars
+                    ),
                 });
                 if opts.include_tool_args {
-                    call["args"] = truncate_json(&t.args, opts.max_tool_chars);
+                    call["args"] =
+                        truncate_json(&crate::tools::redact_json(&t.args), opts.max_tool_chars);
                 }
                 call
             })
@@ -147,7 +159,7 @@ pub fn build_trajectory(
         "schema": "exm.trajectory/v1",
         "session": {
             "id": session.id,
-            "title": session.title,
+            "title": crate::tools::redact_str(&session.title),
             "groupId": session.group_id,
             "status": session.status,
             "createdAt": session.created_at,
@@ -200,6 +212,7 @@ mod tests {
             memory_partition: None,
             rolling_summary: None,
             summary_upto: None,
+            summary_cursor: None,
             parent_session: None,
             parent_upto: None,
             last_message_preview: None,
@@ -263,7 +276,7 @@ mod tests {
             call_id: "c1".into(),
             agent_id: "a1".into(),
             tool: "grep".into(),
-            args: json!({ "pattern": "x".repeat(500) }),
+            args: json!({ "pattern": "x-".repeat(250) }),
             ok: true,
             duration_ms: 12,
             summary: "y".repeat(500),
@@ -291,5 +304,42 @@ mod tests {
         let v: Value = serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
         assert_eq!(v["session"]["id"], "s1");
         assert_eq!(v["messages"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn 轨迹导出在截断前脱敏非用户内容() {
+        let canary = "opaque-synthetic-canary-2-10";
+        let mut b = msg(
+            "m2",
+            MessageRole::Orchestrator,
+            Some(1),
+            &format!("tool result api_key={canary}"),
+        );
+        b.thinking = Some(format!("reasoning token={canary}"));
+        b.tool_calls = vec![crate::round_trace::ToolCallRecord {
+            call_id: "c1".into(),
+            agent_id: "a1".into(),
+            tool: "fixture".into(),
+            args: json!({ "api_key": canary }),
+            ok: false,
+            duration_ms: 1,
+            summary: format!("failed token={canary}"),
+        }];
+        let opts = TrajectoryOptions {
+            include_thinking: true,
+            include_tool_args: true,
+            max_tool_chars: 40,
+        };
+        let raw = build_trajectory(
+            &session(),
+            &[msg("m1", MessageRole::User, Some(1), "问"), b],
+            &opts,
+        )
+        .to_string();
+        assert!(
+            !raw.contains(canary),
+            "轨迹导出泄漏 synthetic canary: {raw}"
+        );
+        assert!(raw.contains("***"), "轨迹导出缺少脱敏占位符: {raw}");
     }
 }

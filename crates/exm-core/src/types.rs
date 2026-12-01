@@ -150,6 +150,9 @@ pub enum ToolName {
     /// 仅组主智能体与独立指挥体默认获得（子个体需在编成 tools 中显式声明）。
     #[serde(rename = "skill_manage")]
     SkillManage,
+    /// 技能只读目录：按适用任务搜索并读取技能摘要/正文，不修改技能目录或权限。
+    #[serde(rename = "skill_read")]
+    SkillRead,
     /// 动态上下文压缩（实验性，experiments.dynamicCompaction 开启才下发）：
     /// 模型自行判断时机，把窗口外旧历史主动压成滚动摘要
     #[serde(rename = "context_compact")]
@@ -223,6 +226,7 @@ impl ToolName {
             Spawn,
             Sessions,
             SkillManage,
+            SkillRead,
             ContextCompact,
             Todo,
             MetaObserve,
@@ -260,6 +264,7 @@ impl ToolName {
             ToolName::Spawn => "spawn",
             ToolName::Sessions => "sessions",
             ToolName::SkillManage => "skill_manage",
+            ToolName::SkillRead => "skill_read",
             ToolName::ContextCompact => "context_compact",
             ToolName::Todo => "todo",
             ToolName::MetaObserve => "meta_observe",
@@ -288,6 +293,7 @@ impl ToolName {
                 | ToolName::Todo
                 | ToolName::MetaObserve
                 | ToolName::KnowledgeRead
+                | ToolName::SkillRead
         )
     }
 
@@ -313,6 +319,7 @@ impl ToolName {
             "spawn" => Some(ToolName::Spawn),
             "sessions" => Some(ToolName::Sessions),
             "skill_manage" => Some(ToolName::SkillManage),
+            "skill_read" => Some(ToolName::SkillRead),
             "context_compact" => Some(ToolName::ContextCompact),
             "meta_observe" => Some(ToolName::MetaObserve),
             "meta_propose" => Some(ToolName::MetaPropose),
@@ -355,6 +362,7 @@ impl ToolName {
             ToolName::Spawn,
             ToolName::Sessions,
             ToolName::SkillManage,
+            ToolName::SkillRead,
             ToolName::ContextCompact,
             ToolName::Todo,
             ToolName::MetaObserve,
@@ -515,6 +523,34 @@ pub enum SyncStatus {
     Done,
     Blocked,
     NeedArbitration,
+}
+
+/// Explicit terminal meaning of an execution, separate from whether its async
+/// future returned successfully.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionReason {
+    Completed,
+    InProgress,
+    Blocked,
+    AwaitingDecision,
+    Cancelled,
+    TimedOut,
+    Failed,
+}
+
+impl CompletionReason {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::InProgress => "in_progress",
+            Self::Blocked => "blocked",
+            Self::AwaitingDecision => "awaiting_decision",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 impl SyncStatus {
@@ -827,6 +863,9 @@ pub struct Session {
     /// 摘要已覆盖到的消息条数（增量压缩从此续起）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_upto: Option<usize>,
+    /// 稳定压缩游标：摘要最后覆盖的消息 ID。优先于兼容计数使用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_cursor: Option<String>,
     /// 派生来源（fork 分支）：原会话 id 与截至轮次；非派生会话为空
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session: Option<String>,
@@ -969,6 +1008,10 @@ pub struct TaskNode {
     pub input_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_report_id: Option<String>,
+    /// Exact execution round that produced this node.  Legacy graphs omit it
+    /// and are never matched to a scoped report by inference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
     pub retry_count: u32,
     pub idempotency_key: String,
     pub created_at: String,
@@ -985,6 +1028,10 @@ pub struct TaskGraph {
     pub session_id: String,
     pub nodes: Vec<TaskNode>,
     pub status: GraphStatus,
+    /// Capability scope used by this graph.  Legacy graphs omit it and must
+    /// recover with a restricted scope rather than silently gaining Computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_scope: Option<ToolScope>,
     pub created_at: String,
 }
 
@@ -1039,6 +1086,16 @@ pub struct EvidenceItem {
     pub note: String,
 }
 
+/// A deliverable registered by a real tool in this execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactItem {
+    pub kind: String,
+    pub reference: String,
+    #[serde(default)]
+    pub caption: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RiskItem {
@@ -1090,6 +1147,9 @@ pub struct SyncReport {
     pub summary: String,
     #[serde(default)]
     pub evidence: Vec<EvidenceItem>,
+    /// Real deliverables collected from the execution outbox; old reports omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<ArtifactItem>,
     #[serde(default)]
     pub risks: Vec<RiskItem>,
     #[serde(default)]
@@ -1105,6 +1165,18 @@ pub struct SyncReport {
     /// 低置信来源。正常解析产出 None（不序列化，旧契约不变）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repaired: Option<bool>,
+}
+
+impl SyncReport {
+    /// A Done status with unresolved blockers is not a completed execution.
+    pub fn completion_reason(&self) -> CompletionReason {
+        match self.status {
+            SyncStatus::Done if self.blockers.is_empty() => CompletionReason::Completed,
+            SyncStatus::Done | SyncStatus::Blocked => CompletionReason::Blocked,
+            SyncStatus::InProgress => CompletionReason::InProgress,
+            SyncStatus::NeedArbitration => CompletionReason::AwaitingDecision,
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 指挥体计划
@@ -1223,10 +1295,7 @@ pub struct CoreEvent {
 
 /// Broadcast only a sanitized event payload. Persistence applies the same sanitizer
 /// independently so alternate stores and live subscribers share one safety boundary.
-pub(crate) fn broadcast_core_event(
-    sender: &tokio::sync::broadcast::Sender<CoreEvent>,
-    event: CoreEvent,
-) {
+pub fn broadcast_core_event(sender: &tokio::sync::broadcast::Sender<CoreEvent>, event: CoreEvent) {
     let _ = sender.send(crate::tools::redact_core_event(event));
 }
 
@@ -1281,6 +1350,12 @@ pub struct SkillDef {
     /// 适用的个体 identifier；空 = 全体适用
     #[serde(default)]
     pub agents: Vec<String>,
+    /// 可选工具要求；旧技能缺省为空，表示依赖未知而不是全部就绪。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_tools: Vec<String>,
+    /// 可选运行依赖（命令名、包名或能力标识），仅作诊断元数据。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<String>,
     #[serde(default)]
     pub created_at: String,
     /// 运行期使用统计（由技能目录侧车 `.usage.jsonl` 聚合，不写入 SKILL.md）
@@ -1310,9 +1385,7 @@ impl SkillDef {
     }
 
     pub fn matches(&self, text: &str) -> bool {
-        self.triggers
-            .iter()
-            .any(|t| !t.trim().is_empty() && text.contains(t.trim()))
+        crate::skill_selection::skill_match_score(self, text) > 0
     }
 }
 
@@ -1445,7 +1518,7 @@ pub struct CronRun {
     pub session_id: String,
     pub started_at: String,
     pub finished_at: String,
-    /// done | failed
+    /// done | in_progress | blocked | awaiting_decision | cancelled | timed_out | failed
     pub status: String,
     pub summary: String,
 }
@@ -1701,5 +1774,47 @@ mod tool_scope_tests {
         assert_eq!(ToolScope::Computer.filter_allowlist(&all), all);
         assert!(!ToolScope::Tools.system_note().is_empty());
         assert!(ToolScope::Computer.system_note().is_empty());
+    }
+
+    #[test]
+    fn 回流状态_完成原因不会把进行中或阻塞标成完成() {
+        let report = |status, blockers| SyncReport {
+            source_agent: "agent".into(),
+            task_node_id: "T1".into(),
+            status,
+            statements: vec![Statement::report("summary")],
+            summary: "summary".into(),
+            evidence: vec![],
+            artifacts: vec![],
+            risks: vec![],
+            blockers,
+            conflicts: None,
+            next_suggestion: NextSuggestion::default(),
+            confidence: 0.5,
+            repaired: None,
+        };
+        assert_eq!(
+            report(SyncStatus::Done, vec![]).completion_reason(),
+            CompletionReason::Completed
+        );
+        assert_eq!(
+            report(
+                SyncStatus::Done,
+                vec![BlockerItem {
+                    reason: "not verified".into(),
+                    unblock_condition: "run tests".into(),
+                }]
+            )
+            .completion_reason(),
+            CompletionReason::Blocked
+        );
+        assert_eq!(
+            report(SyncStatus::InProgress, vec![]).completion_reason(),
+            CompletionReason::InProgress
+        );
+        assert_eq!(
+            report(SyncStatus::NeedArbitration, vec![]).completion_reason(),
+            CompletionReason::AwaitingDecision
+        );
     }
 }

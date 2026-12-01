@@ -246,11 +246,14 @@ pub(crate) async fn dispatch_fs_events(core: &exm_core::Core, events: &[FsEvent]
                     &format!("注入会话 {sid}"),
                     0,
                 );
-                let _ = core.events.send(exm_core::types::CoreEvent {
-                    kind: "event.fired".into(),
-                    session_id: sid,
-                    payload: json!({ "triggerId": t.id, "kind": "file_watch", "summary": summary }),
-                });
+                exm_core::types::broadcast_core_event(
+                    &core.events,
+                    exm_core::types::CoreEvent {
+                        kind: "event.fired".into(),
+                        session_id: sid,
+                        payload: json!({ "triggerId": t.id, "kind": "file_watch", "summary": summary }),
+                    },
+                );
             }
             Err(e) => {
                 eprintln!("[triggers] 事件注入失败（trigger {}）：{e}", t.id);

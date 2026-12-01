@@ -363,7 +363,10 @@ async fn room_scope_and_roster_gate_execution_and_descendant_approval() {
             Method::POST,
             &send,
             Some(&f.alpha),
-            turn("room task", &[(&json!(uuid::Uuid::new_v4().to_string()), "")])
+            turn(
+                "room task",
+                &[(&json!(uuid::Uuid::new_v4().to_string()), "")]
+            )
         )
         .await
         .0,

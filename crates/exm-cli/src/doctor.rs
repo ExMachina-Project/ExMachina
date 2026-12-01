@@ -3,7 +3,6 @@
 use crate::render::*;
 use exm_core::config::{ExmConfig, CONFIG_VERSION};
 use exm_core::config_schema::config_schema;
-use exm_core::Core;
 use owo_colors::OwoColorize;
 use std::path::Path;
 
@@ -59,7 +58,9 @@ fn on_off(on: bool) -> &'static str {
 pub fn run_doctor(workspace_root: &Path) -> anyhow::Result<()> {
     println!("{}", "EXMACHINA 体检".on_blue().white());
     let mut d = Doctor::new();
-    let cfg = ExmConfig::load(workspace_root);
+    // Doctor is a read-only inspection. In particular, do not let config
+    // migration or runtime construction create `.exmachina`/DB/plugin state.
+    let cfg = ExmConfig::load_readonly(workspace_root);
 
     d.check(
         "运行配置",
@@ -119,34 +120,31 @@ pub fn run_doctor(workspace_root: &Path) -> anyhow::Result<()> {
         },
     );
 
-    let core_result = Core::with_config(cfg.clone());
-    match &core_result {
-        Ok(core) => d.check(
-            "运行时装配",
-            Ok(format!(
-                "1 指挥体 + {} 子个体｜链路模板 {} 份",
-                core.registry.units().len(),
-                core.playbooks().map(|p| p.len()).unwrap_or(0)
-            )),
-        ),
-        Err(e) => d.check("运行时装配", Err(format!("失败：{e}"))),
-    }
-
-    match &core_result {
-        Ok(core) => match core.memory_stats() {
-            Ok(s) => d.check(
-                "深层记忆库",
-                Ok(format!(
-                    "{} 条记忆 / {} 词项（{}）",
-                    s["total"],
-                    s["terms"],
-                    cfg.data_dir.display()
-                )),
-            ),
-            Err(e) => d.check("深层记忆库", Err(format!("查询失败：{e}"))),
+    let group_dir = cfg.agents_dir.join("groups");
+    d.soft(
+        "运行时装配",
+        if group_dir.is_dir() {
+            Ok("只读检查通过；未启动运行时或重建权限闭包".into())
+        } else {
+            Err(format!("缺少目录 {}", group_dir.display()))
         },
-        Err(e) => d.check("深层记忆库", Err(format!("无法打开：{e}"))),
-    }
+    );
+
+    let memory_entries = count_json_files(&cfg.data_dir.join("memory/entries"));
+    let memory_terms = count_json_files(&cfg.data_dir.join("memory/terms"));
+    d.check(
+        "深层记忆库",
+        if cfg.data_dir.is_dir() {
+            Ok(format!(
+                "{} 条记忆 / {} 词项（只读统计，{}）",
+                memory_entries,
+                memory_terms,
+                cfg.data_dir.display()
+            ))
+        } else {
+            Err(format!("数据目录不存在：{}", cfg.data_dir.display()))
+        },
+    );
 
     d.soft(
         "基础记忆文件",
@@ -157,13 +155,10 @@ pub fn run_doctor(workspace_root: &Path) -> anyhow::Result<()> {
         },
     );
 
-    match &core_result {
-        Ok(core) => match core.memory_recall("记忆 偏好 决策", Some(3)) {
-            Ok(hits) => d.soft("记忆召回自检", Ok(format!("召回 {} 条", hits.len()))),
-            Err(e) => d.soft("记忆召回自检", Err(format!("不可用：{e}"))),
-        },
-        Err(e) => d.soft("记忆召回自检", Err(format!("不可用：{e}"))),
-    }
+    d.soft(
+        "记忆召回自检",
+        Err("只读体检不执行召回；请在显式任务中验证检索链路".into()),
+    );
 
     let profile_note = format!(
         "（模型档案 {} 个，生效 {}）",
@@ -263,33 +258,27 @@ pub fn run_doctor(workspace_root: &Path) -> anyhow::Result<()> {
     );
 
     // 心跳：目标个体必须存在（per-agent 粒度）
-    match &core_result {
-        Ok(core) => match cfg
-            .automation
-            .heartbeat_agent
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(agent) => {
-                let known = core.registry().list_groups().into_iter().any(|g| {
-                    core.registry()
-                        .agents_in_group(&g.id)
-                        .iter()
-                        .any(|a| a.identifier == agent)
-                });
-                d.check(
-                    "心跳目标个体",
-                    if known {
-                        Ok(format!("{agent}（以其所属组巡检，产出进其组记忆）"))
-                    } else {
-                        Err(format!("个体 {agent} 不在任何组：将回落全局心跳，请修正 automation.heartbeatAgent"))
-                    },
-                );
-            }
-            None => d.check("心跳目标个体", Ok("未配置（全局心跳，激活组执行）".into())),
-        },
-        Err(_) => d.soft("心跳目标个体", Err("运行时未装配，跳过".into())),
+    match cfg
+        .automation
+        .heartbeat_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(agent) => {
+            let known = configured_agent_exists(&cfg.agents_dir, agent);
+            d.check(
+                "心跳目标个体",
+                if known {
+                    Ok(format!("{agent}（只读检查到其成员定义）"))
+                } else {
+                    Err(format!(
+                        "个体 {agent} 不在成员定义中：请修正 automation.heartbeatAgent"
+                    ))
+                },
+            );
+        }
+        None => d.check("心跳目标个体", Ok("未配置（全局心跳，激活组执行）".into())),
     }
 
     // 用量治理：窗口与配额口径
@@ -435,6 +424,34 @@ pub fn run_doctor(workspace_root: &Path) -> anyhow::Result<()> {
         }
     }
 
+    // Shared read-only task capability source used by the HTTP snapshot and
+    // selfcheck. Plugin manifests are inspected, never started or installed.
+    {
+        let mut snapshot =
+            exm_core::capabilities::inspect_task_environment(&cfg, &cfg.workspace_root);
+        let pm = exm_core::plugin::PluginManager::new(cfg.workspace_root.join("plugins"));
+        pm.load_all(&cfg.plugins.state);
+        exm_core::capabilities::append_plugin_capabilities(&mut snapshot, &pm);
+        for capability in &snapshot.capabilities {
+            let status = match capability.status {
+                exm_core::capabilities::TaskCapabilityStatus::Ready => "就绪",
+                exm_core::capabilities::TaskCapabilityStatus::Unverified => "未验证",
+                exm_core::capabilities::TaskCapabilityStatus::MissingDependency => "缺少依赖",
+                exm_core::capabilities::TaskCapabilityStatus::NotConfigured => "未配置",
+                exm_core::capabilities::TaskCapabilityStatus::Disabled => "已禁用",
+                exm_core::capabilities::TaskCapabilityStatus::Forbidden => "权限不足",
+                exm_core::capabilities::TaskCapabilityStatus::Failed => "失败",
+            };
+            println!(
+                "{} {} {} — {}",
+                dim("·"),
+                capability.name,
+                status,
+                capability.reason
+            );
+        }
+    }
+
     println!();
     println!(
         "{} 通过 {}｜警告 {}｜失败 {}",
@@ -447,4 +464,37 @@ pub fn run_doctor(workspace_root: &Path) -> anyhow::Result<()> {
         anyhow::bail!("存在 {} 项失败，请先修复", d.fail);
     }
     Ok(())
+}
+
+fn count_json_files(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flat_map(|entries| entries.filter_map(Result::ok))
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .count()
+}
+
+fn configured_agent_exists(agents_dir: &Path, identifier: &str) -> bool {
+    let Ok(groups) = std::fs::read_dir(agents_dir.join("groups")) else {
+        return false;
+    };
+    groups.filter_map(Result::ok).any(|group| {
+        let Ok(agents) = std::fs::read_dir(group.path().join("agents")) else {
+            return false;
+        };
+        agents.filter_map(Result::ok).any(|entry| {
+            entry.path().extension().is_some_and(|ext| ext == "json")
+                && std::fs::read_to_string(entry.path())
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .and_then(|value| {
+                        value
+                            .get("identifier")
+                            .and_then(|value| value.as_str())
+                            .map(|value| value == identifier)
+                    })
+                    .unwrap_or(false)
+        })
+    })
 }

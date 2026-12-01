@@ -1063,10 +1063,13 @@ async fn background_shutdown_closes_admission_and_persists_cancellation() {
 async fn reopening_store_marks_lost_job_interrupted_without_replaying_command() {
     let fixture = fixture("background-recovery");
     std::fs::write(
-        fixture.project().join("must_not_run.py"),
-        "from pathlib import Path\nPath('must-not-replay').touch()\n",
+        fixture.project().join("submit_once.py"),
+        "from pathlib import Path\np=Path('submission-count')\np.write_text(str(int(p.read_text())+1))\n",
     )
     .unwrap();
+    // Simulate an external submission before the executor persisted its
+    // receipt. Rerunning this command after restart would submit a second time.
+    std::fs::write(fixture.project().join("submission-count"), "1").unwrap();
     {
         let seed = store(&fixture);
         seed.put_terminal_job(&TerminalJobRecord {
@@ -1078,7 +1081,7 @@ async fn reopening_store_marks_lost_job_interrupted_without_replaying_command() 
                 .unwrap()
                 .to_string_lossy()
                 .into_owned(),
-            command: "python3 must_not_run.py".into(),
+            command: "python3 submit_once.py".into(),
             started_at_ms: 1,
             deadline_at_ms: 2,
             finished_at_ms: None,
@@ -1091,6 +1094,12 @@ async fn reopening_store_marks_lost_job_interrupted_without_replaying_command() 
             output_end_byte: None,
             output_preview: String::new(),
             error: None,
+            action_phase: "started".into(),
+            action_started_at_ms: Some(1),
+            action_finished_at_ms: None,
+            effect_state: "possible".into(),
+            receipt_recorded_at_ms: None,
+            verification_action: None,
         })
         .unwrap();
         seed.append_terminal_output(
@@ -1112,18 +1121,31 @@ async fn reopening_store_marks_lost_job_interrupted_without_replaying_command() 
     )
     .await;
     assert!(
-        polled.ok && polled.output.contains("已中断") && polled.output.contains("before-restart"),
+        polled.ok
+            && polled.output.contains("已中断")
+            && polled.output.contains("外部效果待核验")
+            && polled.output.contains("before-restart"),
         "{} {:?}",
         polled.output,
         polled.error
     );
+    let recovered = store(&fixture)
+        .get_terminal_job("bg-lost-fixture")
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.status, "interrupted");
+    assert_eq!(recovered.action_phase, "interrupted");
+    assert_eq!(recovered.effect_state, "unknown");
+    assert!(recovered.receipt_recorded_at_ms.is_none());
+    assert!(recovered
+        .verification_action
+        .as_deref()
+        .unwrap_or_default()
+        .contains("核验"));
     assert_eq!(
-        store(&fixture)
-            .get_terminal_job("bg-lost-fixture")
-            .unwrap()
-            .unwrap()
-            .status,
-        "interrupted"
+        std::fs::read_to_string(fixture.project().join("submission-count")).unwrap(),
+        "1",
+        "重开后不自动重放已可能提交的动作"
     );
     let killed = terminal(
         &reopened,
@@ -1132,7 +1154,19 @@ async fn reopening_store_marks_lost_job_interrupted_without_replaying_command() 
     )
     .await;
     assert!(killed.ok && killed.output.contains("已中断"));
-    assert!(!fixture.project().join("must-not-replay").exists());
+    assert_eq!(
+        std::fs::read_to_string(fixture.project().join("submission-count")).unwrap(),
+        "1",
+        "poll/kill 等状态查询不能重放提交"
+    );
+    let public_jobs = reopened.terminal_job_snapshots("recovery-owner").unwrap();
+    assert_eq!(public_jobs.len(), 1);
+    assert_eq!(public_jobs[0].effect_state, "unknown");
+    assert!(public_jobs[0]
+        .verification_action
+        .as_deref()
+        .unwrap_or_default()
+        .contains("核验"));
     let page = output_page(
         &reopened,
         "recovery-owner",
@@ -1140,6 +1174,13 @@ async fn reopening_store_marks_lost_job_interrupted_without_replaying_command() 
     )
     .await;
     assert_eq!(page["status"], "interrupted");
+    assert_eq!(page["actionPhase"], "interrupted");
+    assert_eq!(page["effectState"], "unknown");
+    assert_eq!(page["receiptRecordedAtMs"], Value::Null);
+    assert!(page["verificationAction"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("核验"));
     assert_eq!(page["retainedEnd"], 14);
     assert_eq!(page["droppedBytes"], Value::Null, "旧日志没有精确截断量");
     assert_eq!(page["chunks"][0]["text"], "before-restart");

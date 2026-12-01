@@ -193,6 +193,7 @@ async fn direct_chat_errors_and_aborted_futures_release_running_state() {
     for fail in [false, true] {
         let mut f = Fixture::new(fail);
         let id = f.core.create_session("cleanup").unwrap().id;
+        let mut events = f.core.subscribe();
         let core = f.core.clone();
         let sid = id.clone();
         let task = tokio::spawn(async move { core.chat_with_agent(&sid, "unit", "test").await });
@@ -201,6 +202,19 @@ async fn direct_chat_errors_and_aborted_futures_release_running_state() {
         if fail {
             f.release.add_permits(1);
             assert!(task.await.unwrap().is_err());
+            let completion = std::iter::from_fn(|| events.try_recv().ok())
+                .find(|event| event.kind == "unit.finished")
+                .expect("direct execution failure should retain an outcome event");
+            assert_eq!(completion.payload["completionReason"], "cancelled");
+            assert_eq!(
+                f.core
+                    .store
+                    .latest_turn_snapshot(&id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "cancelled"
+            );
         } else {
             task.abort();
             let _ = task.await;
@@ -298,6 +312,19 @@ async fn im_greetings_require_a_real_provider_response_and_propagate_errors() {
                         && m.statements
                             .iter()
                             .any(|s| s.text.contains("fixture failure"))));
+                let completion = std::iter::from_fn(|| events.try_recv().ok())
+                    .find(|event| event.kind == "run.finished")
+                    .expect("direct chat failure should retain an outcome event");
+                assert_eq!(completion.payload["completionReason"], "failed");
+                assert_eq!(
+                    f.core
+                        .store
+                        .latest_turn_snapshot(&id)
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    "failed"
+                );
             } else {
                 assert_eq!(replies.len(), 1);
                 assert_eq!(replies[0].statements[0].text, "done");

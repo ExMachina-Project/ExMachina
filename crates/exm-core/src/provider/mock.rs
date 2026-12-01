@@ -84,6 +84,21 @@ pub static MOCK_GOAL_ROUND_ERROR: std::sync::atomic::AtomicBool =
 pub static MOCK_GOAL_ROUND_HANG: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Queue-batch cancellation test barrier: a matching mock task pauses once so a
+/// test can stop the second queued item while its model request is in flight.
+pub static MOCK_QUEUE_ROUND_HANG_ONCE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub static MOCK_QUEUE_ROUND_PAUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct MockQueuePauseReset;
+
+impl Drop for MockQueuePauseReset {
+    fn drop(&mut self) {
+        MOCK_QUEUE_ROUND_PAUSED.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// 请求内容探测器（capability-parity 6.3 测试面，仅测试启用）：测试在
 /// [`mock_probe_scope`] 里跑轮次，Mock 在每次 chat/stream 里累计「含各标记的请求
 /// 消息数」，`fut` 结束后 scope 把计数表交还给测试。
@@ -246,13 +261,23 @@ fn probe_scan(req: &ChatRequest) {
 /// 按开关注入失败/挂起（一次性，用毕复位）。chat/stream 共用。按「用户任务
 /// 输入段」识别当前轮（历史注入的规划请求里，历史文本不带该精确序列）。
 async fn goal_round_inject(req: &ChatRequest) -> anyhow::Result<()> {
+    let is_queue_pause = req
+        .messages
+        .iter()
+        .any(|message| message.content.contains("mock-queue-batch-pause"));
     let is_goal_round = req.messages.iter().any(|m| {
         m.content
             .contains("用户任务输入：## 工作法（goal 自动继续轮）")
             || m.content.starts_with("## 工作法（goal 自动继续轮）")
     });
-    if !is_goal_round {
+    if !is_goal_round && !is_queue_pause {
         return Ok(());
+    }
+    if is_queue_pause && MOCK_QUEUE_ROUND_HANG_ONCE.swap(false, std::sync::atomic::Ordering::SeqCst)
+    {
+        MOCK_QUEUE_ROUND_PAUSED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _reset = MockQueuePauseReset;
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     }
     if MOCK_GOAL_ROUND_ERROR.swap(false, std::sync::atomic::Ordering::SeqCst) {
         anyhow::bail!("mock 注入：goal 推进轮失败（网络异常）");
@@ -305,6 +330,20 @@ impl LlmProvider for MockLlmProvider {
 
     async fn embed(&self, _model: &str, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
         Ok(texts.iter().map(|t| mock_embedding(t)).collect())
+    }
+
+    // 宿主 Mock 保留既有中文能力缺口契约，不依赖共享 provider trait 的默认文案。
+    async fn transcribe(
+        &self,
+        _model: &str,
+        _audio: &[u8],
+        _filename: &str,
+    ) -> anyhow::Result<String> {
+        anyhow::bail!("该通道不支持语音转写")
+    }
+
+    async fn speak(&self, _model: &str, _text: &str) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("该通道不支持语音合成")
     }
 
     async fn stream(
@@ -449,6 +488,10 @@ fn respond(req: &ChatRequest) -> String {
     } else if user.contains("exm-tool-loop-ok") {
         // 智能体直接循环第二步:工具回灌已收到,收敛为最终文本
         "▸ 工具回灌已收到：输出包含 exm-tool-loop-ok，任务完成。".to_string()
+    } else if user.contains("mock-queue-approval") {
+        // 队列批次审批边界夹具：命令本身不会执行，审批闸门应返回
+        // awaiting_decision，并阻止批次继续消费下一项。
+        r#"{"tool": "terminal", "args": {"command": "rm -f mock-queue-approval"}}"#.to_string()
     } else if user.contains("触发工具循环") {
         // 智能体直接循环第一步:文本协议工具调用(确定性)
         r#"{"tool": "terminal", "args": {"command": "echo exm-tool-loop-ok"}}"#.to_string()

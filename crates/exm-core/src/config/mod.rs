@@ -531,13 +531,27 @@ impl ExmConfig {
     }
 
     pub fn load(workspace_root: impl AsRef<Path>) -> Self {
+        Self::load_internal(workspace_root, true)
+    }
+
+    /// Read configuration without creating `.exmachina`, migrating the file, or
+    /// writing any default. Diagnostics (`doctor`/`selfcheck`) must use this
+    /// path so an inspection cannot mutate a new or partially mounted project.
+    pub fn load_readonly(workspace_root: impl AsRef<Path>) -> Self {
+        Self::load_internal(workspace_root, false)
+    }
+
+    fn load_internal(workspace_root: impl AsRef<Path>, migrate: bool) -> Self {
         let root = workspace_root.as_ref().to_path_buf();
         let dir = Self::state_dir(&root);
-        let _ = std::fs::create_dir_all(&dir);
         let config_path = dir.join("config.json");
 
         let file = read_config_file(&config_path);
-        let file = migrate_file(file, &config_path);
+        let file = if migrate {
+            migrate_file(file, &config_path)
+        } else {
+            file
+        };
 
         let file_llm = file.llm.clone().unwrap_or_default().into_config();
         let file_mem = file.memory.clone().unwrap_or_default();

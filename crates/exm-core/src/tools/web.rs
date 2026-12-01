@@ -121,6 +121,7 @@ impl ToolGateway {
         if !(200..300).contains(&status) {
             return ToolResult::err(format!("HTTP {status}"));
         }
+        let final_url = resp.url().to_string();
         let bytes = match read_web_response(
             resp,
             WEB_FETCH_MAX_BYTES,
@@ -137,6 +138,7 @@ impl ToolGateway {
         if text.is_empty() {
             ToolResult::err("页面无可提取文本（可能是纯二进制或脚本渲染页）")
         } else {
+            super::research_evidence::record_source(ToolName::WebFetch, &final_url, "", &text);
             // 外部内容隔离包装（inbound-sanitization）：数据而非指令边界 + 截断标注
             let wrapped = external_wrap::wrap_external("网页", url, &text, max_chars);
             if let Some(hint) = self.video_platform_hint(url) {
@@ -273,6 +275,12 @@ impl ToolGateway {
         // 渲染（保持旧格式兼容：编号 + 标题 + URL + 摘要；追加 content/aggregatedFrom 可选段）
         let mut lines: Vec<String> = Vec::new();
         for (i, item) in ranked.iter().enumerate() {
+            super::research_evidence::record_source(
+                ToolName::WebSearch,
+                &item.url,
+                &item.title,
+                &item.snippet,
+            );
             let mut line = format!(
                 "{}. {}\n   {}\n   {}",
                 i + 1,
@@ -989,6 +997,92 @@ mod search_agg_e2e_tests {
         );
         assert!(text.contains("聚合命中"), "多源并列标注：{text}");
         assert!(text.contains("2 个后端聚合"), "来源说明：{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn 研究作用域_真实网关搜索回执才登记来源() {
+        let (endpoint, _handle) = spawn_backend("a").await;
+        let gw = gw_with(vec![SearchBackend {
+            provider: "searxng".into(),
+            endpoint,
+            api_key: String::new(),
+            weight: 1.0,
+        }]);
+        let session = gw
+            .store
+            .create_session("research evidence", "test")
+            .unwrap()
+            .id;
+        let collector = super::super::research_evidence::Collector::default();
+        let result = collector
+            .scope_boxed(Box::pin(gw.execute_named(
+                "test",
+                &session,
+                &[ToolName::WebSearch],
+                "web_search",
+                &serde_json::json!({"query":"真实回执"}),
+            )))
+            .await;
+        assert!(
+            result.ok,
+            "本地搜索后端应成功：{}",
+            result.error.unwrap_or_default()
+        );
+        let evidence = collector.snapshot();
+        assert_eq!(evidence.calls, 1);
+        assert_eq!(evidence.failed_calls, 0);
+        assert_eq!(evidence.sources.len(), 2);
+        assert!(evidence.sources.iter().all(|source| {
+            source.url == "https://shared.com/doc" || source.url == "https://a-only.com/x"
+        }));
+        assert!(evidence
+            .sources
+            .iter()
+            .all(|source| { source.evidence_session_id == session && !source.call_id.is_empty() }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn 研究作用域_真实网关抓取回执登记正文证据() {
+        let app = axum::Router::new().route(
+            "/page",
+            axum::routing::get(|| async {
+                axum::response::Html(
+                    "<html><body><h1>本地来源标题</h1><p>唯一正文证据 marker-fetch-42</p></body></html>",
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let _handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let gw = gw_with(Vec::new());
+        let session = gw
+            .store
+            .create_session("research fetch evidence", "test")
+            .unwrap()
+            .id;
+        let collector = super::super::research_evidence::Collector::default();
+        let result = collector
+            .scope_boxed(Box::pin(gw.execute_named(
+                "test",
+                &session,
+                &[ToolName::WebFetch],
+                "web_fetch",
+                &serde_json::json!({"url": format!("http://{address}/page")}),
+            )))
+            .await;
+        assert!(
+            result.ok,
+            "本地网页抓取应成功：{}",
+            result.error.unwrap_or_default()
+        );
+        let evidence = collector.snapshot();
+        assert_eq!(evidence.calls, 1);
+        assert_eq!(evidence.sources.len(), 1);
+        assert_eq!(evidence.sources[0].kind, "fetched_page");
+        assert!(evidence.sources[0].excerpt.contains("marker-fetch-42"));
+        assert!(evidence.sources[0].url.ends_with("/page"));
     }
 
     /// 超时护栏：慢后端（15s）不阻塞整体，快后端结果正常返回

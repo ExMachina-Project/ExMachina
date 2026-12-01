@@ -119,6 +119,9 @@ impl exm_core::plugin::PluginProvider for VideoPlugin {
 /// 网关启动时装配：注册全部 builtin 插件并拉起已启用插件的 watcher。
 /// 取代 lib.rs 直呼 `video::spawn_supervisor`（其余通道的静态序列保留）。
 pub fn spawn_all(core: Arc<Core>) {
+    if !core.try_start_gateway_plugins() {
+        return;
+    }
     // builtin 插件注册（PluginManager 持注册面；watcher 启动在此驱动）
     let pm = core.plugins();
     {
@@ -129,6 +132,18 @@ pub fn spawn_all(core: Arc<Core>) {
         // 这里补一次 register——PluginManager 的 builtin 表设计为编译期注册。
         pm.register_builtin_late(Box::new(VideoPlugin::new()));
         pm.register_builtin_late(Box::new(rss::RssPlugin::new()));
+    }
+    // Keep the gateway-owned video tool reconciler attached to every future
+    // ToolGateway, including set_remote/apply_config rebuilds. Register this
+    // before any watcher starts so a first reconciliation cannot target a
+    // gateway without the rebuilder installed.
+    {
+        let weak = Arc::downgrade(&core);
+        core.set_gateway_dynamic_rebinder(Arc::new(move |_core| {
+            if let Some(core) = weak.upgrade() {
+                video::tools::reconcile_ondemand(&core);
+            }
+        }));
     }
     // process 插件拉起（plugin-ecosystem 组 3）：握手协商 + tools 快照 + 凭据下发。
     // 失败不阻塞网关启动——entry.error 已记原因（管理页可见），健康检查可重试。

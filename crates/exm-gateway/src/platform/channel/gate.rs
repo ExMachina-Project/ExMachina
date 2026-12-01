@@ -84,6 +84,42 @@ pub(crate) async fn admit(
     // 权限：入队是普通操作（身份闸门在后续 ③ 统一裁决），此处只解析命令；
     // 空指令给用法提示。子命令 list 先于入队解析（否则 "list" 会被当任务文本）。
     let queue_rest = ctx.text.trim().strip_prefix("/queue").map(str::trim);
+    if matches!(queue_rest, Some("run" | "stop")) {
+        let gid = ch.group.clone().unwrap_or_else(|| core.active_group());
+        let title = format!("channel:{}:{}", ch.id, ctx.chat_key);
+        let sid = core.flow_active_session(&ch.id, ctx.chat_key).or_else(|| {
+            core.list_sessions_in_group(&gid)
+                .ok()
+                .and_then(|list| list.into_iter().find(|s| s.title == title))
+                .map(|s| s.id)
+        });
+        let Some(sid) = sid else {
+            return GateDecision::Deny("【报告】当前聊天流还没有会话，队列自然为空。".into());
+        };
+        if queue_rest == Some("run") {
+            return match core
+                .start_task_queue_batch(
+                    &sid,
+                    ch.tool_scope(),
+                    &format!("chat:{}", ctx.external_id),
+                )
+                .await
+            {
+                Ok(batch) => GateDecision::Deny(format!(
+                    "▶️ 已授权队列批次 {} 连续推进，共 {} 条；可用 /queue list 查询，/queue stop 停止。",
+                    batch.batch_id,
+                    batch.task_ids.len()
+                )),
+                Err(error) => GateDecision::Deny(format!("【报告】队列批次未启动：{error}")),
+            };
+        }
+        return match core.stop_task_queue_batch(&sid, "用户显式停止队列批次") {
+            Ok((_batch, tools)) => GateDecision::Deny(format!(
+                "⏹ 已停止队列批次（已执行 {tools} 次工具调用）；未执行的任务保持队列状态。"
+            )),
+            Err(error) => GateDecision::Deny(format!("【报告】队列批次未停止：{error}")),
+        };
+    }
     if queue_rest == Some("list") {
         let gid = ch.group.clone().unwrap_or_else(|| core.active_group());
         let title = format!("channel:{}:{}", ch.id, ctx.chat_key);
@@ -151,22 +187,24 @@ pub(crate) async fn admit(
             None,
         ) {
             Ok(qid) => {
-                let items = exm_core::task_queue::list(&sid);
-                let seq = items
+                let snapshot = exm_core::task_queue::snapshot(&sid);
+                let seq = snapshot
+                    .items
                     .iter()
                     .find(|t| t.id == qid)
                     .map(|t| t.seq)
                     .unwrap_or(0);
-                let queued = items.iter().filter(|t| t.status == "queued").count();
+                let queued = snapshot.queued;
                 // 队列快照事件（与 REST 面同口径）：广播 + 落库可回放（3.5
                 // 「WS 重连/刷新可从事件恢复队列」对聊天入口同样成立）
-                let running = items.iter().filter(|t| t.status == "running").count();
+                let running = snapshot.running;
                 core.emit_session_event(
                     &sid,
                     "task_queue.updated",
                     serde_json::json!({
                         "action": "add",
-                        "items": items,
+                        "items": snapshot.items,
+                        "batch": snapshot.batch,
                         "running": running,
                         "queued": queued,
                     }),

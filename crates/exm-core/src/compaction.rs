@@ -9,7 +9,7 @@
 
 use crate::provider::{ChatRequest, LlmProvider};
 use crate::store::Store;
-use crate::types::{ChatMessage, MessageRole};
+use crate::types::{ChatMessage, MessageRole, Session};
 use std::sync::Arc;
 
 /// LLM 协议消息（provider 层）：压缩调用使用
@@ -19,6 +19,8 @@ type Wire = crate::provider::ChatMessage;
 pub const COMPACT_TRIGGER: usize = 20;
 /// 保留最近 N 条原文窗口
 pub const COMPACT_KEEP: usize = 12;
+/// 历史实现最多只读取最近 500 条；超过此长度时，旧的相对计数无法安全迁移。
+const LEGACY_COMPACTION_LIMIT: usize = 500;
 
 /// 压缩器系统提示词（组调度与单智能体共用同一口径）
 pub const COMPACTER_SYSTEM: &str = "你是会话压缩器【会话压缩】。把历史对话压成不超过 400 字的连续上下文摘要：保留目标、关键结论、证据与未决事项；只输出摘要正文，不要任何前后缀。";
@@ -126,7 +128,9 @@ pub async fn ensure_compacted(
     session_id: &str,
     params: CompactParams,
 ) -> Compacted {
-    let msgs: Vec<ChatMessage> = store.list_messages(session_id, 500).unwrap_or_default();
+    // 游标以消息 ID 为准，必须在完整、稳定排序的历史中解析；tail 计数会停在 488，
+    // 一旦历史超过 500 条便无法识别后续新增的压缩区间。
+    let msgs: Vec<ChatMessage> = store.list_messages(session_id, 0).unwrap_or_default();
     // 双判据（或关系，compaction-tuning）：token 占比先到（token-ratio）或条数先到（count-fallback）
     let (should_compact, trigger_reason) = compact_trigger(&msgs, &params);
     if !should_compact {
@@ -137,15 +141,8 @@ pub async fn ensure_compacted(
     }
     // list_messages 为时间正序：older = 前段（压入摘要）；recent = 尾部 keep 条原文窗口
     let split = msgs.len().saturating_sub(params.keep);
-    let older: Vec<&ChatMessage> = msgs.iter().take(split).collect();
     let recent: Vec<&ChatMessage> = msgs.iter().skip(split).collect();
-    let session = store.get_session(session_id).ok().flatten();
-    let upto = older.len();
-    let prev_upto = session.as_ref().and_then(|s| s.summary_upto).unwrap_or(0);
-    let prev_summary = session
-        .as_ref()
-        .and_then(|s| s.rolling_summary.clone())
-        .unwrap_or_default();
+    let (prev_summary, prev_upto) = load_compaction_state(store, session_id, &msgs);
     // 滑动窗口模式（实验性）：不做新压缩调用。已压过的沿用旧摘要；
     // 窗口外未压历史不进上下文——模型持续持有最近 keep 条完整原文，
     // 何时回收早期细节交由模型（context_compact / 任务自然结束）。
@@ -156,17 +153,17 @@ pub async fn ensure_compacted(
             recent: recent_text,
         };
     }
-    if prev_upto == upto {
+    if prev_upto >= split {
         let recent_text = render_recent(&recent.into_iter().cloned().collect::<Vec<_>>());
         return Compacted {
             summary: (!prev_summary.trim().is_empty()).then_some(prev_summary),
             recent: recent_text,
         };
     }
-    // 增量压缩：已有摘要 + 新纳入的旧消息 → 新摘要
-    let transcript = older
+    // 增量压缩：只纳入稳定游标之后、当前原文窗口之前的消息。
+    let transcript = msgs[prev_upto..split]
         .iter()
-        .map(|m| transcript_line(m))
+        .map(transcript_line)
         .collect::<Vec<_>>()
         .join("\n");
     let user =
@@ -175,21 +172,35 @@ pub async fn ensure_compacted(
         model.to_string(),
         vec![Wire::system(COMPACTER_SYSTEM), Wire::user(user)],
     );
-    let summary = provider
-        .chat(req)
-        .await
-        .map(|r| r.content)
-        .unwrap_or_else(|e| {
-            eprintln!("[compaction] 会话压缩失败（沿用旧摘要）：{e}");
-            if prev_summary.is_empty() {
-                String::new()
-            } else {
-                prev_summary.clone()
-            }
-        });
+    let summary = match provider.chat(req).await {
+        Ok(response) if !response.content.trim().is_empty() => response.content,
+        Ok(_) => {
+            eprintln!("[compaction] 会话压缩失败（沿用旧摘要）：模型返回空摘要");
+            let recent_text = render_recent(&recent.into_iter().cloned().collect::<Vec<_>>());
+            return Compacted {
+                summary: (!prev_summary.trim().is_empty()).then_some(prev_summary),
+                recent: recent_text,
+            };
+        }
+        Err(error) => {
+            eprintln!("[compaction] 会话压缩失败（沿用旧摘要）：{error}");
+            let recent_text = render_recent(&recent.into_iter().cloned().collect::<Vec<_>>());
+            return Compacted {
+                summary: (!prev_summary.trim().is_empty()).then_some(prev_summary),
+                recent: recent_text,
+            };
+        }
+    };
     let recent_text = render_recent(&recent.into_iter().cloned().collect::<Vec<_>>());
-    if !summary.trim().is_empty() {
-        let _ = store.update_compaction(session_id, &summary, upto);
+    let upto = split;
+    let cursor = msgs
+        .get(upto.saturating_sub(1))
+        .map(|message| message.id.as_str());
+    if let Some(cursor) = cursor {
+        if let Err(error) = store.update_compaction_cursor(session_id, &summary, upto, Some(cursor))
+        {
+            eprintln!("[compaction] 摘要游标持久化失败（下次将重试）：{error}");
+        }
         // 压缩留痕（compaction-tuning）：触发原因 + 前后估算用量
         let before_tokens = crate::budget::est_tokens(history_chars_of(&msgs));
         let after_tokens =
@@ -206,7 +217,7 @@ pub async fn ensure_compacted(
                 "trigger": trigger_reason,
                 "beforeTokens": before_tokens,
                 "afterTokens": after_tokens,
-                "compactedMessages": upto,
+                "compactedMessages": upto.saturating_sub(prev_upto),
             }),
             trace_id: crate::types::new_id(),
             created_at: crate::types::now_iso(),
@@ -218,7 +229,7 @@ pub async fn ensure_compacted(
         }
     } else {
         Compacted {
-            summary: None,
+            summary: (!prev_summary.trim().is_empty()).then_some(prev_summary),
             recent: recent_text,
         }
     }
@@ -248,6 +259,69 @@ pub(crate) fn compact_trigger(
     (false, "")
 }
 
+/// 是否需要为当前旧消息区间解析摘要模型。模型路由与实际压缩共用相同游标判定。
+pub(crate) fn compaction_needed(
+    msgs: &[ChatMessage],
+    session: Option<&Session>,
+    params: &CompactParams,
+) -> bool {
+    if params.sliding || !compact_trigger(msgs, params).0 {
+        return false;
+    }
+    let target = msgs.len().saturating_sub(params.keep);
+    let covered = session
+        .and_then(|session| compaction_position(msgs, session))
+        .unwrap_or(0);
+    covered < target
+}
+
+/// 将会话的稳定消息 ID 解析为「已覆盖消息数」。None 表示旧相对游标不可信或已失效。
+fn compaction_position(msgs: &[ChatMessage], session: &Session) -> Option<usize> {
+    if let Some(cursor) = session.summary_cursor.as_deref() {
+        return msgs
+            .iter()
+            .position(|message| message.id == cursor)
+            .map(|index| index + 1);
+    }
+
+    let legacy_upto = session.summary_upto.unwrap_or(0);
+    if legacy_upto == 0 {
+        return Some(0);
+    }
+    // 旧版在不超过 500 条时的计数是从会话开头开始的，可安全补成消息 ID；
+    // 超过 500 条时它是 tail-slice 相对计数，必须丢弃旧摘要并从完整历史重建。
+    (msgs.len() <= LEGACY_COMPACTION_LIMIT && legacy_upto <= msgs.len()).then_some(legacy_upto)
+}
+
+/// 读取/迁移摘要状态。失效 ID 或不可解释的旧游标会清空摘要，避免跳过历史事实。
+fn load_compaction_state(
+    store: &Arc<Store>,
+    session_id: &str,
+    msgs: &[ChatMessage],
+) -> (String, usize) {
+    let Some(session) = store.get_session(session_id).ok().flatten() else {
+        return (String::new(), 0);
+    };
+    let summary = session.rolling_summary.clone().unwrap_or_default();
+    let Some(covered) = compaction_position(msgs, &session) else {
+        if let Err(error) = store.update_compaction(session_id, "", 0) {
+            eprintln!("[compaction] 无法重置失效摘要游标：{error}");
+        }
+        return (String::new(), 0);
+    };
+
+    if session.summary_cursor.is_none() && covered > 0 {
+        if let Some(cursor) = msgs.get(covered - 1).map(|message| message.id.as_str()) {
+            if let Err(error) =
+                store.update_compaction_cursor(session_id, &summary, covered, Some(cursor))
+            {
+                eprintln!("[compaction] 旧摘要游标迁移失败：{error}");
+            }
+        }
+    }
+    (summary, covered)
+}
+
 /// 消息正文总字符数（statements 拼接，与 budget.rs 估算口径一致）
 fn history_chars_of(msgs: &[ChatMessage]) -> usize {
     msgs.iter()
@@ -273,27 +347,20 @@ pub async fn compact_now(
     keep: usize,
     note: &str,
 ) -> Option<(String, usize)> {
-    let msgs: Vec<ChatMessage> = store.list_messages(session_id, 500).unwrap_or_default();
+    let msgs: Vec<ChatMessage> = store.list_messages(session_id, 0).unwrap_or_default();
     // keep 至少 2 条：正在进行的轮次（用户输入 + 尚未落地的回复）不能被压走
     let keep = keep.max(2);
     if msgs.len() <= keep {
         return None;
     }
     let split = msgs.len() - keep;
-    let older: Vec<&ChatMessage> = msgs.iter().take(split).collect();
-    let upto = older.len();
-    let session = store.get_session(session_id).ok().flatten();
-    let prev_upto = session.as_ref().and_then(|s| s.summary_upto).unwrap_or(0);
-    if prev_upto >= upto {
+    let (prev_summary, prev_upto) = load_compaction_state(store, session_id, &msgs);
+    if prev_upto >= split {
         return None; // 窗口外已全部压过：无新内容
     }
-    let prev_summary = session
-        .as_ref()
-        .and_then(|s| s.rolling_summary.clone())
-        .unwrap_or_default();
-    let transcript = older
+    let transcript = msgs[prev_upto..split]
         .iter()
-        .map(|m| transcript_line(m))
+        .map(transcript_line)
         .collect::<Vec<_>>()
         .join("\n");
     let user = if note.trim().is_empty() {
@@ -312,7 +379,11 @@ pub async fn compact_now(
     if summary.is_empty() {
         return None;
     }
-    store.update_compaction(session_id, &summary, upto).ok()?;
+    let upto = split;
+    let cursor = msgs.get(upto.saturating_sub(1))?.id.as_str();
+    store
+        .update_compaction_cursor(session_id, &summary, upto, Some(cursor))
+        .ok()?;
     Some((summary, upto - prev_upto))
 }
 
@@ -378,6 +449,51 @@ mod tests {
         async fn stream(
             &self,
             _req: ChatRequest,
+            _tx: tokio::sync::mpsc::UnboundedSender<crate::provider::StreamDelta>,
+        ) -> anyhow::Result<crate::provider::ChatResponse> {
+            anyhow::bail!("测试替身不支持流式")
+        }
+    }
+
+    /// 捕获压缩请求正文，支持验证增量边界与失败后的可重试状态。
+    struct RecordingCompacter {
+        prompts: Arc<parking_lot::Mutex<Vec<String>>>,
+        content: String,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for RecordingCompacter {
+        fn name(&self) -> &'static str {
+            "recording-compacter"
+        }
+
+        async fn chat(
+            &self,
+            request: ChatRequest,
+        ) -> anyhow::Result<crate::provider::ChatResponse> {
+            self.prompts.lock().push(
+                request
+                    .messages
+                    .last()
+                    .map(|message| message.content.clone())
+                    .unwrap_or_default(),
+            );
+            if self.fail {
+                anyhow::bail!("模拟压缩失败")
+            }
+            Ok(crate::provider::ChatResponse {
+                content: self.content.clone(),
+                reasoning: String::new(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                tool_calls: Vec::new(),
+            })
+        }
+
+        async fn stream(
+            &self,
+            _request: ChatRequest,
             _tx: tokio::sync::mpsc::UnboundedSender<crate::provider::StreamDelta>,
         ) -> anyhow::Result<crate::provider::ChatResponse> {
             anyhow::bail!("测试替身不支持流式")
@@ -528,6 +644,139 @@ mod tests {
         assert_eq!(c.summary.as_deref(), Some("合并摘要：目标与结论"));
         // 最近窗口仍包含最新消息原文
         assert!(c.recent.contains("追加消息"));
+    }
+
+    #[tokio::test]
+    async fn 超过500条使用稳定游标_失败不前移且重试只压新增区间() {
+        let (store, sid) = test_store_with(520);
+        let prompts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let params = CompactParams {
+            trigger: 20,
+            keep: 12,
+            ..Default::default()
+        };
+        // 模拟修复前从最近 500 条切片得到的相对游标；完整历史超过 500 条时必须重建，
+        // 不能把该摘要误认为从会话开头起覆盖了 488 条。
+        store.update_compaction(&sid, "旧版相对摘要", 488).unwrap();
+
+        let first: Arc<dyn LlmProvider> = Arc::new(RecordingCompacter {
+            prompts: prompts.clone(),
+            content: "初始摘要".into(),
+            fail: false,
+        });
+        ensure_compacted(&store, &first, "m", &sid, params).await;
+        let before = store.get_session(&sid).unwrap().unwrap();
+        assert_eq!(before.summary_upto, Some(508));
+        let original_cursor = before.summary_cursor.clone().expect("应保存消息游标");
+        assert_eq!(
+            original_cursor,
+            store.list_messages(&sid, 0).unwrap()[507].id,
+            "游标指向完整历史中最后一条已压缩消息"
+        );
+
+        for i in 0..13 {
+            let text = if i == 0 {
+                "新增事实-超过500条".to_string()
+            } else {
+                format!("新增尾部{i}")
+            };
+            store
+                .add_message(
+                    &sid,
+                    MessageRole::User,
+                    None,
+                    vec![Statement::new(SpeechTag::报告, text)],
+                )
+                .unwrap();
+        }
+
+        let failed: Arc<dyn LlmProvider> = Arc::new(RecordingCompacter {
+            prompts: prompts.clone(),
+            content: String::new(),
+            fail: true,
+        });
+        let on_failure = ensure_compacted(&store, &failed, "m", &sid, params).await;
+        assert_eq!(on_failure.summary.as_deref(), Some("初始摘要"));
+        let after_failure = store.get_session(&sid).unwrap().unwrap();
+        assert_eq!(after_failure.summary_upto, Some(508));
+        assert_eq!(
+            after_failure.summary_cursor.as_deref(),
+            Some(original_cursor.as_str())
+        );
+
+        let retry: Arc<dyn LlmProvider> = Arc::new(RecordingCompacter {
+            prompts: prompts.clone(),
+            content: "重试后摘要".into(),
+            fail: false,
+        });
+        let completed = ensure_compacted(&store, &retry, "m", &sid, params).await;
+        assert_eq!(completed.summary.as_deref(), Some("重试后摘要"));
+        let after_retry = store.get_session(&sid).unwrap().unwrap();
+        assert_eq!(after_retry.summary_upto, Some(521));
+        assert_ne!(
+            after_retry.summary_cursor.as_deref(),
+            Some(original_cursor.as_str())
+        );
+
+        let prompts = prompts.lock();
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts[0].contains("消息0"), "首次压缩应覆盖会话开头");
+        assert!(
+            !prompts[0].contains("旧版相对摘要"),
+            "不可信任旧相对游标摘要"
+        );
+        for prompt in &prompts[1..] {
+            assert!(
+                prompt.contains("新增事实-超过500条"),
+                "增量区间应保留新事实"
+            );
+            assert!(!prompt.contains("消息0"), "重试不得重压已处理的历史前缀");
+        }
+    }
+
+    #[tokio::test]
+    async fn 动态压缩超过500条后从稳定游标增量继续() {
+        let (store, sid) = test_store_with(520);
+        let prompts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let first: Arc<dyn LlmProvider> = Arc::new(RecordingCompacter {
+            prompts: prompts.clone(),
+            content: "初始摘要".into(),
+            fail: false,
+        });
+        assert_eq!(
+            compact_now(&store, &first, "m", &sid, 12, "").await,
+            Some(("初始摘要".into(), 508))
+        );
+
+        for i in 0..13 {
+            let text = if i == 0 {
+                "动态新增事实".to_string()
+            } else {
+                format!("动态尾部{i}")
+            };
+            store
+                .add_message(
+                    &sid,
+                    MessageRole::User,
+                    None,
+                    vec![Statement::new(SpeechTag::报告, text)],
+                )
+                .unwrap();
+        }
+
+        let next: Arc<dyn LlmProvider> = Arc::new(RecordingCompacter {
+            prompts: prompts.clone(),
+            content: "增量摘要".into(),
+            fail: false,
+        });
+        assert_eq!(
+            compact_now(&store, &next, "m", &sid, 12, "").await,
+            Some(("增量摘要".into(), 13))
+        );
+        let prompts = prompts.lock();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains("动态新增事实"));
+        assert!(!prompts[1].contains("消息0"));
     }
 
     #[test]

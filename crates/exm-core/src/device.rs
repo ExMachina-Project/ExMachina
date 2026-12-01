@@ -1726,11 +1726,14 @@ impl DeviceService {
         }
         audits.push(audit.clone());
         drop(audits);
-        let _ = self.events.send(crate::types::CoreEvent {
-            kind: "device.audit".into(),
-            session_id: audit.session_id.clone().unwrap_or_default(),
-            payload,
-        });
+        crate::types::broadcast_core_event(
+            &self.events,
+            crate::types::CoreEvent {
+                kind: "device.audit".into(),
+                session_id: audit.session_id.clone().unwrap_or_default(),
+                payload,
+            },
+        );
     }
 
     fn cancel_device_actions(&self, device_id: &str) {

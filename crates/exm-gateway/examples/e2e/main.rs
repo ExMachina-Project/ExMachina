@@ -1206,17 +1206,40 @@ async fn main() -> anyhow::Result<()> {
         orch.tools.set_chart_endpoint("");
     }
 
-    // ---- 深度研究（deep-research 4.3）：mock 全链路 + 无后端报错 ----
+    // ---- 深度研究：确定性模型 + 真实 loopback 检索回执 ----
     {
         use exm_core::types::ToolName;
-        // 前置说明：无后端报错路径由单测「研究工具_无后端明确报错」覆盖
-        // （e2e 主流程前段已配 tavily 后端，此处起始即有后端）。
-        // 配 tavily 后端（ready 门控通过；检索走 spawn —— e2e mock 环境的
-        // spawn 执行器走子个体链路，这里注入替身闭包保证确定性回流）
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let previous_search = core.config().search.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let search_base = format!("http://{}", listener.local_addr()?);
+        let source_url = format!("{search_base}/market");
+        let source = source_url.clone();
+        let searches = Arc::new(AtomicUsize::new(0));
+        let request_count = searches.clone();
+        let app = axum::Router::new().route(
+            "/search",
+            axum::routing::get(move || {
+                let source = source.clone();
+                let count = request_count.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"results":[{
+                        "url": source, "title":"本地市场夹具",
+                        "content":"本地搜索回执：市场年增 40%（仅验收数据）"
+                    }]}))
+                }
+            }),
+        );
+        let search_server = tokio::spawn(async move { axum::serve(listener, app).await });
         let put_rs = client
             .put(format!("{base}/config"))
             .json(&serde_json::json!({
-                "search": { "provider": "tavily", "endpoint": "", "apiKey": "e2e-k", "maxResults": 5, "proactive": false }
+                "search": {
+                    "backends": [{"provider":"searxng", "endpoint":search_base, "apiKey":"", "weight":1.0}],
+                    "maxResults":5, "proactive":false
+                }
             }))
             .send()
             .await?;
@@ -1225,17 +1248,37 @@ async fn main() -> anyhow::Result<()> {
             put_rs.status().is_success(),
         );
         let orch = core.orchestrator();
+        let weak = Arc::downgrade(&orch.tools);
         orch.tools
-            .set_spawn_executor(std::sync::Arc::new(|_a, _s, _task, _tools| {
-                Box::pin(async {
-                    Ok("要点：市场年增 40% [来源: https://example.com/market]".to_string())
+            .set_spawn_outcome_executor(Arc::new(move |agent, child, task, tools| {
+                let weak = weak.clone();
+                let (agent, child, task) = (agent.to_string(), child.to_string(), task.to_string());
+                Box::pin(async move {
+                    let gateway = weak
+                        .upgrade()
+                        .ok_or_else(|| anyhow::anyhow!("夹具网关已释放"))?;
+                    let result = gateway
+                        .execute_named_with_call_id(
+                            &agent,
+                            &child,
+                            &tools.builtins,
+                            "web_search",
+                            &json!({"query":task}),
+                            Some("e2e-research-search"),
+                        )
+                        .await;
+                    anyhow::ensure!(result.ok, "本地搜索失败：{:?}", result.error);
+                    Ok(exm_core::runtime::SpawnExecutionOutput::completed(
+                        "市场年增 40%。模型编造来源 [来源: https://forged.example/e2e-unverified]",
+                    ))
                 })
             }));
+        let research_session = core.store.create_session("E2E 本地研究", "exmachina")?.id;
         let r = orch
             .tools
             .execute(
                 "orchestrator",
-                "s-e2e-rs",
+                &research_session,
                 &[ToolName::ResearchReport],
                 ToolName::ResearchReport,
                 &serde_json::json!({ "topic": "AI 智能体市场", "depth": "quick" }),
@@ -1245,24 +1288,49 @@ async fn main() -> anyhow::Result<()> {
             "研究 mock 全链路成功",
             r.ok && r.output.contains("结论摘要") && r.output.contains("research-"),
         );
-        let outbox = core.store.outbox_drain("s-e2e-rs").unwrap_or_default();
+        if !r.ok {
+            eprintln!("本地研究夹具失败：{:?}", r.error);
+        }
+        c.check(
+            "研究两个子问题各执行一次本地搜索",
+            searches.load(Ordering::SeqCst) == 2,
+        );
+        let executions = core.store.list_spawn_executions(&research_session)?;
+        c.check(
+            "研究子执行持久归属且均已完成",
+            executions.len() == 2
+                && executions.iter().all(|record| {
+                    record.parent_session_id == research_session && record.status == "done"
+                }),
+        );
+        let outbox = core
+            .store
+            .outbox_drain(&research_session)
+            .unwrap_or_default();
         c.check(
             "研究报告产物登记（kind=file / .md）",
             outbox.len() == 1
                 && outbox[0]["kind"] == "file"
                 && outbox[0]["path"].as_str().unwrap_or("").ends_with(".md"),
         );
-        // 报告落盘：伪造 [9] 拦截为综合推断（mock 聚合响应含 [9]，表仅 1 条）
-        if let Some(p) = outbox.first().and_then(|o| o["path"].as_str()) {
-            let report = std::fs::read_to_string(root.join(p)).unwrap_or_default();
-            c.check(
-                "研究伪造引用拦截",
-                report.contains("（综合推断）")
-                    && report.contains("[1] https://example.com/market"),
-            );
-        }
+        // 报告必须实际可读；模型文字中的 URL 和 [9] 不能成为已核实来源。
+        let report = outbox
+            .first()
+            .and_then(|item| item["path"].as_str())
+            .and_then(|path| std::fs::read_to_string(root.join(path)).ok())
+            .unwrap_or_default();
+        c.check(
+            "研究真实来源保留且伪造引用拦截",
+            report.contains("（综合推断）")
+                && report.contains(&format!("[1] <{source_url}>"))
+                && !report.contains("forged.example")
+                && !report.contains("https://example.com/market"),
+        );
         // 事件：四阶段可观测
-        let events = core.store.list_events("s-e2e-rs").unwrap_or_default();
+        let events = core
+            .store
+            .list_events(&research_session)
+            .unwrap_or_default();
         let stages: Vec<String> = events
             .iter()
             .filter(|env| env["payload"]["type"] == "research.stage")
@@ -1276,6 +1344,32 @@ async fn main() -> anyhow::Result<()> {
             "研究四阶段事件",
             stages == vec!["planning", "searching", "synthesizing", "writing"],
         );
+        let source_evidence = events
+            .iter()
+            .find(|env| env["payload"]["type"] == "research.finished")
+            .and_then(|env| env["payload"]["payload"]["sourceEvidence"].as_array());
+        c.check(
+            "研究来源证据绑定真实子会话与工具回执",
+            source_evidence.is_some_and(|sources| {
+                sources.len() == 1
+                    && sources.iter().all(|source| {
+                        source["url"] == source_url
+                            && source["kind"] == "search_hit"
+                            && source["callId"] == "e2e-research-search"
+                            && executions.iter().any(|record| {
+                                source["evidenceSessionId"] == record.child_session_id
+                            })
+                    })
+            }),
+        );
+        // 配置重建同时恢复标准派生执行器，不让本段替身影响后续验收。
+        let restored = client
+            .put(format!("{base}/config"))
+            .json(&json!({"search":previous_search}))
+            .send()
+            .await?;
+        c.check("研究夹具配置恢复", restored.status().is_success());
+        search_server.abort();
     }
 
     // ---- SyncReport 容错（sync-report-resilience 5.1/5.2）----

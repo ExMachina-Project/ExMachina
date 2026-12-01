@@ -78,6 +78,15 @@ pub(crate) fn build_shell_command(
     } else {
         process.args(&opts.args);
     }
+    configure_process_command(&mut process, workspace_root, opts)?;
+    Ok(process)
+}
+
+fn configure_process_command(
+    process: &mut tokio::process::Command,
+    workspace_root: &Path,
+    opts: &ShellOpts,
+) -> Result<(), String> {
     if opts.env_clear {
         process.env_clear();
     }
@@ -93,6 +102,55 @@ pub(crate) fn build_shell_command(
     }
     let cwd = resolve_execution_cwd(workspace_root, opts)?;
     process.current_dir(cwd);
+    Ok(())
+}
+
+/// 固定 argv 的长驻本地扩展：复用终端政策，但不把配置参数拼接为 shell 代码。
+pub(crate) fn build_fixed_command(
+    root: &Path,
+    program: &str,
+    args: &[String],
+    opts: &ShellOpts,
+) -> Result<tokio::process::Command, String> {
+    if let Some(error) = &opts.configuration_error {
+        return Err(error.clone());
+    }
+    let mut process = if opts.program == "bwrap" {
+        let boundary = opts
+            .args
+            .iter()
+            .rposition(|arg| arg == "--")
+            .ok_or("本地扩展沙箱缺少固定 argv 边界")?;
+        let mut process = tokio::process::Command::new("bwrap");
+        process
+            .args(&opts.args[..=boundary])
+            .arg(program)
+            .args(args);
+        process
+    } else {
+        let mut process = tokio::process::Command::new(program);
+        process.args(args);
+        process
+    };
+    configure_process_command(&mut process, root, opts)?;
+    #[cfg(target_os = "linux")]
+    if opts.memory_mb > 0 {
+        let bytes = opts.memory_mb.saturating_mul(1024 * 1024) as libc::rlim_t;
+        // SAFETY: 只在尚未执行扩展程序的子进程中设置本次政策的地址空间上限。
+        unsafe {
+            process.pre_exec(move || {
+                let limit = libc::rlimit {
+                    rlim_cur: bytes,
+                    rlim_max: bytes,
+                };
+                if libc::setrlimit(libc::RLIMIT_AS, &limit) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+    }
     Ok(process)
 }
 
@@ -317,6 +375,16 @@ pub(crate) fn attach_job(child: &tokio::process::Child, opts: &ShellOpts) -> Opt
     let handle = child.raw_handle()?;
     // SAFETY: 原生句柄来自当前持有的 Windows 子进程。
     unsafe { WinJob::attach(handle, opts.memory_mb, opts.max_processes) }
+}
+
+/// Put a native browser process in a kill-on-close Job Object too. Browser
+/// helpers are descendants of the browser and must not outlive its session.
+#[cfg(windows)]
+pub(crate) fn attach_browser_job(child: &std::process::Child) -> Option<WinJob> {
+    use std::os::windows::io::AsRawHandle;
+    let handle = child.as_raw_handle();
+    // SAFETY: this handle is owned by the live std child and only forwarded to Win32.
+    unsafe { WinJob::attach(handle.cast(), 0, 0) }
 }
 
 /// 作业对象是否可用（沙箱加固自检 / 测试用）：建一个空作业即关闭

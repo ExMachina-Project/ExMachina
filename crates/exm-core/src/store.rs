@@ -4,7 +4,7 @@
 //!   sessions              → `sessions/{id}.json`
 //!   messages              → `messages/{sessionId}.jsonl`（追加日志）
 //!   task_graphs+task_nodes → `graphs/{sessionId}.json`（图与节点同文档）+ `graph_history/{sessionId}.jsonl`
-//!   sync_reports          → `sync_reports/{reportId}.json` + `sync_reports_by_node/{nodeId}.json`
+//!   sync_reports          → `sync_reports/{reportId}.json` + scoped execution indexes
 //!   evidence              → `evidence/{sessionId}.jsonl`
 //!   tool_audit            → `tool_audit/{agentId}.jsonl`（超长自动裁剪）
 //!   events                → `events/{sessionId}.jsonl`
@@ -22,6 +22,10 @@ use anyhow::Result;
 use parking_lot::Mutex;
 use std::path::Path;
 
+fn scoped_sync_report_key(session_id: &str, execution_id: &str, node_id: &str) -> String {
+    format!("{session_id}:{execution_id}:{node_id}")
+}
+
 fn project_memory_partition(group: &str, workspace: &str) -> String {
     let hash = group
         .bytes()
@@ -37,12 +41,13 @@ pub struct Store {
     db: FsDb,
     /// 三账为读-改-写热点（并发节点同时回流），此锁保证不丢更新
     ledger_lock: Mutex<()>,
+    action_lock: Mutex<()>,
 }
 
 const MAX_AUDIT_LINES: usize = 2000;
 pub(crate) const MAX_TERMINAL_LOG_BYTES: usize = 4 * 1024 * 1024;
 
-fn redact_chat_message(mut message: ChatMessage) -> ChatMessage {
+pub(crate) fn redact_chat_message(mut message: ChatMessage) -> ChatMessage {
     if message.role == MessageRole::User {
         return message;
     }
@@ -50,9 +55,17 @@ fn redact_chat_message(mut message: ChatMessage) -> ChatMessage {
         statement.text = crate::tools::redact_str(&statement.text);
     }
     message.thinking = message.thinking.map(|text| crate::tools::redact_str(&text));
+    message.last_message_preview = message
+        .last_message_preview
+        .map(|text| crate::tools::redact_str(&text));
     for call in &mut message.tool_calls {
         call.args = crate::tools::redact_json(&call.args);
         call.summary = crate::tools::redact_str(&call.summary);
+    }
+    for step in &mut message.steps {
+        if let crate::round_trace::TraceStep::Thinking { text } = step {
+            *text = crate::tools::redact_str(text);
+        }
     }
     message
 }
@@ -82,6 +95,32 @@ pub struct TerminalJobRecord {
     #[serde(default)]
     pub output_preview: String,
     pub error: Option<String>,
+    /// prepared | started | completed | interrupted | unknown
+    #[serde(default = "default_terminal_action_phase")]
+    pub action_phase: String,
+    /// The instant at which the runner crossed the external-action boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_finished_at_ms: Option<u64>,
+    /// none | possible | unknown (runner exit never proves the user's external postcondition)
+    #[serde(default = "default_terminal_effect_state")]
+    pub effect_state: String,
+    /// A persisted execution receipt.  Missing means that the action result
+    /// was not durably observed before interruption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_recorded_at_ms: Option<u64>,
+    /// User-facing next step for an unknown external effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_action: Option<String>,
+}
+
+fn default_terminal_action_phase() -> String {
+    "unknown".into()
+}
+
+fn default_terminal_effect_state() -> String {
+    "unknown".into()
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -94,16 +133,91 @@ pub struct TerminalJobOutputChunk {
     pub start_byte: Option<u64>,
 }
 
+/// A durable delegation relation. Process handles never survive a store reopen.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpawnExecutionRecord {
+    pub spawn_id: String,
+    /// Trusted queue reservation, bound before the executor can start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_task_id: Option<String>,
+    pub parent_session_id: String,
+    pub parent_execution_id: Option<String>,
+    pub child_session_id: String,
+    pub agent_id: String,
+    pub task_preview: String,
+    pub background: bool,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    /// running | done | in_progress | blocked | awaiting_decision | failed | timeout | cancelled | interrupted
+    pub status: String,
+    /// Explicit task outcome; absent for running and legacy records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_reason: Option<crate::types::CompletionReason>,
+    pub result: Option<String>,
+    pub error: Option<String>,
+}
+
+impl SpawnExecutionRecord {
+    pub fn effective_completion_reason(&self) -> Option<crate::types::CompletionReason> {
+        self.completion_reason.or(match self.status.as_str() {
+            "done" => Some(crate::types::CompletionReason::Completed),
+            "in_progress" => Some(crate::types::CompletionReason::InProgress),
+            "blocked" => Some(crate::types::CompletionReason::Blocked),
+            "awaiting_decision" => Some(crate::types::CompletionReason::AwaitingDecision),
+            "cancelled" => Some(crate::types::CompletionReason::Cancelled),
+            "timeout" => Some(crate::types::CompletionReason::TimedOut),
+            "failed" => Some(crate::types::CompletionReason::Failed),
+            // Interrupted work has an unknown result and must not appear completed.
+            "interrupted" => Some(crate::types::CompletionReason::InProgress),
+            _ => None,
+        })
+    }
+}
+
 impl Store {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         Ok(Store {
             db: FsDb::open(root)?,
             ledger_lock: Mutex::new(()),
+            action_lock: Mutex::new(()),
         })
     }
 
     pub fn root(&self) -> String {
         self.db.root().display().to_string()
+    }
+
+    pub(crate) fn insert_tool_action(
+        &self,
+        record: &crate::execution_actions::ToolActionRecord,
+    ) -> Result<()> {
+        let _lock = self.action_lock.lock();
+        crate::execution_actions::write(&self.db, record, true)
+    }
+
+    pub(crate) fn update_tool_action(
+        &self,
+        record: &crate::execution_actions::ToolActionRecord,
+    ) -> Result<()> {
+        let _lock = self.action_lock.lock();
+        crate::execution_actions::write(&self.db, record, false)
+    }
+
+    pub fn list_tool_actions(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::execution_actions::ToolActionRecord>> {
+        let _lock = self.action_lock.lock();
+        crate::execution_actions::read(&self.db, session_id)
+    }
+
+    pub(crate) fn recover_tool_actions(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::execution_actions::ToolActionRecord>> {
+        let _lock = self.action_lock.lock();
+        crate::execution_actions::recover(&self.db, session_id)
     }
 
     // ---------------- 会话 / 三账 ----------------
@@ -153,6 +267,7 @@ impl Store {
             collaboration_id,
             rolling_summary: None,
             summary_upto: None,
+            summary_cursor: None,
             parent_session: None,
             parent_upto: None,
             last_message_preview: None,
@@ -171,6 +286,16 @@ impl Store {
     /// 子会话（派发运行台账）：归属父会话的组，标注 parent_session。
     /// 每个节点派发建一个——子个体的过程流与最终消息落在这里，主会话只留派发/回流标记。
     pub fn create_child_session(&self, parent_id: &str, title: &str) -> Result<Session> {
+        self.create_child_session_in(parent_id, title, None)
+    }
+
+    /// Delegations freeze the approved effective workspace even for a legacy parent.
+    pub(crate) fn create_child_session_in(
+        &self,
+        parent_id: &str,
+        title: &str,
+        workspace: Option<String>,
+    ) -> Result<Session> {
         let parent = match self.get_session(parent_id)? {
             Some(s) => s,
             None => anyhow::bail!("会话不存在: {parent_id}"),
@@ -183,11 +308,12 @@ impl Store {
             origin: None,
             origin_label: None,
             group_id: parent.group_id.clone(),
-            workspace: parent.workspace.clone(),
+            workspace: workspace.or_else(|| parent.workspace.clone()),
             collaboration_id: parent.collaboration_id.clone(),
             memory_partition: parent.memory_partition.clone(),
             rolling_summary: None,
             summary_upto: None,
+            summary_cursor: None,
             parent_session: Some(parent.id.clone()),
             parent_upto: None,
             last_message_preview: None,
@@ -199,6 +325,9 @@ impl Store {
             created_at: now.clone(),
             updated_at: now,
         };
+        // 证据会话独立不代表重新启用父任务已禁用的来源。先持久化快照，
+        // 保存失败时不发布可执行子会话；父会话之后的更改不回写旧子执行。
+        self.set_disabled_context_sources(&child.id, &self.disabled_context_sources(parent_id))?;
         self.db.put("sessions", &child.id, &child)?;
         Ok(child)
     }
@@ -517,6 +646,17 @@ impl Store {
 
     /// 更新会话滚动摘要（上下文压缩，docs/架构与设计.md）
     pub fn update_compaction(&self, session_id: &str, summary: &str, upto: usize) -> Result<()> {
+        self.update_compaction_cursor(session_id, summary, upto, None)
+    }
+
+    /// 持久化摘要及其最后覆盖的消息 ID；`summary_upto` 保留为兼容计数。
+    pub fn update_compaction_cursor(
+        &self,
+        session_id: &str,
+        summary: &str,
+        upto: usize,
+        cursor: Option<&str>,
+    ) -> Result<()> {
         let _guard = self.ledger_lock.lock();
         let mut session = match self.get_session(session_id)? {
             Some(s) => s,
@@ -528,6 +668,7 @@ impl Store {
             Some(summary.to_string())
         };
         session.summary_upto = Some(upto);
+        session.summary_cursor = cursor.map(str::to_string);
         session.updated_at = now_iso();
         self.db.put("sessions", session_id, &session)
     }
@@ -843,6 +984,32 @@ impl Store {
         Ok(id)
     }
 
+    /// Store a report under the exact session/execution/node tuple.  The
+    /// execution id is deliberately persisted in both the document and the
+    /// index; callers must never infer it from a short node id.
+    pub fn add_sync_report_scoped(
+        &self,
+        session_id: &str,
+        execution_id: &str,
+        report: &SyncReport,
+    ) -> Result<String> {
+        let id = new_id();
+        let mut value = serde_json::to_value(report)?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("id".into(), serde_json::json!(id));
+            obj.insert("createdAt".into(), serde_json::json!(now_iso()));
+            obj.insert("sessionId".into(), serde_json::json!(session_id));
+            obj.insert("executionId".into(), serde_json::json!(execution_id));
+        }
+        self.db.put("sync_reports", &id, &value)?;
+        self.db.put(
+            "sync_reports_by_scope",
+            &scoped_sync_report_key(session_id, execution_id, &report.task_node_id),
+            &serde_json::json!(id),
+        )?;
+        Ok(id)
+    }
+
     /// 节点最新回流（断点续跑回填用）
     pub fn sync_report_of_node(&self, node_id: &str) -> Result<Option<SyncReport>> {
         let v = self.report_for_node(node_id)?;
@@ -855,6 +1022,40 @@ impl Store {
             Some(rid) => self.db.get("sync_reports", &rid),
             None => Ok(None),
         }
+    }
+
+    /// Read only a report whose persisted metadata exactly matches all three
+    /// ownership dimensions.  Missing legacy metadata is not upgraded by
+    /// guesswork and therefore returns no scoped result.
+    pub fn report_for_node_scoped(
+        &self,
+        session_id: &str,
+        execution_id: &str,
+        node_id: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let key = scoped_sync_report_key(session_id, execution_id, node_id);
+        let id: Option<serde_json::Value> = self.db.get("sync_reports_by_scope", &key)?;
+        let Some(rid) = id.and_then(|v| v.as_str().map(str::to_owned)) else {
+            return Ok(None);
+        };
+        let Some(value): Option<serde_json::Value> = self.db.get("sync_reports", &rid)? else {
+            return Ok(None);
+        };
+        let matches = value.get("sessionId").and_then(|v| v.as_str()) == Some(session_id)
+            && value.get("executionId").and_then(|v| v.as_str()) == Some(execution_id)
+            && value.get("taskNodeId").and_then(|v| v.as_str()) == Some(node_id);
+        Ok(matches.then_some(value))
+    }
+
+    pub fn sync_report_of_node_scoped(
+        &self,
+        session_id: &str,
+        execution_id: &str,
+        node_id: &str,
+    ) -> Result<Option<SyncReport>> {
+        Ok(self
+            .report_for_node_scoped(session_id, execution_id, node_id)?
+            .and_then(|value| serde_json::from_value(value).ok()))
     }
 
     pub fn add_evidence(
@@ -1098,6 +1299,30 @@ impl Store {
         self.db.put("approvals", &req.id, req)
     }
 
+    pub fn put_spawn_execution(&self, execution: &SpawnExecutionRecord) -> Result<()> {
+        let mut safe = execution.clone();
+        safe.task_preview = crate::tools::redact_str(&safe.task_preview);
+        safe.result = safe.result.map(|text| crate::tools::redact_str(&text));
+        safe.error = safe.error.map(|text| crate::tools::redact_str(&text));
+        self.db.put("spawn_executions", &safe.spawn_id, &safe)
+    }
+
+    pub fn get_spawn_execution(&self, spawn_id: &str) -> Result<Option<SpawnExecutionRecord>> {
+        self.db.get("spawn_executions", spawn_id)
+    }
+
+    pub fn list_spawn_executions(&self, parent_session: &str) -> Result<Vec<SpawnExecutionRecord>> {
+        let mut rows: Vec<SpawnExecutionRecord> = self.db.list("spawn_executions")?;
+        rows.retain(|row| row.parent_session_id == parent_session);
+        rows.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then(a.spawn_id.cmp(&b.spawn_id))
+        });
+        rows.truncate(50);
+        Ok(rows)
+    }
+
     pub fn put_terminal_job(&self, job: &TerminalJobRecord) -> Result<()> {
         self.db.put("terminal_jobs", &job.id, job)
     }
@@ -1163,6 +1388,11 @@ impl Store {
     /// 删除会话及其派生数据（消息/任务图/事件/证据/归档/快照）
     pub fn delete_session(&self, id: &str) -> Result<()> {
         self.delete_terminal_jobs_for_session(id)?;
+        for execution in self.db.list::<SpawnExecutionRecord>("spawn_executions")? {
+            if execution.parent_session_id == id || execution.child_session_id == id {
+                self.db.delete("spawn_executions", &execution.spawn_id)?;
+            }
+        }
         self.db.delete("sessions", id)?;
         for (col, key) in [
             ("messages", id),
@@ -1172,6 +1402,7 @@ impl Store {
             ("evidence", id),
             ("message_archive", id),
             ("turn_checkpoints", id),
+            ("execution_actions", id),
         ] {
             let _ = self.db.delete(col, key);
         }
@@ -1275,6 +1506,11 @@ impl Store {
                 .rewrite_lines::<serde_json::Value>("session_outbox", session_id, &[])?;
         }
         Ok(items)
+    }
+
+    /// Non-consuming view used to attach real deliverables to a task report.
+    pub fn outbox_snapshot(&self, session_id: &str) -> Result<Vec<serde_json::Value>> {
+        self.db.read_lines("session_outbox", session_id, 0)
     }
 
     /// 排空产物（含派发子会话）：子个体在派发运行里 send_file/截图/语音登记的
@@ -1515,6 +1751,132 @@ mod store_tests {
         Store::open(&dir).expect("打开测试存储失败")
     }
 
+    fn sync_report(node: &str, summary: &str) -> SyncReport {
+        SyncReport {
+            source_agent: "test-agent".into(),
+            task_node_id: node.into(),
+            status: SyncStatus::Done,
+            statements: vec![Statement::report(summary)],
+            summary: summary.into(),
+            evidence: vec![],
+            artifacts: vec![],
+            risks: vec![],
+            blockers: vec![],
+            conflicts: None,
+            next_suggestion: NextSuggestion::default(),
+            confidence: 1.0,
+            repaired: None,
+        }
+    }
+
+    #[test]
+    fn 回流索引_会话执行轮次和节点三重隔离() {
+        let store = test_store();
+        store
+            .add_sync_report_scoped("session-a", "exec-1", &sync_report("T1", "a-1"))
+            .unwrap();
+        store
+            .add_sync_report_scoped("session-a", "exec-2", &sync_report("T1", "a-2"))
+            .unwrap();
+        store
+            .add_sync_report_scoped("session-b", "exec-1", &sync_report("T1", "b-1"))
+            .unwrap();
+
+        assert_eq!(
+            store
+                .sync_report_of_node_scoped("session-a", "exec-1", "T1")
+                .unwrap()
+                .unwrap()
+                .summary,
+            "a-1"
+        );
+        assert_eq!(
+            store
+                .sync_report_of_node_scoped("session-a", "exec-2", "T1")
+                .unwrap()
+                .unwrap()
+                .summary,
+            "a-2"
+        );
+        assert!(store
+            .sync_report_of_node_scoped("session-c", "exec-1", "T1")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn 恢复回读_作用域回流保留真实证据阻塞和产物() {
+        let store = test_store();
+        let mut report = sync_report("T1", "test did not pass");
+        report.status = SyncStatus::Blocked;
+        report.evidence.push(EvidenceItem {
+            level: EvidenceLevel::C,
+            kind: EvidenceKind::Test,
+            reference: "session:child-1/tool:test-call".into(),
+            note: "exitCode=1".into(),
+        });
+        report.blockers.push(BlockerItem {
+            reason: "required test failed".into(),
+            unblock_condition: "rerun tests successfully".into(),
+        });
+        report.artifacts.push(ArtifactItem {
+            kind: "file".into(),
+            reference: "target/test-report.txt".into(),
+            caption: "test output".into(),
+        });
+        store
+            .add_sync_report_scoped("parent-session", "exec-4", &report)
+            .unwrap();
+
+        let restored = store
+            .sync_report_of_node_scoped("parent-session", "exec-4", "T1")
+            .unwrap()
+            .expect("recovery reads only this execution's report");
+        assert_eq!(
+            restored.completion_reason(),
+            crate::types::CompletionReason::Blocked
+        );
+        assert_eq!(
+            restored.evidence[0].reference,
+            "session:child-1/tool:test-call"
+        );
+        assert_eq!(restored.blockers[0].reason, "required test failed");
+        assert_eq!(restored.artifacts[0].reference, "target/test-report.txt");
+    }
+
+    #[test]
+    fn 回流旧索引_没有上下文时不猜测归属() {
+        let store = test_store();
+        store.add_sync_report(&sync_report("T1", "legacy")).unwrap();
+        assert!(store
+            .sync_report_of_node_scoped("session-a", "exec-1", "T1")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn legacy_spawn_record_读取时从终态兼容推导完成原因() {
+        let legacy = serde_json::json!({
+            "spawnId": "sp-old",
+            "parentSessionId": "parent",
+            "parentExecutionId": null,
+            "childSessionId": "child",
+            "agentId": "agent",
+            "taskPreview": "legacy task",
+            "background": true,
+            "startedAt": "2026-01-01T00:00:00Z",
+            "finishedAt": "2026-01-01T00:00:01Z",
+            "status": "timeout",
+            "result": null,
+            "error": "timed out"
+        });
+        let record: SpawnExecutionRecord = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            record.effective_completion_reason(),
+            Some(crate::types::CompletionReason::TimedOut)
+        );
+    }
+
     /// 子会话产物汇入（回归锚定）：派发子个体 send_file 登记的 outbox 落在子会话，
     /// 主会话收束 drain_with_children 必须一并带走——只 drain 主键会让文件永远发不出。
     #[test]
@@ -1669,6 +2031,41 @@ mod store_tests {
         store.set_session_memory_partition(&s.id, None).unwrap();
         let got = store.get_session(&s.id).unwrap().unwrap();
         assert!(got.memory_partition.is_none(), "关闭隔离立即回到共享");
+    }
+
+    #[test]
+    fn 子会话继承上下文禁用快照且不随父会话后续更改串改() {
+        let store = test_store();
+        let parent = store.create_session("上下文来源父会话", "g1").unwrap();
+        store
+            .set_disabled_context_sources(&parent.id, &["file:AGENTS.md".into()])
+            .unwrap();
+
+        let child = store
+            .create_child_session(&parent.id, "派生子会话")
+            .unwrap();
+        assert_eq!(
+            store.disabled_context_sources(&child.id),
+            vec!["file:AGENTS.md".to_string()],
+            "子会话必须继承其创建时的父级禁用边界"
+        );
+
+        store.set_disabled_context_sources(&parent.id, &[]).unwrap();
+        assert_eq!(
+            store.disabled_context_sources(&child.id),
+            vec!["file:AGENTS.md".to_string()],
+            "父会话之后的启用操作不能回写在途子执行"
+        );
+        let next_child = store
+            .create_child_session(&parent.id, "后续派生子会话")
+            .unwrap();
+        assert!(store.disabled_context_sources(&next_child.id).is_empty());
+        let reopened = Store::open(store.root()).unwrap();
+        assert_eq!(
+            reopened.disabled_context_sources(&child.id),
+            vec!["file:AGENTS.md".to_string()],
+            "重开存储不能遗失在途子执行的禁用边界"
+        );
     }
 
     #[test]

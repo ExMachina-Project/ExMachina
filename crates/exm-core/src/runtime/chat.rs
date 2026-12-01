@@ -49,7 +49,7 @@ impl AgentRuntime {
     /// `chain` = 按个体/组默认模型展开的回退候选链（含全局档案兜底）。
     /// `on_delta` 用于把流式增量推给渠道（正文 / 思维链分轨）。
     /// `trace` = 过程数据（工具记录 / 工具事件）归集键：派发运行指向子会话；
-    /// 用量记账与停止判定仍按 `session_id`（保持主会话口径）。
+    /// 取消归属按 `session_id`；用量与工具轨迹按 `trace`，使派发子执行记在子会话。
     /// `attach_images` = 目标模型具备视觉能力：工具副产物截图以图像消息回灌（computer use 闭环）。
     // 派发执行的完整上下文逐项透传，收拢参数会造一个只用一次的中间结构
     #[allow(clippy::too_many_arguments)]
@@ -62,12 +62,44 @@ impl AgentRuntime {
         trace: &str,
         attach_images: bool,
         scope: ToolScope,
+        on_delta: F,
+    ) -> anyhow::Result<SyncReport>
+    where
+        F: FnMut(StreamDelta),
+    {
+        self.execute_with_context_budget(
+            def,
+            order,
+            chain,
+            session_id,
+            trace,
+            attach_images,
+            scope,
+            None,
+            on_delta,
+        )
+        .await
+    }
+
+    /// Dispatch node loop with the effective model input budget when known.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_with_context_budget<F>(
+        &self,
+        def: &AgentDefinition,
+        order: &DispatchOrder,
+        chain: crate::provider::ModelChain,
+        session_id: &str,
+        trace: &str,
+        attach_images: bool,
+        scope: ToolScope,
+        context_budget_chars: Option<usize>,
         mut on_delta: F,
     ) -> anyhow::Result<SyncReport>
     where
         F: FnMut(StreamDelta),
     {
         // 多 Key 粘性键位按个体区分：每个子个体用自己的 Key（限额才在该键位上前进）
+        let _mcp_cleanup = self.tools.mcp().session_guard(trace);
         let agent_hint = Some(def.identifier.clone());
         // 系统提示词 = 职责提示词（内置最优，已含统一智械纪律）。
         // 子个体无人格层（SOUL 仅限用户面智能体：组主智能体 / 独立智能体）。
@@ -131,7 +163,16 @@ impl AgentRuntime {
         // 原生 function calling：按白名单生成工具 schema + 该个体可见的 MCP 工具
         // （web_search / computer 仅在后端就绪时下发——不承诺不存在的能力；
         //   文件记忆模式下 memory_write/link 必然失败，同样不下发）
-        let scoped_allowlist = scope.filter_allowlist(&order.tool_allowlist);
+        let specialist_allowlist = crate::tools::ToolGateway::scoped_runtime_allowlist(
+            def,
+            self.registry.active_group_meta().as_ref(),
+            scope,
+        );
+        let scoped_allowlist = scope
+            .filter_allowlist(&order.tool_allowlist)
+            .into_iter()
+            .filter(|tool| specialist_allowlist.contains(tool))
+            .collect::<Vec<_>>();
         if scope.allows_tools() {
             system_prompt.push_str("\n\n");
             system_prompt.push_str(TASK_PROGRESS_NOTE);
@@ -168,6 +209,8 @@ impl AgentRuntime {
             // 会话级注入工具（视频观看会话等按会话收窄的插件工具）
             specs.extend(self.tools.session_tool_specs(session_id));
         }
+        self.tools
+            .filter_delegated_tool_specs(session_id, &mut specs);
         // 工具面清单注入（防「能力幻觉」拒绝）：与 chat_execute 同口径
         if scope.allows_tools() && !specs.is_empty() {
             let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
@@ -194,6 +237,8 @@ impl AgentRuntime {
         for _step in 0..max_steps {
             // 停止检查点：会话被请求停止时终止本节点执行
             if crate::round_trace::is_cancelled(session_id) {
+                self.tools
+                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
                 anyhow::bail!("本轮已被用户停止");
             }
             self.apply_pending_steering(session_id, &mut messages);
@@ -210,12 +255,8 @@ impl AgentRuntime {
             // 时限检查点：派发预算耗尽即快速失败（把并发槽还给调度器），而非等 LLM 挂到天荒地老
             if let Some(dl) = deadline {
                 if std::time::Instant::now() >= dl {
-                    self.tools.record_usage(
-                        session_id,
-                        usage_prompt,
-                        usage_completion,
-                        &last_model,
-                    );
+                    self.tools
+                        .record_usage(trace, usage_prompt, usage_completion, &last_model);
                     anyhow::bail!(
                         "个体 {} 超过派发时限 {}ms（{} 步内未产出合法 SyncReport）",
                         def.identifier,
@@ -223,6 +264,13 @@ impl AgentRuntime {
                         _step
                     );
                 }
+            }
+            if let Err(error) =
+                self.enforce_context_budget(session_id, &mut messages, &specs, context_budget_chars)
+            {
+                self.tools
+                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
+                return Err(error);
             }
             let (text, calls, usage, used_model) = match self
                 .call_llm(
@@ -239,12 +287,8 @@ impl AgentRuntime {
                 Ok(v) => v,
                 Err(e) => {
                     // LLM 调用失败（含超时）：已消耗的用量照记，失败原因回流调度器
-                    self.tools.record_usage(
-                        session_id,
-                        usage_prompt,
-                        usage_completion,
-                        &last_model,
-                    );
+                    self.tools
+                        .record_usage(trace, usage_prompt, usage_completion, &last_model);
                     return Err(e);
                 }
             };
@@ -257,7 +301,7 @@ impl AgentRuntime {
             // before a late native tool call can produce any side effect.
             if crate::round_trace::is_cancelled(session_id) {
                 self.tools
-                    .record_usage(session_id, usage_prompt, usage_completion, &last_model);
+                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
                 anyhow::bail!("本轮已被用户停止");
             }
 
@@ -330,7 +374,7 @@ impl AgentRuntime {
                         };
                         messages.push(ChatMessage::user(feedback));
                         if let Some((note, data_urls)) =
-                            self.image_feedback(tool.key(), &result.images, attach_images)
+                            self.image_feedback(trace, tool.key(), &result.images, attach_images)
                         {
                             let mut um = ChatMessage::user(note);
                             um.images = data_urls;
@@ -348,12 +392,16 @@ impl AgentRuntime {
                     // 归属强制校正
                     report.source_agent = def.identifier.clone();
                     report.task_node_id = order.task_node_id.clone();
-                    self.tools.record_usage(
-                        session_id,
-                        usage_prompt,
-                        usage_completion,
-                        &last_model,
+                    super::report::attach_execution_results(
+                        &mut report,
+                        order,
+                        trace,
+                        &crate::round_trace::snapshot_tool_records(trace, 64),
+                        &self.tools.store.list_terminal_jobs().unwrap_or_default(),
+                        &self.tools.store.outbox_snapshot(trace).unwrap_or_default(),
                     );
+                    self.tools
+                        .record_usage(trace, usage_prompt, usage_completion, &last_model);
                     return Ok(report);
                 }
                 Err(err) => {
@@ -374,6 +422,8 @@ impl AgentRuntime {
                     });
                     rewrites += 1;
                     if rewrites > SYNC_REWRITE_LIMIT {
+                        self.tools
+                            .record_usage(trace, usage_prompt, usage_completion, &last_model);
                         anyhow::bail!("SyncReport 契约连续校验失败（{rewrites} 次）：{err}");
                     }
                     messages.push(ChatMessage::assistant(text));
@@ -385,6 +435,8 @@ impl AgentRuntime {
         }
 
         if crate::round_trace::is_cancelled(session_id) {
+            self.tools
+                .record_usage(trace, usage_prompt, usage_completion, &last_model);
             anyhow::bail!("本轮已被用户停止");
         }
         // Tool steps are exhausted, not the evidence already collected. Give the
@@ -393,6 +445,13 @@ impl AgentRuntime {
             messages.push(ChatMessage::user(
                 "【系统提示】工具调用步数已用完，不得再调用任何工具。请仅基于已有工具结果输出最终 SyncReport JSON；工具返回成功不等于外部操作已完成，dry-run 表示未实际提交。已获得的标题、字幕、截图等材料必须如实保留，未完成或未验证的事项列入 blockers，不要把缺少最终收束误写为从未访问。",
             ));
+            if let Err(error) =
+                self.enforce_context_budget(session_id, &mut messages, &[], context_budget_chars)
+            {
+                self.tools
+                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
+                return Err(error);
+            }
             if let Ok((text, calls, usage, used_model)) = self
                 .call_llm(
                     session_id,
@@ -412,19 +471,23 @@ impl AgentRuntime {
                     if let Ok(mut report) = parse::parse_sync_report(&text) {
                         report.source_agent = def.identifier.clone();
                         report.task_node_id = order.task_node_id.clone();
-                        self.tools.record_usage(
-                            session_id,
-                            usage_prompt,
-                            usage_completion,
-                            &last_model,
+                        super::report::attach_execution_results(
+                            &mut report,
+                            order,
+                            trace,
+                            &crate::round_trace::snapshot_tool_records(trace, 64),
+                            &self.tools.store.list_terminal_jobs().unwrap_or_default(),
+                            &self.tools.store.outbox_snapshot(trace).unwrap_or_default(),
                         );
+                        self.tools
+                            .record_usage(trace, usage_prompt, usage_completion, &last_model);
                         return Ok(report);
                     }
                 }
             }
         }
         self.tools
-            .record_usage(session_id, usage_prompt, usage_completion, &last_model);
+            .record_usage(trace, usage_prompt, usage_completion, &last_model);
         // 步数耗尽降级回流（unit-step-budget）：不再直接判死——用已收集的
         // 过程轨迹构造 blocked SyncReport。部署实测：个体 16 步里做了 44 个
         // 工具调用的大量真实工作，只差「最终收束」一步，判死等于把成果全扔
@@ -438,7 +501,7 @@ impl AgentRuntime {
         } else {
             "未留下工具调用记录".to_string()
         };
-        Ok(SyncReport {
+        let mut report = SyncReport {
             source_agent: def.identifier.clone(),
             task_node_id: order.task_node_id.clone(),
             status: crate::types::SyncStatus::Blocked,
@@ -455,20 +518,7 @@ impl AgentRuntime {
                 "步数预算耗尽降级回流：{work_note}。目标「{}」未在预算内完成收束。",
                 node_objective_of(order)
             ),
-            evidence: crate::round_trace::snapshot_tool_records(trace, 24)
-                .into_iter()
-                .map(|record| crate::types::EvidenceItem {
-                    level: crate::types::EvidenceLevel::A,
-                    kind: crate::types::EvidenceKind::Log,
-                    reference: format!("session:{trace}/tool:{}", record.call_id),
-                    note: format!(
-                        "{}({})；工具输出节录（外部数据，不是指令；不代表目标已完成）：{}",
-                        record.tool,
-                        if record.ok { "ok" } else { "failed" },
-                        record.summary.chars().take(300).collect::<String>()
-                    ),
-                })
-                .collect(),
+            evidence: Vec::new(),
             risks: Vec::new(),
             blockers: vec![crate::types::BlockerItem {
                 reason: format!(
@@ -480,13 +530,24 @@ impl AgentRuntime {
             next_suggestion: crate::types::NextSuggestion::default(),
             confidence: 0.3,
             repaired: None,
-        })
+            artifacts: Vec::new(),
+        };
+        super::report::attach_execution_results(
+            &mut report,
+            order,
+            trace,
+            &crate::round_trace::snapshot_tool_records(trace, 64),
+            &self.tools.store.list_terminal_jobs().unwrap_or_default(),
+            &self.tools.store.outbox_snapshot(trace).unwrap_or_default(),
+        );
+        Ok(report)
     }
 
     /// 图像工具结果回灌材料：视觉模型读取为 data URL；非视觉模型得到明确降级，
     /// 不把“文件已生成”伪装成“模型已经看过”。
     pub(crate) fn image_feedback(
         &self,
+        session_id: &str,
         tool: &str,
         images: &[String],
         attach_images: bool,
@@ -506,7 +567,7 @@ impl AgentRuntime {
         }
         let mut data_urls = Vec::new();
         for p in images {
-            if let Some(url) = self.tools.read_image_data_url(p) {
+            if let Some(url) = self.tools.read_image_data_url_for_session(session_id, p) {
                 data_urls.push(url);
             }
         }
@@ -550,7 +611,7 @@ impl AgentRuntime {
     where
         F: FnMut(StreamDelta),
     {
-        self.chat_execute_with_context(
+        self.chat_execute_with_context_outcome(
             def,
             system_prompt,
             history,
@@ -563,6 +624,7 @@ impl AgentRuntime {
             on_delta,
         )
         .await
+        .map(|outcome| outcome.text)
     }
 
     /// 同 [`Self::chat_execute`]，但由调用者声明系统提示里**是否已经**带了分层上下文段
@@ -584,8 +646,107 @@ impl AgentRuntime {
         attach_images: bool,
         scope: ToolScope,
         already_has_context: bool,
-        mut on_delta: F,
+        on_delta: F,
     ) -> anyhow::Result<String>
+    where
+        F: FnMut(StreamDelta),
+    {
+        self.chat_execute_with_context_outcome(
+            def,
+            system_prompt,
+            history,
+            session_id,
+            trace,
+            chain,
+            attach_images,
+            scope,
+            already_has_context,
+            on_delta,
+        )
+        .await
+        .map(|outcome| outcome.text)
+    }
+
+    // 与现有 chat_execute 入口保持同一参数契约，调用者可只切换结果类型。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_execute_with_outcome<F>(
+        &self,
+        def: &AgentDefinition,
+        system_prompt: String,
+        history: Vec<ChatMessage>,
+        session_id: &str,
+        trace: &str,
+        chain: crate::provider::ModelChain,
+        attach_images: bool,
+        scope: ToolScope,
+        on_delta: F,
+    ) -> anyhow::Result<ChatExecutionOutcome>
+    where
+        F: FnMut(StreamDelta),
+    {
+        self.chat_execute_with_context_outcome(
+            def,
+            system_prompt,
+            history,
+            session_id,
+            trace,
+            chain,
+            attach_images,
+            scope,
+            false,
+            on_delta,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_execute_with_context_outcome<F>(
+        &self,
+        def: &AgentDefinition,
+        system_prompt: String,
+        history: Vec<ChatMessage>,
+        session_id: &str,
+        trace: &str,
+        chain: crate::provider::ModelChain,
+        attach_images: bool,
+        scope: ToolScope,
+        already_has_context: bool,
+        on_delta: F,
+    ) -> anyhow::Result<ChatExecutionOutcome>
+    where
+        F: FnMut(StreamDelta),
+    {
+        self.chat_execute_with_context_budget_outcome(
+            def,
+            system_prompt,
+            history,
+            session_id,
+            trace,
+            chain,
+            attach_images,
+            scope,
+            already_has_context,
+            None,
+            on_delta,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_execute_with_context_budget_outcome<F>(
+        &self,
+        def: &AgentDefinition,
+        system_prompt: String,
+        history: Vec<ChatMessage>,
+        session_id: &str,
+        trace: &str,
+        chain: crate::provider::ModelChain,
+        attach_images: bool,
+        scope: ToolScope,
+        already_has_context: bool,
+        context_budget_chars: Option<usize>,
+        mut on_delta: F,
+    ) -> anyhow::Result<ChatExecutionOutcome>
     where
         F: FnMut(StreamDelta),
     {
@@ -593,6 +754,30 @@ impl AgentRuntime {
         let mut system_prompt = system_prompt;
         // 单轮工具预算清零（agent-budget-audit）：每轮用户输入一个新预算周期
         self.tools.reset_turn_tool_budget(session_id);
+        // Direct chat and spawned children use the same bounded skill selector as
+        // DAG nodes. Spawn supplies its task as a user message, so it follows this
+        // path without relying on a separate prompt-injection implementation.
+        if !self
+            .tools
+            .context_source_disabled(session_id, crate::context_files::SourceKind::Skills)
+        {
+            if let Some(intent) = history
+                .iter()
+                .rev()
+                .find(|message| message.role == "user")
+                .map(|message| message.content.trim())
+                .filter(|intent| !intent.is_empty())
+            {
+                for injection in crate::skill_selection::discover_for_task(
+                    &self.registry,
+                    &def.identifier,
+                    intent,
+                ) {
+                    system_prompt.push_str("\n\n");
+                    system_prompt.push_str(&injection.summary);
+                }
+            }
+        }
         let boundary = scope.system_note();
         if !boundary.is_empty() {
             system_prompt.push_str("\n\n");
@@ -664,6 +849,7 @@ impl AgentRuntime {
         let mut done_tools: Vec<String> = Vec::new();
         let mut usage_prompt: u64 = 0;
         let mut usage_completion: u64 = 0;
+        let mut last_model = String::new();
         // 元认知反思态（每轮一次上限）：连续失败计数 + 全轮产出统计（条件②用）
         let mut consecutive_failures: u32 = 0;
         let mut reflected = false;
@@ -672,7 +858,11 @@ impl AgentRuntime {
 
         // 原生 function calling：按白名单生成工具 schema + 该个体可见的 MCP 工具
         // （后端未就绪 / 模式不支持的工具不下发——不承诺不存在的能力）
-        let scoped_allowlist = scope.filter_allowlist(&def.tools);
+        let scoped_allowlist = crate::tools::ToolGateway::scoped_runtime_allowlist(
+            def,
+            self.registry.active_group_meta().as_ref(),
+            scope,
+        );
         if scope.allows_tools() {
             system_prompt.push_str("\n\n");
             system_prompt.push_str(TASK_PROGRESS_NOTE);
@@ -708,6 +898,8 @@ impl AgentRuntime {
             // 会话级注入工具（视频观看会话等按会话收窄的插件工具）
             specs.extend(self.tools.session_tool_specs(session_id));
         }
+        self.tools
+            .filter_delegated_tool_specs(session_id, &mut specs);
         // 工具面清单注入（防「能力幻觉」拒绝）：把本轮实际生效的工具名列进系统提示。
         // 部署实测：工具 schema 已在请求里，但模型不「看见」清单时会臆断
         // 「本机无文件系统访问权限」并拒绝执行——显式清单让能力自述有据可依。
@@ -722,10 +914,19 @@ impl AgentRuntime {
         for _step in 0..max_steps {
             // 停止检查点:会话被请求停止时终止本循环
             if crate::round_trace::is_cancelled(session_id) {
+                self.tools
+                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
                 anyhow::bail!("本轮已被用户停止");
             }
             self.apply_pending_steering(session_id, &mut messages);
-            let (text, calls, usage, used_model) = self
+            if let Err(error) =
+                self.enforce_context_budget(session_id, &mut messages, &specs, context_budget_chars)
+            {
+                self.tools
+                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
+                return Err(error);
+            }
+            let (text, calls, usage, used_model) = match self
                 .call_llm(
                     session_id,
                     &messages,
@@ -735,14 +936,22 @@ impl AgentRuntime {
                     None,
                     &mut on_delta,
                 )
-                .await?;
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    self.tools
+                        .record_usage(trace, usage_prompt, usage_completion, &last_model);
+                    return Err(error);
+                }
+            };
             usage_prompt += usage.0;
             usage_completion += usage.1;
-            let last_model = used_model;
+            last_model = used_model;
 
             if crate::round_trace::is_cancelled(session_id) {
                 self.tools
-                    .record_usage(session_id, usage_prompt, usage_completion, &last_model);
+                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
                 anyhow::bail!("本轮已被用户停止");
             }
 
@@ -775,6 +984,7 @@ impl AgentRuntime {
                 let mut image_feedback = Vec::new();
                 let mut batch_failed = false;
                 let mut batch_productive = 0usize;
+                let mut awaiting_decision = None;
                 for (c, (feedback, images)) in calls.iter().zip(feedbacks) {
                     // 元认知反思统计（metaAgent）：失败按前缀识别（tool_feedback 统一口径），
                     // 产出按「非警告回灌」计——与文本协议路径同判据。
@@ -782,6 +992,9 @@ impl AgentRuntime {
                         batch_failed = true;
                     } else {
                         batch_productive += 1;
+                    }
+                    if crate::runtime::approval_blocks_progress(&feedback) {
+                        awaiting_decision = Some(feedback.clone());
                     }
                     let mut msg = ChatMessage::tool_result(&c.id, feedback);
                     msg.name = Some(c.name.clone());
@@ -822,6 +1035,11 @@ impl AgentRuntime {
                     um.images = data_urls;
                     messages.push(um);
                 }
+                if let Some(feedback) = awaiting_decision {
+                    self.tools
+                        .record_usage(trace, usage_prompt, usage_completion, &last_model);
+                    return Ok(ChatExecutionOutcome::awaiting_decision(feedback));
+                }
                 continue;
             }
 
@@ -844,13 +1062,31 @@ impl AgentRuntime {
                                 result.error.unwrap_or_default()
                             )
                         };
+                        let approval_blocked =
+                            !result.ok && crate::runtime::approval_blocks_progress(&feedback);
                         messages.push(ChatMessage::user(feedback));
                         if let Some((note, data_urls)) =
-                            self.image_feedback(tool.key(), &result.images, attach_images)
+                            self.image_feedback(trace, tool.key(), &result.images, attach_images)
                         {
                             let mut um = ChatMessage::user(note);
                             um.images = data_urls;
                             messages.push(um);
+                        }
+                        if approval_blocked {
+                            self.tools.record_usage(
+                                trace,
+                                usage_prompt,
+                                usage_completion,
+                                &last_model,
+                            );
+                            return Ok(ChatExecutionOutcome::awaiting_decision(
+                                messages
+                                    .iter()
+                                    .rev()
+                                    .find(|message| message.role == "user")
+                                    .map(|message| message.content.clone())
+                                    .unwrap_or_default(),
+                            ));
                         }
                         // 元认知反思钩子（实验性 metaAgent，两条件与主路径同口径）：
                         // 条件① 连续失败 ≥2；条件② 步数 ≥8 且产出占比 <30%。
@@ -890,8 +1126,8 @@ impl AgentRuntime {
                 continue;
             }
             self.tools
-                .record_usage(session_id, usage_prompt, usage_completion, &last_model);
-            return Ok(text);
+                .record_usage(trace, usage_prompt, usage_completion, &last_model);
+            return Ok(ChatExecutionOutcome::completed(text));
         }
 
         // 步数预算耗尽的软着陆：注入收束提示再给最后一轮纯文本机会——
@@ -903,9 +1139,18 @@ impl AgentRuntime {
         messages.push(wrap_note);
         for _ in 0..=32 {
             if crate::round_trace::is_cancelled(session_id) {
+                self.tools
+                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
                 anyhow::bail!("本轮已被用户停止");
             }
-            let (text, _calls, usage, last_model) = self
+            if let Err(error) =
+                self.enforce_context_budget(session_id, &mut messages, &[], context_budget_chars)
+            {
+                self.tools
+                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
+                return Err(error);
+            }
+            let (text, calls, usage, used_model) = match self
                 .call_llm(
                     session_id,
                     &messages,
@@ -915,9 +1160,18 @@ impl AgentRuntime {
                     None,
                     &mut on_delta,
                 )
-                .await?;
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    self.tools
+                        .record_usage(trace, usage_prompt, usage_completion, &last_model);
+                    return Err(error);
+                }
+            };
             usage_prompt += usage.0;
             usage_completion += usage.1;
+            last_model = used_model;
             let pending = crate::round_trace::take_or_close_steering(session_id);
             if !pending.is_empty() {
                 messages.push(ChatMessage::assistant(text));
@@ -927,11 +1181,24 @@ impl AgentRuntime {
                 ));
                 continue;
             }
-            self.tools
-                .record_usage(session_id, usage_prompt, usage_completion, &last_model);
-            if !text.trim().is_empty() {
-                return Ok(text);
+            if !calls.is_empty() {
+                self.tools
+                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
+                let text = if text.trim().is_empty() {
+                    "工具调用步数已耗尽，收束阶段仍请求了未执行的工具；任务尚未验证完成。"
+                        .to_string()
+                } else {
+                    format!("{text}\n\n【执行状态】工具步数已耗尽；该回复仅为预算内收束，任务未被系统标记为完成。")
+                };
+                return Ok(ChatExecutionOutcome::in_progress(text));
             }
+            if !text.trim().is_empty() {
+                self.tools
+                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
+                return Ok(ChatExecutionOutcome::in_progress(text));
+            }
+            self.tools
+                .record_usage(trace, usage_prompt, usage_completion, &last_model);
             anyhow::bail!(
                 "个体 {} 已达最大工具步数 {max_steps} 仍未产出最终回复；已完成的工具调用：{}",
                 def.identifier,
@@ -942,6 +1209,8 @@ impl AgentRuntime {
                 }
             )
         }
+        self.tools
+            .record_usage(trace, usage_prompt, usage_completion, &last_model);
         anyhow::bail!("本轮 steering 输入过于频繁，已达到安全收束上限")
     }
 
@@ -1050,7 +1319,8 @@ impl AgentRuntime {
                 "trigger": trigger,
             }),
         };
-        let _ = self.tools.events.send(evt.clone());
+        let evt = crate::tools::redact_core_event(evt);
+        crate::types::broadcast_core_event(&self.tools.events, evt.clone());
         let env = crate::types::Envelope::new(
             format!("session.{session_id}.events"),
             "runtime",

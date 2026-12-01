@@ -101,7 +101,7 @@ pub fn redact_str(s: &str) -> String {
 }
 
 /// Sanitize the public payload before a CoreEvent crosses a broadcast boundary.
-pub(crate) fn redact_core_event(mut event: crate::types::CoreEvent) -> crate::types::CoreEvent {
+pub fn redact_core_event(mut event: crate::types::CoreEvent) -> crate::types::CoreEvent {
     event.payload = redact_observation(&event.payload);
     event
 }

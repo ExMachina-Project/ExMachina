@@ -21,13 +21,16 @@ pub use allowlist::{command_head, is_destructive_command};
 pub use dynamic::{dynamic_exec, dynamic_exec_images, DynamicToolExec, DynamicToolOutput};
 /// 外部内容隔离包装（inbound-sanitization）：供网关侧工具（RSS digest 等）复用
 pub use external_wrap::wrap_external as wrap_external_for;
-pub(crate) use gateway::PluginCommandTarget;
 pub use gateway::{
-    scope_budget, PluginCredResolver, SessionGrantProbe, SessionSendExec, SpawnExec, ToolGateway,
+    scope_budget, PluginCredResolver, SessionGrantProbe, SessionSendExec, SpawnExec,
+    SpawnOutcomeExec, SpawnToolSelection, ToolGateway,
+};
+pub(crate) use gateway::{
+    ChildBudgetGuard, DelegatedToolGuard, PendingApprovalCanceller, PluginCommandTarget,
 };
 pub use hooks::run_hook_command;
-pub(crate) use redact::redact_core_event;
-pub use redact::{redact_json, redact_observation, redact_str};
+pub(crate) use redact::ToolRedactor;
+pub use redact::{redact_core_event, redact_json, redact_observation, redact_str};
 pub use result::ToolResult;
 pub use sandbox::{
     execute_shell_command_timed, execute_shell_with, is_network_command, windows_job_available,
@@ -68,16 +71,17 @@ mod files;
 mod gateway;
 mod git;
 mod hooks;
-mod managed_process;
+pub(crate) mod managed_process;
 mod memory_tools;
 mod meta;
 mod programmatic;
 mod result;
-mod sandbox;
-mod sandbox_helpers;
+pub(crate) mod sandbox;
+pub(crate) mod sandbox_helpers;
 mod schema;
 mod sessions;
 mod skill_manage;
+mod skill_read;
 mod spawn;
 mod terminal;
 mod terminal_jobs;
@@ -93,9 +97,14 @@ mod image_gen;
 mod knowledge;
 mod redact;
 mod research;
+mod research_evidence;
 mod schedule;
 mod speech;
 mod web;
 
+#[cfg(test)]
+mod extension_image_tests;
+#[cfg(test)]
+mod redaction_path_tests;
 #[cfg(test)]
 mod tests;

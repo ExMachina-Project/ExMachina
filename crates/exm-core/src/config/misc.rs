@@ -20,6 +20,14 @@ pub struct BrowserConfig {
     /// API 后端给结构化结果，浏览器搜索给「真实网页所见即所得」。
     #[serde(default = "default_browser_engine")]
     pub search_engine: String,
+    /// 浏览器沙箱策略：required（默认，不能在 root 下静默降级）|
+    /// unsafe-no-sandbox（必须显式选择，仅适用于已隔离的工作台容器）。
+    #[serde(default = "default_browser_sandbox")]
+    pub sandbox: String,
+}
+
+fn default_browser_sandbox() -> String {
+    "required".into()
 }
 
 impl Default for BrowserConfig {
@@ -30,6 +38,7 @@ impl Default for BrowserConfig {
             timeout_secs: 30,
             max_chars: 8000,
             search_engine: default_browser_engine(),
+            sandbox: default_browser_sandbox(),
         }
     }
 }

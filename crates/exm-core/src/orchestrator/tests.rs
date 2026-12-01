@@ -6,6 +6,227 @@
 use super::*;
 
 #[cfg(test)]
+mod execution_completion_tests {
+    use super::*;
+
+    #[test]
+    fn turn_snapshot_usage_is_exact_for_three_cumulative_rounds_including_failure() {
+        let snapshot = |turn, prompt_tokens, completion_tokens, status: &str| TurnSnapshot {
+            id: format!("usage:{turn}"),
+            session_id: "usage".into(),
+            turn,
+            message_count: turn,
+            checkpoint_ids: vec![],
+            prompt_tokens,
+            completion_tokens,
+            status: status.into(),
+            created_at: format!("2026-01-01T00:00:0{turn}Z"),
+        };
+
+        let first = snapshot(1, 13, 5, "done");
+        assert_eq!(Orchestrator::turn_usage_delta((13, 5), &[]), (13, 5));
+
+        let second = snapshot(2, 25, 7, "done");
+        assert_eq!(
+            Orchestrator::turn_usage_delta((38, 12), std::slice::from_ref(&first)),
+            (25, 7)
+        );
+
+        let failed_third = snapshot(3, 32, 8, "failed");
+        assert_eq!(
+            Orchestrator::turn_usage_delta((70, 20), &[first, second]),
+            (32, 8),
+            "失败轮已确认的模型用量仍须精确进入该轮快照"
+        );
+        assert_eq!(
+            (
+                13 + 25 + failed_third.prompt_tokens,
+                5 + 7 + failed_third.completion_tokens
+            ),
+            (70, 20)
+        );
+    }
+
+    #[test]
+    fn persisted_turn_usage_keeps_exact_three_round_deltas_and_failed_round() {
+        let root = std::env::temp_dir().join(format!("exm-turn-usage-{}", crate::types::new_id()));
+        let store = crate::store::Store::open(&root).unwrap();
+        let session = "three-persisted-usage-rounds";
+        let rounds = [(13, 5, "done"), (25, 7, "done"), (32, 8, "failed")];
+
+        for (index, (prompt, completion, status)) in rounds.into_iter().enumerate() {
+            store
+                .add_usage(session, prompt, completion, "fixed-fixture")
+                .unwrap();
+            let previous = store.list_turn_snapshots(session).unwrap();
+            let cumulative = store.usage_total(session);
+            let delta = Orchestrator::turn_usage_delta((cumulative.0, cumulative.1), &previous);
+            let turn = index + 1;
+            store
+                .put_turn_snapshot(&TurnSnapshot {
+                    id: format!("{session}:{turn}"),
+                    session_id: session.into(),
+                    turn,
+                    message_count: turn,
+                    checkpoint_ids: vec![],
+                    prompt_tokens: delta.0,
+                    completion_tokens: delta.1,
+                    status: status.into(),
+                    created_at: format!("2026-01-01T00:00:0{turn}Z"),
+                })
+                .unwrap();
+        }
+        drop(store);
+
+        let reopened = crate::store::Store::open(&root).unwrap();
+        let snapshots = reopened.list_turn_snapshots(session).unwrap();
+        assert_eq!(
+            snapshots
+                .iter()
+                .map(|snapshot| (
+                    snapshot.prompt_tokens,
+                    snapshot.completion_tokens,
+                    snapshot.status.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![(13, 5, "done"), (25, 7, "done"), (32, 8, "failed")]
+        );
+        assert_eq!(reopened.usage_total(session), (70, 20, 3));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn 图执行结束原因_区分完成受阻裁决取消和失败() {
+        let mut graph = TaskGraphModel::new("completion-reason");
+        graph.add_node(
+            NewNode {
+                agent_identifier: "agent".into(),
+                title: "node".into(),
+                objective: "objective".into(),
+                acceptance: vec![],
+                priority: crate::types::Priority::P1,
+            },
+            Some("T1".into()),
+            &[],
+        );
+        let mut reasons = std::collections::HashMap::new();
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::InProgress
+        );
+        graph.set_status("T1", TaskStatus::Done);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::Completed
+        );
+        graph.set_status("T1", TaskStatus::Blocked);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::Blocked
+        );
+        assert_eq!(graph.to_graph().status, GraphStatus::Aborted);
+        graph.set_status("T1", TaskStatus::Arbitrating);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::AwaitingDecision
+        );
+        graph.set_status("T1", TaskStatus::Cancelled);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::Cancelled
+        );
+        assert_eq!(graph.to_graph().status, GraphStatus::Aborted);
+        graph.set_status("T1", TaskStatus::Failed);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::Failed
+        );
+        reasons.insert("T1".into(), CompletionReason::TimedOut);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::TimedOut
+        );
+        graph.set_status("T1", TaskStatus::Blocked);
+        reasons.insert("T1".into(), CompletionReason::InProgress);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::InProgress
+        );
+        reasons.insert("T1".into(), CompletionReason::Blocked);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::Blocked
+        );
+        graph.set_status("T1", TaskStatus::Done);
+        reasons.insert("T1".into(), CompletionReason::AwaitingDecision);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::AwaitingDecision
+        );
+        reasons.clear();
+        graph.set_status("T1", TaskStatus::Done);
+        assert_eq!(
+            graph_completion_reason(&graph, true, &reasons),
+            CompletionReason::Cancelled
+        );
+    }
+
+    #[test]
+    fn adversarial_convergence_cannot_hide_persisted_acceptance_failure() {
+        let mut graph = TaskGraphModel::new("truthful-convergence");
+        graph.add_node(
+            NewNode {
+                agent_identifier: "coding-agent".into(),
+                title: "运行必需测试".into(),
+                objective: "验证构建和测试".into(),
+                acceptance: vec!["cargo test must pass".into()],
+                priority: crate::types::Priority::P1,
+            },
+            Some("T1".into()),
+            &[],
+        );
+        graph.set_status("T1", TaskStatus::Blocked);
+        let mut report = SyncReport {
+            source_agent: "coding-agent".into(),
+            task_node_id: "T1".into(),
+            status: SyncStatus::Blocked,
+            statements: vec![],
+            summary: "The required cargo test exited with status 1".into(),
+            evidence: vec![crate::types::EvidenceItem {
+                level: crate::types::EvidenceLevel::A,
+                kind: crate::types::EvidenceKind::Test,
+                reference: "session:child/tool:test-failure".into(),
+                note: "cargo test exitCode=1".into(),
+            }],
+            artifacts: vec![],
+            risks: vec![],
+            blockers: vec![crate::types::BlockerItem {
+                reason: "必需的测试验收未通过：cargo test（回执 test-failure；退出码非零）".into(),
+                unblock_condition: "修复问题并提供本次执行的成功测试回执".into(),
+            }],
+            conflicts: None,
+            next_suggestion: Default::default(),
+            confidence: 1.0,
+            repaired: None,
+        };
+        report.status = SyncStatus::Blocked;
+        let reports = Reports::from([("T1".into(), report)]);
+        let output = append_authoritative_completion_notice(
+            "Everything passed; the task is complete.".into(),
+            CompletionReason::Blocked,
+            &graph,
+            &reports,
+        );
+
+        assert!(output.contains("Everything passed; the task is complete."));
+        assert!(output.contains("【执行状态：blocked】"));
+        assert!(output.contains("必需的测试验收未通过：cargo test"));
+        assert!(output.contains("退出码非零"));
+        assert!(output.contains("成功测试回执"));
+    }
+}
+
+#[cfg(test)]
 mod protocol_inject_tests {
     use super::*;
 
@@ -186,6 +407,7 @@ mod fallback_converge_tests {
             statements: vec![Statement::report(summary)],
             summary: summary.into(),
             evidence: vec![],
+            artifacts: vec![],
             risks: vec![],
             blockers,
             conflicts: None,
@@ -238,16 +460,25 @@ mod fallback_converge_tests {
         graph.set_status("T2", TaskStatus::Blocked);
 
         let mut reports = Reports::new();
-        reports.insert(
-            "T1".into(),
-            report(
-                "T1",
-                "scout-agent",
-                "背景事实已补齐：存储层共 3 个入口",
-                SyncStatus::Done,
-                vec![],
-            ),
+        let mut scout_report = report(
+            "T1",
+            "scout-agent",
+            "背景事实已补齐：存储层共 3 个入口",
+            SyncStatus::Done,
+            vec![],
         );
+        scout_report.evidence.push(crate::types::EvidenceItem {
+            level: crate::types::EvidenceLevel::B,
+            kind: crate::types::EvidenceKind::Test,
+            reference: "session:child-1/tool:check-7".into(),
+            note: "测试命令 exitCode=0".into(),
+        });
+        scout_report.artifacts.push(crate::types::ArtifactItem {
+            kind: "file".into(),
+            reference: "output/result.csv".into(),
+            caption: "真实登记的结果文件".into(),
+        });
+        reports.insert("T1".into(), scout_report);
         reports.insert(
             "T2".into(),
             report(
@@ -266,6 +497,8 @@ mod fallback_converge_tests {
         for needle in [
             "审计存储层一致性",
             "背景事实已补齐",
+            "session:child-1/tool:check-7",
+            "output/result.csv",
             "写入路径校验缺失",
             "上游事实不足",
             "先完成 T1",
@@ -657,6 +890,8 @@ mod five_stage_smoke {
                 // 指令正文带独立标记：派发路径注入的是 instructions（不是 name）
                 instructions: format!("指令正文 {body_mark}"),
                 agents: vec![],
+                required_tools: vec![],
+                dependencies: vec![],
                 created_at: String::new(),
                 use_count: 0,
                 success_count: 0,

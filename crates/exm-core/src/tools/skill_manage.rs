@@ -32,6 +32,8 @@ impl ToolGateway {
                                 "description": s.description,
                                 "triggers": s.triggers,
                                 "agents": s.agents,
+                                "requiredTools": s.required_tools,
+                                "dependencies": s.dependencies,
                                 "source": s.source,
                                 "useCount": s.use_count,
                                 "successCount": s.success_count,

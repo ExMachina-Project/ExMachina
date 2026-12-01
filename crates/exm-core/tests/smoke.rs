@@ -106,7 +106,7 @@ fn copy_agents_tree(src: &std::path::Path, dst: &std::path::Path) {
 fn 装载编成_数据契约完整() {
     let _serial = serial_guard();
     let cfg = test_config();
-    let core = Core::with_config(cfg).expect("创建 Core 失败");
+    let core = Core::with_config(cfg.clone()).expect("创建 Core 失败");
     let agents = core.agents();
     assert!(agents.len() >= 10, "编成装载异常：个体数 {}", agents.len());
     let orchestrators = agents
@@ -1889,14 +1889,23 @@ async fn 分布式执行_工作者节点全链() {
 async fn 断点续跑_中断会话自动收束() {
     let _serial = serial_guard();
     let cfg = test_config();
-    let core = Core::with_config(cfg).expect("创建 Core 失败");
+    let core = Core::with_config(cfg.clone()).expect("创建 Core 失败");
     let s = core.create_session("中断演练").unwrap();
 
     // 先跑一轮完整任务（Mock），拿到合法图
-    core.chat(&s.id, "评估当前项目的架构风险")
-        .await
-        .expect("首轮失败");
+    core.chat_scoped(
+        &s.id,
+        "评估当前项目的架构风险",
+        exm_core::types::ToolScope::Tools,
+    )
+    .await
+    .expect("首轮失败");
     let g = core.store.latest_graph(&s.id).unwrap().expect("图缺失");
+    assert_eq!(
+        g.tool_scope,
+        Some(exm_core::types::ToolScope::Tools),
+        "图应持久化原始工具权限面"
+    );
     let done = g
         .nodes
         .iter()
@@ -1904,36 +1913,137 @@ async fn 断点续跑_中断会话自动收束() {
         .count();
     assert!(done >= 3);
 
-    // 构造中断态：图改回 Executing、全部节点置为 dispatched（模拟进程被杀）
+    // 构造中断态：保留两个真实终态，其他节点置为 dispatched（模拟进程被杀）。
+    // 恢复不得因为重新建模而重跑 Failed/Cancelled 节点。
+    let protected = [g.nodes[0].id.clone(), g.nodes[1].id.clone()];
+    let uncertain_node = g.nodes[2].clone();
+    let side_effect_dir = std::env::temp_dir().join(format!(
+        "exm-interrupted-side-effect-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&side_effect_dir).unwrap();
+    let _side_effect_cleanup = TestDirs(vec![side_effect_dir.clone()]);
+    let side_effect_path = side_effect_dir.join("submitted.txt");
     {
         use exm_core::types::{GraphStatus, TaskStatus};
         let mut g2 = g.clone();
         g2.status = GraphStatus::Executing;
-        for n in g2.nodes.iter_mut() {
-            if n.status == TaskStatus::Done {
+        for (index, n) in g2.nodes.iter_mut().enumerate() {
+            if index == 0 {
+                n.status = TaskStatus::Failed;
+            } else if index == 1 {
+                n.status = TaskStatus::Cancelled;
+            } else if n.status == TaskStatus::Done {
                 n.status = TaskStatus::Dispatched;
             }
         }
         core.store.save_graph(&g2).unwrap();
     }
+    // This tool crossed its persisted action boundary but has no receipt.
+    // Reopen recovery must hold its exact graph node for verification rather
+    // than dispatching it again.
+    let action_store = exm_core::fsdb::FsDb::open(core.store.root()).unwrap();
+    let action = exm_core::execution_actions::ToolActionRecord {
+        id: format!("action-{}", exm_core::types::new_id()),
+        session_id: s.id.clone(),
+        evidence_session_id: s.id.clone(),
+        execution_id: uncertain_node.execution_id.clone().unwrap_or_default(),
+        node: Some(exm_core::execution_actions::NodeActionBinding {
+            session_id: s.id.clone(),
+            execution_id: uncertain_node.execution_id.clone().unwrap_or_default(),
+            graph_id: g.id.clone(),
+            node_id: uncertain_node.id.clone(),
+        }),
+        call_id: "fixture-write-call".into(),
+        tool: "filesystem".into(),
+        effect: exm_core::execution_actions::ActionEffect::MayWrite,
+        state: exm_core::execution_actions::ActionState::Started,
+        started_at: exm_core::types::now_iso(),
+        finished_at: None,
+        receipt_recorded_at: None,
+        result_ok: None,
+        requires_verification: false,
+        verification_action: None,
+    };
+    action_store
+        .put(
+            "execution_actions",
+            &s.id,
+            &serde_json::json!({ "session_id": s.id, "records": [action] }),
+        )
+        .unwrap();
+    // The action's started boundary is durable before the external effect.
+    // Simulate a crash after the effect but before any receipt can be written.
+    std::fs::write(&side_effect_path, "submission-count=1\n").unwrap();
 
-    let resumed = core.resume_interrupted().await;
+    // 真正重开 Core/store 后再恢复，验证恢复逻辑不依赖旧进程内状态。
+    drop(core);
+    let reopened = Core::with_config(cfg).expect("重开 Core 失败");
+    let resumed = reopened.resume_interrupted().await;
     assert_eq!(resumed, 1, "应恢复 1 个会话");
-    let g3 = core
+    let g3 = reopened
         .store
         .latest_graph(&s.id)
         .unwrap()
         .expect("续跑后图缺失");
     assert!(
         g3.nodes.iter().all(|n| n.status.is_terminal()),
-        "续跑后应全部终态"
+        "续跑后应全部终态: {:?}",
+        g3.nodes
+            .iter()
+            .map(|n| (&n.id, n.status))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        g3.nodes
+            .iter()
+            .find(|n| n.id == protected[0])
+            .map(|n| n.status),
+        Some(exm_core::types::TaskStatus::Failed),
+        "恢复不得重跑原 Failed 节点"
+    );
+    assert_eq!(
+        g3.nodes
+            .iter()
+            .find(|n| n.id == protected[1])
+            .map(|n| n.status),
+        Some(exm_core::types::TaskStatus::Cancelled),
+        "恢复不得重跑原 Cancelled 节点"
+    );
+    assert_eq!(
+        g3.nodes
+            .iter()
+            .find(|n| n.id == uncertain_node.id)
+            .map(|n| n.status),
+        Some(exm_core::types::TaskStatus::Blocked),
+        "缺少动作回执的节点必须等待核验，不自动派发"
+    );
+    let recovered_actions = reopened.store.list_tool_actions(&s.id).unwrap();
+    assert_eq!(recovered_actions.len(), 1);
+    assert_eq!(
+        recovered_actions[0].state,
+        exm_core::execution_actions::ActionState::Interrupted
+    );
+    assert!(recovered_actions[0].requires_verification);
+    assert!(recovered_actions[0]
+        .verification_action
+        .as_deref()
+        .unwrap_or_default()
+        .contains("不自动重放"));
+    assert_eq!(
+        std::fs::read_to_string(&side_effect_path).unwrap(),
+        "submission-count=1\n",
+        "reopen recovery must not repeat an already-observed external effect"
     );
     let done3 = g3
         .nodes
         .iter()
         .filter(|n| n.status == exm_core::types::TaskStatus::Done)
         .count();
-    assert!(done3 >= 3, "续跑完成节点应 >= 3，实际 {done3}");
+    assert!(
+        done3 < done,
+        "恢复不得把原图所有节点重新伪造为完成：原完成 {done}，恢复后 {done3}"
+    );
 }
 
 /// 终端超时强杀 + 会话 token 预算闸门

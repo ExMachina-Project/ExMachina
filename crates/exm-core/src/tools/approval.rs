@@ -60,21 +60,24 @@ impl ToolGateway {
             ),
         };
         let _ = self.store.add_approval(&req);
-        let _ = self.events.send(CoreEvent {
-            kind: "approval.required".into(),
-            session_id: session_id.to_string(),
-            payload: serde_json::json!({
-                "approvalId": req.id,
-                "agentId": agent_id,
-                "tool": "computer",
-                "command": req.command.clone(),
-                "action": serde_json::from_str::<serde_json::Value>(
-                    req.meta_json.as_deref().unwrap_or("{}")
-                )
-                .ok()
-                .and_then(|meta| meta.get("computerAction").cloned()),
-            }),
-        });
+        crate::types::broadcast_core_event(
+            &self.events,
+            CoreEvent {
+                kind: "approval.required".into(),
+                session_id: session_id.to_string(),
+                payload: serde_json::json!({
+                    "approvalId": req.id,
+                    "agentId": agent_id,
+                    "tool": "computer",
+                    "command": req.command.clone(),
+                    "action": serde_json::from_str::<serde_json::Value>(
+                        req.meta_json.as_deref().unwrap_or("{}")
+                    )
+                    .ok()
+                    .and_then(|meta| meta.get("computerAction").cloned()),
+                }),
+            },
+        );
         if wait == 0 {
             return ToolResult::err(format!(
                 "Computer Use 输入已拦截待人工审批（审批单 {}）：{}。批准后由专用机械执行器执行。",
@@ -222,13 +225,16 @@ impl ToolGateway {
             meta_json,
         };
         let _ = self.store.add_approval(&req);
-        let _ = self.events.send(CoreEvent {
-            kind: "approval.required".into(),
-            session_id: session_id.to_string(),
-            payload: serde_json::json!({
-                "approvalId": req.id, "agentId": agent_id, "command": cmd,
-            }),
-        });
+        crate::types::broadcast_core_event(
+            &self.events,
+            CoreEvent {
+                kind: "approval.required".into(),
+                session_id: session_id.to_string(),
+                payload: serde_json::json!({
+                    "approvalId": req.id, "agentId": agent_id, "command": cmd,
+                }),
+            },
+        );
         if wait == 0 {
             return ToolResult::err(format!(
                 "命令已拦截待人工审批（审批单 {}）：{cmd}。回流受阻原因；用户批准后由系统代执行。",

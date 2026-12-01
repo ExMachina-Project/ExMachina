@@ -339,11 +339,17 @@ mod tests {
             !sanitize_name("小爱人格提示词.docx").is_empty(),
             "中文名保留"
         );
-        assert_eq!(
-            sanitize_name(".."),
-            format!("qqfile-{}.bin", exm_core::types::now_ms()),
-            "裸点号换兜底名"
-        );
+        for unsafe_name in ["", " ", ".", ".."] {
+            let before = exm_core::types::now_ms();
+            let name = sanitize_name(unsafe_name);
+            let after = exm_core::types::now_ms();
+            let timestamp = name
+                .strip_prefix("qqfile-")
+                .and_then(|name| name.strip_suffix(".bin"))
+                .and_then(|timestamp| timestamp.parse::<u64>().ok())
+                .expect("空名或裸点号必须换为带时间戳的安全兜底名");
+            assert!((before..=after).contains(&timestamp));
+        }
     }
 
     #[test]

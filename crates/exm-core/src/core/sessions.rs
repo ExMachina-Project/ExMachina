@@ -222,11 +222,14 @@ impl Core {
             "session": session_id, "uptoTurn": upto_turn, "cursor": cursor,
             "archived": archived, "restored": restored,
         });
-        let _ = self.events.send(CoreEvent {
-            kind: "session.undo".into(),
-            session_id: session_id.to_string(),
-            payload: payload.clone(),
-        });
+        crate::types::broadcast_core_event(
+            &self.events,
+            CoreEvent {
+                kind: "session.undo".into(),
+                session_id: session_id.to_string(),
+                payload: payload.clone(),
+            },
+        );
         Ok(payload)
     }
     /// 编辑重发（9.3）：撤销至该轮之前（原内容归档可查）后以新内容触发新一轮处理。
@@ -268,6 +271,7 @@ impl Core {
             memory_partition: src.memory_partition.clone(), // 记忆分区随会话继承
             rolling_summary: None,                          // 摘要按副本历史重建
             summary_upto: None,
+            summary_cursor: None,
             parent_session: Some(src.id.clone()),
             parent_upto: Some(upto_turn),
             last_message_preview: None,
@@ -290,11 +294,14 @@ impl Core {
             &format!("派生分支会话 {}（复制 {copied} 条消息）", fork.id),
             0,
         );
-        let _ = self.events.send(CoreEvent {
-            kind: "session.fork".into(),
-            session_id: fork.id.clone(),
-            payload: serde_json::json!({ "source": session_id, "uptoTurn": upto_turn, "fork": fork.id, "copied": copied }),
-        });
+        crate::types::broadcast_core_event(
+            &self.events,
+            CoreEvent {
+                kind: "session.fork".into(),
+                session_id: fork.id.clone(),
+                payload: serde_json::json!({ "source": session_id, "uptoTurn": upto_turn, "fork": fork.id, "copied": copied }),
+            },
+        );
         Ok(fork)
     }
     /// 停止会话运行中的轮次：置位取消令牌（工具循环检查点终止），返回已执行的工具次数。
@@ -304,9 +311,10 @@ impl Core {
             anyhow::bail!("该会话当前没有运行中的任务");
         }
         crate::round_trace::request_cancel(session_id);
-        self.orchestrator()
-            .tools
-            .cancel_background_session(session_id);
+        let tools = self.orchestrator().tools.clone();
+        tools.cancel_background_session(session_id);
+        self.mcp.close_session(session_id);
+        let cancelled_spawns = tools.cancel_spawn_children(session_id);
         let cancelled_approvals = self.cancel_pending_approvals(session_id);
         let n = crate::round_trace::tool_count(session_id);
         self.store.audit_tool_best_effort(
@@ -314,7 +322,7 @@ impl Core {
             "session_stop",
             &serde_json::json!({ "session": session_id }),
             &format!(
-                "用户请求停止（当时已执行 {n} 次工具调用，取消 {cancelled_approvals} 条待审批动作）"
+                "用户请求停止（当时已执行 {n} 次工具调用，取消 {cancelled_spawns} 个子任务及 {cancelled_approvals} 条本会话待审批动作）"
             ),
             0,
         );
@@ -418,6 +426,8 @@ impl Core {
         self.session_grants.lock().remove(id);
         let orch = self.orchestrator();
         orch.tools.clear_tool_budget(id);
+        orch.tools.close_browser_session(id)?;
+        self.mcp.close_session(id);
         orch.tools.delete_session_with_background(id)
     }
     /// 会话置顶切换（列表置顶分组数据源）
@@ -536,11 +546,14 @@ impl Core {
             self.set_session_archived(id, true)?;
         }
         if !targets.is_empty() {
-            let _ = self.events.send(CoreEvent {
-                kind: "session.idle_archived".into(),
-                session_id: String::new(),
-                payload: serde_json::json!({ "count": targets.len(), "idleDays": idle_days }),
-            });
+            crate::types::broadcast_core_event(
+                &self.events,
+                CoreEvent {
+                    kind: "session.idle_archived".into(),
+                    session_id: String::new(),
+                    payload: serde_json::json!({ "count": targets.len(), "idleDays": idle_days }),
+                },
+            );
         }
         Ok((targets.len(), skipped))
     }

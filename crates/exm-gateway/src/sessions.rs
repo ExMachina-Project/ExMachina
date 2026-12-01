@@ -210,11 +210,14 @@ pub(crate) async fn chat(
             None => core.chat(&id, &text).await,
         };
         if let Err(e) = result {
-            let _ = core.events.send(CoreEvent {
-                kind: "run.error".into(),
-                session_id: id.clone(),
-                payload: json!({ "message": e.to_string() }),
-            });
+            exm_core::types::broadcast_core_event(
+                &core.events,
+                CoreEvent {
+                    kind: "run.error".into(),
+                    session_id: id.clone(),
+                    payload: json!({ "message": e.to_string() }),
+                },
+            );
         }
     });
     (StatusCode::ACCEPTED, Json(json!({ "accepted": true }))).into_response()
@@ -944,6 +947,9 @@ pub(crate) async fn get_session(
             let mut value = serde_json::to_value(s).unwrap_or(Value::Null);
             value["running"] = json!(exm_core::round_trace::is_running(&id));
             value["activity"] = json!({ "events": exm_core::round_trace::activity_snapshot(&id) });
+            if let Ok(actions) = st.core.store.list_tool_actions(&id) {
+                value["executionActions"] = json!(actions);
+            }
             // Missing metadata is distinct from an empty list; a failed read must not
             // erase already-visible jobs in a reconnecting client.
             if let Ok(jobs) = st.core.orchestrator().tools.terminal_job_snapshots(&id) {
@@ -984,6 +990,21 @@ pub(crate) async fn list_messages(
 pub(crate) struct ExportQuery {
     /// markdown | json（缺省 markdown）
     format: Option<String>,
+}
+
+fn redact_approval_for_export(
+    mut approval: exm_core::types::ApprovalRequest,
+) -> exm_core::types::ApprovalRequest {
+    approval.command = exm_core::tools::redact_str(&approval.command);
+    approval.result = approval.result.as_deref().map(exm_core::tools::redact_str);
+    approval.meta_json = approval.meta_json.as_deref().map(|raw| {
+        match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(value) => serde_json::to_string(&exm_core::tools::redact_observation(&value))
+                .unwrap_or_else(|_| exm_core::tools::redact_str(raw)),
+            Err(_) => exm_core::tools::redact_str(raw),
+        }
+    });
+    approval
 }
 
 // ---------------------------------------------------------------- 训练轨迹导出
@@ -1074,17 +1095,16 @@ pub(crate) struct SteerBody {
 /// 可回放，session-steering spec「从事件恢复队列」）+ 全量快照 payload
 ///（items/running/queued——前端只认快照形态，回放与实时同一渲染路径）。
 fn emit_queue_snapshot(core: &exm_core::Core, session_id: &str, action: &str) {
-    let items = exm_core::task_queue::list(session_id);
-    let queued = items.iter().filter(|t| t.status == "queued").count();
-    let running = items.iter().filter(|t| t.status == "running").count();
+    let snapshot = exm_core::task_queue::snapshot(session_id);
     core.emit_session_event(
         session_id,
         "task_queue.updated",
         json!({
             "action": action,
-            "items": items,
-            "running": running,
-            "queued": queued,
+            "items": snapshot.items,
+            "batch": snapshot.batch,
+            "running": snapshot.running,
+            "queued": snapshot.queued,
         }),
     );
 }
@@ -1164,7 +1184,78 @@ pub(crate) async fn queue_list(
         )
             .into_response();
     }
-    Json(json!({ "sessionId": id, "items": exm_core::task_queue::list(&id) })).into_response()
+    let snapshot = exm_core::task_queue::snapshot(&id);
+    let tools = st.core.orchestrator().tools.clone();
+    let budget = snapshot
+        .batch
+        .as_ref()
+        .map(|batch| tools.tool_budget_snapshot_for_scope(&id, batch.tool_scope))
+        .unwrap_or_else(|| tools.tool_budget_snapshot(&id));
+    Json(json!({
+        "sessionId": id,
+        "items": snapshot.items,
+        "batch": snapshot.batch,
+        "running": snapshot.running,
+        "queued": snapshot.queued,
+        "budget": budget,
+    }))
+    .into_response()
+}
+
+/// POST /api/sessions/:id/queue/run —— 用户显式授权当前 queued 批次连续推进。
+pub(crate) async fn queue_run(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    match st
+        .core
+        .start_task_queue_batch(
+            &id,
+            st.core.orchestrator().tools.session_tool_scope(&id),
+            "rest:user",
+        )
+        .await
+    {
+        Ok(batch) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "ok": true,
+                "status": "authorized",
+                "batch": batch,
+                "pending": true,
+            })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /api/sessions/:id/queue/stop —— 用户显式停止当前批次。
+pub(crate) async fn queue_stop(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    match st.core.stop_task_queue_batch(&id, "用户显式停止队列批次") {
+        Ok((batch, tools)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "status": batch.status,
+                "batch": batch,
+                "toolsExecuted": tools,
+            })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 /// PATCH /api/sessions/:id/queue/:qid —— 编辑排队文本（steering 生效前）。
@@ -1323,11 +1414,14 @@ pub(crate) async fn steer_session(
     let core = st.core.clone();
     tokio::spawn(async move {
         if let Err(e) = core.chat(&id, &text).await {
-            let _ = core.events.send(exm_core::types::CoreEvent {
-                kind: "run.error".into(),
-                session_id: id.clone(),
-                payload: json!({ "message": e.to_string() }),
-            });
+            exm_core::types::broadcast_core_event(
+                &core.events,
+                exm_core::types::CoreEvent {
+                    kind: "run.error".into(),
+                    session_id: id.clone(),
+                    payload: json!({ "message": e.to_string() }),
+                },
+            );
         }
     });
     (
@@ -1368,12 +1462,17 @@ pub(crate) async fn export_session(
         .unwrap_or_default()
         .into_iter()
         .filter(|a| a.session_id == id)
+        .map(redact_approval_for_export)
         .collect::<Vec<_>>();
+
+    let session_title = exm_core::tools::redact_str(&session.title);
+    let session_json = exm_core::tools::redact_observation(
+        &serde_json::to_value(&session).unwrap_or(serde_json::Value::Null),
+    );
 
     let fname = format!(
         "exm-session-{}-{}.{}",
-        session
-            .title
+        session_title
             .replace('/', "-")
             .chars()
             .take(24)
@@ -1388,7 +1487,7 @@ pub(crate) async fn export_session(
 
     if q.format.as_deref() == Some("json") {
         let body = json!({
-            "session": session,
+            "session": session_json,
             "messages": msgs,
             "approvals": approvals,
         });
@@ -1407,7 +1506,7 @@ pub(crate) async fn export_session(
             .into_response()
     } else {
         let mut md = String::new();
-        md.push_str(&format!("# 会话导出：{}\n\n", session.title));
+        md.push_str(&format!("# 会话导出：{}\n\n", session_title));
         md.push_str(&format!(
             "- 会话 ID：`{}`\n- 创建：{}\n- 状态：{}\n- 消息数：{}\n\n---\n\n",
             session.id,
@@ -1568,5 +1667,71 @@ mod snapshot_tests {
         assert_eq!(snapshot_preview(&texts, 0), "");
         let long = "字".repeat(200);
         assert_eq!(snapshot_preview(&[long], 1).chars().count(), 80);
+    }
+}
+
+#[cfg(test)]
+mod export_redaction_tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    const CANARY: &str = "opaque-synthetic-canary-2-10";
+
+    fn core() -> exm_core::Core {
+        let dir = std::path::Path::new("/tmp/opencode/agent-practical-workbench/redaction-tests")
+            .join(format!("gateway-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = exm_core::config::ExmConfig::load(&dir);
+        config.use_mock = true;
+        config.memory_enabled = false;
+        exm_core::Core::with_config(config).expect("创建隔离测试 Core")
+    }
+
+    #[tokio::test]
+    async fn 会话导出对审批命令结果与结构化参数脱敏() {
+        let core = Arc::new(core());
+        let session = core.create_session("export-redaction").unwrap();
+        core.store
+            .add_approval(&exm_core::types::ApprovalRequest {
+                id: "redaction-approval".into(),
+                session_id: session.id.clone(),
+                node_id: None,
+                agent_id: "agent".into(),
+                command: format!("run api_key={CANARY}"),
+                status: "failed".into(),
+                result: Some(format!("request failed token={CANARY}")),
+                created_at: exm_core::types::now_iso(),
+                decided_at: None,
+                origin_user: None,
+                origin_role: None,
+                meta_json: Some(serde_json::json!({"api_key": CANARY}).to_string()),
+            })
+            .unwrap();
+
+        let app = crate::build_router(core);
+        for format in ["json", "markdown"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!(
+                            "/api/sessions/{}/export?format={format}",
+                            session.id
+                        ))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert!(!text.contains(CANARY), "{format} 导出泄漏审批 canary");
+            assert!(text.contains("***"), "{format} 导出应包含脱敏占位符");
+        }
     }
 }

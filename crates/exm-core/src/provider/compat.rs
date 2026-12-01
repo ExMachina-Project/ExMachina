@@ -1,6 +1,7 @@
 //! OpenAI-compatible provider implementation and request identity handling.
 
 use super::*;
+use exm_agent_core::openai::openai_function_tools;
 pub struct OpenAiCompatibleProvider {
     base_url: String,
     /// 实际推理协议；原生身份模式可覆盖配置协议。
@@ -531,10 +532,7 @@ impl OpenAiCompatibleProvider {
                     })).collect::<Vec<_>>() }]);
                 }
                 _ => {
-                    base["tools"] = serde_json::json!(req.tools.iter().map(|t| serde_json::json!({
-                        "type": "function",
-                        "function": { "name": t.name, "description": t.description, "parameters": t.parameters },
-                    })).collect::<Vec<_>>());
+                    base["tools"] = serde_json::json!(openai_function_tools(&req.tools));
                     base["tool_choice"] = serde_json::json!("auto");
                 }
             }

@@ -622,6 +622,82 @@ mod plan_tests {
     }
 }
 
+// ---------------- 后台子任务/审批取消（subagent-spawn 5.5） ----------------
+
+#[cfg(test)]
+mod spawn_cancellation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn 显式停止子执行后迟到审批不能回放() {
+        let dir = std::env::temp_dir().join(format!("exm-spawn-cancel-{}", crate::types::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = ExmConfig::load(&dir);
+        cfg.use_mock = true;
+        cfg.memory_enabled = false;
+        cfg.security.exec_approval = "always".into();
+        cfg.security.approval_wait_secs = 30;
+        let core = Arc::new(Core::with_config(cfg).expect("创建 Core 失败"));
+        core.attach_session_grant_probe();
+        let session = core.create_session("spawn approval cancellation").unwrap();
+        let session_id = session.id.clone();
+        crate::round_trace::begin(&session_id);
+
+        let running_core = core.clone();
+        let running_session = session_id.clone();
+        let pending_call = tokio::spawn(async move {
+            running_core
+                .orchestrator()
+                .tools
+                .execute(
+                    "agent",
+                    &running_session,
+                    &[ToolName::Terminal],
+                    ToolName::Terminal,
+                    &serde_json::json!({
+                        "command": "rm -f approval-cancelled-sentinel",
+                        "background": false
+                    }),
+                )
+                .await
+        });
+
+        let approval = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some(request) = core
+                    .approval_list(Some("pending"), 20)?
+                    .into_iter()
+                    .find(|request| request.session_id == session_id)
+                {
+                    break Ok::<_, anyhow::Error>(request);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("审批应在停止前落库")
+        .unwrap();
+
+        let count = core.stop_session(&session_id).expect("停止运行中的父会话");
+        assert_eq!(count, 0, "停止前不应执行被审批拦截的工具");
+        let blocked = pending_call.await.unwrap();
+        assert!(!blocked.ok);
+        assert!(blocked.error.unwrap_or_default().contains("未执行"));
+
+        let late = core.approval_decide(&approval.id, true).await;
+        assert!(late.is_err(), "已取消审批不应接受迟到批准");
+        let stored = core.approval_get(&approval.id).unwrap().unwrap();
+        assert_eq!(stored.status, "cancelled");
+        assert!(!core
+            .config()
+            .workspace_root
+            .join("approval-cancelled-sentinel")
+            .exists());
+        crate::round_trace::end(&session_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 // ---------------- root 提权审批（agent-exec-confinement） ----------------
 
 #[cfg(test)]

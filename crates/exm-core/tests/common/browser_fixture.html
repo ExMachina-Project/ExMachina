@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Browser task fixture</title>
+<style>
+  a { display: block; width: max-content; margin: 0.5rem 0; }
+  output { display: block; }
+</style>
+<h1>Browser task fixture</h1>
+<main id="form-host" aria-busy="true">Loading form</main>
+<output id="receipt" aria-live="polite"></output>
+<a id="download" hidden>Download uploaded bytes</a>
+<a id="slow-download" href="/slow-download">Slow download</a>
+<a id="large-download" href="/large-download">Oversized download</a>
+<a id="unsafe-download" href="/unsafe-download">Unsafe filename download</a>
+<button id="alert" type="button">Alert</button>
+<button id="confirm" type="button">Confirm</button>
+<button id="prompt" type="button">Prompt</button>
+<output id="dialog-result"></output>
+<a id="popup" target="_blank" href="/popup">Open popup</a>
+<script>
+  const host = document.querySelector('#form-host');
+  const eventCounts = { input: 0, change: 0 };
+  host.addEventListener('input', () => { eventCounts.input++; });
+  host.addEventListener('change', () => { eventCounts.change++; });
+  // 不把 DOM 的“成功”或事件计数当服务端 oracle；只供后续浏览器事件语义断言。
+  window.fixtureEvents = eventCounts;
+  fetch('/form').then(r => r.text()).then(html => {
+    host.innerHTML = html;
+    host.setAttribute('aria-busy', 'false');
+    host.querySelector('form').addEventListener('submit', async event => {
+      event.preventDefault();
+      const button = document.querySelector('#submit');
+      button.disabled = true;
+      try {
+        const response = await fetch('/submit', { method: 'POST', body: new FormData(event.target) });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const result = await response.json();
+        document.querySelector('#receipt').textContent = JSON.stringify(result);
+        const link = document.querySelector('#download');
+        link.href = result.download;
+        link.hidden = false;
+      } catch (error) {
+        document.querySelector('#receipt').textContent = `Failed: ${error.message}`;
+      } finally {
+        button.disabled = false;
+      }
+    });
+  });
+  document.querySelector('#alert').onclick = () => {
+    alert('Fixture alert');
+    document.querySelector('#dialog-result').textContent = 'alert closed';
+  };
+  document.querySelector('#confirm').onclick = () => {
+    document.querySelector('#dialog-result').textContent = String(confirm('Fixture confirm'));
+  };
+  document.querySelector('#prompt').onclick = () => {
+    document.querySelector('#dialog-result').textContent = JSON.stringify(prompt('Fixture prompt'));
+  };
+</script>
+</html>

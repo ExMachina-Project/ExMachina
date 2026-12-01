@@ -56,10 +56,18 @@ impl LocalRegistry {
 
     /// 命令目录查询不得触发旧技能目录迁移，也不更新使用统计。
     pub fn load_skills_readonly(&self) -> anyhow::Result<Vec<crate::types::SkillDef>> {
+        Ok(self.load_skills_readonly_diagnostics()?.0)
+    }
+
+    /// 只读技能查询的逐文件诊断：坏技能不会隐藏同目录的有效技能。
+    /// 诊断只包含路径和原因，不回显技能正文。
+    pub fn load_skills_readonly_diagnostics(
+        &self,
+    ) -> anyhow::Result<(Vec<crate::types::SkillDef>, Vec<String>)> {
         let root = self.dir.parent().unwrap_or(&self.dir);
         let current = root.join("entities/skills");
         let legacy = root.join("skills");
-        self.load_skills_from(Some(if current.is_dir() || !legacy.is_dir() {
+        self.load_skills_from_report(Some(if current.is_dir() || !legacy.is_dir() {
             current
         } else {
             legacy
@@ -70,11 +78,18 @@ impl LocalRegistry {
         &self,
         dir: Option<PathBuf>,
     ) -> anyhow::Result<Vec<crate::types::SkillDef>> {
+        Ok(self.load_skills_from_report(dir)?.0)
+    }
+
+    fn load_skills_from_report(
+        &self,
+        dir: Option<PathBuf>,
+    ) -> anyhow::Result<(Vec<crate::types::SkillDef>, Vec<String>)> {
         let Some(dir) = dir else {
-            return Ok(vec![]);
+            return Ok((vec![], vec![]));
         };
         if !dir.exists() {
-            return Ok(vec![]);
+            return Ok((vec![], vec![]));
         }
         // 两类来源：skills/<id>/SKILL.md（新标准）与 skills/<id>.json（旧格式兼容）
         let mut md: Vec<PathBuf> = Vec::new();
@@ -92,19 +107,37 @@ impl LocalRegistry {
         md.sort();
         json.sort();
         let mut out: Vec<crate::types::SkillDef> = Vec::new();
+        let mut diagnostics = Vec::new();
         for f in md {
-            let raw = std::fs::read_to_string(&f)?;
+            let raw = match std::fs::read_to_string(&f) {
+                Ok(raw) => raw,
+                Err(error) => {
+                    diagnostics.push(format!("{}：读取失败（{error}）", f.display()));
+                    continue;
+                }
+            };
             match parse_skill_md(&raw) {
                 Ok(Some(s)) => out.push(s),
-                Ok(None) => anyhow::bail!("技能包缺少 frontmatter: {}", f.display()),
-                Err(e) => anyhow::bail!("技能包校验失败: {}（{e}）", f.display()),
+                Ok(None) => diagnostics.push(format!("{}：缺少 frontmatter", f.display())),
+                Err(e) => diagnostics.push(format!("{}：校验失败（{e}）", f.display())),
             }
         }
         let md_ids: std::collections::HashSet<String> = out.iter().map(|s| s.id.clone()).collect();
         for f in json {
-            let raw = std::fs::read_to_string(&f)?;
-            let s: crate::types::SkillDef = serde_json::from_str(&raw)
-                .with_context(|| format!("技能包校验失败: {}", f.display()))?;
+            let raw = match std::fs::read_to_string(&f) {
+                Ok(raw) => raw,
+                Err(error) => {
+                    diagnostics.push(format!("{}：读取失败（{error}）", f.display()));
+                    continue;
+                }
+            };
+            let s: crate::types::SkillDef = match serde_json::from_str(&raw) {
+                Ok(skill) => skill,
+                Err(error) => {
+                    diagnostics.push(format!("{}：校验失败（{error}）", f.display()));
+                    continue;
+                }
+            };
             if !md_ids.contains(&s.id) {
                 out.push(s); // 同 id 的 SKILL.md 已收，旧 json 跳过
             }
@@ -121,7 +154,7 @@ impl LocalRegistry {
                 s.last_used_at = last.clone();
             }
         }
-        Ok(out)
+        Ok((out, diagnostics))
     }
 
     fn skill_usage_path(&self) -> Option<PathBuf> {
@@ -648,6 +681,15 @@ fn render_skill_md(s: &crate::types::SkillDef) -> String {
     if !s.agents.is_empty() {
         fm.push_str(&format!("agents: [{}]\n", s.agents.join(", ")));
     }
+    if !s.required_tools.is_empty() {
+        fm.push_str(&format!(
+            "requiredTools: [{}]\n",
+            s.required_tools.join(", ")
+        ));
+    }
+    if !s.dependencies.is_empty() {
+        fm.push_str(&format!("dependencies: [{}]\n", s.dependencies.join(", ")));
+    }
     if !s.created_at.trim().is_empty() {
         fm.push_str(&format!("createdAt: {}\n", s.created_at));
     }
@@ -750,13 +792,15 @@ fn parse_skill_md(raw: &str) -> Result<Option<crate::types::SkillDef>, String> {
     let mut description = String::new();
     let mut triggers: Vec<String> = Vec::new();
     let mut agents: Vec<String> = Vec::new();
+    let mut required_tools: Vec<String> = Vec::new();
+    let mut dependencies: Vec<String> = Vec::new();
     let mut created_at = String::new();
     let mut source = String::new();
     let mut version: u64 = 0;
     let mut updated_at = String::new();
     let mut closed = false;
-    // 逐行列表项的归属：跟随最近声明的列表字段（triggers → agents）
-    let mut list_field: u8 = 0; // 0=无 1=triggers 2=agents
+    // 逐行列表项的归属：跟随最近声明的列表字段。
+    let mut list_field: u8 = 0; // 0=无 1=triggers 2=agents 3=requiredTools 4=dependencies
     for line in &mut lines {
         if line.trim() == "---" {
             closed = true;
@@ -770,6 +814,8 @@ fn parse_skill_md(raw: &str) -> Result<Option<crate::types::SkillDef>, String> {
             match list_field {
                 2 => agents.push(item),
                 1 => triggers.push(item),
+                3 => required_tools.push(item),
+                4 => dependencies.push(item),
                 _ => {}
             }
             continue;
@@ -789,6 +835,14 @@ fn parse_skill_md(raw: &str) -> Result<Option<crate::types::SkillDef>, String> {
             "agents" => {
                 agents = parse_inline_list(v);
                 list_field = 2;
+            }
+            "requiredTools" | "required_tools" | "tools" => {
+                required_tools = parse_inline_list(v);
+                list_field = 3;
+            }
+            "dependencies" | "dependsOn" | "depends_on" => {
+                dependencies = parse_inline_list(v);
+                list_field = 4;
             }
             "createdAt" | "created_at" => created_at = v.to_string(),
             "source" => source = v.to_string(),
@@ -814,6 +868,8 @@ fn parse_skill_md(raw: &str) -> Result<Option<crate::types::SkillDef>, String> {
         triggers,
         instructions,
         agents,
+        required_tools,
+        dependencies,
         created_at,
         use_count: 0,
         success_count: 0,
@@ -994,16 +1050,50 @@ mod skills_dir_tests {
     #[test]
     fn 技能_skillmd解析_逐行列表与异常() {
         // 逐行列表
-        let md = "---\nid: line-list\nname: 逐行\ntriggers:\n  - 甲\n  - 乙\nagents:\n  - machina\n---\n\n正文\n";
+        let md = "---\nid: line-list\nname: 逐行\ntriggers:\n  - 甲\n  - 乙\nagents:\n  - machina\nrequiredTools:\n  - browser\ndependencies: [chromium, fonts] \n---\n\n正文\n";
         let s = parse_skill_md(md).unwrap().unwrap();
         assert_eq!(s.triggers, vec!["甲".to_string(), "乙".to_string()]);
         assert_eq!(s.agents, vec!["machina".to_string()]);
+        assert_eq!(s.required_tools, vec!["browser".to_string()]);
+        assert_eq!(
+            s.dependencies,
+            vec!["chromium".to_string(), "fonts".to_string()]
+        );
         // 无 frontmatter
         assert!(parse_skill_md("没有头").unwrap().is_none());
         // 未闭合
         assert!(parse_skill_md("---\nid: x\nname: y\n").is_err());
         // 缺正文
         assert!(parse_skill_md("---\nid: x\nname: y\n---\n").is_err());
+    }
+
+    #[test]
+    fn 技能目录_坏文件不隐藏有效技能且返回逐文件诊断() {
+        let (reg, root) = mk_registry("diagnostics");
+        let skills = root.join("entities/skills");
+        std::fs::create_dir_all(skills.join("valid")).unwrap();
+        std::fs::write(
+            skills.join("valid/SKILL.md"),
+            "---\nid: valid\nname: 有效技能\nrequiredTools: [read]\n---\n正文\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(skills.join("broken")).unwrap();
+        std::fs::write(skills.join("broken/SKILL.md"), "---\nid: broken\n").unwrap();
+        std::fs::write(skills.join("legacy.json"), "{not-json").unwrap();
+
+        let (loaded, diagnostics) = reg.load_skills_readonly_diagnostics().unwrap();
+        assert_eq!(
+            loaded.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["valid"]
+        );
+        assert_eq!(loaded[0].required_tools, vec!["read"]);
+        assert_eq!(
+            diagnostics.len(),
+            2,
+            "每个坏文件都应独立诊断：{diagnostics:?}"
+        );
+        assert!(diagnostics.iter().all(|item| item.contains("校验失败")));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// 技能使用统计侧车 + 导入导出往返：统计不污染 SKILL.md，删除时一并清理
@@ -1140,6 +1230,8 @@ mod versioned_write_tests {
             triggers: vec!["触发".into()],
             instructions: instructions.into(),
             agents: vec![],
+            required_tools: vec![],
+            dependencies: vec![],
             created_at: String::new(),
             use_count: 0,
             success_count: 0,

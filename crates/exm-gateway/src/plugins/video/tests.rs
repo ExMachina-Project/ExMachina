@@ -7,6 +7,26 @@ use super::*;
 mod tests {
     use super::*;
 
+    struct NoopRemote;
+
+    #[async_trait::async_trait]
+    impl exm_core::remote::RemoteExecutor for NoopRemote {
+        fn accepts(&self, _def: &exm_core::types::AgentDefinition) -> bool {
+            false
+        }
+
+        async fn execute(
+            &self,
+            _session_id: &str,
+            _def: &exm_core::types::AgentDefinition,
+            _order: &exm_core::types::DispatchOrder,
+            _attach_images: bool,
+            _on_delta: &(dyn Fn(exm_core::provider::StreamDelta) + Send + Sync),
+        ) -> anyhow::Result<exm_core::types::SyncReport> {
+            anyhow::bail!("fixture remote is not used")
+        }
+    }
+
     #[test]
     fn 全局点播注册_随通道启停同步() {
         let dir = std::env::temp_dir().join(format!("exm-video-od-{}", exm_core::types::new_id()));
@@ -15,6 +35,12 @@ mod tests {
         cfg.use_mock = true;
         cfg.memory_enabled = false;
         let core = Arc::new(exm_core::Core::with_config(cfg).expect("创建 Core 失败"));
+        let weak = Arc::downgrade(&core);
+        core.set_gateway_dynamic_rebinder(Arc::new(move |_core| {
+            if let Some(core) = weak.upgrade() {
+                tools::reconcile_ondemand(&core);
+            }
+        }));
 
         let mk = |enabled: bool| Channel {
             id: "bili-od".into(),
@@ -72,9 +98,43 @@ mod tests {
                 "{n} 描述应含 dry-run 转述口径"
             );
         }
+
+        // 配置/远程重建会替换整个 ToolGateway；视频闭包必须在新网关
+        // 上重建，而不能继续引用已退休网关或旧通道权限。
+        core.apply_config((*core.config()).clone()).unwrap();
+        assert!(core
+            .orchestrator()
+            .tools
+            .dynamic_tool("video__summary")
+            .is_some());
+        core.set_remote(Arc::new(NoopRemote)).unwrap();
+        assert!(core
+            .orchestrator()
+            .tools
+            .dynamic_tool("video__summary")
+            .is_some());
+
         // 全体可见（agents 空列表）
         let specs = core.orchestrator().tools.custom_specs_for("machina");
         assert!(specs.iter().any(|s| s.name == "video__summary"));
+
+        let mut plugin_disabled = (*core.config()).clone();
+        plugin_disabled.plugins.state.insert("video".into(), false);
+        core.apply_config(plugin_disabled).unwrap();
+        assert!(core
+            .orchestrator()
+            .tools
+            .dynamic_tool("video__summary")
+            .is_none());
+
+        let mut plugin_enabled = (*core.config()).clone();
+        plugin_enabled.plugins.state.insert("video".into(), true);
+        core.apply_config(plugin_enabled).unwrap();
+        assert!(core
+            .orchestrator()
+            .tools
+            .dynamic_tool("video__summary")
+            .is_some());
 
         // 停用 → 注销回收
         crate::platform::save_channels(&core, &[mk(false)]).unwrap();
@@ -84,6 +144,20 @@ mod tests {
             .tools
             .dynamic_tool("video__summary")
             .is_none());
+        core.apply_config((*core.config()).clone()).unwrap();
+        assert!(core
+            .orchestrator()
+            .tools
+            .dynamic_tool("video__summary")
+            .is_none());
+
+        crate::platform::save_channels(&core, &[mk(true)]).unwrap();
+        core.apply_config((*core.config()).clone()).unwrap();
+        assert!(core
+            .orchestrator()
+            .tools
+            .dynamic_tool("video__summary")
+            .is_some());
     }
 
     #[test]

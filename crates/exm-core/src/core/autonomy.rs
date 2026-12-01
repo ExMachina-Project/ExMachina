@@ -88,16 +88,19 @@ impl Core {
                         let _ = self.registry.set_active_group(&prev_group);
                     }
                     let err = format!("会话创建失败：{e}");
-                    let _ = self.events.send(CoreEvent {
-                        kind: "cron.finished".into(),
-                        session_id: String::new(),
-                        payload: serde_json::json!({
-                            "jobId": job.id,
-                            "jobName": job.name,
-                            "status": "failed",
-                            "error": err,
-                        }),
-                    });
+                    crate::types::broadcast_core_event(
+                        &self.events,
+                        CoreEvent {
+                            kind: "cron.finished".into(),
+                            session_id: String::new(),
+                            payload: serde_json::json!({
+                                "jobId": job.id,
+                                "jobName": job.name,
+                                "status": "failed",
+                                "error": err,
+                            }),
+                        },
+                    );
                     return CronRun {
                         id: new_id()[..8].to_string(),
                         job_id: job.id.clone(),
@@ -131,14 +134,17 @@ impl Core {
             summary,
         };
         let _ = self.cron.record_run(&run);
-        let _ = self.events.send(CoreEvent {
-            kind: "cron.finished".into(),
-            session_id: session.id,
-            payload: serde_json::json!({
-                "jobId": run.job_id, "jobName": run.job_name,
-                "status": run.status, "summary": run.summary,
-            }),
-        });
+        crate::types::broadcast_core_event(
+            &self.events,
+            CoreEvent {
+                kind: "cron.finished".into(),
+                session_id: session.id,
+                payload: serde_json::json!({
+                    "jobId": run.job_id, "jobName": run.job_name,
+                    "status": run.status, "summary": run.summary,
+                }),
+            },
+        );
         run
     }
     /// Auto Agent 一次 tick：周期/退避判定 → Eval 自评 →（通过）自主行动。
@@ -246,27 +252,36 @@ impl Core {
         let output = match orch.orch_provider.chat(req).await {
             Ok(r) => r.content,
             Err(e) => {
-                let _ = self.events.send(CoreEvent {
-                    kind: "meta.eval".into(),
-                    session_id: String::new(),
-                    payload: serde_json::json!({ "ok": false, "error": e.to_string() }),
-                });
+                crate::types::broadcast_core_event(
+                    &self.events,
+                    CoreEvent {
+                        kind: "meta.eval".into(),
+                        session_id: String::new(),
+                        payload: serde_json::json!({ "ok": false, "error": e.to_string() }),
+                    },
+                );
                 return None;
             }
         };
         let Some((focus, why)) = crate::meta::parse_meta_eval(&output) else {
-            let _ = self.events.send(CoreEvent {
-                kind: "meta.eval".into(),
-                session_id: String::new(),
-                payload: serde_json::json!({ "ok": true, "act": false }),
-            });
+            crate::types::broadcast_core_event(
+                &self.events,
+                CoreEvent {
+                    kind: "meta.eval".into(),
+                    session_id: String::new(),
+                    payload: serde_json::json!({ "ok": true, "act": false }),
+                },
+            );
             return None;
         };
-        let _ = self.events.send(CoreEvent {
-            kind: "meta.eval".into(),
-            session_id: String::new(),
-            payload: serde_json::json!({ "ok": true, "act": true, "focus": focus, "why": why }),
-        });
+        crate::types::broadcast_core_event(
+            &self.events,
+            CoreEvent {
+                kind: "meta.eval".into(),
+                session_id: String::new(),
+                payload: serde_json::json!({ "ok": true, "act": true, "focus": focus, "why": why }),
+            },
+        );
         // 巡检行动会话:主智能体 + meta 工具组（runtime_allowlist 追加 meta 三件）
         let title = format!("meta-agent:{}", focus.chars().take(30).collect::<String>());
         let session = self.create_session(&title).ok()?;
@@ -275,15 +290,18 @@ impl Core {
             crate::meta::META_ACT_PROMPT,
         );
         let result = self.chat(&session.id, &prompt).await;
-        let _ = self.events.send(CoreEvent {
-            kind: "meta.act".into(),
-            session_id: session.id.clone(),
-            payload: serde_json::json!({
-                "focus": focus,
-                "status": if result.is_ok() { "done" } else { "failed" },
-                "error": result.err().map(|e| e.to_string()),
-            }),
-        });
+        crate::types::broadcast_core_event(
+            &self.events,
+            CoreEvent {
+                kind: "meta.act".into(),
+                session_id: session.id.clone(),
+                payload: serde_json::json!({
+                    "focus": focus,
+                    "status": if result.is_ok() { "done" } else { "failed" },
+                    "error": result.err().map(|e| e.to_string()),
+                }),
+            },
+        );
         Some((focus, why))
     }
 }

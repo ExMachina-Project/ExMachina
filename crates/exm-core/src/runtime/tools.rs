@@ -61,7 +61,7 @@ impl AgentRuntime {
                             Some(&c.id),
                         )
                         .await;
-                    let images = self.image_feedback(&c.name, &r.images, attach_images);
+                    let images = self.image_feedback(trace, &c.name, &r.images, attach_images);
                     (tool_feedback(&c.name, &r, &c.id), images)
                 }
             });
@@ -73,6 +73,16 @@ impl AgentRuntime {
         // 写 / MCP / 自定义 / 未知：串行
         for i in serial {
             let c = &calls[i];
+            // Cancellation is checked immediately before every serial action.
+            // A previous action may have requested stop; do not let the
+            // remaining model batch perform a second side effect.
+            if crate::round_trace::is_cancelled(trace) {
+                out[i] = Some((
+                    "【警告】本轮已被用户停止，阻止该串行工具调用。".to_string(),
+                    None,
+                ));
+                continue;
+            }
             let (r, name) = if ToolName::parse(&c.name) == Some(ToolName::Computer)
                 && !scope.allows_computer()
             {
@@ -109,7 +119,7 @@ impl AgentRuntime {
                     c.name.clone(),
                 )
             };
-            let images = self.image_feedback(&name, &r.images, attach_images);
+            let images = self.image_feedback(trace, &name, &r.images, attach_images);
             out[i] = Some((tool_feedback(&name, &r, &c.id), images));
         }
         out.into_iter().map(|x| x.unwrap_or_default()).collect()

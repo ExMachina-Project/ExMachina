@@ -32,9 +32,13 @@ fn gateway(dir: &Path) -> (ToolGateway, Core) {
     (gw, core)
 }
 
+fn create_session(core: &Core, title: &str) -> String {
+    core.store.create_session(title, "exmachina").unwrap().id
+}
+
 /// 立即成功的 spawn 执行器
 fn instant_exec() -> exm_core::tools::SpawnExec {
-    let f = move |_a: &str, _s: &str, task: &str, _t: Vec<ToolName>| {
+    let f = move |_a: &str, _s: &str, task: &str, _t: exm_core::tools::SpawnToolSelection| {
         let task = task.to_string();
         Box::pin(async move { Ok(format!("完成：{task}")) })
             as futures_util::future::BoxFuture<'static, anyhow::Result<String>>
@@ -137,13 +141,15 @@ async fn todo_编码个体工具面含todo() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawn_后台派生_立即返回并回收() {
     let dir = mock_dir("spawn");
-    let (gw, _core) = gateway(&dir);
+    let (gw, core) = gateway(&dir);
+    let parent = create_session(&core, "spawn parent");
+    let other = create_session(&core, "unrelated parent");
     gw.set_spawn_executor(instant_exec());
     // 后台派生：立即返回 spawnId
     let r = gw
         .execute(
             "orchestrator",
-            "ses-sp",
+            &parent,
             &[
                 ToolName::Spawn,
                 ToolName::Read,
@@ -168,7 +174,7 @@ async fn spawn_后台派生_立即返回并回收() {
     let r = gw
         .execute(
             "orchestrator",
-            "ses-sp",
+            &parent,
             &[
                 ToolName::Spawn,
                 ToolName::Read,
@@ -189,14 +195,14 @@ async fn spawn_后台派生_立即返回并回收() {
     );
     // 已读后不再提醒
     assert!(
-        gw.spawn_pending_note("ses-sp").is_none(),
+        gw.spawn_pending_note(&parent).is_none(),
         "已读终态不应再提醒"
     );
     // list 可见
     let r = gw
         .execute(
             "orchestrator",
-            "ses-sp",
+            &parent,
             &[
                 ToolName::Spawn,
                 ToolName::Read,
@@ -217,7 +223,7 @@ async fn spawn_后台派生_立即返回并回收() {
     let r = gw
         .execute(
             "orchestrator",
-            "ses-other",
+            &other,
             &[
                 ToolName::Spawn,
                 ToolName::Read,
@@ -229,19 +235,16 @@ async fn spawn_后台派生_立即返回并回收() {
             &serde_json::json!({ "op": "list" }),
         )
         .await;
-    assert!(
-        r.output.contains("无后台子任务"),
-        "跨会话应隔离：{}",
-        r.output
-    );
+    assert!(r.output.contains("无子任务"), "跨会话应隔离：{}", r.output);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawn_后台超时终态与未读提醒() {
     let dir = mock_dir("spawn-to");
-    let (gw, _core) = gateway(&dir);
-    // 慢执行器：睡 30s（timeout 1s 必超时）
-    let f = move |_a: &str, _s: &str, _t: &str, _tools: Vec<ToolName>| {
+    let (gw, core) = gateway(&dir);
+    let parent = create_session(&core, "spawn timeout parent");
+    // 慢执行器：睡 30s（5s 期限结束后还允许最多 2s 协作取消收尾）。
+    let f = move |_a: &str, _s: &str, _t: &str, _tools: exm_core::tools::SpawnToolSelection| {
         Box::pin(async move {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             Ok("不应到达".to_string())
@@ -251,7 +254,7 @@ async fn spawn_后台超时终态与未读提醒() {
     let r = gw
         .execute(
             "orchestrator",
-            "ses-to",
+            &parent,
             &[
                 ToolName::Spawn,
                 ToolName::Read,
@@ -269,12 +272,28 @@ async fn spawn_后台超时终态与未读提醒() {
         .lines()
         .find_map(|l| l.split("spawnId=").nth(1).map(|s| s.trim().to_string()))
         .unwrap();
-    // 超时窗口后查询（5s 超时 + 余量）
-    tokio::time::sleep(std::time::Duration::from_millis(6500)).await;
+    // 等实际终态提醒，不反复调用工具耗尽父轮次预算；仍保留有界等待。
+    let note = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            if let Some(note) = gw.spawn_pending_note(&parent) {
+                break note;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("超时期限与取消收尾结束后必须回收未读终态");
+    assert!(note.contains("超时"), "提醒必须如实说明超时：{note}");
+    let record = core.store.get_spawn_execution(&spawn_id).unwrap().unwrap();
+    assert_eq!(record.status, "timeout");
+    assert_eq!(
+        record.effective_completion_reason(),
+        Some(exm_core::types::CompletionReason::TimedOut)
+    );
     let r = gw
         .execute(
             "orchestrator",
-            "ses-to",
+            &parent,
             &[
                 ToolName::Spawn,
                 ToolName::Read,
@@ -286,18 +305,22 @@ async fn spawn_后台超时终态与未读提醒() {
             &serde_json::json!({ "op": "status", "spawnId": spawn_id }),
         )
         .await;
+    assert!(r.ok, "终态查询应成功：{:?}", r.error);
     assert!(r.output.contains("超时"), "应为超时终态：{}", r.output);
+    assert!(gw.spawn_pending_note(&parent).is_none(), "已读后提醒应消失");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawn_未读终态进入提醒注入() {
     let dir = mock_dir("spawn-note");
-    let (gw, _core) = gateway(&dir);
+    let (gw, core) = gateway(&dir);
+    let parent = create_session(&core, "spawn note parent");
+    let other = create_session(&core, "spawn note unrelated");
     gw.set_spawn_executor(instant_exec());
     let r = gw
         .execute(
             "orchestrator",
-            "ses-note",
+            &parent,
             &[
                 ToolName::Spawn,
                 ToolName::Read,
@@ -312,13 +335,13 @@ async fn spawn_未读终态进入提醒注入() {
     assert!(r.ok);
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     // 未 status 读取 → 提醒注入应出现
-    let note = gw.spawn_pending_note("ses-note");
+    let note = gw.spawn_pending_note(&parent);
     assert!(note.is_some(), "未读终态应有提醒注入");
     let n = note.unwrap();
     assert!(n.contains("后台子任务结果待收"), "提醒格式：{n}");
     assert!(n.contains("提醒验证"), "提醒应含任务预览：{n}");
     // 终态事件持久化：REST 事件面/前端刷新后可见（append_event 落 store）
-    let persisted = _core.store.list_events("ses-note").unwrap_or_default();
+    let persisted = core.store.list_events(&parent).unwrap_or_default();
     let finished: Vec<_> = persisted
         .iter()
         .filter(|env| {
@@ -330,7 +353,7 @@ async fn spawn_未读终态进入提醒注入() {
         .collect();
     assert_eq!(finished.len(), 1, "spawn.finished 应持久化到事件流");
     // 其它会话不受影响
-    assert!(gw.spawn_pending_note("ses-other2").is_none());
+    assert!(gw.spawn_pending_note(&other).is_none());
 }
 
 #[cfg(unix)]

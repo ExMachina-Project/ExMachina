@@ -50,7 +50,7 @@ pub(super) enum Stream {
     Stderr,
 }
 
-pub(super) struct ManagedProcess {
+pub(crate) struct ManagedProcess {
     child: Child,
     #[cfg(unix)]
     pgid: Option<libc::pid_t>,
@@ -60,13 +60,41 @@ pub(super) struct ManagedProcess {
 
 impl ManagedProcess {
     pub fn spawn(root: &Path, cmd: &str, opts: &ShellOpts) -> Result<Self, String> {
-        let mut command = build_shell_command(root, cmd, opts)?;
+        Self::start(
+            build_shell_command(root, cmd, opts)?,
+            opts,
+            Stdio::null(),
+            Stdio::piped(),
+        )
+    }
+
+    pub(crate) fn spawn_fixed(
+        root: &Path,
+        program: &str,
+        args: &[String],
+        opts: &ShellOpts,
+    ) -> Result<Self, String> {
+        Self::start(
+            super::sandbox::build_fixed_command(root, program, args, opts)?,
+            opts,
+            Stdio::piped(),
+            Stdio::null(),
+        )
+    }
+
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn start(
+        mut command: tokio::process::Command,
+        opts: &ShellOpts,
+        stdin: Stdio,
+        stderr: Stdio,
+    ) -> Result<Self, String> {
         #[cfg(unix)]
         command.process_group(0);
         let child = command
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(stderr)
             // Unix 上由本类型先终止进程组，Child 的 Drop 只负责安排收尸。
             .kill_on_drop(!cfg!(unix))
             .spawn()
@@ -80,7 +108,24 @@ impl ManagedProcess {
         })
     }
 
-    pub async fn run(
+    pub(crate) fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub(crate) fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    pub(crate) async fn shutdown(&mut self) -> Result<(), String> {
+        let stopped = self.stop_tree().await.map_err(|error| error.to_string());
+        let reaped = time::timeout(REAP_TIMEOUT, self.child.wait())
+            .await
+            .map_err(|_| "本地扩展子进程回收超时".to_string())?
+            .map_err(|error| format!("本地扩展子进程回收失败：{error}"));
+        stopped.and(reaped.map(|_| ()))
+    }
+
+    pub(super) async fn run(
         mut self,
         deadline: Option<Instant>,
         cancel: impl Future<Output = ()>,

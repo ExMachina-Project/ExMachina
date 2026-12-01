@@ -96,6 +96,22 @@ impl Core {
         }))
     }
 
+    /// Unified read-only task view used by the CLI and HTTP diagnostics.
+    pub fn task_capability_snapshot(
+        &self,
+        context: &CommandTransportContext,
+        scope: ToolScope,
+        project: &std::path::Path,
+    ) -> crate::capabilities::TaskCapabilitySnapshot {
+        let mut snapshot = crate::capabilities::inspect_task_environment(&self.config(), project);
+        crate::capabilities::append_plugin_capabilities(&mut snapshot, &self.plugins());
+        snapshot.with_tools(self.tool_surface_capabilities(
+            context,
+            scope,
+            context.session.as_deref(),
+        ))
+    }
+
     /// 模型工具面能力快照（capability-parity 5.1）：按执行身份（个体）、
     /// 项目/会话（工作区 scope）、后端就绪（search/browser/computer/speech/
     /// image_gen/chart）与依赖（实验开关/记忆模式/插件进程）计算每个工具的
@@ -109,7 +125,7 @@ impl Core {
     /// `MissingDependency` 后端未就绪/实验开关未开/文件记忆模式/插件未起。
     /// 目录存在 ≠ 可执行：非 Available 一律不下发 schema。
     pub fn tool_surface_capabilities(
-        self: &Arc<Self>,
+        &self,
         context: &CommandTransportContext,
         scope: ToolScope,
         session_id: Option<&str>,
@@ -144,14 +160,22 @@ impl Core {
 
         // 内置工具：同一 gated 组装链（tool_specs_gated+experiments）反推状态——
         // 判定输入与 runtime 完全一致（同 ready 源、同 experiments、同 allowlist 语义）
-        let allowlist: Vec<crate::types::ToolName> = match &def {
-            Some(def) if !def.tools.is_empty() => def.tools.clone(),
-            // 无个体定义或编成未声明 = 全量口径：按全枚举逐一判定
-            _ => crate::types::ToolName::all().to_vec(),
+        let identity_allowlist = match def.as_ref() {
+            Some(def) => crate::tools::ToolGateway::runtime_allowlist(
+                def,
+                orchestrator.registry.active_group_meta().as_ref(),
+            ),
+            // 无个体定义时按既有全量降级口径，但仅在工具通道使用。
+            None => crate::types::ToolName::full_set(),
         };
-        let scoped_allowlist = scope.filter_allowlist(&allowlist);
+        let delegated = session_id.and_then(|session_id| tools.delegated_tool_names(session_id));
+        let allowlist = crate::tools::ToolGateway::resolve_scoped_allowlist(
+            &identity_allowlist,
+            scope,
+            delegated.as_ref(),
+        );
         let specs = crate::tools::ToolGateway::tool_specs_gated(
-            &scoped_allowlist,
+            &allowlist,
             tools.search_ready(),
             tools.browser_ready(),
             tools.computer_ready(),
@@ -177,11 +201,22 @@ impl Core {
         for tool in crate::types::ToolName::all() {
             let key = tool.key();
             let name = format!("tool.{key}");
-            if !allowlist.contains(tool) {
+            if !identity_allowlist.contains(tool) {
                 record(
                     name,
                     CapabilityStatus::Forbidden,
                     Some("个体编成未声明该工具".into()),
+                );
+                continue;
+            }
+            if delegated
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(key))
+            {
+                record(
+                    name,
+                    CapabilityStatus::Forbidden,
+                    Some("当前委派未授权该工具".into()),
                 );
                 continue;
             }
@@ -283,8 +318,20 @@ impl Core {
                 .chain(session_tools.iter())
                 .map(|s| s.name.clone())
                 .collect();
+            let delegated = session_id.and_then(|sid| tools.delegated_tool_names(sid));
             for name in visible {
-                record(format!("tool.{name}"), CapabilityStatus::Available, None);
+                if delegated
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(&name))
+                {
+                    record(format!("tool.{name}"), CapabilityStatus::Available, None);
+                } else {
+                    record(
+                        format!("tool.{name}"),
+                        CapabilityStatus::Forbidden,
+                        Some("当前委派未授权该扩展工具".into()),
+                    );
+                }
             }
             // MCP 声明存在但 allowedAgents 不含当前身份：Forbidden（不下发）
             let declared_mcp = tools.mcp().declared_tool_names();
@@ -1228,8 +1275,13 @@ mod tests {
         let tools = orchestrator.tools.clone();
         let def = orchestrator.registry.primary().unwrap();
         let experiments = orchestrator.config_snapshot().experiments;
+        let allowlist = crate::tools::ToolGateway::scoped_runtime_allowlist(
+            &def,
+            orchestrator.registry.active_group_meta().as_ref(),
+            ToolScope::Computer,
+        );
         let specs = crate::tools::ToolGateway::tool_specs_gated(
-            &def.tools,
+            &allowlist,
             tools.search_ready(),
             tools.browser_ready(),
             tools.computer_ready(),

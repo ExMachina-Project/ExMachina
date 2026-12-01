@@ -7,7 +7,6 @@ use crate::registry::LocalRegistry;
 use crate::tools::ToolGateway;
 use crate::types::{AgentDefinition, DispatchOrder, SyncReport, ToolName, ToolScope};
 use std::sync::Arc;
-use tokio::sync::mpsc::unbounded_channel;
 
 pub const SYNC_REWRITE_LIMIT: u32 = 2;
 
@@ -15,6 +14,50 @@ const TASK_PROGRESS_NOTE: &str = "## 长任务的公开进度\n执行工具、�
 
 /// 单个工具调用的回填材料：回填文本 + 截图回灌组（图注 + 图像 data URL 清单）
 pub type ToolFeedback = (String, Option<(String, Vec<String>)>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatExecutionOutcome {
+    pub text: String,
+    pub completion_reason: crate::types::CompletionReason,
+}
+
+impl ChatExecutionOutcome {
+    pub(crate) fn completed(text: String) -> Self {
+        Self {
+            text,
+            completion_reason: crate::types::CompletionReason::Completed,
+        }
+    }
+
+    pub(crate) fn in_progress(text: String) -> Self {
+        Self {
+            text,
+            completion_reason: crate::types::CompletionReason::InProgress,
+        }
+    }
+
+    pub(crate) fn awaiting_decision(text: String) -> Self {
+        Self {
+            text,
+            completion_reason: crate::types::CompletionReason::AwaitingDecision,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnExecutionOutput {
+    pub text: String,
+    pub completion_reason: crate::types::CompletionReason,
+}
+
+impl SpawnExecutionOutput {
+    pub fn completed(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            completion_reason: crate::types::CompletionReason::Completed,
+        }
+    }
+}
 
 /// 工具结果 → 回填文本（【报告】成功 / 【警告】失败），语义与审计一致。
 ///
@@ -34,6 +77,16 @@ pub(crate) fn tool_feedback(name: &str, r: &crate::tools::ToolResult, call_id: &
             r.error.as_deref().unwrap_or_default()
         )
     }
+}
+
+/// Approval failures are terminal for an authorized queue item. Do not let a
+/// model turn the warning into a normal final answer and make the batch runner
+/// continue to the next item.
+pub(crate) fn approval_blocks_progress(feedback: &str) -> bool {
+    feedback.contains("待人工审批")
+        || feedback.contains("审批超时")
+        || feedback.contains("用户拒绝执行")
+        || (feedback.contains("审批单") && feedback.contains("未执行"))
 }
 
 /// 单智能体循环步数上限解析（三级覆盖）：
@@ -120,7 +173,9 @@ impl AgentRuntime {
 // ---------------------------------------------------------------- 域分文件
 
 mod chat;
+mod context;
 mod llm;
+mod report;
 mod tools;
 
 #[cfg(test)]

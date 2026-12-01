@@ -468,6 +468,7 @@ mod tests {
             source: String::new(),
             version: 0,
             updated_at: String::new(),
+            ..Default::default()
         };
         let v1 = core
             .skill_write_versioned(&skill)

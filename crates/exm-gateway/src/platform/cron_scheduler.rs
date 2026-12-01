@@ -34,11 +34,14 @@ pub(crate) async fn tick_jobs(core: &exm_core::Core) -> anyhow::Result<()> {
         if !exm_core::cron::job_due_in(&job, now, &tz) {
             continue;
         }
-        let _ = core.events.send(CoreEvent {
-            kind: "cron.fired".into(),
-            session_id: String::new(),
-            payload: json!({ "jobId": job.id, "jobName": job.name, "prompt": job.prompt }),
-        });
+        exm_core::types::broadcast_core_event(
+            &core.events,
+            CoreEvent {
+                kind: "cron.fired".into(),
+                session_id: String::new(),
+                payload: json!({ "jobId": job.id, "jobName": job.name, "prompt": job.prompt }),
+            },
+        );
         job.last_run_at = Some(exm_core::types::now_iso());
         job.last_run_minute = Some(exm_core::cron::minute_key(now));
         let run = core.run_cron_job(&job).await;
@@ -122,13 +125,16 @@ pub(crate) async fn tick_jobs(core: &exm_core::Core) -> anyhow::Result<()> {
                 let idle_days = core.config().automation.flow_idle_days;
                 if let Ok((archived, skipped)) = core.archive_idle_flow_sessions(idle_days, now) {
                     if archived > 0 {
-                        let _ = core.events.send(CoreEvent {
-                            kind: "cron.updated".into(),
-                            session_id: String::new(),
-                            payload: json!({
-                                "idleArchive": { "archived": archived, "skipped": skipped }
-                            }),
-                        });
+                        exm_core::types::broadcast_core_event(
+                            &core.events,
+                            CoreEvent {
+                                kind: "cron.updated".into(),
+                                session_id: String::new(),
+                                payload: json!({
+                                    "idleArchive": { "archived": archived, "skipped": skipped }
+                                }),
+                            },
+                        );
                     }
                 }
                 let marker = exm_core::types::CronJob {
@@ -270,11 +276,14 @@ pub(crate) async fn tick_jobs(core: &exm_core::Core) -> anyhow::Result<()> {
     }
 
     if changed {
-        let _ = core.events.send(CoreEvent {
-            kind: "cron.updated".into(),
-            session_id: String::new(),
-            payload: json!({}),
-        });
+        exm_core::types::broadcast_core_event(
+            &core.events,
+            CoreEvent {
+                kind: "cron.updated".into(),
+                session_id: String::new(),
+                payload: json!({}),
+            },
+        );
     }
     Ok(())
 }

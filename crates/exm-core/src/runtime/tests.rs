@@ -1,7 +1,6 @@
 //! runtime 域测试（自 runtime.rs 迁出，纯搬移；各测试 mod 原样保留）。
 
-#[path = "../../tests/support/agent_acceptance.rs"]
-mod acceptance_fixture;
+use crate::acceptance_fixture;
 
 use crate::provider::{ChatRequest, LlmProvider, StreamDelta};
 use crate::registry::LocalRegistry;
@@ -57,12 +56,48 @@ async fn shared_acceptance_fixture_isolates_and_reaps_processes() {
 mod timeout_tests {
     use super::*;
     use crate::config::SecurityConfig;
-    use crate::provider::{ChatResponse, FailoverState};
+    use crate::provider::{ChatMessage, ChatResponse, FailoverState, ToolCall, ToolSpec};
     use crate::types::{DispatchBoundary, DispatchConstraints, DispatchInput, DispatchOrder};
     use std::time::Duration;
 
     /// 挂死流替身：永不产出增量、长眠不醒（模拟端点挂死 / 网络黑洞）
     struct HangingStreamProvider;
+
+    struct RejectedStreamProvider;
+
+    struct DelayedRejectedStreamProvider(Duration);
+
+    struct ImmediateAnswerProvider;
+
+    struct BoundedPromptProvider {
+        observed: Arc<std::sync::Mutex<Vec<Vec<ChatMessage>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for BoundedPromptProvider {
+        fn name(&self) -> &'static str {
+            "bounded-prompt"
+        }
+
+        async fn chat(&self, _request: ChatRequest) -> anyhow::Result<ChatResponse> {
+            anyhow::bail!("test expects stream")
+        }
+
+        async fn stream(
+            &self,
+            request: ChatRequest,
+            tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.observed.lock().unwrap().push(request.messages.clone());
+            let _ = tx.send(StreamDelta::Text("bounded".into()));
+            Ok(ChatResponse {
+                content: "bounded".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    struct EmptyStreamProvider;
 
     /// 永动工具调用替身（unit-step-budget）：每轮都产出文本协议工具调用、
     /// 从不产出 SyncReport——模拟「预算内一直在干活但收不了束」的个体。
@@ -164,6 +199,95 @@ mod timeout_tests {
         }
     }
 
+    #[async_trait::async_trait]
+    impl LlmProvider for RejectedStreamProvider {
+        fn name(&self) -> &'static str {
+            "rejected-stream"
+        }
+
+        async fn chat(&self, _request: ChatRequest) -> anyhow::Result<ChatResponse> {
+            anyhow::bail!("provider temporarily unavailable")
+        }
+
+        async fn stream(
+            &self,
+            _request: ChatRequest,
+            _tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+        ) -> anyhow::Result<ChatResponse> {
+            anyhow::bail!("provider temporarily unavailable")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for DelayedRejectedStreamProvider {
+        fn name(&self) -> &'static str {
+            "delayed-rejected-stream"
+        }
+
+        async fn chat(&self, _request: ChatRequest) -> anyhow::Result<ChatResponse> {
+            anyhow::bail!("provider temporarily unavailable")
+        }
+
+        async fn stream(
+            &self,
+            _request: ChatRequest,
+            _tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+        ) -> anyhow::Result<ChatResponse> {
+            tokio::time::sleep(self.0).await;
+            anyhow::bail!("provider temporarily unavailable")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ImmediateAnswerProvider {
+        fn name(&self) -> &'static str {
+            "immediate-answer"
+        }
+
+        async fn chat(&self, _request: ChatRequest) -> anyhow::Result<ChatResponse> {
+            anyhow::bail!("test expects stream")
+        }
+
+        async fn stream(
+            &self,
+            _request: ChatRequest,
+            tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+        ) -> anyhow::Result<ChatResponse> {
+            let _ = tx.send(StreamDelta::Text("ready".into()));
+            Ok(ChatResponse {
+                content: "ready".into(),
+                prompt_tokens: 3,
+                completion_tokens: 2,
+                ..Default::default()
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for EmptyStreamProvider {
+        fn name(&self) -> &'static str {
+            "empty-stream"
+        }
+
+        async fn chat(&self, _request: ChatRequest) -> anyhow::Result<ChatResponse> {
+            Ok(ChatResponse {
+                content: "fallback answer".into(),
+                reasoning: "fallback reasoning".into(),
+                prompt_tokens: 5,
+                completion_tokens: 4,
+                ..Default::default()
+            })
+        }
+
+        async fn stream(
+            &self,
+            _request: ChatRequest,
+            _tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+        ) -> anyhow::Result<ChatResponse> {
+            Ok(ChatResponse::default())
+        }
+    }
+
     fn runtime_with(provider: Arc<dyn LlmProvider>) -> AgentRuntime {
         let base = std::env::temp_dir().join(format!("exm-rt-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
@@ -207,6 +331,161 @@ mod timeout_tests {
             SecurityConfig::default(),
         ));
         AgentRuntime::new(registry, provider, tools, "test-model")
+    }
+
+    #[tokio::test]
+    async fn chat_loop_sends_large_history_within_configured_round_budget() {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn LlmProvider> = Arc::new(BoundedPromptProvider {
+            observed: observed.clone(),
+        });
+        let runtime = runtime_with(provider.clone());
+        let budget = 2_400;
+        let outcome = runtime
+            .chat_execute_with_context_budget_outcome(
+                &def_with(),
+                "system prompt".into(),
+                vec![ChatMessage::user(format!(
+                    "目标：修复脚本。验收：npm test 必须通过。\n{}",
+                    "large-script-output ".repeat(2_000)
+                ))],
+                "bounded-chat",
+                "bounded-chat",
+                crate::provider::ModelChain {
+                    candidates: vec![("test".into(), provider, "test-model".into())],
+                    failover: Arc::new(FailoverState::default()),
+                },
+                false,
+                ToolScope::Chat,
+                false,
+                Some(budget),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.text, "bounded");
+
+        let requests = observed.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let prompt = requests[0]
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(prompt.contains("npm test 必须通过"));
+        assert!(crate::runtime::context::bound_round_context(&requests[0], &[], budget).is_ok());
+    }
+
+    #[tokio::test]
+    async fn direct_chat_discovers_matching_skill_from_latest_user_request() {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn LlmProvider> = Arc::new(BoundedPromptProvider {
+            observed: observed.clone(),
+        });
+        let runtime = runtime_with(provider.clone());
+        runtime
+            .registry
+            .write_skill(&crate::types::SkillDef {
+                id: "direct-chat-check".into(),
+                name: "直接对话验收技能".into(),
+                description: "匹配直接对话请求".into(),
+                triggers: vec!["browser task".into()],
+                instructions: "DIRECT_CHAT_SKILL_BODY".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let _ = runtime
+            .chat_execute_with_context_budget_outcome(
+                &def_with(),
+                "system prompt".into(),
+                vec![ChatMessage::user("Please perform a browser task")],
+                "direct-skill-chat",
+                "direct-skill-chat",
+                crate::provider::ModelChain {
+                    candidates: vec![("test".into(), provider, "test-model".into())],
+                    failover: Arc::new(FailoverState::default()),
+                },
+                false,
+                ToolScope::Chat,
+                false,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+
+        let requests = observed.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let prompt = requests[0]
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(prompt.contains("DIRECT_CHAT_SKILL_BODY"));
+        assert!(prompt.contains("[来源：技能 direct-chat-check v1]"));
+    }
+
+    #[test]
+    fn configured_round_context_budget_trims_and_records_evidence() {
+        let runtime = runtime_with(Arc::new(ImmediateAnswerProvider));
+        let mut call = ChatMessage::assistant("");
+        call.tool_calls = vec![ToolCall {
+            id: "call-1".into(),
+            name: "terminal".into(),
+            arguments: serde_json::json!({"command": "npm test"}),
+        }];
+        let mut result = ChatMessage::tool_result(
+            "call-1",
+            format!(
+                "验收：npm test 未完成\n{}\n后台任务 taskId=job-41",
+                "log ".repeat(900)
+            ),
+        );
+        result.name = Some("terminal".into());
+        let mut messages = vec![
+            ChatMessage::system("system"),
+            ChatMessage::user("目标：修复并验证。验收：npm test 必须通过。"),
+            call,
+            result,
+            ChatMessage::user("继续检查任务状态"),
+        ];
+        let tools = vec![ToolSpec {
+            name: "terminal".into(),
+            description: "run a command".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+
+        runtime
+            .enforce_context_budget("context-budget", &mut messages, &tools, Some(1_700))
+            .unwrap();
+        let measured =
+            crate::runtime::context::bound_round_context(&messages, &tools, 1_700).unwrap();
+        assert!(measured.retained_chars <= 1_700);
+        let prompt = messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(prompt.contains("npm test 必须通过"));
+        assert!(prompt.contains("job-41"));
+        assert_eq!(
+            messages
+                .iter()
+                .flat_map(|message| message.tool_calls.iter().map(|call| call.id.as_str()))
+                .collect::<Vec<_>>(),
+            messages
+                .iter()
+                .filter_map(|message| message.tool_call_id.as_deref())
+                .collect::<Vec<_>>(),
+            "裁剪后工具调用仍与结果成对"
+        );
+        assert!(runtime
+            .tools
+            .store
+            .list_events("context-budget")
+            .unwrap()
+            .iter()
+            .any(|event| event.to_string().contains("context.trim")));
     }
 
     fn order_with(timeout_ms: u64) -> DispatchOrder {
@@ -307,6 +586,118 @@ mod timeout_tests {
             .expect("时限充裕时应正常执行");
         assert_eq!(report.task_node_id, "T1");
         assert_eq!(report.status, crate::types::SyncStatus::Done);
+    }
+
+    #[tokio::test]
+    async fn shared_request_fallback_cools_failed_profile_and_returns_streamed_answer() {
+        let runtime = runtime_with(Arc::new(ImmediateAnswerProvider));
+        let failover = Arc::new(FailoverState::default());
+        let rejected: Arc<dyn LlmProvider> = Arc::new(RejectedStreamProvider);
+        let answer: Arc<dyn LlmProvider> = Arc::new(ImmediateAnswerProvider);
+        let chain = crate::provider::ModelChain {
+            candidates: vec![
+                ("rejected".into(), rejected, "first-model".into()),
+                ("answer".into(), answer, "second-model".into()),
+            ],
+            failover: failover.clone(),
+        };
+        let mut deltas = Vec::new();
+        let (text, calls, usage, model) = runtime
+            .call_llm(
+                "fallback-session",
+                &[ChatMessage::user("hello")],
+                &None,
+                &chain,
+                &[],
+                None,
+                &mut |delta| deltas.push(delta),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(text, "ready");
+        assert!(calls.is_empty());
+        assert_eq!(usage, (3, 2));
+        assert_eq!(model, "second-model");
+        assert!(failover.cooling("rejected"));
+        assert!(deltas
+            .iter()
+            .any(|delta| matches!(delta, StreamDelta::Text(text) if text == "ready")));
+    }
+
+    #[tokio::test]
+    async fn shared_request_uses_non_stream_fallback_for_empty_successful_stream() {
+        let provider: Arc<dyn LlmProvider> = Arc::new(EmptyStreamProvider);
+        let runtime = runtime_with(provider.clone());
+        let chain = crate::provider::ModelChain {
+            candidates: vec![("empty".into(), provider, "fallback-model".into())],
+            failover: Arc::new(FailoverState::default()),
+        };
+        let mut deltas = Vec::new();
+        let (text, calls, usage, model) = runtime
+            .call_llm(
+                "empty-stream-session",
+                &[ChatMessage::user("hello")],
+                &None,
+                &chain,
+                &[],
+                None,
+                &mut |delta| deltas.push(delta),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(text, "fallback answer");
+        assert!(calls.is_empty());
+        assert_eq!(usage, (5, 4));
+        assert_eq!(model, "fallback-model");
+        assert!(deltas.iter().any(
+            |delta| matches!(delta, StreamDelta::Thinking(text) if text == "fallback reasoning")
+        ));
+        assert!(deltas
+            .iter()
+            .any(|delta| matches!(delta, StreamDelta::Text(text) if text == "fallback answer")));
+    }
+
+    #[tokio::test]
+    async fn dispatch_deadline_is_shared_across_fallback_candidates() {
+        let runtime = runtime_with(Arc::new(ImmediateAnswerProvider));
+        let chain = crate::provider::ModelChain {
+            candidates: vec![
+                (
+                    "delayed-error".into(),
+                    Arc::new(DelayedRejectedStreamProvider(Duration::from_millis(100))),
+                    "first-model".into(),
+                ),
+                (
+                    "hang".into(),
+                    Arc::new(HangingStreamProvider),
+                    "second-model".into(),
+                ),
+            ],
+            failover: Arc::new(FailoverState::default()),
+        };
+        let deadline = std::time::Instant::now() + Duration::from_millis(220);
+        let started = std::time::Instant::now();
+        let error = runtime
+            .call_llm(
+                "deadline-fallback-session",
+                &[ChatMessage::user("hello")],
+                &None,
+                &chain,
+                &[],
+                Some(deadline),
+                &mut |_| {},
+            )
+            .await
+            .expect_err("fallback chain must not extend dispatch deadline");
+
+        assert!(error.to_string().contains("超时"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_millis(350),
+            "fallback exceeded the original absolute deadline: {:?}",
+            started.elapsed()
+        );
     }
 
     /// 步数耗尽降级回流（unit-step-budget 回归）：个体预算内一直在干活
@@ -464,8 +855,9 @@ mod timeout_tests {
 mod tool_loop_tests {
     use super::*;
     use crate::config::SecurityConfig;
-    use crate::provider::{ChatResponse, FailoverState, ToolCall};
+    use crate::provider::{ChatMessage, ChatResponse, FailoverState, ToolCall};
     use crate::types::{DispatchBoundary, DispatchConstraints, DispatchInput, SyncStatus};
+    use base64::Engine as _;
     use parking_lot::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -493,6 +885,16 @@ mod tool_loop_tests {
         saw_nonvision_downgrade: AtomicBool,
     }
 
+    struct McpImageVisionProvider {
+        step: AtomicUsize,
+        expected_png: Vec<u8>,
+        saw_namespaced_tool: AtomicBool,
+        saw_text_and_source: AtomicBool,
+        saw_real_image: AtomicBool,
+        saw_nonvision_downgrade: AtomicBool,
+        image_path: Mutex<Option<String>>,
+    }
+
     struct TextImageProvider {
         step: AtomicUsize,
         saw_real_image: AtomicBool,
@@ -501,6 +903,31 @@ mod tool_loop_tests {
 
     struct LateToolProvider {
         barrier: acceptance_fixture::FaultBarrier,
+    }
+
+    struct CancellationWaitProvider {
+        entered: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+
+    struct UsageReportProvider;
+
+    struct FailAfterOneUsageProvider {
+        step: AtomicUsize,
+    }
+
+    fn usage_report() -> String {
+        serde_json::json!({
+            "sourceAgent": "coding-agent",
+            "taskNodeId": "T1",
+            "status": "done",
+            "statements": [{"tag": "报告", "text": "已验证"}],
+            "summary": "已验证",
+            "evidence": [],
+            "risks": [],
+            "blockers": [],
+            "confidence": 0.9
+        })
+        .to_string()
     }
 
     struct SteeringWriteProvider {
@@ -541,6 +968,82 @@ mod tool_loop_tests {
                     }),
                 }],
             ))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for CancellationWaitProvider {
+        fn name(&self) -> &'static str {
+            "cancellation-wait-fixture"
+        }
+
+        async fn chat(&self, _request: ChatRequest) -> anyhow::Result<ChatResponse> {
+            anyhow::bail!("fixture uses streaming")
+        }
+
+        async fn stream(
+            &self,
+            _request: ChatRequest,
+            _tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.entered.send(()).unwrap();
+            std::future::pending().await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for UsageReportProvider {
+        fn name(&self) -> &'static str {
+            "usage-report-fixture"
+        }
+
+        async fn chat(&self, _request: ChatRequest) -> anyhow::Result<ChatResponse> {
+            anyhow::bail!("fixture uses streaming")
+        }
+
+        async fn stream(
+            &self,
+            _request: ChatRequest,
+            _tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+        ) -> anyhow::Result<ChatResponse> {
+            Ok(ChatResponse {
+                content: usage_report(),
+                prompt_tokens: 7,
+                completion_tokens: 3,
+                ..Default::default()
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for FailAfterOneUsageProvider {
+        fn name(&self) -> &'static str {
+            "fail-after-one-usage-fixture"
+        }
+
+        async fn chat(&self, _request: ChatRequest) -> anyhow::Result<ChatResponse> {
+            anyhow::bail!("fixture uses streaming")
+        }
+
+        async fn stream(
+            &self,
+            _request: ChatRequest,
+            _tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+        ) -> anyhow::Result<ChatResponse> {
+            if self.step.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(ChatResponse {
+                    tool_calls: vec![ToolCall {
+                        id: "usage-read".into(),
+                        name: "read".into(),
+                        arguments: serde_json::json!({"path": "src/app.rs"}),
+                    }],
+                    prompt_tokens: 11,
+                    completion_tokens: 4,
+                    ..Default::default()
+                })
+            } else {
+                anyhow::bail!("failure after one metered response")
+            }
         }
     }
 
@@ -722,6 +1225,88 @@ mod tool_loop_tests {
                 "confidence": 0.9
             });
             Ok(resp(&format!("```json\n{report}\n```"), vec![]))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for McpImageVisionProvider {
+        fn name(&self) -> &'static str {
+            "mcp-image-vision-fixture"
+        }
+
+        async fn chat(&self, _request: ChatRequest) -> anyhow::Result<ChatResponse> {
+            anyhow::bail!("fixture uses streaming")
+        }
+
+        async fn stream(
+            &self,
+            request: ChatRequest,
+            _tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+        ) -> anyhow::Result<ChatResponse> {
+            match self.step.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    self.saw_namespaced_tool.store(
+                        request
+                            .tools
+                            .iter()
+                            .any(|tool| tool.name == "mcp:vision_fixture:inspect"),
+                        Ordering::SeqCst,
+                    );
+                    Ok(resp(
+                        "inspect image",
+                        vec![ToolCall {
+                            id: "mcp-image-call".into(),
+                            name: "mcp:vision_fixture:inspect".into(),
+                            arguments: serde_json::json!({}),
+                        }],
+                    ))
+                }
+                _ => {
+                    let tool_result = request.messages.iter().find(|message| {
+                        message.role == "tool"
+                            && message.name.as_deref() == Some("mcp:vision_fixture:inspect")
+                    });
+                    if let Some(message) = tool_result {
+                        self.saw_text_and_source.store(
+                            message.content.contains("MCP_TEXT_ORACLE")
+                                && message.content.contains("mcp:vision_fixture:inspect")
+                                && message.content.contains(".exmachina/mcp-images/"),
+                            Ordering::SeqCst,
+                        );
+                        self.image_path.lock().replace(
+                            message
+                                .content
+                                .lines()
+                                .find_map(|line| {
+                                    line.trim()
+                                        .strip_prefix("- .exmachina/mcp-images/")
+                                        .map(|suffix| format!(".exmachina/mcp-images/{suffix}"))
+                                })
+                                .unwrap_or_default(),
+                        );
+                    }
+                    let saw_image = request.messages.iter().any(|message| {
+                        message.images.iter().any(|data_url| {
+                            let Some(encoded) = data_url.strip_prefix("data:image/png;base64,")
+                            else {
+                                return false;
+                            };
+                            base64::engine::general_purpose::STANDARD
+                                .decode(encoded)
+                                .is_ok_and(|bytes| bytes == self.expected_png)
+                        })
+                    });
+                    self.saw_real_image.store(saw_image, Ordering::SeqCst);
+                    self.saw_nonvision_downgrade.store(
+                        request
+                            .messages
+                            .iter()
+                            .any(|message| message.content.contains("不支持视觉输入能力")),
+                        Ordering::SeqCst,
+                    );
+                    Ok(resp("MCP 图像已观察", vec![]))
+                }
+            }
         }
     }
 
@@ -957,6 +1542,10 @@ mod tool_loop_tests {
             .await
             .expect("原生工具循环应完整走通");
         assert_eq!(report.status, SyncStatus::Done);
+        assert!(report
+            .evidence
+            .iter()
+            .any(|evidence| evidence.reference == "session:trace-loop/tool:c4"));
 
         // edit 真的落盘了
         let content = std::fs::read_to_string(base.join("src/app.rs")).unwrap();
@@ -976,6 +1565,133 @@ mod tool_loop_tests {
         assert!(
             last.iter().any(|r| r == "assistant"),
             "应保留 assistant 工具调用记录"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn 派发用量记在子trace且错误路径保留已完成调用() {
+        let provider = Arc::new(UsageReportProvider);
+        let (runtime, _fixture) = runtime_with_files(provider.clone());
+        let chain = crate::provider::ModelChain {
+            candidates: vec![("usage".into(), provider, "usage-model".into())],
+            failover: Arc::new(FailoverState::default()),
+        };
+        runtime
+            .tools
+            .store
+            .outbox_push(
+                "usage-child",
+                "file",
+                "output/report.txt",
+                "verified output",
+            )
+            .unwrap();
+        let report = runtime
+            .execute(
+                &coding_def(),
+                &coding_order(vec![]),
+                chain,
+                "usage-root",
+                "usage-child",
+                false,
+                ToolScope::Computer,
+                |_| {},
+            )
+            .await
+            .expect("报告应成功回流");
+        assert_eq!(report.artifacts.len(), 1);
+        assert_eq!(report.artifacts[0].reference, "output/report.txt");
+        assert_eq!(runtime.tools.store.usage_total("usage-root"), (0, 0, 0));
+        assert_eq!(runtime.tools.store.usage_total("usage-child"), (7, 3, 1));
+
+        let provider = Arc::new(UsageReportProvider);
+        let (runtime, _fixture) = runtime_with_files(provider.clone());
+        let chain = crate::provider::ModelChain {
+            candidates: vec![("usage-chat".into(), provider, "usage-model".into())],
+            failover: Arc::new(FailoverState::default()),
+        };
+        runtime
+            .chat_execute_with_context_budget_outcome(
+                &coding_def(),
+                "system".into(),
+                vec![],
+                "usage-chat-root",
+                "usage-chat-child",
+                chain,
+                false,
+                ToolScope::Chat,
+                false,
+                None,
+                |_| {},
+            )
+            .await
+            .expect("聊天执行应返回模型答复");
+        assert_eq!(
+            runtime.tools.store.usage_total("usage-chat-root"),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            runtime.tools.store.usage_total("usage-chat-child"),
+            (7, 3, 1),
+            "聊天运行时也必须将用量记在执行 trace"
+        );
+
+        let provider = Arc::new(UsageReportProvider);
+        let (runtime, _fixture) = runtime_with_files(provider.clone());
+        let chain = crate::provider::ModelChain {
+            candidates: vec![("acceptance-gate".into(), provider, "usage-model".into())],
+            failover: Arc::new(FailoverState::default()),
+        };
+        let mut order = coding_order(vec![]);
+        order.acceptance = vec!["cargo test must pass".into()];
+        let report = runtime
+            .execute(
+                &coding_def(),
+                &order,
+                chain,
+                "acceptance-root",
+                "acceptance-child",
+                false,
+                ToolScope::Computer,
+                |_| {},
+            )
+            .await
+            .expect("缺少验收命令应以受阻回流而非执行器错误结束");
+        assert_eq!(report.status, SyncStatus::Blocked);
+        assert!(report
+            .blockers
+            .iter()
+            .any(|blocker| blocker.reason.contains("缺少必需的测试")));
+
+        let provider = Arc::new(FailAfterOneUsageProvider {
+            step: AtomicUsize::new(0),
+        });
+        let (runtime, _fixture) = runtime_with_files(provider.clone());
+        let chain = crate::provider::ModelChain {
+            candidates: vec![("usage-error".into(), provider, "usage-model".into())],
+            failover: Arc::new(FailoverState::default()),
+        };
+        let result = runtime
+            .execute(
+                &coding_def(),
+                &coding_order(vec![]),
+                chain,
+                "usage-error-root",
+                "usage-error-child",
+                false,
+                ToolScope::Computer,
+                |_| {},
+            )
+            .await;
+        assert!(result.is_err(), "第二次模型请求应失败");
+        assert_eq!(
+            runtime.tools.store.usage_total("usage-error-root"),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            runtime.tools.store.usage_total("usage-error-child"),
+            (11, 4, 1),
+            "失败前已确认的 provider usage 必须保留在子任务账本"
         );
     }
 
@@ -1296,6 +2012,214 @@ mod tool_loop_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp命名空间保留文本图像_下一次视觉请求收到真实图像且归属当前项目() {
+        use crate::mcp::McpServerConfig;
+        use std::collections::HashMap;
+
+        let png = {
+            let image = image::RgbaImage::from_pixel(1, 1, image::Rgba([12, 34, 56, 255]));
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image)
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            bytes.into_inner()
+        };
+        let png_base64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let response_image = png_base64.clone();
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                let image = response_image.clone();
+                async move {
+                    let id = request.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                    let method = request
+                        .get("method")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let result = match method {
+                        "initialize" => serde_json::json!({
+                            "protocolVersion":"2025-03-26", "capabilities":{"tools":{}}
+                        }),
+                        "tools/list" => serde_json::json!({
+                            "tools":[{"name":"inspect", "description":"图像检查夹具", "inputSchema":{"type":"object"}}]
+                        }),
+                        "resources/list" => serde_json::json!({"resources":[]}),
+                        "prompts/list" => serde_json::json!({"prompts":[]}),
+                        "tools/call" => {
+                            let failed = request
+                                .pointer("/params/arguments/fail")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false);
+                            serde_json::json!({
+                                "isError":failed,
+                                "content":[
+                                    {"type":"text", "text":if failed { "MCP_ERROR_ORACLE" } else { "MCP_TEXT_ORACLE" }},
+                                    {"type":"image", "mimeType":"image/png", "data":image}
+                                ]
+                            })
+                        }
+                        _ => serde_json::json!({}),
+                    };
+                    axum::Json(serde_json::json!({"jsonrpc":"2.0", "id":id, "result":result}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let provider = Arc::new(McpImageVisionProvider {
+            step: AtomicUsize::new(0),
+            expected_png: png.clone(),
+            saw_namespaced_tool: AtomicBool::new(false),
+            saw_text_and_source: AtomicBool::new(false),
+            saw_real_image: AtomicBool::new(false),
+            saw_nonvision_downgrade: AtomicBool::new(false),
+            image_path: Mutex::new(None),
+        });
+        let (runtime, fixture) = runtime_with_files(provider.clone());
+        let registry = runtime.tools.mcp();
+        registry.configure(&[McpServerConfig {
+            id: "vision_fixture".into(),
+            transport: "http".into(),
+            command: None,
+            args: Vec::new(),
+            env: HashMap::new(),
+            url: Some(format!("http://{address}/mcp")),
+            allowed_agents: Vec::new(),
+            enabled: true,
+            call_timeout_secs: 5,
+        }]);
+        let refreshed = registry.refresh_all().await;
+        assert!(matches!(&refreshed[..], [(id, Ok(1))] if id == "vision_fixture"));
+
+        let project_a = fixture.root().join("project-a");
+        let project_b = fixture.root().join("project-b");
+        std::fs::create_dir_all(&project_a).unwrap();
+        std::fs::create_dir_all(&project_b).unwrap();
+        let session_a = runtime
+            .tools
+            .store
+            .create_session_in(
+                "MCP image project A",
+                "exmachina",
+                Some(project_a.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+        let session_b = runtime
+            .tools
+            .store
+            .create_session_in(
+                "MCP image project B",
+                "exmachina",
+                Some(project_b.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+        let chain = crate::provider::ModelChain {
+            candidates: vec![("mcp-vision".into(), provider.clone(), "vision-model".into())],
+            failover: Arc::new(FailoverState::default()),
+        };
+        let outcome = runtime
+            .chat_execute_with_outcome(
+                &coding_def(),
+                "MCP visual fixture".into(),
+                vec![ChatMessage::user("Inspect the local fixture image")],
+                &session_a.id,
+                &session_a.id,
+                chain,
+                true,
+                ToolScope::Tools,
+                |_| {},
+            )
+            .await
+            .expect("MCP图像应经本地工具进入视觉模型请求");
+        assert_eq!(outcome.text, "MCP 图像已观察");
+        assert!(provider.saw_namespaced_tool.load(Ordering::SeqCst));
+        assert!(provider.saw_text_and_source.load(Ordering::SeqCst));
+        assert!(provider.saw_real_image.load(Ordering::SeqCst));
+        assert_eq!(provider.step.load(Ordering::SeqCst), 2);
+
+        let image_path = provider.image_path.lock().clone().unwrap();
+        assert!(image_path.starts_with(".exmachina/mcp-images/"));
+        assert_eq!(std::fs::read(project_a.join(&image_path)).unwrap(), png);
+        assert!(!project_b.join(&image_path).exists());
+        assert!(runtime
+            .tools
+            .read_image_data_url_for_session(&session_a.id, &image_path)
+            .is_some());
+        assert!(runtime
+            .tools
+            .read_image_data_url_for_session(&session_b.id, &image_path)
+            .is_none());
+        let same_project_session = runtime
+            .tools
+            .store
+            .create_session_in(
+                "MCP other session in project A",
+                "exmachina",
+                Some(project_a.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+        assert!(
+            runtime
+                .tools
+                .read_image_data_url_for_session(&same_project_session.id, &image_path)
+                .is_none(),
+            "MCP 图像反馈不能因共享项目而跨会话复用"
+        );
+
+        let error = runtime
+            .tools
+            .execute_mcp(
+                "coding-agent",
+                &session_b.id,
+                "mcp:vision_fixture:inspect",
+                &serde_json::json!({"fail":true}),
+            )
+            .await;
+        assert!(
+            !error.ok,
+            "MCP isError=true must remain a failed tool result"
+        );
+        assert!(error
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("MCP_ERROR_ORACLE"));
+        assert!(
+            error.images.is_empty(),
+            "error image cannot be staged as success"
+        );
+        assert!(!project_b.join(".exmachina/mcp-images").exists());
+
+        provider.step.store(0, Ordering::SeqCst);
+        provider.saw_real_image.store(false, Ordering::SeqCst);
+        let chain = crate::provider::ModelChain {
+            candidates: vec![("mcp-text".into(), provider.clone(), "text-model".into())],
+            failover: Arc::new(FailoverState::default()),
+        };
+        runtime
+            .chat_execute_with_outcome(
+                &coding_def(),
+                "MCP nonvision fixture".into(),
+                vec![],
+                &session_b.id,
+                &session_b.id,
+                chain,
+                false,
+                ToolScope::Tools,
+                |_| {},
+            )
+            .await
+            .expect("非视觉模型应收到明确降级说明");
+        assert!(!provider.saw_real_image.load(Ordering::SeqCst));
+        assert!(provider.saw_nonvision_downgrade.load(Ordering::SeqCst));
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn 原生只读图像_非视觉模型收到明确降级而非伪装观察() {
         let provider = Arc::new(NativeImageProvider {
             step: AtomicUsize::new(0),
@@ -1459,6 +2383,126 @@ mod tool_loop_tests {
             !fixture.project().join("must-not-exist.txt").exists(),
             "late response tool call must be blocked before filesystem side effects"
         );
+        crate::round_trace::end(&session);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn 停止屏障_模型等待期间中止流而非继续占用执行() {
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider = Arc::new(CancellationWaitProvider {
+            entered: entered_tx,
+        });
+        let (runtime, _fixture) = runtime_with_files(provider);
+        let session = format!("cancel-wait-{}", uuid::Uuid::new_v4());
+        let trace = format!("cancel-wait-evidence-{}", uuid::Uuid::new_v4());
+        let def = coding_def();
+        let order = coding_order(def.tools.clone());
+        let chain = crate::provider::ModelChain {
+            candidates: vec![(String::new(), runtime.provider_clone(), "m".into())],
+            failover: Arc::new(FailoverState::default()),
+        };
+        crate::round_trace::begin(&session);
+        let task_session = session.clone();
+        let task_trace = trace.clone();
+        let task = tokio::spawn(async move {
+            runtime
+                .execute(
+                    &def,
+                    &order,
+                    chain,
+                    &task_session,
+                    &task_trace,
+                    false,
+                    ToolScope::Computer,
+                    |_| {},
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered_rx.recv())
+            .await
+            .expect("模型流应进入等待")
+            .expect("等待夹具应发出进入通知");
+        assert!(crate::round_trace::request_cancel(&session));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("取消后模型等待必须有界收束")
+            .unwrap();
+        let error = result.expect_err("取消的模型等待不能返回完成报告");
+        assert!(
+            error.to_string().contains("已被用户停止"),
+            "取消原因应保留：{error}"
+        );
+        crate::round_trace::end(&session);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn 停止屏障_串行工具批次第二个副作用被阻止() {
+        let provider = Arc::new(ScriptedProvider::new());
+        let (runtime, _fixture) = runtime_with_files(provider);
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        let first_calls_for_exec = first_calls.clone();
+        runtime.tools.register_dynamic_tool(
+            crate::config::CustomTool {
+                name: "fixture__cancel_first".into(),
+                kind: "builtin".into(),
+                parameters: serde_json::json!({"type":"object"}),
+                ..Default::default()
+            },
+            crate::tools::dynamic_exec(move |_agent, session, _args| {
+                let calls = first_calls_for_exec.clone();
+                let session = session.to_string();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    assert!(crate::round_trace::request_cancel(&session));
+                    Ok("first action completed before stop".into())
+                }
+            }),
+        );
+        let second_calls_for_exec = second_calls.clone();
+        runtime.tools.register_dynamic_tool(
+            crate::config::CustomTool {
+                name: "fixture__must_not_run".into(),
+                kind: "builtin".into(),
+                parameters: serde_json::json!({"type":"object"}),
+                ..Default::default()
+            },
+            crate::tools::dynamic_exec(move |_agent, _session, _args| {
+                let calls = second_calls_for_exec.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok("second side effect".into())
+                }
+            }),
+        );
+
+        let session = format!("cancel-serial-{}", uuid::Uuid::new_v4());
+        crate::round_trace::begin(&session);
+        let calls = vec![
+            ToolCall {
+                id: "cancel-first".into(),
+                name: "fixture__cancel_first".into(),
+                arguments: serde_json::json!({}),
+            },
+            ToolCall {
+                id: "must-not-run".into(),
+                name: "fixture__must_not_run".into(),
+                arguments: serde_json::json!({}),
+            },
+        ];
+        let feedback = runtime
+            .run_tool_calls(
+                "coding-agent",
+                &session,
+                &[],
+                &calls,
+                false,
+                ToolScope::Computer,
+            )
+            .await;
+        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(Ordering::SeqCst), 0);
+        assert!(feedback[1].0.contains("已被用户停止"));
         crate::round_trace::end(&session);
     }
 
@@ -1674,7 +2718,7 @@ mod soft_landing_tests {
 
     /// 步数耗尽软着陆：注入收束提示后智能体产出结论（不硬截断）
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn 步数耗尽_软着陆产出结论() {
+    async fn 步数耗尽_软着陆结论明确标记为未完成() {
         let provider = Arc::new(ToolLoopProvider {
             calls: AtomicUsize::new(0),
         });
@@ -1682,8 +2726,8 @@ mod soft_landing_tests {
         let def = watch_def();
         // 会话步数预算 = 2（模拟通道面 maxWatchSteps）
         rt.tools.set_session_step_budget("s-sl", 2);
-        let out = rt
-            .chat_execute(
+        let outcome = rt
+            .chat_execute_with_outcome(
                 &def,
                 "系统提示".into(),
                 vec![],
@@ -1699,7 +2743,16 @@ mod soft_landing_tests {
             )
             .await
             .expect("软着陆应收束成功");
-        assert!(out.contains("最终结论"), "应收束提示产出结论：{out}");
+        assert!(
+            outcome.text.contains("最终结论"),
+            "应收束提示产出结论：{}",
+            outcome.text
+        );
+        assert_eq!(
+            outcome.completion_reason,
+            crate::types::CompletionReason::InProgress,
+            "预算内的总结文本不能被当成任务完成"
+        );
         assert!(
             provider.calls.load(Ordering::SeqCst) >= 2,
             "工具调用至少走了预算步数"

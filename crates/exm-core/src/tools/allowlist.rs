@@ -1179,6 +1179,31 @@ use super::ToolName;
 use crate::types::{AgentDefinition, Tier};
 
 impl ToolGateway {
+    /// Apply channel and delegation ceilings to an already resolved identity
+    /// allowlist. This is shared by runtime dispatch and capability snapshots.
+    pub fn resolve_scoped_allowlist(
+        allowlist: &[ToolName],
+        scope: crate::types::ToolScope,
+        delegated: Option<&std::collections::HashSet<String>>,
+    ) -> Vec<ToolName> {
+        scope
+            .filter_allowlist(allowlist)
+            .into_iter()
+            .filter(|tool| delegated.is_none_or(|allowed| allowed.contains(tool.key())))
+            .collect()
+    }
+
+    /// Resolve the per-agent built-in surface for a runtime channel. Keep
+    /// channel clipping beside the runtime allowlist so chat, DAG dispatch,
+    /// and capability reporting cannot grow independent permission rules.
+    pub fn scoped_runtime_allowlist(
+        def: &AgentDefinition,
+        group_meta: Option<&crate::types::GroupMeta>,
+        scope: crate::types::ToolScope,
+    ) -> Vec<ToolName> {
+        Self::resolve_scoped_allowlist(&Self::runtime_allowlist(def, group_meta), scope, None)
+    }
+
     /// 派发时的运行时工具白名单（8.2 口径）：
     /// - 个体 = 编成 JSON 的 tools 清单（未授权工具不在其工具面，不可见亦不可调用）
     /// - 组主智能体 = 额外获得组内个体管理工具（自定义组）与记忆三工具（默认授权）
@@ -1187,7 +1212,13 @@ impl ToolGateway {
         def: &AgentDefinition,
         group_meta: Option<&crate::types::GroupMeta>,
     ) -> Vec<ToolName> {
-        let mut allowlist = def.tools.clone();
+        // Empty legacy declarations mean the existing full built-in surface;
+        // explicit declarations remain a strict per-agent restriction.
+        let mut allowlist = if def.tools.is_empty() {
+            ToolName::full_set()
+        } else {
+            def.tools.clone()
+        };
         let is_primary = group_meta
             .map(|m| m.primary.as_deref() == Some(def.identifier.as_str()))
             .unwrap_or(false);
@@ -1224,6 +1255,11 @@ impl ToolGateway {
             if !allowlist.contains(&t) {
                 allowlist.push(t);
             }
+        }
+        // 技能正文是只读作业知识；所有可调工具的智能体都能按需发现，
+        // 不因此获得 skill_manage 的候选提交、导入或删除权限。
+        if !allowlist.contains(&ToolName::SkillRead) {
+            allowlist.push(ToolName::SkillRead);
         }
         allowlist
     }

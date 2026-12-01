@@ -108,7 +108,7 @@ pub fn endpoints() -> Vec<Endpoint> {
             "/api/commands",
             "按 HTTP 身份与作用域查询版本化命令目录",
         ),
-        Endpoint::new("get", "/api/capabilities", "查询当前 HTTP 身份的能力快照"),
+        Endpoint::new("get", "/api/capabilities", "查询当前 HTTP 身份的能力与任务环境快照"),
         // ---------------- 系统（authKey 启用时与其他 API 一致）
         Endpoint::new("get", "/api/health", "存活探测"),
         Endpoint::new("get", "/api/version", "版本信息"),
@@ -155,6 +155,8 @@ pub fn endpoints() -> Vec<Endpoint> {
         Endpoint::new("post", "/api/sessions/:id/queue", "显式加入后续任务队列（区别于 steering；回执 queued+pending 不冒充执行）"),
         Endpoint::new("get", "/api/sessions/:id/queue", "查询会话后续任务队列（时间正序，含终态）"),
         Endpoint::new("delete", "/api/sessions/:id/queue", "清空会话后续任务队列"),
+        Endpoint::new("post", "/api/sessions/:id/queue/run", "显式授权当前排队批次连续推进（受原权限、审批与预算约束）"),
+        Endpoint::new("post", "/api/sessions/:id/queue/stop", "停止已授权批次及所属活动执行，不启动后续项"),
         Endpoint::new("patch", "/api/sessions/:id/queue/:qid", "编辑排队任务文本（revision 乐观锁；旧文本废弃不重放）"),
         Endpoint::new("delete", "/api/sessions/:id/queue/:qid", "移除排队任务（不执行其文本）"),
         Endpoint::new("post", "/api/sessions/:id/queue/:qid/move", "移动排队任务到指定序位（1 起，越界钳制）"),

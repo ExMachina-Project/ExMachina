@@ -49,6 +49,7 @@ pub enum TraceStep {
 
 #[derive(Default)]
 struct RoundState {
+    execution_id: Option<String>,
     thinking: String,
     tools: Vec<ToolCallRecord>,
     steps: Vec<TraceStep>,
@@ -155,11 +156,15 @@ pub fn push_thinking(session_id: &str, delta: &str) {
     if delta.is_empty() {
         return;
     }
+    let delta = crate::tools::redact_str(delta);
+    if delta.is_empty() {
+        return;
+    }
     let mut map = states().lock();
     let st = map.entry(session_id.to_string()).or_default();
-    st.thinking.push_str(delta);
+    st.thinking.push_str(&delta);
     match st.steps.last_mut() {
-        Some(TraceStep::Thinking { text }) => text.push_str(delta),
+        Some(TraceStep::Thinking { text }) => text.push_str(&delta),
         _ => st.steps.push(TraceStep::Thinking {
             text: delta.to_string(),
         }),
@@ -235,6 +240,9 @@ pub fn activity_snapshot(session_id: &str) -> Vec<crate::types::CoreEvent> {
 
 /// 记录一次完成的工具调用（同步并入有序步骤）
 pub fn push_tool(session_id: &str, record: ToolCallRecord) {
+    let mut record = record;
+    record.args = crate::tools::redact_json(&record.args);
+    record.summary = crate::tools::redact_str(&record.summary);
     let mut map = states().lock();
     let st = map.entry(session_id.to_string()).or_default();
     st.steps.push(TraceStep::Tool {
@@ -285,8 +293,19 @@ pub fn snapshot_tool_records(session_id: &str, limit: usize) -> Vec<ToolCallReco
 pub fn begin(session_id: &str) {
     let mut map = states().lock();
     let state = map.entry(session_id.to_string()).or_default();
+    state
+        .execution_id
+        .get_or_insert_with(|| format!("exec-{}", crate::types::new_id()));
     state.steering.clear();
     state.steering_open = true;
+}
+
+/// Correlate delegated executions with the actual parent turn, not just its chat.
+pub fn execution_id(session_id: &str) -> Option<String> {
+    states()
+        .lock()
+        .get(session_id)
+        .and_then(|state| state.execution_id.clone())
 }
 
 /// Own the round lifetime so errors, panics and cancelled futures release its state.

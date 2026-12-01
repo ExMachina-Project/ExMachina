@@ -80,15 +80,18 @@ impl ToolGateway {
                         "target": proposal.target,
                     }),
                 });
-                let _ = self.events.send(CoreEvent {
-                    kind: "approval.required".into(),
-                    session_id: session_id.to_string(),
-                    payload: serde_json::json!({
-                        "approvalId": req.id, "agentId": agent_id,
-                        "command": req.command,
-                        "meta": { "kind": proposal.kind, "target": proposal.target },
-                    }),
-                });
+                crate::types::broadcast_core_event(
+                    &self.events,
+                    CoreEvent {
+                        kind: "approval.required".into(),
+                        session_id: session_id.to_string(),
+                        payload: serde_json::json!({
+                            "approvalId": req.id, "agentId": agent_id,
+                            "command": req.command,
+                            "meta": { "kind": proposal.kind, "target": proposal.target },
+                        }),
+                    },
+                );
                 ToolResult::ok(format!(
                     "提议已落审批单 {}（等待人工审批;批准后自动应用,拒绝则回流）",
                     req.id
@@ -155,15 +158,18 @@ impl ToolGateway {
         let req = self.make_meta_approval(agent_id, session_id, &proposal);
         match self.store.add_approval(&req) {
             Ok(_) => {
-                let _ = self.events.send(CoreEvent {
-                    kind: "approval.required".into(),
-                    session_id: session_id.to_string(),
-                    payload: serde_json::json!({
-                        "approvalId": req.id, "agentId": agent_id,
-                        "command": req.command,
-                        "meta": { "kind": "build", "target": proposal.target },
-                    }),
-                });
+                crate::types::broadcast_core_event(
+                    &self.events,
+                    CoreEvent {
+                        kind: "approval.required".into(),
+                        session_id: session_id.to_string(),
+                        payload: serde_json::json!({
+                            "approvalId": req.id, "agentId": agent_id,
+                            "command": req.command,
+                            "meta": { "kind": "build", "target": proposal.target },
+                        }),
+                    },
+                );
                 ToolResult::ok(format!(
                     "构建提议已落审批单 {}（批准后注册为{}）",
                     req.id,

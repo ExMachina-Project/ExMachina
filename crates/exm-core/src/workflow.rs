@@ -1189,11 +1189,14 @@ fn append_workflow_event(
         payload,
     );
     core.store.append_event(&envelope)?;
-    let _ = core.events.send(crate::types::CoreEvent {
-        kind: kind.to_string(),
-        session_id: session_id.to_string(),
-        payload: envelope.payload.clone(),
-    });
+    crate::types::broadcast_core_event(
+        &core.events,
+        crate::types::CoreEvent {
+            kind: kind.to_string(),
+            session_id: session_id.to_string(),
+            payload: envelope.payload.clone(),
+        },
+    );
     Ok(())
 }
 

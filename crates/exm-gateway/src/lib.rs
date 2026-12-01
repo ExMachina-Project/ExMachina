@@ -70,9 +70,9 @@ use sessions::{
     chat, create_session, delete_session, export_session, export_trajectory, get_effort,
     get_evidence, get_graph, get_session, get_workspace, list_audit, list_messages, list_sessions,
     pin_session, put_effort, put_workspace, queue_add, queue_clear, queue_edit, queue_list,
-    queue_move, queue_remove, rename_session, search_sessions, session_archive, session_batch,
-    session_edit, session_flow_archive, session_fork, session_snapshots, session_tokens,
-    session_undo, steer_session, stop_session,
+    queue_move, queue_remove, queue_run, queue_stop, rename_session, search_sessions,
+    session_archive, session_batch, session_edit, session_flow_archive, session_fork,
+    session_snapshots, session_tokens, session_undo, steer_session, stop_session,
 };
 use version::{version_apply, version_apply_status, version_check, version_info};
 use voice::{voice_speak, voice_transcribe};
@@ -292,6 +292,8 @@ pub fn build_router(core: Arc<Core>) -> Router {
             "/api/sessions/:id/queue",
             post(queue_add).get(queue_list).delete(queue_clear),
         )
+        .route("/api/sessions/:id/queue/run", post(queue_run))
+        .route("/api/sessions/:id/queue/stop", post(queue_stop))
         .route(
             "/api/sessions/:id/queue/:qid",
             patch(queue_edit).delete(queue_remove),
@@ -558,14 +560,14 @@ pub async fn serve(core: Arc<Core>, port: u16, host: Option<&str>) -> anyhow::Re
     plugins::spawn_all(core.clone());
     // 会话任务队列工具（task__queue）：全局动态工具——智能体执行中收到新任务时
     // 自主决定并行（spawn 派生）或排队（收束钩子串行执行），机制见 task_queue_tools。
-    core.orchestrator().tools.register_dynamic_tool(
+    core.register_dynamic_tool(
         crate::task_queue_tools::tool_spec(),
         crate::task_queue_tools::build_exec(core.clone()),
     );
     // 计划模式工具（plan__mode）：智能体自主决定「先计划再执行」节奏——
     // 用户对话中要求先计划、或 agent 判断任务复杂/高风险时自行进入计划模式；
     // WebUI 不再提供硬开关（plan-mode-tools：模式决定权归 agent）
-    core.orchestrator().tools.register_dynamic_tool(
+    core.register_dynamic_tool(
         crate::plan_mode_tools::tool_spec(),
         crate::plan_mode_tools::build_exec(core.clone()),
     );
@@ -617,6 +619,7 @@ pub async fn serve(core: Arc<Core>, port: u16, host: Option<&str>) -> anyhow::Re
                                 "action": "pending_recovery",
                                 "reason": "服务重启",
                                 "items": items,
+                                "batch": exm_core::task_queue::batch(&s.id),
                                 "running": running,
                                 "queued": queued,
                             }),
@@ -729,6 +732,9 @@ pub async fn serve(core: Arc<Core>, port: u16, host: Option<&str>) -> anyhow::Re
     )
     .with_graceful_shutdown(async move {
         wait_for_shutdown_signal().await;
+        if let Err(error) = shutdown_core.mcp().shutdown().await {
+            eprintln!("[gateway] MCP 进程清理未确认: {error}");
+        }
         if let Err(error) = shutdown_core
             .orchestrator()
             .tools
@@ -764,4 +770,120 @@ async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
     tokio::select! { _ = interrupt => {}, _ = terminate => {} }
+}
+
+#[cfg(test)]
+mod dynamic_tool_registration_tests {
+    use super::*;
+    use exm_core::config::ExmConfig;
+    use exm_core::tools::dynamic_exec;
+    use std::sync::Arc;
+
+    struct NoopRemote;
+    #[async_trait::async_trait]
+    impl exm_core::remote::RemoteExecutor for NoopRemote {
+        fn accepts(&self, _def: &exm_core::types::AgentDefinition) -> bool {
+            false
+        }
+
+        async fn execute(
+            &self,
+            _session_id: &str,
+            _def: &exm_core::types::AgentDefinition,
+            _order: &exm_core::types::DispatchOrder,
+            _attach_images: bool,
+            _on_delta: &(dyn Fn(exm_core::provider::StreamDelta) + Send + Sync),
+        ) -> anyhow::Result<exm_core::types::SyncReport> {
+            anyhow::bail!("fixture remote is not used")
+        }
+    }
+
+    #[test]
+    fn gateway_owned_tools_survive_core_rebuild_without_duplicates() {
+        let root =
+            std::env::temp_dir().join(format!("exm-gateway-dynamic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = ExmConfig::load(&root);
+        cfg.use_mock = true;
+        cfg.workspace_root = root.clone();
+        let core = Arc::new(Core::with_config(cfg).unwrap());
+        let exec = dynamic_exec(|_, _, _| async { Ok("fixture".to_string()) });
+
+        for spec in [
+            task_queue_tools::tool_spec(),
+            plan_mode_tools::tool_spec(),
+            exm_core::config::CustomTool {
+                name: "video__summary".into(),
+                description: "fixture".into(),
+                ..Default::default()
+            },
+        ] {
+            core.register_dynamic_tool(spec, exec.clone());
+        }
+        let before = core.orchestrator().tools.dynamic_tool_names();
+        assert_eq!(
+            before.iter().filter(|name| *name == "task__queue").count(),
+            1
+        );
+        assert_eq!(
+            before.iter().filter(|name| *name == "plan__mode").count(),
+            1
+        );
+        assert_eq!(
+            before
+                .iter()
+                .filter(|name| *name == "video__summary")
+                .count(),
+            1
+        );
+
+        core.set_remote(Arc::new(NoopRemote)).unwrap();
+        let after_remote = core.orchestrator().tools.dynamic_tool_names();
+        assert_eq!(
+            after_remote
+                .iter()
+                .filter(|name| *name == "task__queue")
+                .count(),
+            1
+        );
+        assert_eq!(
+            after_remote
+                .iter()
+                .filter(|name| *name == "plan__mode")
+                .count(),
+            1
+        );
+        assert_eq!(
+            after_remote
+                .iter()
+                .filter(|name| *name == "video__summary")
+                .count(),
+            1
+        );
+
+        let replacement = (*core.config()).clone();
+        core.apply_config(replacement).unwrap();
+        let after = core.orchestrator().tools.dynamic_tool_names();
+        assert_eq!(
+            after.iter().filter(|name| *name == "task__queue").count(),
+            1
+        );
+        assert_eq!(after.iter().filter(|name| *name == "plan__mode").count(), 1);
+        assert_eq!(
+            after
+                .iter()
+                .filter(|name| *name == "video__summary")
+                .count(),
+            1
+        );
+
+        core.unregister_dynamic_tool("video__summary");
+        assert!(!core
+            .orchestrator()
+            .tools
+            .dynamic_tool_names()
+            .iter()
+            .any(|name| name == "video__summary"));
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

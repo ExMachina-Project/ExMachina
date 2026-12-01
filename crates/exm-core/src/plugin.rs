@@ -33,6 +33,19 @@ pub trait ToolProvider: Send + Sync {
     }
     /// 执行（name 为命名空间全名）；返回工具结果文本或错误
     fn call_tool(&self, name: &str, args: &Value) -> anyhow::Result<String>;
+    /// 结构化输出的兼容入口；旧文本 provider 无需改动，进程插件覆盖后保留 MCP 图像/错误。
+    fn call_tool_output(
+        &self,
+        name: &str,
+        args: &Value,
+    ) -> anyhow::Result<crate::mcp::McpToolResult> {
+        self.call_tool(name, args)
+            .map(|text| crate::mcp::McpToolResult {
+                ok: true,
+                text,
+                images: Vec::new(),
+            })
+    }
 }
 
 /// 通道适配能力：声明平台 kind 与凭据面，供网关枚举 spawn
@@ -206,9 +219,11 @@ impl PluginManager {
         let dir = self.plugins_dir.join(&id);
         let enabled = self.overrides.read().get(&id).copied().unwrap_or(true); // config.plugins.state 未覆盖时缺省启用
         let arc: Arc<dyn PluginProvider> = provider.into();
-        if enabled {
-            self.providers.write().insert(id.clone(), arc);
-        }
+        // Keep the provider object while disabled. `set_enabled`/config reload
+        // gate it through the entry, but a late-registered builtin has no
+        // factory in the static registry to recreate the provider after a
+        // disable → enable cycle.
+        self.providers.write().insert(id.clone(), arc);
         self.entries.write().insert(
             id,
             PluginEntry {
@@ -277,7 +292,9 @@ impl PluginManager {
             {
                 if enabled_overrides.get(id) == Some(&false) {
                     entry.enabled = false;
-                    providers.remove(id);
+                    if entry.form != "builtin" {
+                        providers.remove(id);
+                    }
                 } else if entry.error.is_none() && enabled_overrides.get(id) == Some(&true) {
                     entry.enabled = true;
                 }
@@ -542,7 +559,7 @@ impl PluginManager {
             Some(e) if e.form == "virtual" => false,
             Some(e) => {
                 e.enabled = enabled;
-                if !enabled {
+                if !enabled && e.form != "builtin" {
                     self.providers.write().remove(id);
                 }
                 true
@@ -562,6 +579,14 @@ impl PluginManager {
 
     /// 按 id 取 provider（工具面回接/管理端点诊断用）
     pub fn provider_of(&self, id: &str) -> Option<Arc<dyn PluginProvider>> {
+        let enabled = self
+            .entries
+            .read()
+            .get(id)
+            .is_some_and(|entry| entry.enabled && entry.error.is_none());
+        if !enabled {
+            return None;
+        }
         self.providers.read().get(id).cloned()
     }
 

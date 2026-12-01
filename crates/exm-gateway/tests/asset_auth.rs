@@ -91,7 +91,10 @@ async fn 资产端点_错误密钥拒绝() {
     let (app, _root) = app_with("sk-test").await;
     for (path, note) in [
         ("/api/asset?path=x.png&key=wrong", "inline 错误 key"),
-        ("/api/asset/download?path=x.png&key=wrong", "download 错误 key"),
+        (
+            "/api/asset/download?path=x.png&key=wrong",
+            "download 错误 key",
+        ),
     ] {
         let req = Request::builder()
             .method("GET")

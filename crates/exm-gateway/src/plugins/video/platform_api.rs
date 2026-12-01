@@ -30,6 +30,11 @@ pub(crate) async fn post_comment(
     text: &str,
     reply_to: Option<&str>,
 ) -> anyhow::Result<()> {
+    #[cfg(test)]
+    assert!(
+        VIDEO_HTTP_FIXTURE.try_with(|_| ()).is_err(),
+        "本地只读夹具禁止发送评论"
+    );
     match ch.kind.as_str() {
         "bilibili" => {
             let aid = item
@@ -58,6 +63,34 @@ pub(crate) fn http_client() -> reqwest::Client {
         .clone()
 }
 
+// 仅测试构建可用：把真实工具发出的只读请求映射到 loopback 夹具。
+// 任务局部作用域避免并行测试串端点；生产配置没有该回落入口。
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static VIDEO_HTTP_FIXTURE: String;
+}
+
+fn read_request_url(url: &str) -> String {
+    #[cfg(test)]
+    if let Ok(base) = VIDEO_HTTP_FIXTURE.try_with(Clone::clone) {
+        let target = reqwest::Url::parse(url).expect("夹具只接受合法平台请求 URL");
+        let host = target.host_str().expect("平台请求必须有主机");
+        assert!(
+            matches!(host, "api.bilibili.com" | "www.googleapis.com" | "b23.tv"),
+            "夹具禁止外部主机：{host}"
+        );
+        return format!(
+            "{base}/{host}{}{}",
+            target.path(),
+            target
+                .query()
+                .map(|query| format!("?{query}"))
+                .unwrap_or_default()
+        );
+    }
+    url.to_string()
+}
+
 /// b23.tv 短链重定向解析（不跟随重定向，读一层 Location；video 工具归一用）。
 /// 放行至 video 工具模块使用（tools.rs 的 expand_b23）。
 pub(crate) async fn head_no_redirect(url: &str) -> anyhow::Result<reqwest::Response> {
@@ -67,7 +100,7 @@ pub(crate) async fn head_no_redirect(url: &str) -> anyhow::Result<reqwest::Respo
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
-    let resp = client.get(url).send().await?;
+    let resp = client.get(read_request_url(url)).send().await?;
     Ok(resp)
 }
 
@@ -113,6 +146,11 @@ pub(crate) fn buvid_cached(ch: &Channel) -> Option<(String, Option<String>)> {
 /// 自查不上屏，或直接 -352 风控）。激活 = 带 buvid3 cookie POST 指纹 payload
 /// 到 gaia-gateway/ExClimbWuzhi。缓存值三元组：(buvid3, buvid4, activated)。
 pub(crate) async fn bili_prime_buvid(ch: &Channel) {
+    #[cfg(test)]
+    assert!(
+        VIDEO_HTTP_FIXTURE.try_with(|_| ()).is_err(),
+        "本地只读夹具禁止访问平台指纹服务"
+    );
     let cache = buvid_cache();
     // 未激活的缓存条目要重试（激活失败常见于网络抖动；指纹一日内有效，成功后不再重跑）
     let need = match cache.lock().get(&ch.id) {
@@ -242,7 +280,7 @@ pub(crate) fn bili_request_with_referer(
 }
 
 pub(crate) async fn bili_get(ch: &Channel, url: &str) -> anyhow::Result<Value> {
-    let resp = bili_request(ch, http_client().get(url))
+    let resp = bili_request(ch, http_client().get(read_request_url(url)))
         .send()
         .await
         .map_err(|e| anyhow::anyhow!("B 站请求失败：{e}"))?;
@@ -319,7 +357,9 @@ pub(crate) async fn bili_search(
         ch,
         "https://search.bilibili.com/",
         http_client()
-            .get("https://api.bilibili.com/x/web-interface/search/type")
+            .get(read_request_url(
+                "https://api.bilibili.com/x/web-interface/search/type",
+            ))
             .query(&[
                 ("search_type", "video"),
                 ("keyword", keyword),
@@ -633,7 +673,9 @@ pub(crate) fn yt_key(ch: &Channel) -> anyhow::Result<String> {
 
 pub(crate) async fn yt_get(path: &str, params: &[(&str, String)]) -> anyhow::Result<Value> {
     let resp = http_client()
-        .get(format!("https://www.googleapis.com/youtube/v3/{path}"))
+        .get(read_request_url(&format!(
+            "https://www.googleapis.com/youtube/v3/{path}"
+        )))
         .query(params)
         .send()
         .await

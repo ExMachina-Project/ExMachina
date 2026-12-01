@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     memory_partition TEXT,
     rolling_summary TEXT,
     summary_upto INTEGER,
+    summary_cursor TEXT,
     parent_session TEXT,
     parent_upto INTEGER,
     pinned INTEGER NOT NULL DEFAULT 0,
@@ -61,6 +62,8 @@ CREATE TABLE IF NOT EXISTS graph_history (
 CREATE TABLE IF NOT EXISTS sync_reports (
     id TEXT PRIMARY KEY,
     node_id TEXT NOT NULL,
+    session_id TEXT,
+    execution_id TEXT,
     report TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -147,6 +150,14 @@ impl SqliteStore {
         add_column_if_missing(&conn, "sessions", "workspace", "TEXT");
         add_column_if_missing(&conn, "sessions", "collaboration_id", "TEXT");
         add_column_if_missing(&conn, "sessions", "memory_partition", "TEXT");
+        add_column_if_missing(&conn, "sessions", "summary_cursor", "TEXT");
+        add_column_if_missing(&conn, "sync_reports", "session_id", "TEXT");
+        add_column_if_missing(&conn, "sync_reports", "execution_id", "TEXT");
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_reports_scope
+             ON sync_reports(session_id, execution_id, node_id, created_at DESC)",
+            [],
+        )?;
         // im-inbound-attach：入站附件随 user 消息落库（JSON 数组文本，缺省 '[]'）
         add_column_if_missing(
             &conn,
@@ -238,9 +249,12 @@ impl SqliteStore {
         {
             let id = v["id"].as_str().unwrap_or_default();
             let node = v["taskNodeId"].as_str().unwrap_or_default();
+            let session = v["sessionId"].as_str();
+            let execution = v["executionId"].as_str();
             let _ = conn.execute(
-                "INSERT OR REPLACE INTO sync_reports(id,node_id,report,created_at) VALUES(?1,?2,?3,?4)",
-                rusqlite::params![id, node, v.to_string(), now_iso()],
+                "INSERT OR REPLACE INTO sync_reports(id,node_id,session_id,execution_id,report,created_at)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                rusqlite::params![id, node, session, execution, v.to_string(), now_iso()],
             );
             n += 1;
         }
@@ -259,8 +273,8 @@ impl SqliteStore {
 
     fn insert_session_conn(conn: &Connection, s: &Session) -> anyhow::Result<()> {
         conn.execute(
-            "INSERT OR REPLACE INTO sessions(id,title,status,group_id,rolling_summary,summary_upto,parent_session,parent_upto,pinned,archived_at,ledger,created_at,updated_at,workspace,memory_partition,collaboration_id)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            "INSERT OR REPLACE INTO sessions(id,title,status,group_id,rolling_summary,summary_upto,summary_cursor,parent_session,parent_upto,pinned,archived_at,ledger,created_at,updated_at,workspace,memory_partition,collaboration_id)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
             rusqlite::params![
                 s.id,
                 s.title,
@@ -268,6 +282,7 @@ impl SqliteStore {
                 s.group_id,
                 s.rolling_summary,
                 s.summary_upto,
+                s.summary_cursor,
                 s.parent_session,
                 s.parent_upto,
                 s.pinned as i64,
@@ -296,6 +311,7 @@ impl SqliteStore {
             memory_partition: row.get("memory_partition")?,
             rolling_summary: row.get("rolling_summary")?,
             summary_upto: row.get("summary_upto")?,
+            summary_cursor: row.get("summary_cursor").unwrap_or(None),
             parent_session: row.get("parent_session")?,
             parent_upto: row.get("parent_upto")?,
             pinned: row.get::<_, i64>("pinned").unwrap_or(0) != 0,
@@ -327,6 +343,7 @@ impl SqliteStore {
             workspace: None,
             collaboration_id: None,
             summary_upto: None,
+            summary_cursor: None,
             parent_session: None,
             parent_upto: None,
             last_message_preview: None,
@@ -434,9 +451,19 @@ impl SqliteStore {
     }
 
     pub fn update_compaction(&self, session_id: &str, summary: &str, upto: usize) -> Result<()> {
+        self.update_compaction_cursor(session_id, summary, upto, None)
+    }
+
+    pub fn update_compaction_cursor(
+        &self,
+        session_id: &str,
+        summary: &str,
+        upto: usize,
+        cursor: Option<&str>,
+    ) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute(
-            "UPDATE sessions SET rolling_summary=?2, summary_upto=?3, updated_at=?4 WHERE id=?1",
+            "UPDATE sessions SET rolling_summary=?2, summary_upto=?3, summary_cursor=?4, updated_at=?5 WHERE id=?1",
             rusqlite::params![
                 session_id,
                 if summary.trim().is_empty() {
@@ -445,6 +472,7 @@ impl SqliteStore {
                     Some(summary.to_string())
                 },
                 upto,
+                cursor,
                 now_iso()
             ],
         )?;
@@ -529,7 +557,7 @@ impl SqliteStore {
         statements: Vec<Statement>,
         turn: Option<usize>,
     ) -> Result<ChatMessage> {
-        let msg = ChatMessage {
+        let msg = crate::store::redact_chat_message(ChatMessage {
             id: new_id(),
             session_id: session_id.to_string(),
             role,
@@ -544,7 +572,7 @@ impl SqliteStore {
             attachments: Vec::new(),
             last_message_preview: None,
             last_active_at: None,
-        };
+        });
         let conn = self.conn.lock();
         let seq: i64 = conn.query_row(
             "SELECT COALESCE(MAX(seq),0)+1 FROM messages WHERE session_id=?1 AND archived=0",
@@ -579,6 +607,7 @@ impl SqliteStore {
         msg.thinking = thinking.filter(|s| !s.trim().is_empty());
         msg.tool_calls = tool_calls;
         msg.steps = steps;
+        msg = crate::store::redact_chat_message(msg);
         let conn = self.conn.lock();
         let seq: i64 = conn.query_row(
             "SELECT seq FROM messages WHERE id=?1",
@@ -618,7 +647,10 @@ impl SqliteStore {
             "SELECT * FROM (SELECT * FROM messages WHERE session_id=?1 AND archived=0 ORDER BY seq DESC LIMIT ?2) ORDER BY seq ASC",
         )?;
         let rows = st.query_map(rusqlite::params![session_id, lim], Self::row_message)?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows
+            .filter_map(|r| r.ok())
+            .map(crate::store::redact_chat_message)
+            .collect())
     }
 
     /// 会话内容检索（与 FSDB 实现同口径）：标题 + 最近 200 条消息正文，
@@ -813,8 +845,39 @@ impl SqliteStore {
         }
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO sync_reports(id,node_id,report,created_at) VALUES(?1,?2,?3,?4)",
+            "INSERT INTO sync_reports(id,node_id,session_id,execution_id,report,created_at)
+             VALUES(?1,?2,NULL,NULL,?3,?4)",
             rusqlite::params![id, report.task_node_id, value.to_string(), now_iso()],
+        )?;
+        Ok(id)
+    }
+
+    pub fn add_sync_report_scoped(
+        &self,
+        session_id: &str,
+        execution_id: &str,
+        report: &SyncReport,
+    ) -> Result<String> {
+        let id = new_id();
+        let mut value = serde_json::to_value(report)?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("id".into(), serde_json::json!(id));
+            obj.insert("createdAt".into(), serde_json::json!(now_iso()));
+            obj.insert("sessionId".into(), serde_json::json!(session_id));
+            obj.insert("executionId".into(), serde_json::json!(execution_id));
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO sync_reports(id,node_id,session_id,execution_id,report,created_at)
+             VALUES(?1,?2,?3,?4,?5,?6)",
+            rusqlite::params![
+                id,
+                report.task_node_id,
+                session_id,
+                execution_id,
+                value.to_string(),
+                now_iso()
+            ],
         )?;
         Ok(id)
     }
@@ -835,6 +898,36 @@ impl SqliteStore {
             )
             .ok();
         Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
+    }
+
+    pub fn report_for_node_scoped(
+        &self,
+        session_id: &str,
+        execution_id: &str,
+        node_id: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let conn = self.conn.lock();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT report FROM sync_reports
+                 WHERE session_id=?1 AND execution_id=?2 AND node_id=?3
+                 ORDER BY created_at DESC LIMIT 1",
+                rusqlite::params![session_id, execution_id, node_id],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
+    }
+
+    pub fn sync_report_of_node_scoped(
+        &self,
+        session_id: &str,
+        execution_id: &str,
+        node_id: &str,
+    ) -> Result<Option<SyncReport>> {
+        Ok(self
+            .report_for_node_scoped(session_id, execution_id, node_id)?
+            .and_then(|value| serde_json::from_value(value).ok()))
     }
 
     pub fn add_evidence(
@@ -1325,6 +1418,128 @@ mod store_tests {
     fn sqlite_test_store() -> SqliteStore {
         let dir = std::env::temp_dir().join(format!("exm-sqlite-{}", uuid::Uuid::new_v4()));
         SqliteStore::open(&dir).expect("打开测试 SQLite 存储失败")
+    }
+
+    fn sync_report(node: &str, summary: &str) -> SyncReport {
+        SyncReport {
+            source_agent: "test-agent".into(),
+            task_node_id: node.into(),
+            status: SyncStatus::Done,
+            statements: vec![Statement::report(summary)],
+            summary: summary.into(),
+            evidence: vec![],
+            artifacts: vec![],
+            risks: vec![],
+            blockers: vec![],
+            conflicts: None,
+            next_suggestion: NextSuggestion::default(),
+            confidence: 1.0,
+            repaired: None,
+        }
+    }
+
+    #[test]
+    fn sqlite回流索引_会话执行轮次和节点三重隔离() {
+        let store = sqlite_test_store();
+        store
+            .add_sync_report_scoped("session-a", "exec-1", &sync_report("T1", "a-1"))
+            .unwrap();
+        store
+            .add_sync_report_scoped("session-a", "exec-2", &sync_report("T1", "a-2"))
+            .unwrap();
+        store
+            .add_sync_report_scoped("session-b", "exec-1", &sync_report("T1", "b-1"))
+            .unwrap();
+
+        assert_eq!(
+            store
+                .sync_report_of_node_scoped("session-a", "exec-1", "T1")
+                .unwrap()
+                .unwrap()
+                .summary,
+            "a-1"
+        );
+        assert_eq!(
+            store
+                .sync_report_of_node_scoped("session-a", "exec-2", "T1")
+                .unwrap()
+                .unwrap()
+                .summary,
+            "a-2"
+        );
+        assert!(store
+            .sync_report_of_node_scoped("session-c", "exec-1", "T1")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn sqlite旧回流没有上下文时不猜测归属() {
+        let store = sqlite_test_store();
+        store.add_sync_report(&sync_report("T1", "legacy")).unwrap();
+        assert!(store
+            .sync_report_of_node_scoped("session-a", "exec-1", "T1")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn sqlite恢复回读_作用域回流保留真实证据阻塞和产物() {
+        let store = sqlite_test_store();
+        let mut report = sync_report("T1", "test did not pass");
+        report.status = SyncStatus::Blocked;
+        report.evidence.push(EvidenceItem {
+            level: EvidenceLevel::C,
+            kind: EvidenceKind::Test,
+            reference: "session:child-1/tool:test-call".into(),
+            note: "exitCode=1".into(),
+        });
+        report.blockers.push(BlockerItem {
+            reason: "required test failed".into(),
+            unblock_condition: "rerun tests successfully".into(),
+        });
+        report.artifacts.push(ArtifactItem {
+            kind: "file".into(),
+            reference: "target/test-report.txt".into(),
+            caption: "test output".into(),
+        });
+        store
+            .add_sync_report_scoped("parent-session", "exec-4", &report)
+            .unwrap();
+
+        let restored = store
+            .sync_report_of_node_scoped("parent-session", "exec-4", "T1")
+            .unwrap()
+            .expect("recovery reads only this execution's report");
+        assert_eq!(
+            restored.completion_reason(),
+            crate::types::CompletionReason::Blocked
+        );
+        assert_eq!(
+            restored.evidence[0].reference,
+            "session:child-1/tool:test-call"
+        );
+        assert_eq!(restored.blockers[0].reason, "required test failed");
+        assert_eq!(restored.artifacts[0].reference, "target/test-report.txt");
+    }
+
+    #[test]
+    fn sqlite滚动摘要持久化稳定消息游标() {
+        let store = sqlite_test_store();
+        let session = store.create_session("压缩游标", "exmachina").unwrap();
+        store
+            .update_compaction_cursor(&session.id, "摘要", 520, Some("message-520"))
+            .unwrap();
+
+        let loaded = store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(loaded.rolling_summary.as_deref(), Some("摘要"));
+        assert_eq!(loaded.summary_upto, Some(520));
+        assert_eq!(loaded.summary_cursor.as_deref(), Some("message-520"));
+
+        // 旧调用用于清空/兼容更新时必须同时清除稳定游标。
+        store.update_compaction(&session.id, "", 0).unwrap();
+        let cleared = store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(cleared.summary_cursor, None);
     }
 
     /// 检索（sqlite 同口径）：正文大小写不敏感命中、空查询无结果

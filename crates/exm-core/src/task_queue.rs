@@ -26,7 +26,7 @@ pub struct QueuedTask {
     /// parallel（已并行派生）| queued（排队中）
     #[serde(rename = "runMode")]
     pub run_mode: String,
-    /// queued | running | done | failed | cancelled | blocked | pending_recovery
+    /// queued | dispatching | running | done | failed | cancelled | blocked | pending_recovery
     pub status: String,
     /// parallel 模式关联的后台 spawn id（回收结果用）
     #[serde(rename = "spawnId", default, skip_serializing_if = "String::is_empty")]
@@ -53,8 +53,41 @@ pub struct QueuedTask {
     pub audit: Vec<String>,
 }
 
+/// 用户显式授权的一批顺序队列任务。授权只捕获当时已有的 queued 条目；
+/// 授权后新增的条目不会被隐式吸收到本批次。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueBatch {
+    pub batch_id: String,
+    pub task_ids: Vec<String>,
+    /// authorized | running | done | stopped | blocked | pending_recovery
+    pub status: String,
+    pub authorized_at: String,
+    pub authorized_by: String,
+    /// 授权时的能力边界；重启或重新查询不得把批次提升到更宽范围。
+    #[serde(default = "default_batch_scope")]
+    pub tool_scope: crate::types::ToolScope,
+    #[serde(default)]
+    pub stop_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSnapshot {
+    pub items: Vec<QueuedTask>,
+    pub batch: Option<QueueBatch>,
+    pub running: usize,
+    pub queued: usize,
+}
+
 fn default_revision() -> u64 {
     1
+}
+
+fn default_batch_scope() -> crate::types::ToolScope {
+    crate::types::ToolScope::Tools
 }
 
 fn queues() -> &'static parking_lot::Mutex<HashMap<String, QueueState>> {
@@ -67,8 +100,20 @@ fn queues() -> &'static parking_lot::Mutex<HashMap<String, QueueState>> {
 struct QueueState {
     items: Vec<QueuedTask>,
     seq_watermark: u64,
+    batch: Option<QueueBatch>,
     /// 已移除条目的 id 墓碑（防止 remove 后 edit/move 以旧 id 复活旧文本）
     removed: Vec<String>,
+}
+
+/// Only host code can bind a queue reservation to a spawn. Model arguments
+/// cannot nominate a queue ID or borrow another session's reservation.
+pub(crate) struct ParallelDispatch {
+    pub session_id: String,
+    pub task_id: String,
+}
+
+tokio::task_local! {
+    pub(crate) static PARALLEL_DISPATCH: ParallelDispatch;
 }
 
 /// 单会话队列容量上限（防失控：智能体狂塞任务时明确拒绝而非静默堆积）
@@ -114,7 +159,16 @@ pub fn enqueue_scoped(
         seq,
         task: task.to_string(),
         run_mode: run_mode.to_string(),
-        status: "queued".into(),
+        status: if run_mode == "parallel" {
+            if spawn_id.is_empty() {
+                "dispatching"
+            } else {
+                "running"
+            }
+        } else {
+            "queued"
+        }
+        .into(),
         spawn_id: spawn_id.to_string(),
         source: source.to_string(),
         workspace: workspace.map(str::to_string),
@@ -134,6 +188,270 @@ pub fn list(session_id: &str) -> Vec<QueuedTask> {
         .get(session_id)
         .map(|s| s.items.clone())
         .unwrap_or_default()
+}
+
+pub fn batch(session_id: &str) -> Option<QueueBatch> {
+    queues().lock().get(session_id)?.batch.clone()
+}
+
+pub fn snapshot(session_id: &str) -> QueueSnapshot {
+    let items = list(session_id);
+    QueueSnapshot {
+        running: items
+            .iter()
+            .filter(|t| matches!(t.status.as_str(), "dispatching" | "running"))
+            .count(),
+        queued: items.iter().filter(|t| t.status == "queued").count(),
+        batch: batch(session_id),
+        items,
+    }
+}
+
+fn batch_is_active_status(status: &str) -> bool {
+    matches!(status, "authorized" | "running")
+}
+
+fn scope_rank(scope: crate::types::ToolScope) -> u8 {
+    match scope {
+        crate::types::ToolScope::Chat => 0,
+        crate::types::ToolScope::Tools => 1,
+        crate::types::ToolScope::Computer => 2,
+    }
+}
+
+fn no_wider_scope(
+    requested: crate::types::ToolScope,
+    previous: crate::types::ToolScope,
+) -> crate::types::ToolScope {
+    if scope_rank(requested) <= scope_rank(previous) {
+        requested
+    } else {
+        previous
+    }
+}
+
+/// 用户显式授权当前已有的顺序队列项连续推进。
+pub fn authorize_batch(
+    session_id: &str,
+    authorized_by: &str,
+    tool_scope: crate::types::ToolScope,
+) -> Result<QueueBatch, String> {
+    let mut q = queues().lock();
+    let state = q.entry(session_id.to_string()).or_default();
+    let tool_scope = state
+        .batch
+        .as_ref()
+        .filter(|batch| {
+            matches!(
+                batch.status.as_str(),
+                "pending_recovery" | "blocked" | "stopped"
+            )
+        })
+        .map(|batch| no_wider_scope(tool_scope, batch.tool_scope))
+        .unwrap_or(tool_scope);
+    if let Some(batch) = &state.batch {
+        if batch_is_active_status(&batch.status) {
+            return Err(format!("已有队列批次正在运行（{}）", batch.batch_id));
+        }
+    }
+    let task_ids: Vec<String> = state
+        .items
+        .iter()
+        .filter(|task| task.run_mode == "queued" && task.status == "queued")
+        .map(|task| task.id.clone())
+        .collect();
+    if task_ids.is_empty() {
+        return Err("没有可授权连续推进的 queued 任务".into());
+    }
+    let batch = QueueBatch {
+        batch_id: format!("tqb-{}", &crate::types::new_id()[..8]),
+        task_ids,
+        status: "authorized".into(),
+        authorized_at: crate::types::now_iso(),
+        authorized_by: authorized_by.trim().to_string(),
+        tool_scope,
+        stop_requested: false,
+        reason: None,
+    };
+    state.batch = Some(batch.clone());
+    Ok(batch)
+}
+
+pub fn batch_is_active(session_id: &str) -> bool {
+    queues()
+        .lock()
+        .get(session_id)
+        .and_then(|state| state.batch.as_ref())
+        .map(|batch| batch.status == "running" && !batch.stop_requested)
+        .unwrap_or(false)
+}
+
+/// 已授权但尚未取得会话运行槽的批次。普通轮次不得把它当作普通 queued
+/// 队列自动推进；批次 runner 会在当前轮次结束后接管。
+pub fn batch_is_authorized(session_id: &str) -> bool {
+    queues()
+        .lock()
+        .get(session_id)
+        .and_then(|state| state.batch.as_ref())
+        .map(|batch| batch.status == "authorized" && !batch.stop_requested)
+        .unwrap_or(false)
+}
+
+/// Check that a runner is still authorized for the exact batch it captured.
+/// A stopped batch may be reauthorized while its old runner is waiting on the
+/// session lock; that stale runner must not consume the replacement batch or
+/// apply the old batch's capability scope to it.
+pub fn batch_is_authorized_for(session_id: &str, batch_id: &str) -> bool {
+    queues()
+        .lock()
+        .get(session_id)
+        .and_then(|state| state.batch.as_ref())
+        .is_some_and(|batch| {
+            batch.batch_id == batch_id && batch.status == "authorized" && !batch.stop_requested
+        })
+}
+
+/// Check ownership for a runner that may already have dequeued an item. The
+/// batch remains owned while authorized or running, but a stop followed by a
+/// replacement authorization invalidates the old runner immediately.
+pub fn batch_is_owned_active(session_id: &str, batch_id: &str) -> bool {
+    queues()
+        .lock()
+        .get(session_id)
+        .and_then(|state| state.batch.as_ref())
+        .is_some_and(|batch| {
+            batch.batch_id == batch_id
+                && batch_is_active_status(&batch.status)
+                && !batch.stop_requested
+        })
+}
+
+pub fn batch_is_stopped_for(session_id: &str, batch_id: &str) -> bool {
+    queues()
+        .lock()
+        .get(session_id)
+        .and_then(|state| state.batch.as_ref())
+        .is_some_and(|batch| {
+            batch.batch_id == batch_id && (batch.stop_requested || batch.status == "stopped")
+        })
+}
+
+pub fn batch_is_stopped(session_id: &str) -> bool {
+    queues()
+        .lock()
+        .get(session_id)
+        .and_then(|state| state.batch.as_ref())
+        .map(|batch| batch.stop_requested || batch.status == "stopped")
+        .unwrap_or(false)
+}
+
+pub fn batch_has_running_task(session_id: &str) -> bool {
+    let queues = queues().lock();
+    let Some(state) = queues.get(session_id) else {
+        return false;
+    };
+    let Some(batch) = state.batch.as_ref() else {
+        return false;
+    };
+    state
+        .items
+        .iter()
+        .any(|task| batch.task_ids.contains(&task.id) && task.status == "running")
+}
+
+pub fn batch_has_queued_task(session_id: &str) -> bool {
+    let queues = queues().lock();
+    let Some(state) = queues.get(session_id) else {
+        return false;
+    };
+    let Some(batch) = state.batch.as_ref() else {
+        return false;
+    };
+    state
+        .items
+        .iter()
+        .any(|task| batch.task_ids.contains(&task.id) && task.status == "queued")
+}
+
+pub fn request_batch_stop(session_id: &str, reason: &str) -> Option<QueueBatch> {
+    let mut q = queues().lock();
+    let state = q.get_mut(session_id)?;
+    let batch = state.batch.as_mut()?;
+    if !batch_is_active_status(&batch.status) {
+        return Some(batch.clone());
+    }
+    batch.stop_requested = true;
+    batch.status = "stopped".into();
+    batch.reason = Some(crate::tools::redact_str(reason).chars().take(500).collect());
+    Some(batch.clone())
+}
+
+pub fn block_batch(session_id: &str, reason: &str) -> Option<QueueBatch> {
+    let mut q = queues().lock();
+    let state = q.get_mut(session_id)?;
+    let batch = state.batch.as_mut()?;
+    if !batch_is_active_status(&batch.status) {
+        return Some(batch.clone());
+    }
+    batch.stop_requested = true;
+    batch.status = "blocked".into();
+    batch.reason = Some(crate::tools::redact_str(reason).chars().take(500).collect());
+    Some(batch.clone())
+}
+
+fn finish_batch_if_complete_locked(state: &mut QueueState) {
+    let Some(batch) = state.batch.as_mut() else {
+        return;
+    };
+    if !batch_is_active_status(&batch.status) {
+        return;
+    }
+    let all_terminal = batch.task_ids.iter().all(|id| {
+        state
+            .items
+            .iter()
+            .find(|task| &task.id == id)
+            .map(|task| task.status != "queued" && task.status != "running")
+            .unwrap_or(true)
+    });
+    if all_terminal {
+        batch.status = "done".into();
+        batch.reason = None;
+    }
+}
+
+pub fn dequeue_next_batch(session_id: &str) -> Option<QueuedTask> {
+    let mut q = queues().lock();
+    let state = q.get_mut(session_id)?;
+    let task_ids = {
+        let batch = state.batch.as_ref()?;
+        if !batch_is_active_status(&batch.status) || batch.stop_requested {
+            return None;
+        }
+        batch.task_ids.clone()
+    };
+    let slot = state.items.iter_mut().find(|task| {
+        task_ids.iter().any(|id| id == &task.id)
+            && task.run_mode == "queued"
+            && task.status == "queued"
+    });
+    let Some(slot) = slot else {
+        finish_batch_if_complete_locked(state);
+        return None;
+    };
+    slot.status = "running".into();
+    slot.revision += 1;
+    if let Some(batch) = state.batch.as_mut() {
+        batch.status = "running".into();
+    }
+    Some(slot.clone())
+}
+
+pub fn finish_batch_if_complete(session_id: &str) -> Option<QueueBatch> {
+    let mut q = queues().lock();
+    let state = q.get_mut(session_id)?;
+    finish_batch_if_complete_locked(state);
+    state.batch.clone()
 }
 
 /// 按 id 查单条（同会话作用域：跨会话 id 查不到 = 拒绝，不泄漏正文）。
@@ -237,7 +555,10 @@ pub fn move_to(
 pub fn dequeue_next(session_id: &str) -> Option<QueuedTask> {
     let mut q = queues().lock();
     let state = q.get_mut(session_id)?;
-    let slot = state.items.iter_mut().find(|t| t.status == "queued")?;
+    let slot = state
+        .items
+        .iter_mut()
+        .find(|t| t.status == "queued" && t.run_mode == "queued" && t.spawn_id.is_empty())?;
     slot.status = "running".into();
     slot.revision += 1;
     Some(slot.clone())
@@ -263,6 +584,9 @@ pub fn set_status(session_id: &str, task_id: &str, status: &str, note: Option<St
 
 /// 按 spawn id 反查任务（spawn 完成回调关联用）
 pub fn task_by_spawn(session_id: &str, spawn_id: &str) -> Option<String> {
+    if spawn_id.is_empty() {
+        return None;
+    }
     queues()
         .lock()
         .get(session_id)?
@@ -270,6 +594,230 @@ pub fn task_by_spawn(session_id: &str, spawn_id: &str) -> Option<String> {
         .iter()
         .find(|t| t.spawn_id == spawn_id)
         .map(|t| t.id.clone())
+}
+
+fn persist_items(
+    session_id: &str,
+    items: &[QueuedTask],
+    batch: Option<&QueueBatch>,
+    store: &crate::store::Store,
+    events: &tokio::sync::broadcast::Sender<crate::types::CoreEvent>,
+    action: &str,
+) -> anyhow::Result<()> {
+    let event = crate::tools::redact_core_event(crate::types::CoreEvent {
+        kind: "task_queue.updated".into(),
+        session_id: session_id.into(),
+        payload: serde_json::json!({
+            "action": action,
+            "items": items,
+            "batch": batch,
+            "running": items.iter().filter(|t| matches!(t.status.as_str(), "dispatching" | "running")).count(),
+            "queued": items.iter().filter(|t| t.status == "queued").count(),
+        }),
+    });
+    store.append_event(&crate::types::Envelope::new(
+        format!("session.{session_id}.events"),
+        "tools",
+        "broadcast",
+        "event",
+        session_id.to_string(),
+        serde_json::to_value(&event)?,
+    ))?;
+    crate::types::broadcast_core_event(events, event);
+    Ok(())
+}
+
+/// Persist the dispatching placeholder before calling the spawn tool. A failed
+/// write fails admission; it must never fall back to automatic sequential work.
+pub fn reserve_parallel(
+    session_id: &str,
+    task: &str,
+    workspace: Option<&str>,
+    store: &crate::store::Store,
+    events: &tokio::sync::broadcast::Sender<crate::types::CoreEvent>,
+) -> anyhow::Result<String> {
+    let id = enqueue_scoped(session_id, task, "parallel", "", "task__queue", workspace)
+        .map_err(anyhow::Error::msg)?;
+    let mut queues = queues().lock();
+    let state = queues
+        .get_mut(session_id)
+        .ok_or_else(|| anyhow::anyhow!("队列已清空"))?;
+    if let Err(error) = persist_items(
+        session_id,
+        &state.items,
+        state.batch.as_ref(),
+        store,
+        events,
+        "dispatching",
+    ) {
+        if let Some(item) = state.items.iter_mut().find(|t| t.id == id) {
+            item.status = "failed".into();
+            item.note = Some("派发占位保存失败；未启动，不自动重试".into());
+        }
+        return Err(error);
+    }
+    Ok(id)
+}
+
+pub(crate) fn bind_parallel(
+    session_id: &str,
+    task_id: &str,
+    spawn_id: &str,
+    store: &crate::store::Store,
+    events: &tokio::sync::broadcast::Sender<crate::types::CoreEvent>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(!spawn_id.is_empty(), "缺少 spawn 标识");
+    let mut queues = queues().lock();
+    let state = queues
+        .get_mut(session_id)
+        .ok_or_else(|| anyhow::anyhow!("队列占位不存在"))?;
+    anyhow::ensure!(
+        !state.items.iter().any(|t| t.spawn_id == spawn_id),
+        "spawn 已被关联"
+    );
+    let item = state
+        .items
+        .iter_mut()
+        .find(|t| t.id == task_id)
+        .ok_or_else(|| anyhow::anyhow!("队列占位不存在"))?;
+    anyhow::ensure!(
+        item.run_mode == "parallel" && item.status == "dispatching" && item.spawn_id.is_empty(),
+        "队列占位已派发或不可用"
+    );
+    item.spawn_id = spawn_id.into();
+    item.status = "running".into();
+    item.revision += 1;
+    if let Err(error) = persist_items(
+        session_id,
+        &state.items,
+        state.batch.as_ref(),
+        store,
+        events,
+        "spawn_bound",
+    ) {
+        let item = state.items.iter_mut().find(|t| t.id == task_id).unwrap();
+        item.status = "pending_recovery".into();
+        item.note = Some("子任务关联保存失败；禁止自动重放".into());
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Called from the persisted spawn lifecycle, not from model text or a parsed
+/// output ID. Repeated/foreign completion notifications are no-ops.
+pub fn complete_parallel(
+    record: &crate::store::SpawnExecutionRecord,
+    store: &crate::store::Store,
+    events: &tokio::sync::broadcast::Sender<crate::types::CoreEvent>,
+) -> anyhow::Result<bool> {
+    let Some(task_id) = record.queue_task_id.as_deref() else {
+        return Ok(false);
+    };
+    let Some(status) = queue_status_from_spawn(record) else {
+        return Ok(false);
+    };
+    let mut queues = queues().lock();
+    let Some(state) = queues.get_mut(&record.parent_session_id) else {
+        return Ok(false);
+    };
+    let Some(item) = state.items.iter_mut().find(|t| t.id == task_id) else {
+        return Ok(false);
+    };
+    if item.run_mode != "parallel" || item.spawn_id != record.spawn_id || item.status != "running" {
+        return Ok(false);
+    }
+    let previous = item.clone();
+    item.status = status.into();
+    item.note = record
+        .result
+        .as_ref()
+        .or(record.error.as_ref())
+        .map(|text| text.chars().take(500).collect());
+    item.finished_at = record.finished_at.clone();
+    item.revision += 1;
+    if let Err(error) = persist_items(
+        &record.parent_session_id,
+        &state.items,
+        state.batch.as_ref(),
+        store,
+        events,
+        "spawn_finished",
+    ) {
+        *state.items.iter_mut().find(|t| t.id == task_id).unwrap() = previous;
+        return Err(error);
+    }
+    Ok(true)
+}
+
+fn queue_status_from_spawn(record: &crate::store::SpawnExecutionRecord) -> Option<&'static str> {
+    match record.status.as_str() {
+        "done"
+            if record.effective_completion_reason()
+                == Some(crate::types::CompletionReason::Completed) =>
+        {
+            Some("done")
+        }
+        "failed" | "timeout" => Some("failed"),
+        "cancelled" => Some("cancelled"),
+        "blocked" | "in_progress" | "awaiting_decision" => Some("blocked"),
+        "interrupted" => Some("pending_recovery"),
+        _ => None,
+    }
+}
+
+/// A rejected dispatch remains terminal, never silently queued for a later
+/// wider-authority round. If a spawn is already bound, leave its lifecycle alone.
+pub fn fail_parallel_reservation(
+    session_id: &str,
+    task_id: &str,
+    reason: &str,
+    store: &crate::store::Store,
+    events: &tokio::sync::broadcast::Sender<crate::types::CoreEvent>,
+) -> anyhow::Result<()> {
+    let mut queues = queues().lock();
+    let Some(state) = queues.get_mut(session_id) else {
+        return Ok(());
+    };
+    let Some(item) = state.items.iter_mut().find(|t| t.id == task_id) else {
+        return Ok(());
+    };
+    if item.status != "dispatching" || !item.spawn_id.is_empty() {
+        return Ok(());
+    }
+    item.status = "failed".into();
+    item.note = Some(crate::tools::redact_str(reason).chars().take(500).collect());
+    item.finished_at = Some(crate::types::now_iso());
+    item.revision += 1;
+    persist_items(
+        session_id,
+        &state.items,
+        state.batch.as_ref(),
+        store,
+        events,
+        "dispatch_failed",
+    )
+}
+
+/// Repair a missed completion notification from the durable spawn record;
+/// polling does not execute work and duplicate notifications stay idempotent.
+pub fn reconcile_parallel(
+    session_id: &str,
+    store: &crate::store::Store,
+    events: &tokio::sync::broadcast::Sender<crate::types::CoreEvent>,
+) -> anyhow::Result<()> {
+    for item in list(session_id) {
+        if item.run_mode != "parallel" || item.status != "running" || item.spawn_id.is_empty() {
+            continue;
+        }
+        if let Some(record) = store.get_spawn_execution(&item.spawn_id)? {
+            if record.parent_session_id == session_id
+                && record.queue_task_id.as_deref() == Some(&item.id)
+            {
+                complete_parallel(&record, store, events)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 会话队列清空（会话删除时联动清理）
@@ -280,8 +828,8 @@ pub fn clear(session_id: &str) {
 /// 服务重启后的队列再物化（capability-parity 3.6「服务重启」）：队列注册表是
 /// 进程内存态（重启清零），但落库的 `task_queue.updated` 快照事件会让刷新
 /// 回放出**永远不会执行的虚假 queued/running 条目**。从事件尾取最后快照，
-/// 把未终态项（queued/running）以 `pending_recovery` 重新装回内存注册表
-/// （id/seq/来源/审计保留，run_mode 归一 queued）——不自动执行，等用户确认。
+/// 把未终态项以 `pending_recovery` 重新装回内存注册表；并行项优先按持久
+/// spawn 关联回读终态。未关联或仍运行的动作不自动执行，等用户确认。
 /// 返回受影响的会话数。
 pub fn rematerialize_from_events(session_id: &str, store: &crate::store::Store) -> usize {
     let evts = match store.list_events(session_id) {
@@ -296,34 +844,71 @@ pub fn rematerialize_from_events(session_id: &str, store: &crate::store::Store) 
         }
         let d = evt.get("payload")?;
         let items = d.get("items")?.as_array()?;
-        Some(items.clone())
+        Some((items.clone(), d.get("batch").cloned()))
     });
-    let Some(items) = snapshot else {
+    let Some((items, raw_batch)) = snapshot else {
         return 0;
     };
-    let mut recovered = Vec::new();
+    let spawn_records = store.list_spawn_executions(session_id).unwrap_or_default();
+    let mut materialized = Vec::new();
     for raw in items {
         let Ok(mut t) = serde_json::from_value::<QueuedTask>(raw.clone()) else {
             continue;
         };
-        if matches!(t.status.as_str(), "queued" | "running") {
-            t.status = "pending_recovery".into();
-            t.run_mode = "queued".into();
-            t.spawn_id.clear();
-            t.note = Some("服务重启：队列项转入待恢复，确认后可重新排队执行".into());
+        if matches!(t.status.as_str(), "queued" | "dispatching" | "running") {
+            let associated = (t.run_mode == "parallel")
+                .then(|| {
+                    spawn_records
+                        .iter()
+                        .find(|record| record.queue_task_id.as_deref() == Some(&t.id))
+                })
+                .flatten();
+            if let Some(record) = associated {
+                t.spawn_id = record.spawn_id.clone();
+                if let Some(status) = queue_status_from_spawn(record) {
+                    t.status = status.into();
+                    t.note = record
+                        .result
+                        .as_ref()
+                        .or(record.error.as_ref())
+                        .map(|text| text.chars().take(500).collect());
+                    t.finished_at = record.finished_at.clone();
+                } else {
+                    t.status = "pending_recovery".into();
+                    t.note =
+                        Some("服务重启：已关联子任务但尚无终态；先查询状态，不自动重放".into());
+                }
+            } else {
+                t.status = "pending_recovery".into();
+                t.note = Some(
+                    "服务重启：队列项转入待恢复；先核验已有子任务及外部效果，不自动重放".into(),
+                );
+            }
             t.revision += 1;
-            recovered.push(t);
+            materialized.push(t);
         }
     }
-    if recovered.is_empty() {
+    if materialized.is_empty() && raw_batch.is_none() {
         return 0;
     }
     let mut q = queues().lock();
     let state = q.entry(session_id.to_string()).or_default();
+    if let Some(raw_batch) = raw_batch {
+        if let Ok(mut batch) = serde_json::from_value::<QueueBatch>(raw_batch) {
+            if batch_is_active_status(&batch.status) {
+                batch.status = "pending_recovery".into();
+                batch.stop_requested = true;
+                batch.reason = Some("服务重启：已授权批次不会自动继续，需用户重新授权".into());
+            }
+            state.batch = Some(batch);
+        }
+    }
     let watermark = state.seq_watermark;
-    for t in recovered {
+    for t in materialized {
         state.seq_watermark = state.seq_watermark.max(t.seq);
-        state.items.push(t);
+        if !state.items.iter().any(|old| old.id == t.id) && !state.removed.contains(&t.id) {
+            state.items.push(t);
+        }
     }
     // 保留既有水位（防重启后 seq 回退重复）
     state.seq_watermark = state.seq_watermark.max(watermark);
@@ -376,6 +961,55 @@ mod tests {
         // running 状态不会被 dequeue_next 取走
         assert!(dequeue_next(sid).is_none());
         clear(sid);
+    }
+
+    #[test]
+    fn 并行占位不进入顺序出队且spawn完成幂等关联() {
+        let root = std::env::temp_dir().join(format!("exm-tq-parallel-{}", crate::types::new_id()));
+        let store = crate::store::Store::open(&root).unwrap();
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        let sid = "tq-parallel-lifecycle";
+        clear(sid);
+        let id = reserve_parallel(sid, "parallel", None, &store, &events).unwrap();
+        assert_eq!(get(sid, &id).unwrap().status, "dispatching");
+        assert!(dequeue_next(sid).is_none(), "占位不得泄漏到顺序路径");
+
+        let record = crate::store::SpawnExecutionRecord {
+            spawn_id: "sp-parallel-lifecycle".into(),
+            queue_task_id: Some(id.clone()),
+            parent_session_id: sid.into(),
+            parent_execution_id: Some("exec-parent".into()),
+            child_session_id: "child".into(),
+            agent_id: "agent".into(),
+            task_preview: "parallel".into(),
+            background: true,
+            started_at: crate::types::now_iso(),
+            finished_at: None,
+            status: "running".into(),
+            completion_reason: None,
+            result: None,
+            error: None,
+        };
+        store.put_spawn_execution(&record).unwrap();
+        bind_parallel(sid, &id, &record.spawn_id, &store, &events).unwrap();
+        assert_eq!(get(sid, &id).unwrap().status, "running");
+        let mut finished = record.clone();
+        finished.status = "done".into();
+        finished.completion_reason = Some(crate::types::CompletionReason::Completed);
+        finished.finished_at = Some(crate::types::now_iso());
+        finished.result = Some("verified runner result".into());
+        store.put_spawn_execution(&finished).unwrap();
+        assert!(complete_parallel(&finished, &store, &events).unwrap());
+        assert!(!complete_parallel(&finished, &store, &events).unwrap());
+        let completed = get(sid, &id).unwrap();
+        assert_eq!(completed.status, "done");
+        assert_eq!(completed.spawn_id, finished.spawn_id);
+        assert!(dequeue_next(sid).is_none(), "并行完成项不能重复顺序执行");
+
+        let queued = enqueue(sid, "queued", "queued", "").unwrap();
+        assert_eq!(dequeue_next(sid).unwrap().id, queued);
+        clear(sid);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     // ---- capability-parity 3.1：归属/序号/revision/来源/审计/跨会话拒绝 ----
@@ -540,7 +1174,7 @@ mod tests {
         assert_eq!(items[0].source, "webui", "来源保留");
         assert_eq!(items[0].id, q1, "id 稳定（编辑/移除仍可对准）");
 
-        // 终态项不复活：快照里 done 的条目再物化后不出现
+        // 终态项不复活：快照里 done 的条目再物化后不出现。
         set_status(sid, &q1, "done", None);
         let snapshot_done = serde_json::json!({
             "type": "task_queue.updated",
@@ -560,22 +1194,165 @@ mod tests {
         assert_eq!(n2, 0, "全终态快照不再物化");
         assert!(list(sid).is_empty());
 
-        // 旧格式（无 items）事件：跳过不炸、不产生虚假空队列
+        // 旧格式（无 items）事件：跳过不炸、不产生虚假空队列。
+        // 使用没有更早快照的独立会话，避免把“跳过旧事件”和“保留最近
+        // 的终态快照”混成同一个断言。
+        let legacy_sid = "tq-ses-legacy-event";
+        clear(legacy_sid);
         let env3 = crate::types::Envelope::new(
-            format!("session.{sid}.events"),
+            format!("session.{legacy_sid}.events"),
             "core",
             "broadcast",
             "event",
-            sid.to_string(),
+            legacy_sid.to_string(),
             serde_json::json!({
                 "type": "task_queue.updated",
                 "payload": { "action": "add", "queueId": "legacy-1", "seq": 1 },
             }),
         );
         store.append_event(&env3).unwrap();
-        clear(sid);
-        assert_eq!(rematerialize_from_events(sid, &store), 0);
+        assert_eq!(rematerialize_from_events(legacy_sid, &store), 0);
+        clear(legacy_sid);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn 重启恢复并行队列使用持久spawn关联且不重放() {
+        let tmp = std::env::temp_dir().join(format!(
+            "exm-tq-parallel-restart-{}",
+            crate::types::new_id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = crate::store::Store::open(&tmp).unwrap();
+        let sid = "tq-parallel-restart";
+        clear(sid);
+        let id = enqueue(sid, "并行恢复任务", "parallel", "sp-parallel-restart").unwrap();
+        let record = crate::store::SpawnExecutionRecord {
+            spawn_id: "sp-parallel-restart".into(),
+            queue_task_id: Some(id.clone()),
+            parent_session_id: sid.into(),
+            parent_execution_id: None,
+            child_session_id: "child-restart".into(),
+            agent_id: "agent".into(),
+            task_preview: "并行恢复任务".into(),
+            background: true,
+            started_at: crate::types::now_iso(),
+            finished_at: Some(crate::types::now_iso()),
+            status: "done".into(),
+            completion_reason: Some(crate::types::CompletionReason::Completed),
+            result: Some("真实子任务结果".into()),
+            error: None,
+        };
+        store.put_spawn_execution(&record).unwrap();
+        let snapshot = serde_json::json!({
+            "type": "task_queue.updated",
+            "payload": { "items": list(sid), "running": 1, "queued": 0 },
+        });
+        store
+            .append_event(&crate::types::Envelope::new(
+                format!("session.{sid}.events"),
+                "test",
+                "broadcast",
+                "event",
+                sid,
+                snapshot,
+            ))
+            .unwrap();
+        clear(sid);
+        assert_eq!(rematerialize_from_events(sid, &store), 1);
+        let recovered = get(sid, &id).unwrap();
+        assert_eq!(recovered.status, "done");
+        assert_eq!(recovered.spawn_id, record.spawn_id);
+        assert_eq!(recovered.note.as_deref(), Some("真实子任务结果"));
+        assert!(dequeue_next(sid).is_none());
+        clear(sid);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn 用户授权只捕获当时queued项并可停止批次() {
+        let sid = "tq-authorized-batch";
+        clear(sid);
+        let first = enqueue(sid, "第一项", "queued", "").unwrap();
+        let second = enqueue(sid, "第二项", "queued", "").unwrap();
+        let batch = authorize_batch(sid, "user:test", crate::types::ToolScope::Tools).unwrap();
+        assert_eq!(batch.task_ids, vec![first.clone(), second.clone()]);
+        assert_eq!(batch.status, "authorized");
+
+        let third = enqueue(sid, "授权后新增", "queued", "").unwrap();
+        let next = dequeue_next_batch(sid).unwrap();
+        assert_eq!(next.id, first);
+        set_status(sid, &next.id, "done", None);
+        assert_eq!(dequeue_next_batch(sid).unwrap().id, second);
+        assert!(
+            dequeue_next_batch(sid).is_none(),
+            "运行中的第二项不能重复出队"
+        );
+
+        let stopped = request_batch_stop(sid, "用户停止").unwrap();
+        assert_eq!(stopped.status, "stopped");
+        assert!(stopped.stop_requested);
+        assert_eq!(get(sid, &third).unwrap().status, "queued");
+        assert!(dequeue_next_batch(sid).is_none());
+        let resumed = authorize_batch(sid, "user:test", crate::types::ToolScope::Computer).unwrap();
+        assert_eq!(resumed.tool_scope, crate::types::ToolScope::Tools);
+        clear(sid);
+    }
+
+    #[test]
+    fn 批次重启恢复范围并保守待恢复且不自动出队() {
+        let root =
+            std::env::temp_dir().join(format!("exm-tq-batch-restart-{}", crate::types::new_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::store::Store::open(&root).unwrap();
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        let sid = "tq-batch-restart";
+        clear(sid);
+        enqueue(sid, "恢复后不得自动执行的第一项", "queued", "").unwrap();
+        enqueue(sid, "保留待恢复的第二项", "queued", "").unwrap();
+        let original = authorize_batch(sid, "user:test", crate::types::ToolScope::Tools).unwrap();
+        dequeue_next_batch(sid).expect("首项已进入运行态");
+        let items = list(sid);
+        let batch_snapshot = batch(sid);
+        persist_items(
+            sid,
+            &items,
+            batch_snapshot.as_ref(),
+            &store,
+            &events,
+            "batch_running",
+        )
+        .unwrap();
+
+        clear(sid);
+        assert_eq!(rematerialize_from_events(sid, &store), 1);
+        let recovered_batch = batch(sid).unwrap();
+        assert_eq!(recovered_batch.status, "pending_recovery");
+        assert!(recovered_batch.stop_requested);
+        assert_eq!(recovered_batch.tool_scope, original.tool_scope);
+        assert!(list(sid)
+            .iter()
+            .all(|task| task.status == "pending_recovery"));
+        assert!(dequeue_next_batch(sid).is_none(), "重启不得重放批次任务");
+        clear(sid);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn 阻塞批次不会自动吸收或执行授权后新增项() {
+        let sid = "tq-authorized-blocked";
+        clear(sid);
+        let first = enqueue(sid, "第一项", "queued", "").unwrap();
+        let second = enqueue(sid, "第二项", "queued", "").unwrap();
+        authorize_batch(sid, "user:test", crate::types::ToolScope::Tools).unwrap();
+        let next = dequeue_next_batch(sid).unwrap();
+        assert_eq!(next.id, first);
+        set_status(sid, &next.id, "failed", Some("预算耗尽".into()));
+        block_batch(sid, "预算耗尽");
+        assert_eq!(batch(sid).unwrap().status, "blocked");
+        assert_eq!(get(sid, &second).unwrap().status, "queued");
+        assert!(dequeue_next_batch(sid).is_none());
+        clear(sid);
     }
 }

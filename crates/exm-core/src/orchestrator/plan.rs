@@ -66,7 +66,7 @@ impl Orchestrator {
             format!("## 当前可调度子个体\n{registry_brief}\n\n")
         };
 
-        // 技能包清单（数据驱动）：命中触发词的技能会随派发自动携带
+        // 技能候选按本轮任务意图与触发标签筛选；完整正文仅按具体节点预算注入。
         // 技能来源被用户在本会话禁用：规划提示里不再出现技能目录——否则指挥体仍会
         // 看到并规划出依赖技能的派发（capability-parity 6.3；与派发路径 matched_skills 同闸）
         let skills_disabled = self
@@ -74,38 +74,14 @@ impl Orchestrator {
             .context_source_disabled(session_id, crate::context_files::SourceKind::Skills);
         let skill_brief = match if skills_disabled { Ok(Vec::new()) } else { self.registry.load_skills() } {
             Ok(sk) if !sk.is_empty() => {
-                let lines = sk
-                    .iter()
-                    .map(|s| {
-                        let agents = if s.agents.is_empty() {
-                            "全体".to_string()
-                        } else {
-                            s.agents.join("、")
-                        };
-                        format!(
-                            "- {}（{}）：触发 [{}]；适用 {}",
-                            s.id,
-                            s.name,
-                            if s.triggers.is_empty() {
-                                "—".into()
-                            } else {
-                                s.triggers.join("、")
-                            },
-                            agents
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(
-                        "
-",
-                    );
-                format!(
-                    "## 可用技能包
-{lines}
-
-技能维护：完成任务后若形成可复用流程**且本会话有真实成功证据**，用 skill_manage 提议为技能候选并附上证据（工具结果末尾〔回执 …〕的标识或工作区内文件路径）；候选经用户确认后才生效，没有证据的自述会被拒绝（触发词要具体、指令可执行）。
-"
-                )
+                let candidates = crate::skill_selection::candidate_brief(&sk, text);
+                if candidates.is_empty() {
+                    "## 技能沉淀\n完成任务后若形成可复用流程且本会话有真实成功证据，用 skill_manage 提议为技能候选并附上 evidence（工具结果末尾〔回执 …〕的标识或工作区内文件路径）；候选经用户确认后才生效，没有证据的自述会被拒绝（id 稳定、触发词具体、指令可执行）。\n".to_string()
+                } else {
+                    format!(
+                        "## 相关技能候选（完整正文按节点预算注入）\n{candidates}\n\n技能维护：完成任务后若形成可复用流程**且本会话有真实成功证据**，用 skill_manage 提议为技能候选并附上证据（工具结果末尾〔回执 …〕的标识或工作区内文件路径）；候选经用户确认后才生效，没有证据的自述会被拒绝（触发词要具体、指令可执行）。\n"
+                    )
+                }
             }
             _ => "## 技能沉淀\n完成任务后若形成可复用流程且本会话有真实成功证据，用 skill_manage 提议为技能候选并附上 evidence（工具结果末尾〔回执 …〕的标识或工作区内文件路径）；候选经用户确认后才生效，没有证据的自述会被拒绝（id 稳定、触发词具体、指令可执行）。\n".to_string(),
         };

@@ -851,6 +851,7 @@ impl Panel {
                                     serde_json::json!({
                                         "action": "add",
                                         "items": items,
+                                        "batch": exm_core::task_queue::batch(&state.session_id),
                                         "running": items.iter().filter(|t| t.status == "running").count(),
                                         "queued": queued,
                                     }),
@@ -877,6 +878,7 @@ impl Panel {
                         serde_json::json!({
                             "action": "clear",
                             "items": [],
+                            "batch": exm_core::task_queue::batch(&state.session_id),
                             "running": 0,
                             "queued": 0,
                         }),

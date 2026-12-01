@@ -6,7 +6,88 @@ impl ToolGateway {
     /// 读取工作区内图片文件 → data URL（computer 截图回灌视觉模型用）。
     /// 路径沙箱校验；仅支持常见图像格式，8MB 上限防误读。
     pub fn read_image_data_url(&self, rel_path: &str) -> Option<String> {
-        let p = self.resolve_safe(rel_path).ok()?;
+        let (_, mime, data) =
+            self.read_image_bytes_at_root(&self.effective_root(), rel_path, None)?;
+        Some(format!(
+            "data:{mime};base64,{}",
+            crate::computer::b64_encode(&data)
+        ))
+    }
+
+    pub(crate) fn read_image_data_url_for_session(
+        &self,
+        session_id: &str,
+        rel_path: &str,
+    ) -> Option<String> {
+        let (_, mime, data) = self.read_image_bytes_for_session(session_id, rel_path)?;
+        Some(format!(
+            "data:{mime};base64,{}",
+            crate::computer::b64_encode(&data)
+        ))
+    }
+
+    pub(crate) fn read_image_bytes_for_session(
+        &self,
+        session_id: &str,
+        path: &str,
+    ) -> Option<(String, &'static str, Vec<u8>)> {
+        let root = match self
+            .store
+            .get_session(session_id)
+            .ok()?
+            .and_then(|s| s.workspace)
+        {
+            Some(root) => crate::workspace::pinned(&root).ok()?,
+            None => self.workspace_for_session(session_id).canonicalize().ok()?,
+        };
+        self.read_image_bytes_at_root(&root, path, Some(session_id))
+    }
+
+    fn read_image_bytes_at_root(
+        &self,
+        root: &Path,
+        rel_path: &str,
+        session_id: Option<&str>,
+    ) -> Option<(String, &'static str, Vec<u8>)> {
+        let root = root.canonicalize().ok()?;
+        let raw = Path::new(rel_path);
+        let raw = if raw.is_absolute() {
+            raw.strip_prefix(&root).ok()?
+        } else {
+            raw
+        };
+        let mut path = root.clone();
+        for component in raw.components() {
+            match component {
+                std::path::Component::Normal(part) => {
+                    path.push(part);
+                    if std::fs::symlink_metadata(&path)
+                        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                    {
+                        return None;
+                    }
+                }
+                std::path::Component::CurDir => {}
+                _ => return None,
+            }
+        }
+        let canonical = path.canonicalize().ok()?;
+        if !canonical.starts_with(&root) || !canonical.is_file() {
+            return None;
+        }
+        let relative = canonical
+            .strip_prefix(&root)
+            .ok()?
+            .to_str()?
+            .replace('\\', "/");
+        if let Some(suffix) = relative.strip_prefix(".exmachina/mcp-images/") {
+            let (owner, _) = suffix.split_once('/')?;
+            if session_id.is_none_or(|session| owner != crate::mcp::image_session_key(session)) {
+                return None;
+            }
+        }
+        self.check_exec_home(&canonical).ok()?;
+        let p = canonical;
         let ext = p.extension()?.to_str()?.to_ascii_lowercase();
         let mime = match ext.as_str() {
             "png" => "image/png",
@@ -16,14 +97,23 @@ impl ToolGateway {
             "bmp" => "image/bmp",
             _ => return None,
         };
-        let data = std::fs::read(&p).ok()?;
-        if data.len() > 8 * 1024 * 1024 || !Self::image_header_matches(&ext, &data) {
+        if std::fs::metadata(&p).ok()?.len() > crate::mcp::MAX_MCP_IMAGE_BYTES as u64 {
             return None;
         }
-        Some(format!(
-            "data:{mime};base64,{}",
-            crate::computer::b64_encode(&data)
-        ))
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(
+                std::fs::File::open(&p).ok()?,
+                (crate::mcp::MAX_MCP_IMAGE_BYTES + 1) as u64,
+            ),
+            &mut data,
+        )
+        .ok()?;
+        if data.len() > crate::mcp::MAX_MCP_IMAGE_BYTES || !Self::image_header_matches(&ext, &data)
+        {
+            return None;
+        }
+        Some((relative, mime, data))
     }
 
     /// 文件扩展名只决定预期 MIME，不能代替格式校验；拒绝伪装成图像的任意字节。
@@ -38,6 +128,30 @@ impl ToolGateway {
         }
     }
 
+    pub(crate) fn shell_opts(&self, cmd: &str) -> ShellOpts {
+        ProcessPolicy {
+            root: &self.effective_root(),
+            security: &self.security,
+            sandbox: &self.sandbox,
+            create_env_dirs: true,
+        }
+        .shell_opts(cmd)
+    }
+}
+
+/// 终端和本地扩展共用身份、环境、工作区及隔离策略，不依赖工具网关的存储装配。
+pub(crate) struct ProcessPolicy<'a> {
+    pub root: &'a Path,
+    pub security: &'a SecurityConfig,
+    pub sandbox: &'a SandboxConfig,
+    pub create_env_dirs: bool,
+}
+
+impl ProcessPolicy<'_> {
+    fn effective_root(&self) -> PathBuf {
+        self.root.to_path_buf()
+    }
+
     /// 子进程环境（净化后）：白名单透传 + HOME/TMP 重定向到工作区内沙箱目录。
     /// 敏感变量（各类 KEY / TOKEN / SECRET）一律不外泄给工具子进程。
     pub(crate) fn sandbox_env(&self) -> Vec<(String, String)> {
@@ -50,8 +164,10 @@ impl ToolGateway {
         let base = self.effective_root().join(".exmachina").join("sandbox");
         let home = base.join("home");
         let tmp = base.join("tmp");
-        let _ = std::fs::create_dir_all(&home);
-        let _ = std::fs::create_dir_all(&tmp);
+        if self.create_env_dirs {
+            let _ = std::fs::create_dir_all(&home);
+            let _ = std::fs::create_dir_all(&tmp);
+        }
         out.retain(|(key, _)| !matches!(key.as_str(), "CARGO_HOME" | "RUSTUP_HOME"));
         out.push(("HOME".into(), home.display().to_string()));
         out.push(("USERPROFILE".into(), home.display().to_string()));

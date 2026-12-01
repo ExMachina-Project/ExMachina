@@ -1153,11 +1153,14 @@ pub async fn channel_inbound(
             restore_context(&core, &prev_group, &prev_single);
         }
         if let Err(e) = r {
-            let _ = core.events.send(CoreEvent {
-                kind: "run.error".into(),
-                session_id: sid,
-                payload: json!({ "message": e.to_string() }),
-            });
+            exm_core::types::broadcast_core_event(
+                &core.events,
+                CoreEvent {
+                    kind: "run.error".into(),
+                    session_id: sid,
+                    payload: json!({ "message": e.to_string() }),
+                },
+            );
         }
     });
     (

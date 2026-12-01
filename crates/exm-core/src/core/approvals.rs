@@ -578,17 +578,20 @@ impl Core {
                     )
                 })
                 .unwrap_or_default();
-            let _ = self.events.send(CoreEvent {
-                kind: "meta.applied".into(),
-                session_id: req.session_id.clone(),
-                payload: serde_json::json!({
-                    "approvalId": req.id,
-                    "ok": req.status == "executed",
-                    "command": req.command,
-                    "kind": p_kind,
-                    "target": p_target,
-                }),
-            });
+            crate::types::broadcast_core_event(
+                &self.events,
+                CoreEvent {
+                    kind: "meta.applied".into(),
+                    session_id: req.session_id.clone(),
+                    payload: serde_json::json!({
+                        "approvalId": req.id,
+                        "ok": req.status == "executed",
+                        "command": req.command,
+                        "kind": p_kind,
+                        "target": p_target,
+                    }),
+                },
+            );
             return Ok(req);
         }
         // root 提权审批单（[root] 前缀，agent-exec-confinement）：批准 = 以 root 身份
@@ -735,11 +738,18 @@ impl Core {
             meta_json: None,
         };
         self.store.add_approval(&req)?;
-        let _ = self.events.send(CoreEvent {
-            kind: "approval.required".into(),
-            session_id: String::new(),
-            payload: serde_json::json!({ "approvalId": req.id, "agentId": "webui", "command": command }),
-        });
+        crate::types::broadcast_core_event(
+            &self.events,
+            CoreEvent {
+                kind: "approval.required".into(),
+                session_id: String::new(),
+                payload: serde_json::json!({
+                    "approvalId": req.id,
+                    "agentId": "webui",
+                    "command": command,
+                }),
+            },
+        );
         Ok(req)
     }
 
@@ -774,8 +784,18 @@ impl Core {
             meta_json: Some(serde_json::to_string(&EditorGitAction { root, args })?),
         };
         self.store.add_approval(&req)?;
-        let _ = self.events.send(CoreEvent { kind: "approval.required".into(), session_id: String::new(),
-            payload: serde_json::json!({ "approvalId": req.id, "agentId": req.agent_id, "command": req.command }) });
+        crate::types::broadcast_core_event(
+            &self.events,
+            CoreEvent {
+                kind: "approval.required".into(),
+                session_id: String::new(),
+                payload: serde_json::json!({
+                    "approvalId": req.id,
+                    "agentId": req.agent_id,
+                    "command": req.command,
+                }),
+            },
+        );
         Ok(req)
     }
 

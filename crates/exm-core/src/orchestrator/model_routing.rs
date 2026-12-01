@@ -31,6 +31,26 @@ pub struct RoutingPreview {
 }
 
 impl Orchestrator {
+    /// Conservative character budget shared by the in-round transcript limiter.
+    /// If any fallback candidate has an unknown window, leave the request untouched
+    /// rather than claiming a bound that the selected model cannot be verified to fit.
+    pub(super) fn context_budget_chars(
+        &self,
+        chain: &crate::provider::ModelChain,
+    ) -> Option<usize> {
+        let windows = chain
+            .candidates
+            .iter()
+            .map(|(profile, _, model)| self.model_pool.context_window(profile, model))
+            .collect::<Option<Vec<_>>>()?;
+        let window = windows.into_iter().min()?;
+        let ratio = self.tools.context_budget_ratio();
+        Some(
+            ((window as f64 * ratio).floor() as usize)
+                .saturating_mul(crate::budget::CHARS_PER_TOKEN),
+        )
+    }
+
     /// Auxiliary calls before a chat round (voice input, proactive evaluation) use the
     /// channel's explicit target without changing the process-wide active target.
     pub async fn target_model(
@@ -154,27 +174,84 @@ impl Orchestrator {
             })
         }));
         let weak = Arc::downgrade(self);
-        self.tools.set_spawn_executor(Arc::new(move|agent,session,task,tools| {
-            let weak=weak.clone();
-            let agent=agent.to_string();let session=session.to_string();let task=task.to_string();
-            Box::pin(async move {
-                let router=weak.upgrade().ok_or_else(||anyhow::anyhow!("运行时已释放"))?;
-                let session_data = router.store.get_session(&session)?;
-                let workspace = session_data.as_ref().and_then(|s| s.workspace.as_deref()).map(crate::workspace::pinned).transpose()?;
-                let context=session_data.and_then(|s|crate::core::sessions::parse_session_scope(&router.registry,&s.group_id));
-                anyhow::ensure!(workspace.is_none() || context.is_some(), "项目会话的对话对象已不存在");
-                let caller=crate::model_routing::ModelCaller {agent_id:agent.clone(),session_id:session.clone()};
-                crate::workspace::scope(workspace, crate::registry::round_scope_decl::ROUND_SCOPE.scope(context,crate::model_routing::MODEL_CALLER.scope(caller,async {
-                    let mut def=router.routing_agent(&agent).ok_or_else(||anyhow::anyhow!("派生任务的调用智能体不存在：{agent}"))?;
-                    let chain=router.resolve_agent_chain(&def,ModelPurpose::Chat,&task,&session,None).await?;
-                    def.tools=tools;
-                    def.identifier=format!("spawn-of-{agent}");
-                    def.tier=Tier::Unit;
-                    crate::model_routing::SPAWN_CALLER.scope(crate::model_routing::ModelCaller {agent_id:agent.clone(),session_id:session.clone()},
-                        router.unit_runtime.chat_execute(&def,format!("# 派生子智能体\n你独立执行封闭子任务，只能使用任务书和本次工具；不要假定持有主会话历史。完成后输出真实结果与缺口。\n## 任务书\n{task}"),vec![],&session,&format!("{session}:spawn"),chain,false,ToolScope::Tools,|_|{})).await
-                }))).await
-            })
-        }));
+        self.tools.set_spawn_outcome_executor(Arc::new(
+            move |agent, session, task, tools| {
+                let weak = weak.clone();
+                let agent = agent.to_string();
+                let session = session.to_string();
+                let task = task.to_string();
+                Box::pin(async move {
+                    let router = weak
+                        .upgrade()
+                        .ok_or_else(|| anyhow::anyhow!("运行时已释放"))?;
+                    let session_data = router.store.get_session(&session)?;
+                    let workspace = session_data
+                        .as_ref()
+                        .and_then(|s| s.workspace.as_deref())
+                        .map(crate::workspace::pinned)
+                        .transpose()?;
+                    let context = session_data.and_then(|s| {
+                        crate::core::sessions::parse_session_scope(&router.registry, &s.group_id)
+                    });
+                    anyhow::ensure!(
+                        workspace.is_none() || context.is_some(),
+                        "项目会话的对话对象已不存在"
+                    );
+                    let caller = crate::model_routing::ModelCaller {
+                        agent_id: agent.clone(),
+                        session_id: session.clone(),
+                    };
+                    // scope 只携带指针，避免派生对话的大 future 在多层 task-local
+                    // 包装中反复占用默认 2MB 栈；不改变执行器或线程栈大小。
+                    let run = Box::pin(async {
+                        let mut def = router.routing_agent(&agent).ok_or_else(|| {
+                            anyhow::anyhow!("派生任务的调用智能体不存在：{agent}")
+                        })?;
+                        let chain = router
+                            .resolve_agent_chain(&def, ModelPurpose::Chat, &task, &session, None)
+                            .await?;
+                        let context_budget_chars = router.context_budget_chars(&chain);
+                        def.tools = tools.builtins;
+                        def.identifier = agent.clone();
+                        def.tier = Tier::Unit;
+                        let round = Box::pin(router.unit_runtime.chat_execute_with_context_budget_outcome(
+                            &def,
+                            format!("# 派生子智能体\n你独立执行封闭子任务，只能使用任务书和本次工具；不要假定持有主会话历史。完成后输出真实结果与缺口。\n## 任务书\n{task}"),
+                            vec![],
+                            &session,
+                            &session,
+                            chain,
+                            false,
+                            ToolScope::Tools,
+                            false,
+                            context_budget_chars,
+                            |_| {},
+                        ));
+                        crate::model_routing::SPAWN_CALLER
+                            .scope(
+                                crate::model_routing::ModelCaller {
+                                    agent_id: agent.clone(),
+                                    session_id: session.clone(),
+                                },
+                                round,
+                            )
+                            .await
+                            .map(|outcome| crate::runtime::SpawnExecutionOutput {
+                                text: outcome.text,
+                                completion_reason: outcome.completion_reason,
+                            })
+                    });
+                    crate::workspace::scope(
+                        workspace,
+                        crate::registry::round_scope_decl::ROUND_SCOPE.scope(
+                            context,
+                            crate::model_routing::MODEL_CALLER.scope(caller, run),
+                        ),
+                    )
+                    .await
+                })
+            },
+        ));
     }
 
     pub fn purpose_ready(&self, def: &AgentDefinition, purpose: ModelPurpose) -> bool {
@@ -200,12 +277,9 @@ impl Orchestrator {
         session: &str,
         params: crate::compaction::CompactParams,
     ) -> anyhow::Result<crate::compaction::Compacted> {
-        let messages = self.store.list_messages(session, 500)?;
+        let messages = self.store.list_messages(session, 0)?;
         let state = self.store.get_session(session)?;
-        let upto = messages.len().saturating_sub(params.keep);
-        let needed = !params.sliding
-            && crate::compaction::compact_trigger(&messages, &params).0
-            && state.as_ref().and_then(|s| s.summary_upto) != Some(upto);
+        let needed = crate::compaction::compaction_needed(&messages, state.as_ref(), &params);
         let (provider, model) = if needed {
             let (_, provider, model) = self
                 .resolve_agent_model(

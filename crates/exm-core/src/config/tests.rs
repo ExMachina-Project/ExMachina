@@ -42,6 +42,24 @@ mod config_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn 只读配置加载不创建目录或回写迁移() {
+        let dir = std::env::temp_dir().join(format!("exm-cfg-readonly-{}", uuid::Uuid::new_v4()));
+        let state = dir.join(".exmachina");
+        assert!(!state.exists());
+        let _ = ExmConfig::load_readonly(&dir);
+        assert!(!state.exists(), "只读配置检查不得创建状态目录");
+
+        std::fs::create_dir_all(&state).unwrap();
+        let config_path = state.join("config.json");
+        std::fs::write(&config_path, r#"{"configVersion":1,"maxConcurrency":4}"#).unwrap();
+        let before = std::fs::read(&config_path).unwrap();
+        let cfg = ExmConfig::load_readonly(&dir);
+        assert_eq!(cfg.max_concurrency, 4);
+        assert_eq!(std::fs::read(&config_path).unwrap(), before);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// v1 → 当前版本迁移：补齐新段；既有安装群聊门控显式置关（保持升级前行为）；
     /// 迁移结果回写配置文件（版本号 + 新段落盘）
     #[test]

@@ -409,10 +409,11 @@ impl Orchestrator {
                 order.model_selection.as_ref(),
             )
             .await?;
+        let context_budget_chars = self.context_budget_chars(&chain);
         // 工作者端本地执行：过程归集键与用量同键（无子会话概念）。
         // 能力边界已在上游裁剪进 order.tool_allowlist，工作者端按完整档执行即可。
         self.unit_runtime
-            .execute(
+            .execute_with_context_budget(
                 def,
                 order,
                 chain,
@@ -420,6 +421,7 @@ impl Orchestrator {
                 session_id,
                 attach_images,
                 ToolScope::Computer,
+                context_budget_chars,
                 on_delta,
             )
             .await
@@ -653,7 +655,7 @@ impl Orchestrator {
         session_id: &str,
         goal: &str,
         scope: ToolScope,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<CompletionReason> {
         self.run_round(session_id, goal, scope).await
     }
 
@@ -664,11 +666,13 @@ impl Orchestrator {
     pub(crate) async fn finalize_round(
         self: &Arc<Self>,
         session_id: &str,
-        result: anyhow::Result<()>,
+        result: anyhow::Result<CompletionReason>,
         scope: ToolScope,
     ) -> anyhow::Result<()> {
+        let completion_reason = completion_reason_for_round(session_id, &result);
+        let task_completed = result.is_ok() && completion_reason == CompletionReason::Completed;
         // onRunEnd 钩子：一轮收束（成功或失败）时触发，可做通知/留痕/指标
-        let hook_status = if result.is_ok() { "done" } else { "error" };
+        let hook_status = if task_completed { "done" } else { "error" };
         for note in self
             .tools
             .run_end_hooks(hook_status, session_id, &self.orch_id())
@@ -683,7 +687,10 @@ impl Orchestrator {
             self.emit(
                 session_id,
                 "run.error",
-                serde_json::json!({ "message": err.to_string() }),
+                serde_json::json!({
+                    "message": err.to_string(),
+                    "completionReason": completion_reason.key(),
+                }),
             );
             let _ = self.store.add_message(
                 session_id,
@@ -693,17 +700,47 @@ impl Orchestrator {
             );
         }
         // 轮次快照（9.1）：每轮收束原子落一条（消息游标 + 检查点链 + 用量），undo / 编辑重发 / fork 基座
-        self.record_turn_snapshot(session_id, if result.is_ok() { "done" } else { "failed" });
+        self.record_turn_snapshot(session_id, completion_reason);
         // 任务队列收束钩子（task-queue）：本轮结束后出队下一条排队任务继续跑。
         // 失败/取消（capability-parity 3.6，session-steering spec「运行异常结束」）：
         // 不自动出队下一条（失败原因未明时连环跑可能重复踩坑）；剩余 queued 项
         // 迁移 pending_recovery 并发快照事件提示用户，不隐式继续、不虚报完成。
-        if let Err(e) = &result {
+        if completion_reason == CompletionReason::Cancelled
+            && crate::round_trace::is_cancelled(session_id)
+        {
+            // An explicit user stop preserves queued intent unchanged. It must
+            // neither drain the queue nor convert it to recovery work.
+            if crate::task_queue::batch_is_active(session_id)
+                || crate::task_queue::batch_is_authorized(session_id)
+            {
+                crate::task_queue::request_batch_stop(session_id, "用户停止当前队列批次");
+                self.emit_task_queue_snapshot(session_id, "stop");
+            }
+        } else if crate::task_queue::batch_is_active(session_id) {
+            let reason = result
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("任务终态为 {}，不能继续批次", completion_reason.key()));
+            crate::task_queue::block_batch(session_id, &reason);
+            self.emit_task_queue_snapshot(session_id, "blocked");
+        } else if crate::task_queue::batch_is_authorized(session_id) {
+            // A user-authorized batch has its own runner. An unrelated round
+            // must neither consume its first item nor turn it into recovery.
+        } else if let Err(e) = &result {
             self.mark_queue_pending_recovery(session_id, &e.to_string());
+        } else if !task_completed {
+            self.mark_queue_pending_recovery(
+                session_id,
+                &format!(
+                    "任务终态为 {}，不能作为完成推进队列",
+                    completion_reason.key()
+                ),
+            );
         } else if !self.queue_draining.lock().contains(session_id) {
-            self.drain_task_queue(session_id, scope).await;
+            self.drain_task_queue(session_id, scope, None).await;
         }
-        result
+        result.map(|_| ())
     }
 
     /// 失败/超时/取消后的队列收束：剩余 queued → pending_recovery（快照事件广播+
@@ -724,18 +761,17 @@ impl Orchestrator {
                 Some(format!("前序轮次异常收束（{reason}），待用户确认后恢复")),
             );
         }
-        let items = crate::task_queue::list(session_id);
-        let queued = items.iter().filter(|t| t.status == "queued").count();
-        let running = items.iter().filter(|t| t.status == "running").count();
+        let snapshot = crate::task_queue::snapshot(session_id);
         self.emit(
             session_id,
             "task_queue.updated",
             serde_json::json!({
                 "action": "pending_recovery",
                 "reason": reason,
-                "items": items,
-                "running": running,
-                "queued": queued,
+                "items": snapshot.items,
+                "batch": snapshot.batch,
+                "running": snapshot.running,
+                "queued": snapshot.queued,
             }),
         );
         let _ = self.store.add_message(
@@ -754,7 +790,38 @@ impl Orchestrator {
     /// 作为正常轮次执行（预算/锁/快照/事件全复用既有链路）。
     /// 在调用方（handle_user_message_scoped 收束钩子）已持轮次锁的异步上下文里
     /// 直接 await——串行语义天然成立；并行任务不经此处（spawn 已在跑）。
-    async fn drain_task_queue(self: &Arc<Self>, session_id: &str, scope: ToolScope) {
+    pub(crate) fn emit_task_queue_snapshot(&self, session_id: &str, action: &str) {
+        let snapshot = crate::task_queue::snapshot(session_id);
+        self.emit(
+            session_id,
+            "task_queue.updated",
+            serde_json::json!({
+                "action": action,
+                "items": snapshot.items,
+                "batch": snapshot.batch,
+                "running": snapshot.running,
+                "queued": snapshot.queued,
+            }),
+        );
+    }
+
+    pub(crate) async fn run_authorized_queue(
+        self: &Arc<Self>,
+        session_id: &str,
+        scope: ToolScope,
+        batch_id: &str,
+    ) -> anyhow::Result<()> {
+        self.drain_task_queue(session_id, scope, Some(batch_id))
+            .await;
+        Ok(())
+    }
+
+    async fn drain_task_queue(
+        self: &Arc<Self>,
+        session_id: &str,
+        scope: ToolScope,
+        authorized_batch_id: Option<&str>,
+    ) {
         // 防递归标记（DrainingGuard RAII： panic 也摘除）
         struct DrainingGuard<'a>(
             &'a parking_lot::Mutex<std::collections::HashSet<String>>,
@@ -768,73 +835,148 @@ impl Orchestrator {
         self.queue_draining.lock().insert(session_id.to_string());
         let _guard = DrainingGuard(&self.queue_draining, session_id.to_string());
 
-        // 用户停止过本轮 → 队列任务不再自动执行（停止语义覆盖队列）
-        if crate::round_trace::is_cancelled(session_id) {
-            return;
-        }
-        let Some(task) = crate::task_queue::dequeue_next(session_id) else {
-            return;
-        };
-        let note = format!("任务队列出队自动执行（{}）", task.id);
-        let items = crate::task_queue::list(session_id);
-        let queued = items.iter().filter(|t| t.status == "queued").count();
-        self.emit(
-            session_id,
-            "task_queue.updated",
-            serde_json::json!({
-                "items": items,
-                "running": 1,
-                "queued": queued,
-                "dequeued": task.id,
-            }),
-        );
-        // 落库为 user 消息（queue:auto 标记进 agent_id，展示层区分自动出队与真人输入）
-        let msg = self.store.add_message(
-            session_id,
-            MessageRole::User,
-            Some("queue:auto"),
-            vec![Statement::new(
-                SpeechTag::要求,
-                format!("{}\n{}", note, task.task),
-            )],
-        );
-        if let Ok(m) = &msg {
-            // 出队任务也可能带附件元数据（罕见：入队轮附件残留）——一致性回填
-            let inbound = crate::inbox_stash::take(session_id);
-            if !inbound.is_empty() {
-                self.store.attach_inbound(session_id, &m.id, inbound);
+        loop {
+            if let Some(batch_id) = authorized_batch_id {
+                if !crate::task_queue::batch_is_owned_active(session_id, batch_id) {
+                    return;
+                }
             }
-        }
-        let round = self.run_round(session_id, &task.task, scope).await;
-        let (status, note) = match &round {
-            Ok(()) => ("done", None),
-            Err(e) => ("failed", Some(e.to_string())),
-        };
-        crate::task_queue::set_status(session_id, &task.id, status, note);
-        // 终态快照事件（capability-parity 3.5）：出队执行收束后回填终态——
-        // 广播 + 落库（可回放），前端队列条从 running 迁移到终态，不虚挂。
-        {
-            let items = crate::task_queue::list(session_id);
-            let queued = items.iter().filter(|t| t.status == "queued").count();
-            let running = items.iter().filter(|t| t.status == "running").count();
+            // 用户停止过本轮 → 队列任务不再自动执行（停止语义覆盖队列）。
+            if crate::round_trace::is_cancelled(session_id) {
+                if crate::task_queue::batch_is_active(session_id) {
+                    crate::task_queue::request_batch_stop(session_id, "用户停止当前队列批次");
+                    self.emit_task_queue_snapshot(session_id, "stop");
+                }
+                return;
+            }
+            let batch_mode = if authorized_batch_id.is_some() {
+                true
+            } else {
+                crate::task_queue::batch_is_active(session_id)
+                    || crate::task_queue::batch_is_authorized(session_id)
+            };
+            if batch_mode && crate::task_queue::batch_has_queued_task(session_id) {
+                if let Some(reason) = self.tools.task_queue_budget_exhaustion(session_id, scope) {
+                    crate::task_queue::block_batch(session_id, &reason);
+                    self.emit_task_queue_snapshot(session_id, "blocked");
+                    return;
+                }
+            }
+            let task = if batch_mode {
+                crate::task_queue::dequeue_next_batch(session_id)
+            } else {
+                crate::task_queue::dequeue_next(session_id)
+            };
+            let Some(task) = task else {
+                if batch_mode {
+                    crate::task_queue::finish_batch_if_complete(session_id);
+                    self.emit_task_queue_snapshot(session_id, "finish");
+                }
+                return;
+            };
+            let note = format!("任务队列出队自动执行（{}）", task.id);
+            let snapshot = crate::task_queue::snapshot(session_id);
             self.emit(
                 session_id,
                 "task_queue.updated",
                 serde_json::json!({
-                    "action": "finish",
-                    "queueId": task.id,
-                    "items": items,
-                    "running": running,
-                    "queued": queued,
+                    "action": "dequeue",
+                    "items": snapshot.items,
+                    "batch": snapshot.batch,
+                    "running": snapshot.running,
+                    "queued": snapshot.queued,
+                    "dequeued": task.id,
                 }),
             );
+            // 落库为 user 消息（queue:auto 标记进 agent_id，展示层区分自动出队与真人输入）
+            let msg = self.store.add_message(
+                session_id,
+                MessageRole::User,
+                Some("queue:auto"),
+                vec![Statement::new(
+                    SpeechTag::要求,
+                    format!("{}\n{}", note, task.task),
+                )],
+            );
+            if let Ok(m) = &msg {
+                let inbound = crate::inbox_stash::take(session_id);
+                if !inbound.is_empty() {
+                    self.store.attach_inbound(session_id, &m.id, inbound);
+                }
+            }
+            let round = self.run_round(session_id, &task.task, scope).await;
+            let completion_reason = completion_reason_for_round(session_id, &round);
+            let status = match completion_reason {
+                CompletionReason::Completed => "done",
+                CompletionReason::Cancelled => "cancelled",
+                CompletionReason::TimedOut | CompletionReason::Failed => "failed",
+                CompletionReason::InProgress
+                | CompletionReason::Blocked
+                | CompletionReason::AwaitingDecision => "blocked",
+            };
+            if let Some(batch_id) = authorized_batch_id {
+                if !crate::task_queue::batch_is_owned_active(session_id, batch_id) {
+                    if crate::task_queue::batch_is_stopped_for(session_id, batch_id) {
+                        crate::task_queue::set_status(
+                            session_id,
+                            &task.id,
+                            "cancelled",
+                            Some("用户停止当前队列批次".into()),
+                        );
+                        self.emit_task_queue_snapshot(session_id, "stop");
+                    }
+                    return;
+                }
+            }
+            let note = if completion_reason == CompletionReason::Completed {
+                None
+            } else {
+                Some(match &round {
+                    Err(error) => format!("{}：{}", completion_reason.key(), error),
+                    Ok(_) => format!("任务终态为 {}，未标记为完成", completion_reason.key()),
+                })
+            };
+            crate::task_queue::set_status(session_id, &task.id, status, note.clone());
+            self.emit_task_queue_snapshot(session_id, "finish");
+            if completion_reason != CompletionReason::Completed {
+                if batch_mode {
+                    if completion_reason == CompletionReason::Cancelled
+                        && crate::round_trace::is_cancelled(session_id)
+                    {
+                        crate::task_queue::request_batch_stop(session_id, "用户停止当前队列批次");
+                    } else {
+                        crate::task_queue::block_batch(
+                            session_id,
+                            note.as_deref().unwrap_or("排队任务未完成"),
+                        );
+                    }
+                    self.emit_task_queue_snapshot(session_id, "blocked");
+                } else {
+                    self.mark_queue_pending_recovery(
+                        session_id,
+                        note.as_deref().unwrap_or("排队任务未完成"),
+                    );
+                }
+                return;
+            }
+            if !batch_mode {
+                return;
+            }
+            if let Some(batch) = crate::task_queue::finish_batch_if_complete(session_id) {
+                if batch.status == "done" || batch.stop_requested {
+                    self.emit_task_queue_snapshot(session_id, "finish");
+                    return;
+                }
+            }
         }
-        // 单会话一次钩子只出队一条：剩余任务等下一次真实输入的收束钩子继续
-        // （避免一次收束连环跑整条队列把会话独占太久——用户随时可插话）
     }
 
     /// 停止轮次的统一收束：停止陈述作为最终消息（含过程数据），审计事件落账
-    fn finish_stopped_round(&self, session_id: &str, tools_executed: usize) -> anyhow::Result<()> {
+    fn finish_stopped_round(
+        &self,
+        session_id: &str,
+        tools_executed: usize,
+    ) -> anyhow::Result<CompletionReason> {
         let text = format!(
             "【警告】本轮已被用户停止（已执行 {} 次工具调用）。",
             tools_executed
@@ -862,22 +1004,32 @@ impl Orchestrator {
             "run.finished",
             serde_json::json!({
                 "routeLevel": "STOPPED",
+                "completionReason": crate::types::CompletionReason::Cancelled.key(),
                 "agentId": self.orch_id(),
                 "statements": [ { "tag": "警告", "text": "本轮已被用户停止。" } ],
                 "stopped": true,
                 "artifacts": self.store.outbox_drain_with_children(session_id).unwrap_or_default()
             }),
         );
-        Ok(())
+        Ok(CompletionReason::Cancelled)
     }
 
     /// 轮次快照记录：turn = 既有快照数 + 1；游标 = 当前消息条数；
     /// 检查点链 = 本轮写类工具登记的检查点引用（读出即清）；用量 = 本轮增量（台账差分）
-    fn record_turn_snapshot(&self, session_id: &str, status: &str) {
-        let turn = match self.store.latest_turn_snapshot(session_id) {
-            Ok(Some(last)) => last.turn + 1,
-            _ => 1,
+    fn record_turn_snapshot(&self, session_id: &str, completion_reason: CompletionReason) {
+        let status = if completion_reason == CompletionReason::Completed {
+            "done"
+        } else {
+            completion_reason.key()
         };
+        let previous_snapshots = self
+            .store
+            .list_turn_snapshots(session_id)
+            .unwrap_or_default();
+        let turn = previous_snapshots
+            .last()
+            .map(|last| last.turn + 1)
+            .unwrap_or(1);
         let count = self
             .store
             .list_messages(session_id, 0)
@@ -888,26 +1040,16 @@ impl Orchestrator {
             .drain_checkpoint_refs(session_id)
             .unwrap_or_default();
         let (p, c, _) = self.store.usage_total(session_id);
-        let (prev_p, prev_c) = match turn {
-            1 => (0, 0),
-            _ => match self
-                .store
-                .list_turn_snapshots(session_id)
-                .ok()
-                .and_then(|l| l.last().cloned())
-            {
-                Some(last) => (last.prompt_tokens, last.completion_tokens),
-                None => (0, 0),
-            },
-        };
+        let (prompt_tokens, completion_tokens) =
+            Self::turn_usage_delta((p, c), &previous_snapshots);
         let snap = TurnSnapshot {
             id: format!("{session_id}:{turn}"),
             session_id: session_id.to_string(),
             turn,
             message_count: count,
             checkpoint_ids,
-            prompt_tokens: p.saturating_sub(prev_p),
-            completion_tokens: c.saturating_sub(prev_c),
+            prompt_tokens,
+            completion_tokens,
             status: status.to_string(),
             created_at: now_iso(),
         };
@@ -915,8 +1057,26 @@ impl Orchestrator {
         self.emit(
             session_id,
             "turn.snapshotted",
-            serde_json::json!({ "turn": turn, "messageCount": count, "status": status }),
+            serde_json::json!({
+                "turn": turn, "messageCount": count, "status": status,
+                "completionReason": completion_reason.key(),
+            }),
         );
+    }
+
+    /// `usage_total` is cumulative; turn snapshots store deltas. Sum every prior
+    /// delta before subtracting so the third and later turns remain exact.
+    fn turn_usage_delta(cumulative: (u64, u64), previous: &[TurnSnapshot]) -> (u64, u64) {
+        let consumed = previous.iter().fold((0u64, 0u64), |(p, c), snapshot| {
+            (
+                p.saturating_add(snapshot.prompt_tokens),
+                c.saturating_add(snapshot.completion_tokens),
+            )
+        });
+        (
+            cumulative.0.saturating_sub(consumed.0),
+            cumulative.1.saturating_sub(consumed.1),
+        )
     }
 
     /// 智能体模式直接执行轮(常见单 agent 应用同款):系统提示 + 会话历史 + 工具循环,
@@ -926,7 +1086,7 @@ impl Orchestrator {
         session_id: &str,
         text: &str,
         scope: ToolScope,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<CompletionReason> {
         self.emit(
             session_id,
             "run.progress",
@@ -1201,11 +1361,12 @@ impl Orchestrator {
             }
         };
 
-        let final_text = self
+        let context_budget_chars = self.context_budget_chars(&chain);
+        let outcome = match self
             .unit_runtime
             // 系统提示已由上面注入过分层上下文段（并落了 context.sources 事件）：
             // 声明 already_has_context，执行器不再注入第二遍
-            .chat_execute_with_context(
+            .chat_execute_with_context_budget_outcome(
                 &def,
                 system_prompt,
                 history,
@@ -1215,9 +1376,32 @@ impl Orchestrator {
                 true,
                 scope,
                 true,
+                context_budget_chars,
                 on_delta,
             )
-            .await?;
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let reason = completion_reason_for_error(session_id, &error.to_string());
+                self.emit(
+                    session_id,
+                    "run.finished",
+                    serde_json::json!({
+                        "routeLevel": "direct",
+                        "completionReason": reason.key(),
+                        "agentId": def.identifier,
+                        "error": crate::tools::redact_str(&error.to_string()),
+                    }),
+                );
+                return Err(error);
+            }
+        };
+        let completion_reason = outcome.completion_reason;
+        let final_text = match completion_reason {
+            crate::types::CompletionReason::Completed => outcome.text,
+            reason => format!("{}\n\n【执行状态：{}】", outcome.text, reason.key()),
+        };
 
         // Super Agent 停机三态可观测（assistant-parity 实验可观测）：深度委托
         // 会话的非空产出按停机类型标记落事件流——事件页可按 delivered/
@@ -1225,7 +1409,19 @@ impl Orchestrator {
         let super_on = self.config_snapshot.read().experiments.super_agent;
         let (thinking, tool_calls, steps) = crate::round_trace::drain(session_id);
         let halt_kind = if super_on {
-            let k = crate::autonomy::parse_halt_kind(&final_text);
+            let k = match completion_reason {
+                crate::types::CompletionReason::Completed => {
+                    crate::autonomy::parse_halt_kind(&final_text)
+                }
+                crate::types::CompletionReason::AwaitingDecision => {
+                    crate::autonomy::HaltKind::NeedsDecision
+                }
+                crate::types::CompletionReason::InProgress
+                | crate::types::CompletionReason::Blocked
+                | crate::types::CompletionReason::Cancelled
+                | crate::types::CompletionReason::TimedOut
+                | crate::types::CompletionReason::Failed => crate::autonomy::HaltKind::Blocked,
+            };
             let preview: String = final_text.chars().take(120).collect();
             self.emit(
                 session_id,
@@ -1255,13 +1451,14 @@ impl Orchestrator {
             "run.finished",
             serde_json::json!({
                 "routeLevel": "direct",
+                "completionReason": completion_reason.key(),
                 "agentId": def.identifier,
                 "statements": statements,
                 "haltKind": halt_kind,
                 "artifacts": self.store.outbox_drain_with_children(session_id).unwrap_or_default(),
             }),
         );
-        Ok(())
+        Ok(completion_reason)
     }
 
     /// 与子个体单独对话（桌面端子代理会话）：复用个体执行回路（工具循环/人格与派发执行一致），
@@ -1285,6 +1482,18 @@ impl Orchestrator {
         text: &str,
         origin: Option<&str>,
     ) -> anyhow::Result<()> {
+        self.unit_direct_round_origin_outcome(session_id, agent_identifier, text, origin)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn unit_direct_round_origin_outcome(
+        self: &Arc<Self>,
+        session_id: &str,
+        agent_identifier: &str,
+        text: &str,
+        origin: Option<&str>,
+    ) -> anyhow::Result<CompletionReason> {
         // 解析个体：组内子个体优先，其次独立智能体
         let def = self
             .registry
@@ -1384,6 +1593,7 @@ impl Orchestrator {
                 None,
             )
             .await?;
+        let context_budget_chars = self.context_budget_chars(&chain);
         // 分层上下文文件（capability-parity 6.1/6.2）：单体直连同口径注入
         {
             let workspace = crate::workspace::current()
@@ -1456,11 +1666,11 @@ impl Orchestrator {
             }
         };
 
-        let final_text = self
+        let outcome = match self
             .unit_runtime
             // 系统提示已由上面注入过分层上下文段（并落了 context.sources 事件）：
             // 声明 already_has_context，执行器不再注入第二遍
-            .chat_execute_with_context(
+            .chat_execute_with_context_budget_outcome(
                 &def,
                 system_prompt,
                 history,
@@ -1470,9 +1680,32 @@ impl Orchestrator {
                 true,
                 ToolScope::Computer,
                 true,
+                context_budget_chars,
                 on_delta,
             )
-            .await?;
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let reason = completion_reason_for_error(session_id, &error.to_string());
+                self.emit(
+                    session_id,
+                    "unit.finished",
+                    serde_json::json!({
+                        "agentId": agent_identifier,
+                        "direct": true,
+                        "completionReason": reason.key(),
+                        "error": crate::tools::redact_str(&error.to_string()),
+                    }),
+                );
+                return Err(error);
+            }
+        };
+        let completion_reason = outcome.completion_reason;
+        let final_text = match completion_reason {
+            crate::types::CompletionReason::Completed => outcome.text,
+            reason => format!("{}\n\n【执行状态：{}】", outcome.text, reason.key()),
+        };
 
         let (thinking, tool_calls, steps) = crate::round_trace::drain(session_id);
         let statements = vec![Statement::report(final_text)];
@@ -1489,9 +1722,14 @@ impl Orchestrator {
         self.emit(
             session_id,
             "unit.finished",
-            serde_json::json!({ "agentId": agent_identifier, "statements": statements, "direct": true }),
+            serde_json::json!({
+                "agentId": agent_identifier,
+                "statements": statements,
+                "direct": true,
+                "completionReason": completion_reason.key(),
+            }),
         );
-        Ok(())
+        Ok(completion_reason)
     }
 
     async fn run_round(
@@ -1499,7 +1737,7 @@ impl Orchestrator {
         session_id: &str,
         text: &str,
         scope: ToolScope,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<CompletionReason> {
         // 智能体模式:直接工具循环(常见单 agent 应用同款),不进规划/派发语义
         if self.registry.single_mode() {
             return self.single_direct_round(session_id, text, scope).await;
@@ -1583,12 +1821,25 @@ impl Orchestrator {
             self.emit(
                 session_id,
                 "run.finished",
-                serde_json::json!({ "routeLevel": "L0", "agentId": self.orch_id(), "statements": statements, "artifacts": self.store.outbox_drain_with_children(session_id).unwrap_or_default() }),
+                serde_json::json!({
+                    "routeLevel": "L0",
+                    "completionReason": crate::types::CompletionReason::Completed.key(),
+                    "agentId": self.orch_id(),
+                    "statements": statements,
+                    "artifacts": self.store.outbox_drain_with_children(session_id).unwrap_or_default()
+                }),
             );
-            return Ok(());
+            return Ok(CompletionReason::Completed);
         }
 
-        let mut graph = TaskGraphModel::from_plan(&plan, session_id);
+        let execution_id = crate::round_trace::execution_id(session_id)
+            .unwrap_or_else(|| format!("exec-{}", new_id()));
+        let mut graph = TaskGraphModel::from_plan_with_execution_and_scope(
+            &plan,
+            session_id,
+            &execution_id,
+            scope,
+        );
         self.store.save_graph(&graph.to_graph())?;
         self.emit(
             session_id,
@@ -1597,11 +1848,14 @@ impl Orchestrator {
         );
 
         let reports: Arc<Mutex<Reports>> = Arc::new(Mutex::new(Reports::new()));
+        let completion_reasons = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let exec = ExecCtx {
             orchestrator: self.clone(),
             session_id: session_id.to_string(),
+            execution_id: execution_id.clone(),
             plan: plan.clone(),
             reports: reports.clone(),
+            completion_reasons: completion_reasons.clone(),
             scope,
         };
         let exec = Arc::new(exec);
@@ -1618,7 +1872,7 @@ impl Orchestrator {
             }
         };
 
-        scheduler
+        let scheduler_result = scheduler
             .run(&mut graph, executor, move |g| {
                 let _ = store.save_graph(&g.to_graph());
                 let evt = CoreEvent {
@@ -1629,10 +1883,20 @@ impl Orchestrator {
                 crate::types::broadcast_core_event(&events, evt);
             })
             .await;
+        if let Err(error) = scheduler_result {
+            self.emit(
+                session_id,
+                "graph.validation_failed",
+                serde_json::json!({ "message": error }),
+            );
+        }
 
         let final_reports = reports.lock().await.clone();
         // 用户请求停止：跳过 LLM 收束，以停止陈述收束本轮
         let cancelled = crate::round_trace::is_cancelled(session_id);
+        let final_completion_reasons = completion_reasons.lock().await.clone();
+        let completion_reason =
+            graph_completion_reason(&graph, cancelled, &final_completion_reasons);
         let final_text = if cancelled {
             format!(
                 "【警告】本轮已被用户停止（已执行 {} 次工具调用）。",
@@ -1642,6 +1906,12 @@ impl Orchestrator {
             self.converge(session_id, &plan, &final_reports, &graph)
                 .await?
         };
+        let final_text = append_authoritative_completion_notice(
+            final_text,
+            completion_reason,
+            &graph,
+            &final_reports,
+        );
         let statements = text_to_statements(&final_text);
         let (thinking, tool_calls, steps) = crate::round_trace::drain(session_id);
         self.store.add_message_full(
@@ -1737,13 +2007,15 @@ impl Orchestrator {
             "run.finished",
             serde_json::json!({
                 "routeLevel": format!("{:?}", plan.route_level),
+                "completionReason": completion_reason.key(),
                 "agentId": self.orch_id(),
                 "graph": graph.to_graph(),
                 "statements": statements,
+                "reports": final_reports,
                 "artifacts": self.store.outbox_drain_with_children(session_id).unwrap_or_default()
             }),
         );
-        Ok(())
+        Ok(completion_reason)
     }
 
     // ------------------------------------------------- 经验优化（docs/10 §5）
@@ -1888,14 +2160,17 @@ fn pending_inputs_from(msgs: &[crate::types::ChatMessage]) -> Option<String> {
 pub struct ExecCtx {
     pub orchestrator: Arc<Orchestrator>,
     pub session_id: String,
+    pub execution_id: String,
     pub plan: OrchestratorPlan,
     pub reports: Arc<Mutex<Reports>>,
+    pub completion_reasons: Arc<Mutex<std::collections::HashMap<String, CompletionReason>>>,
     /// 本轮能力边界（沿派发链下传；派发节点工具面按此裁剪）
     pub scope: ToolScope,
 }
 
 impl ExecCtx {
     pub async fn run_node(&self, node: TaskNode) -> NodeOutcome {
+        let node_id = node.id.clone();
         let session = self
             .orchestrator
             .store
@@ -1909,32 +2184,68 @@ impl ExecCtx {
             .transpose()
         {
             Ok(root) => root,
-            Err(e) => return NodeOutcome::failed(node.id.clone(), e.to_string()),
+            Err(e) => {
+                return self
+                    .record_outcome(NodeOutcome::failed(node.id.clone(), e.to_string()))
+                    .await
+            }
         };
         let context = session.and_then(|s| {
             crate::core::sessions::parse_session_scope(&self.orchestrator.registry, &s.group_id)
         });
         if workspace.is_some() && context.is_none() {
-            return NodeOutcome::failed(node.id.clone(), "项目会话的对话对象已不存在");
+            return self
+                .record_outcome(NodeOutcome::failed(
+                    node.id.clone(),
+                    "项目会话的对话对象已不存在",
+                ))
+                .await;
         }
         let caller = crate::model_routing::ModelCaller {
             agent_id: node.agent_identifier.clone(),
             session_id: self.session_id.clone(),
         };
-        crate::workspace::scope(
+        let action_binding = crate::execution_actions::NodeActionBinding {
+            session_id: self.session_id.clone(),
+            execution_id: self.execution_id.clone(),
+            graph_id: node.graph_id.clone(),
+            node_id: node.id.clone(),
+        };
+        let outcome = crate::workspace::scope(
             workspace,
             crate::registry::round_scope_decl::ROUND_SCOPE.scope(
                 context,
-                crate::model_routing::MODEL_CALLER.scope(caller, self.run_node_scoped(node)),
+                crate::model_routing::MODEL_CALLER.scope(
+                    caller,
+                    crate::execution_actions::CURRENT_NODE
+                        .scope(action_binding, self.run_node_scoped(node)),
+                ),
             ),
         )
-        .await
+        .await;
+        debug_assert_eq!(outcome.node_id, node_id);
+        self.record_outcome(outcome).await
+    }
+
+    async fn record_outcome(&self, outcome: NodeOutcome) -> NodeOutcome {
+        let reason = if outcome.completion_reason == CompletionReason::AwaitingDecision
+            && !outcome.appends.is_empty()
+        {
+            CompletionReason::Completed
+        } else {
+            outcome.completion_reason
+        };
+        self.completion_reasons
+            .lock()
+            .await
+            .insert(outcome.node_id.clone(), reason);
+        outcome
     }
 
     async fn run_node_scoped(&self, node: TaskNode) -> NodeOutcome {
         // 停止检查点：已请求停止的会话，剩余节点快速失败（不再派发 LLM/工具）
         if crate::round_trace::is_cancelled(&self.session_id) {
-            return NodeOutcome::failed(node.id.clone(), String::from("本轮已被用户停止"));
+            return NodeOutcome::cancelled(node.id.clone(), String::from("本轮已被用户停止"));
         }
         let o = self.orchestrator.clone();
         // 上游回流快照（短暂持锁，随即释放，不跨 await）
@@ -1983,6 +2294,7 @@ impl ExecCtx {
                 statements: statements.clone(),
                 summary: summary.clone(),
                 evidence: vec![],
+                artifacts: vec![],
                 risks: vec![],
                 blockers: vec![],
                 conflicts: None,
@@ -1992,9 +2304,17 @@ impl ExecCtx {
             };
             // 子个体回流与报告落库（P2-5 吞错收敛）：这是关键写路径——
             // 失败=用户看不到子个体产出，不能静默；留日志供事后核对
-            if let Err(e) = o.store.add_sync_report(&report) {
-                eprintln!("[dispatch] SyncReport 落库失败（{}）：{e}", self.session_id);
-            }
+            let report_id =
+                match o
+                    .store
+                    .add_sync_report_scoped(&self.session_id, &self.execution_id, &report)
+                {
+                    Ok(report_id) => Some(report_id),
+                    Err(e) => {
+                        eprintln!("[dispatch] SyncReport 落库失败（{}）：{e}", self.session_id);
+                        None
+                    }
+                };
             if let Err(e) = o.store.add_message(
                 &self.session_id,
                 MessageRole::Unit,
@@ -2009,42 +2329,44 @@ impl ExecCtx {
                 serde_json::json!({
                     "nodeId": node.id,
                     "report": serde_json::to_value(&report).unwrap_or(serde_json::Value::Null),
+                    "completionReason": report.completion_reason().key(),
                     "nexus": true
                 }),
             );
-            let outcome_status = if report.status == SyncStatus::Done {
+            let completion_reason = report.completion_reason();
+            let outcome_status = if completion_reason == crate::types::CompletionReason::Completed {
                 TaskStatus::Done
+            } else if completion_reason == crate::types::CompletionReason::AwaitingDecision {
+                TaskStatus::Arbitrating
             } else {
-                TaskStatus::Failed
+                TaskStatus::Blocked
             };
-            return NodeOutcome {
+            let outcome = NodeOutcome {
                 node_id: node.id.clone(),
                 status: outcome_status,
-                error: (outcome_status == TaskStatus::Failed).then_some(summary),
+                completion_reason,
+                error: (outcome_status != TaskStatus::Done).then_some(summary),
+                sync_report_id: report_id,
                 appends: vec![],
             };
+            return outcome;
         }
 
-        // 命中技能（注入与终态统计共用同一判定，避免二次加载口径漂移）。
+        // 按节点标题与目标匹配技能：不要把父任务的所有意图扩散到每个子任务。
+        // 注入正文与终态统计共用同一受预算选择结果。
         // 技能来源被禁用则整体为空：既不注入、也不记使用（不注入却记一次使用是假统计）
         let skills_disabled = o
             .tools
             .context_source_disabled(&self.session_id, crate::context_files::SourceKind::Skills);
-        let matched_skills: Vec<crate::types::SkillDef> = if skills_disabled {
+        let skill_injections = if skills_disabled {
             Vec::new()
         } else {
-            o.registry
-                .load_skills()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|s| {
-                    s.applies_to(&def.identifier)
-                        && s.matches(&format!(
-                            "{} {} {}",
-                            self.plan.goal, node.title, node.objective
-                        ))
-                })
-                .collect()
+            let node_intent = if node.title.trim().is_empty() && node.objective.trim().is_empty() {
+                self.plan.goal.clone()
+            } else {
+                format!("{} {}", node.title, node.objective)
+            };
+            crate::skill_selection::discover_for_task(&o.registry, &def.identifier, &node_intent)
         };
         let order = DispatchOrder {
             task_node_id: node.id.clone(),
@@ -2130,16 +2452,15 @@ impl ExecCtx {
                 }
                 // 技能包注入（docs/10）：任务目标命中触发词时，把技能指令随派发下发
                 // （capability-parity 6.5：注入带版本标记——可审计哪版生效）
-                for s in &matched_skills {
+                for injection in &skill_injections {
                     inputs.push(DispatchInput {
-                        ref_id: format!("skill:{}#v{}", s.id, s.version.max(1)),
-                        kind: "skill".into(),
-                        summary: format!(
-                            "[来源：技能 {} v{}]\\n{}",
-                            s.id,
-                            s.version.max(1),
-                            s.instructions
+                        ref_id: format!(
+                            "skill:{}#v{}",
+                            injection.skill.id,
+                            injection.skill.version.max(1)
                         ),
+                        kind: "skill".into(),
+                        summary: injection.summary.clone(),
                     });
                 }
                 // 协议层注入（按需）：任务目标命中触发词的协议全文随派发下发
@@ -2193,11 +2514,10 @@ impl ExecCtx {
             },
             // 主智能体权限注入：组主智能体获得组内个体管理工具（自定义组）与记忆三工具（默认授权）；
             // 个体工具面 = 编成 JSON 的 tools 清单（8.2），再按通道能力边界裁剪（chat / tools / computer）
-            tool_allowlist: self.scope.filter_allowlist(
-                &crate::tools::ToolGateway::runtime_allowlist(
-                    &def,
-                    o.registry.active_group_meta().as_ref(),
-                ),
+            tool_allowlist: crate::tools::ToolGateway::scoped_runtime_allowlist(
+                &def,
+                o.registry.active_group_meta().as_ref(),
+                self.scope,
             ),
             constraints: DispatchConstraints {
                 // 步数预算按配置分档（复杂任务需要更多「思考-调工具」轮次）；超时随步数放宽
@@ -2342,13 +2662,15 @@ impl ExecCtx {
                 if kind == "unit.thinking" {
                     crate::round_trace::push_thinking(&trace, &text);
                 }
-                let _ = evts.send(CoreEvent {
+                let event = crate::tools::redact_core_event(CoreEvent {
                     kind: kind.into(),
                     session_id: sid.clone(),
                     payload: serde_json::json!({
                         "agentId": label, "nodeId": nid, "delta": text
                     }),
                 });
+                crate::round_trace::push_activity_event(event.clone());
+                crate::types::broadcast_core_event(&evts, event);
             };
             // 先判定远程可用性（注册表同步查询，避免闭包在分支间移动）
             let use_remote = orch.remote_enabled
@@ -2357,6 +2679,7 @@ impl ExecCtx {
                     .as_ref()
                     .map(|r| r.accepts(&def))
                     .unwrap_or(false);
+            let context_budget_chars = orch.context_budget_chars(&chain);
             if use_remote {
                 let remote = orch.remote.clone().unwrap();
                 let def2 = def.clone();
@@ -2379,7 +2702,7 @@ impl ExecCtx {
                         // 回落本地执行：思考增量照常挂到 trace（与本地直连路径一致），
                         // 否则回落轮的子会话过程轨迹缺失
                         orch.unit_runtime
-                            .execute(
+                            .execute_with_context_budget(
                                 &def,
                                 &order,
                                 chain,
@@ -2387,6 +2710,7 @@ impl ExecCtx {
                                 &trace_key,
                                 attach_images,
                                 self.scope,
+                                context_budget_chars,
                                 &relay,
                             )
                             .await
@@ -2395,7 +2719,7 @@ impl ExecCtx {
             } else {
                 let sid_for_usage = self.session_id.clone();
                 orch.unit_runtime
-                    .execute(
+                    .execute_with_context_budget(
                         &def,
                         &order,
                         chain,
@@ -2403,6 +2727,7 @@ impl ExecCtx {
                         &trace_key,
                         attach_images,
                         self.scope,
+                        context_budget_chars,
                         relay,
                     )
                     .await
@@ -2411,13 +2736,11 @@ impl ExecCtx {
 
         match result {
             Ok(report) => {
+                let report_completion = report.completion_reason();
                 // 技能使用统计：节点终态回填（Done = 成功；Blocked/需裁决 = 未成功）
-                let skill_ok = !matches!(
-                    report.status,
-                    SyncStatus::Blocked | SyncStatus::NeedArbitration
-                );
-                for s in &matched_skills {
-                    o.registry.record_skill_use(&s.id, skill_ok);
+                let skill_ok = report_completion == crate::types::CompletionReason::Completed;
+                for injection in &skill_injections {
+                    o.registry.record_skill_use(&injection.skill.id, skill_ok);
                 }
                 // 派发审计（agent-budget-audit 3.4）：成功/受阻/仲裁回流都记一条；
                 // token 口径 = 子会话累计（remote/local 执行都会写子会话 usage）
@@ -2434,11 +2757,16 @@ impl ExecCtx {
                         "promptTokens": dp,
                         "completionTokens": dc,
                         "status": format!("{:?}", report.status),
-                        "ok": !matches!(report.status, SyncStatus::Blocked),
+                        "completionReason": report_completion.key(),
+                        "ok": report_completion == crate::types::CompletionReason::Completed,
                         "createdAt": now_iso(),
                     }),
                 );
-                let report_id = match o.store.add_sync_report(&report) {
+                let report_id = match o.store.add_sync_report_scoped(
+                    &self.session_id,
+                    &self.execution_id,
+                    &report,
+                ) {
                     Ok(id) => id,
                     Err(e) => return NodeOutcome::failed(node.id.clone(), e.to_string()),
                 };
@@ -2477,6 +2805,7 @@ impl ExecCtx {
                             "agentId": def.identifier,
                             "nodeId": node.id,
                             "statements": report.statements,
+                            "completionReason": report_completion.key(),
                         }),
                     );
                 }
@@ -2487,6 +2816,7 @@ impl ExecCtx {
                     serde_json::json!({
                         "nodeId": node.id,
                         "report": serde_json::to_value(&report).unwrap_or(serde_json::Value::Null),
+                        "completionReason": report_completion.key(),
                         "schemaValid": true
                     }),
                 );
@@ -2518,8 +2848,14 @@ impl ExecCtx {
                     .await
                     .insert(node.id.clone(), report.clone());
 
-                if matches!(report.status, SyncStatus::Blocked) {
-                    return NodeOutcome::blocked(node.id.clone());
+                if matches!(
+                    report_completion,
+                    crate::types::CompletionReason::Blocked
+                        | crate::types::CompletionReason::InProgress
+                ) {
+                    return NodeOutcome::blocked(node.id.clone())
+                        .with_completion_reason(report_completion)
+                        .with_sync_report_id(report_id);
                 }
 
                 let mut appends: Vec<NewNode> = Vec::new();
@@ -2565,12 +2901,17 @@ impl ExecCtx {
                         priority: Priority::P0,
                     });
                 }
-                NodeOutcome::done(node.id.clone()).with_appends(appends)
+                let outcome = NodeOutcome::done(node.id.clone())
+                    .with_completion_reason(report_completion)
+                    .with_sync_report_id(report_id);
+                outcome.with_appends(appends)
             }
             Err(e) => {
+                let error = e.to_string();
+                let completion_reason = completion_reason_for_error(&self.session_id, &error);
                 // 技能使用统计：执行失败记一次未成功（供后续 update 修正提供依据）
-                for s in &matched_skills {
-                    o.registry.record_skill_use(&s.id, false);
+                for injection in &skill_injections {
+                    o.registry.record_skill_use(&injection.skill.id, false);
                 }
                 // 子会话留痕：失败原因 + 已收集的过程轨迹（思考/工具）一并落子会话，便于回看
                 let (thinking, tools, steps) = crate::round_trace::drain(&trace_key);
@@ -2579,7 +2920,10 @@ impl ExecCtx {
                         &trace_key,
                         MessageRole::System,
                         None,
-                        vec![Statement::warn(format!("节点执行失败：{e}"))],
+                        vec![Statement::warn(format!(
+                            "节点执行{}：{error}",
+                            completion_reason.key()
+                        ))],
                         thinking,
                         tools,
                         steps,
@@ -2587,7 +2931,12 @@ impl ExecCtx {
                     o.emit(
                         &trace_key,
                         "unit.finished",
-                        serde_json::json!({ "agentId": def.identifier, "nodeId": node.id, "failed": true }),
+                        serde_json::json!({
+                            "agentId": def.identifier,
+                            "nodeId": node.id,
+                            "failed": completion_reason != crate::types::CompletionReason::Cancelled,
+                            "completionReason": completion_reason.key(),
+                        }),
                     );
                 }
                 // 派发审计（agent-budget-audit 3.4）：失败/超时也记——异常高亮数据源
@@ -2603,14 +2952,23 @@ impl ExecCtx {
                         "durationMs": dispatch_started.elapsed().as_millis() as u64,
                         "promptTokens": dp_f,
                         "completionTokens": dc_f,
-                        "status": "Failed",
+                        "status": completion_reason.key(),
+                        "completionReason": completion_reason.key(),
                         "ok": false,
-                        "error": e.to_string(),
+                        "error": error,
                         "createdAt": now_iso(),
                     }),
                 );
                 crate::round_trace::end(&trace_key);
-                NodeOutcome::failed(node.id.clone(), e.to_string())
+                match completion_reason {
+                    crate::types::CompletionReason::Cancelled => {
+                        NodeOutcome::cancelled(node.id.clone(), error)
+                    }
+                    crate::types::CompletionReason::TimedOut => {
+                        NodeOutcome::timed_out(node.id.clone(), error)
+                    }
+                    _ => NodeOutcome::failed(node.id.clone(), error),
+                }
             }
         }
     }
@@ -2644,6 +3002,90 @@ fn sanitize_adaptation(text: &str) -> String {
             "
 ",
         )
+}
+
+fn graph_completion_reason(
+    graph: &TaskGraphModel,
+    cancelled: bool,
+    node_reasons: &std::collections::HashMap<String, crate::types::CompletionReason>,
+) -> crate::types::CompletionReason {
+    use crate::types::{CompletionReason as Reason, TaskStatus};
+    if cancelled
+        || graph
+            .list()
+            .iter()
+            .any(|node| node.status == TaskStatus::Cancelled)
+    {
+        return Reason::Cancelled;
+    }
+    let nodes = graph.list();
+    let reasons: Vec<Reason> = nodes
+        .iter()
+        .filter_map(|node| node_reasons.get(&node.id).copied())
+        .collect();
+    if reasons.contains(&Reason::TimedOut) {
+        return Reason::TimedOut;
+    }
+    if reasons.contains(&Reason::Failed)
+        || nodes.iter().any(|node| node.status == TaskStatus::Failed)
+    {
+        return Reason::Failed;
+    }
+    if reasons.contains(&Reason::Blocked) {
+        return Reason::Blocked;
+    }
+    if reasons.contains(&Reason::AwaitingDecision) {
+        return Reason::AwaitingDecision;
+    }
+    if reasons.contains(&Reason::InProgress) {
+        return Reason::InProgress;
+    }
+    if nodes.iter().any(|node| node.status == TaskStatus::Blocked) {
+        return Reason::Blocked;
+    }
+    if nodes
+        .iter()
+        .any(|node| node.status == TaskStatus::Arbitrating)
+    {
+        return Reason::AwaitingDecision;
+    }
+    if nodes.iter().all(|node| node.status == TaskStatus::Done) {
+        Reason::Completed
+    } else {
+        Reason::InProgress
+    }
+}
+
+fn completion_reason_for_round(
+    session_id: &str,
+    result: &anyhow::Result<CompletionReason>,
+) -> CompletionReason {
+    if crate::round_trace::is_cancelled(session_id) {
+        CompletionReason::Cancelled
+    } else {
+        match result {
+            Ok(reason) => *reason,
+            Err(error) => completion_reason_for_error(session_id, &error.to_string()),
+        }
+    }
+}
+
+fn completion_reason_for_error(session_id: &str, error: &str) -> crate::types::CompletionReason {
+    if crate::round_trace::is_cancelled(session_id) {
+        return crate::types::CompletionReason::Cancelled;
+    }
+    let lower = error.to_ascii_lowercase();
+    if error.contains("超时")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("time out")
+        || lower.contains("deadline exceeded")
+        || lower.contains("deadline has elapsed")
+    {
+        crate::types::CompletionReason::TimedOut
+    } else {
+        crate::types::CompletionReason::Failed
+    }
 }
 
 // ---------------------------------------------------------------- 收束文本 → 陈述序列
@@ -2689,6 +3131,20 @@ fn fallback_converge_text(
                 b.reason, b.unblock_condition
             ));
         }
+        for evidence in &r.evidence {
+            line.push_str(&format!(
+                "（证据：{} [{}] {}）",
+                evidence.reference,
+                evidence.kind.label(),
+                evidence.note.chars().take(180).collect::<String>()
+            ));
+        }
+        for artifact in &r.artifacts {
+            line.push_str(&format!(
+                "（产物：{} [{}] {}）",
+                artifact.reference, artifact.kind, artifact.caption
+            ));
+        }
         node_lines.push(line);
     }
     let mut lines: Vec<String> = Vec::new();
@@ -2709,6 +3165,67 @@ fn fallback_converge_text(
         "（综合裁决未完成：收束模型调用失败 {reason}。以上为各节点回流的直接聚合，未经主智能体综合；恢复模型通道后重发同类任务可获得综合结论。）"
     ));
     lines.join("\n")
+}
+
+/// A model-generated convergence is presentation, not an authority over
+/// persisted execution evidence. Keep the real terminal state and report
+/// blockers in the user-visible result whenever execution did not complete.
+fn append_authoritative_completion_notice(
+    text: String,
+    reason: crate::types::CompletionReason,
+    graph: &TaskGraphModel,
+    reports: &Reports,
+) -> String {
+    if reason == crate::types::CompletionReason::Completed {
+        return text;
+    }
+    let mut result = format!("{text}\n\n【执行状态：{}】", reason.key());
+    let nodes = graph
+        .list()
+        .into_iter()
+        .map(|node| (node.id.clone(), node))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut verified_gaps = reports
+        .iter()
+        .filter(|(_, report)| {
+            report.completion_reason() != crate::types::CompletionReason::Completed
+        })
+        .flat_map(|(node_id, report)| {
+            let node_label = nodes
+                .get(node_id)
+                .map(|node| format!("{} ({})", node.title, node_id))
+                .unwrap_or_else(|| node_id.clone());
+            if report.blockers.is_empty() {
+                vec![format!(
+                    "- {node_label}：{}（{}）",
+                    report.summary,
+                    report.completion_reason().key()
+                )]
+            } else {
+                report
+                    .blockers
+                    .iter()
+                    .map(|blocker| {
+                        format!(
+                            "- {node_label}：{}；解除条件：{}",
+                            blocker.reason, blocker.unblock_condition
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }
+        })
+        .collect::<Vec<_>>();
+    if verified_gaps.is_empty() {
+        verified_gaps.extend(graph.list().into_iter().filter_map(|node| {
+            (!node.status.is_terminal())
+                .then(|| format!("- {} ({})：节点尚未进入终态", node.title, node.id))
+        }));
+    }
+    if !verified_gaps.is_empty() {
+        result.push_str("\n证据核验未完成或未通过：\n");
+        result.push_str(&verified_gaps.join("\n"));
+    }
+    result
 }
 
 /// 剥离行首列表标记（`- `/`* `/`+ `/`1. `/`1) `/`1、`），返回剩余内容。

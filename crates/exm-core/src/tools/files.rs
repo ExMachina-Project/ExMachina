@@ -222,7 +222,7 @@ impl ToolGateway {
         Ok(candidate)
     }
 
-    fn check_exec_home(&self, candidate: &Path) -> anyhow::Result<()> {
+    pub(crate) fn check_exec_home(&self, candidate: &Path) -> anyhow::Result<()> {
         // 执行身份约束第二道防线（agent-exec-confinement）：约束开启时 fs 目标
         // 必须落在 execHome 内——即使 workspace 校验通过,越过身份边界的读写也拒绝。
         // 终端子进程有内核级 uid 圈禁,这里是 fs 工具的显式路径校验双保险。

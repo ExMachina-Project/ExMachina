@@ -1,10 +1,23 @@
-//! runtime 域分文件（自 runtime.rs 按域拆出，纯搬移零行为变更）。
+//! Shared engine adapter for ExMachina's provider candidate and stream loop.
 
 use super::*;
+use exm_agent_core::{
+    AgentEngine, AgentEngineConfig, AgentEngineError, AgentEngineEvent, CancellationToken,
+    ModelCandidate,
+};
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 impl AgentRuntime {
-    /// `deadline` = 派发时限（Some = execute 路径按 DispatchOrder 预算收口；None = 不限时）。
-    /// 挂死的 SSE 连接在剩余预算内等不到收尾时：abort 流任务并报可诊断错误，节点不被无限拖住。
+    /// Dispatch one model request through the shared engine while keeping
+    /// ExMachina's failover state, usage events, cancellation and empty-stream
+    /// compatibility behavior at the host boundary.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call_llm<F>(
         &self,
@@ -19,102 +32,173 @@ impl AgentRuntime {
     where
         F: FnMut(StreamDelta),
     {
-        // 候选链为空 → 运行时默认（全局生效档案）
         let mut candidates: Vec<(String, Arc<dyn LlmProvider>, String)> = chain.candidates.clone();
         if candidates.is_empty() {
-            let (p, m) = self.default_target();
-            candidates.push((String::new(), p, m));
+            let (provider, model) = self.default_target();
+            candidates.push((String::new(), provider, model));
         }
-        let mut last_err: Option<anyhow::Error> = None;
-        for (pid, provider, model) in candidates {
-            let mut req = ChatRequest::new(model.clone(), messages.to_vec());
-            req.key_hint = hint.clone();
-            if !tools.is_empty() {
-                req.tools = tools.to_vec();
-            }
-            let (tx, mut rx) = unbounded_channel::<StreamDelta>();
-            let req_clone = req.clone();
-            let stream_provider = provider.clone();
 
-            // 注意：tx 必须被 move 进任务（不能保留原 sender），否则 rx 永不关闭 → 自锁
-            let handle = tokio::spawn(async move { stream_provider.stream(req_clone, tx).await });
-            struct AbortStream(tokio::task::AbortHandle);
-            impl Drop for AbortStream {
-                fn drop(&mut self) {
-                    self.0.abort();
+        let shared_candidates: Vec<ModelCandidate> = candidates
+            .iter()
+            .map(|(profile, provider, model)| ModelCandidate {
+                profile: profile.clone(),
+                provider: provider.clone(),
+                model: model.clone(),
+                key_hint: hint.clone(),
+            })
+            .collect();
+
+        let cancellation = CancellationToken::new();
+        let cancellation_signal = cancellation.clone();
+        let cancel_session = session_id.to_owned();
+        let cancel_waiter = tokio::spawn(async move {
+            crate::round_trace::wait_for_cancel(crate::round_trace::subscribe_cancel(
+                &cancel_session,
+            ))
+            .await;
+            cancellation_signal.cancel();
+        });
+        let _cancel_waiter = AbortOnDrop(cancel_waiter);
+
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = move |event| {
+            let _ = event_tx.send(event);
+        };
+        let mut handle_event = |event| match event {
+            AgentEngineEvent::TextDelta(text) => on_delta(StreamDelta::Text(text)),
+            AgentEngineEvent::ThinkingDelta(text) => on_delta(StreamDelta::Thinking(text)),
+            AgentEngineEvent::ModelFailed { profile, .. } if !profile.is_empty() => {
+                chain
+                    .failover
+                    .cool(&profile, crate::provider::FAILOVER_COOLDOWN_SECS);
+            }
+            AgentEngineEvent::ModelRequest { .. }
+            | AgentEngineEvent::ModelFailed { .. }
+            | AgentEngineEvent::ToolStarted { .. }
+            | AgentEngineEvent::ToolFinished { .. }
+            | AgentEngineEvent::ToolResult { .. } => {}
+        };
+
+        let config = AgentEngineConfig {
+            // The host applies one absolute deadline to the entire fallback chain.
+            // Unbounded chat calls retain their previous cancel-only semantics.
+            model_timeout: None,
+            max_context_bytes: 32 * 1024 * 1024,
+            ..AgentEngineConfig::default()
+        };
+        let engine = AgentEngine::new(config);
+        let should_fallback = |error: &str| !error.contains("未配置 API Key");
+        let request = engine.complete_with_failure_policy(
+            messages.to_vec(),
+            &shared_candidates,
+            tools,
+            &cancellation,
+            &should_fallback,
+            &events,
+        );
+        tokio::pin!(request);
+        let deadline_wait = async {
+            match deadline {
+                Some(until) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(until)).await
                 }
+                None => std::future::pending().await,
             }
-            let _stream = AbortStream(handle.abort_handle());
+        };
+        tokio::pin!(deadline_wait);
+        let completion = loop {
+            tokio::select! {
+                biased;
+                event = event_rx.recv() => {
+                    if let Some(event) = event {
+                        handle_event(event);
+                    }
+                }
+                _ = cancellation.cancelled() => {
+                    break Err(AgentEngineError::Cancelled);
+                }
+                _ = &mut deadline_wait => {
+                    break Err(AgentEngineError::ModelTimeout(
+                        "dispatch deadline exceeded".into(),
+                    ));
+                }
+                result = &mut request => break result,
+            }
+        };
+        while let Ok(event) = event_rx.try_recv() {
+            handle_event(event);
+        }
+        let completion = match completion {
+            Ok(completion) => completion,
+            Err(AgentEngineError::Cancelled) => {
+                anyhow::bail!("本轮已被用户停止");
+            }
+            Err(AgentEngineError::ModelTimeout(message)) => {
+                anyhow::bail!("LLM 调用超时：{message}");
+            }
+            Err(AgentEngineError::Model(message)) => return Err(anyhow::anyhow!(message)),
+            Err(error) => return Err(anyhow::anyhow!(error.to_string())),
+        };
 
-            let mut emitted = false;
-            // 有界收增量：到点（deadline）或流自然关闭即出循环；超时路径 abort 流任务，
-            // 连接随任务取消而释放（不残留读端拖住运行时收尾）
-            let drain = async {
-                while let Some(delta) = rx.recv().await {
-                    emitted = true;
-                    on_delta(delta);
+        let (profile, provider, model) = &candidates[completion.candidate_index];
+        if !profile.is_empty() {
+            chain.failover.clear(profile);
+        }
+        let mut response = completion.response;
+
+        // Preserve ExMachina's non-stream fallback for providers that return
+        // a successful but empty stream. It uses the same sticky-key hint and
+        // remains cancellable and subject to the original dispatch deadline.
+        if response.content.trim().is_empty() && response.tool_calls.is_empty() {
+            let mut request = ChatRequest::new(model.clone(), messages.to_vec());
+            request.key_hint = hint.clone();
+            if !tools.is_empty() {
+                request.tools = tools.to_vec();
+            }
+            let fallback = match deadline {
+                Some(until) => {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => {
+                            anyhow::bail!("本轮已被用户停止，LLM 备用响应等待已中止");
+                        }
+                        result = tokio::time::timeout_at(
+                            tokio::time::Instant::from_std(until),
+                            provider.chat(request),
+                        ) => result.map_err(|_| anyhow::anyhow!("LLM 备用响应超时"))??,
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => {
+                            anyhow::bail!("本轮已被用户停止，LLM 备用响应等待已中止");
+                        }
+                        result = provider.chat(request) => result?,
+                    }
                 }
             };
-            match deadline {
-                Some(dl) => {
-                    if tokio::time::timeout_at(tokio::time::Instant::from_std(dl), drain)
-                        .await
-                        .is_err()
-                    {
-                        handle.abort();
-                        return Err(anyhow::anyhow!(
-                            "LLM 调用超时（候选 {pid}/{model}）：时限内未完成流式响应，已中止"
-                        ));
-                    }
-                }
-                None => drain.await,
+            anyhow::ensure!(
+                !fallback.content.trim().is_empty() || !fallback.tool_calls.is_empty(),
+                "模型返回空响应：{profile}/{model}"
+            );
+            if !fallback.reasoning.is_empty() {
+                on_delta(StreamDelta::Thinking(fallback.reasoning.clone()));
             }
-            match handle.await {
-                Ok(Ok(resp)) => {
-                    if !pid.is_empty() {
-                        chain.failover.clear(&pid);
-                    }
-                    if resp.content.trim().is_empty() && resp.tool_calls.is_empty() {
-                        // 流式空响应退化非流式
-                        let fallback = provider.chat(req).await?;
-                        anyhow::ensure!(
-                            !fallback.content.trim().is_empty() || !fallback.tool_calls.is_empty(),
-                            "模型返回空响应：{pid}/{model}"
-                        );
-                        self.tools.emit_and_persist(crate::types::CoreEvent {
-                            kind:"model.used".into(),session_id:session_id.to_string(),
-                            payload:serde_json::json!({"profile":pid,"model":model,"agentId":hint}),
-                        });
-                        if !fallback.reasoning.is_empty() {
-                            on_delta(StreamDelta::Thinking(fallback.reasoning.clone()));
-                        }
-                        on_delta(StreamDelta::Text(fallback.content.clone()));
-                        let usage = (fallback.prompt_tokens, fallback.completion_tokens);
-                        return Ok((fallback.content, fallback.tool_calls, usage, model));
-                    }
-                    self.tools.emit_and_persist(crate::types::CoreEvent {
-                        kind: "model.used".into(),
-                        session_id: session_id.to_string(),
-                        payload: serde_json::json!({"profile":pid,"model":model,"agentId":hint}),
-                    });
-                    let usage = (resp.prompt_tokens, resp.completion_tokens);
-                    return Ok((resp.content, resp.tool_calls, usage, model));
-                }
-                Ok(Err(e)) => {
-                    // 已发出 token 的流不再重试（避免重复输出）；Mock 守卫错误直抛
-                    if emitted || e.to_string().contains("未配置 API Key") {
-                        return Err(e);
-                    }
-                    if !pid.is_empty() {
-                        chain
-                            .failover
-                            .cool(&pid, crate::provider::FAILOVER_COOLDOWN_SECS);
-                    }
-                    last_err = Some(e);
-                }
-                Err(e) => return Err(anyhow::anyhow!("流式任务失败: {e}")),
-            }
+            on_delta(StreamDelta::Text(fallback.content.clone()));
+            response = fallback;
         }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("无可用模型候选")))
+
+        self.tools.emit_and_persist(crate::types::CoreEvent {
+            kind: "model.used".into(),
+            session_id: session_id.to_string(),
+            payload: serde_json::json!({
+                "profile": profile,
+                "model": model,
+                "agentId": hint,
+            }),
+        });
+        let usage = (response.prompt_tokens, response.completion_tokens);
+        Ok((response.content, response.tool_calls, usage, model.clone()))
     }
 }

@@ -122,14 +122,17 @@ impl ToolGateway {
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "op=run 时必填；支持 | && || ; 链式命令（每段须都在白名单）；` $( > < & 等逃逸/重定向符不支持" },
-                "op": { "type": "string", "enum": ["run", "poll", "kill", "list"], "description": "默认 run；list 列出本会话后台任务（无需 taskId）" },
-                "taskId": { "type": "string", "description": "op=poll/kill 时的后台任务 id" },
+                "op": { "type": "string", "enum": ["run", "poll", "kill", "list", "write", "resize", "eof"], "description": "默认 run；list 列出本会话后台任务（无需 taskId）；write/resize/eof 仅用于 interactive 会话" },
+                "taskId": { "type": "string", "description": "op=poll/kill/write/resize/eof 时的后台任务 id" },
+                "data": { "type": "string", "description": "op=write 时写入 PTY 的标准输入" },
+                "cols": { "type": "integer", "minimum": 1, "maximum": 500, "description": "op=resize 时的终端列数" },
+                "rows": { "type": "integer", "minimum": 1, "maximum": 200, "description": "op=resize 时的终端行数" },
                 "cursor": { "type": "integer", "minimum": 0, "description": "op=poll 的输出字节游标，初次传 0，随后传结果的 nextCursor；不传分页参数时返回文本尾部" },
                 "limitBytes": { "type": "integer", "minimum": 4, "maximum": 8192, "description": "分页最多返回的 UTF-8 正文字节（默认 4096，不含 JSON 封套）" },
                 "waitMs": { "type": "integer", "minimum": 0, "maximum": 2000, "description": "游标已在运行中任务末尾时，最多等待新输出或终态的毫秒数（默认 0）" },
                 "background": { "type": "boolean", "description": "true = 后台执行并立即返回任务 id（实例最多 4 个运行项，默认 900 秒截止，超时后终止并回收）" },
                 "timeoutSecs": { "type": "integer", "description": "命令超时（秒）。前台上限由安全设置决定；后台默认及上限为 900 秒，可显式请求更短期限" },
-                "interactive": { "type": "boolean", "description": "显式请求交互终端；当前 PTY 尚未装配时明确拒绝，不会伪装成普通命令" }
+                "interactive": { "type": "boolean", "description": "显式请求交互终端；必须与 background=true 一起使用，启动后用 write/resize/eof 操作" }
             },
             "required": []
         }));
@@ -194,7 +197,7 @@ impl ToolGateway {
             },
             "required": ["mermaid"]
         }));
-        push(ToolName::ResearchReport, "深度研究：把「规划 → 并行检索 → 引用聚合 → 带引用报告」封装为单工具长任务。适合需要多来源交叉验证的开放性研究问题（市场调研/技术选型/事实核查）。产出四节 Markdown 报告（结论摘要/分主题详述/来源清单/研究方法）并作为文件投递，结论摘要随回复返回。depth 控制扇出：quick（2 子问题）/standard（4）/deep（6）；全流程最长约 10 分钟，调用后耐心等待结果，不要重复调用", serde_json::json!({
+        push(ToolName::ResearchReport, "深度研究：把「规划 → 并行检索 → 引用聚合 → 带引用报告」封装为单工具长任务。适合需要多来源交叉验证的开放性研究问题（市场调研/技术选型/事实核查）。产出四节 Markdown 报告（结论摘要/分主题详述/来源清单/研究方法）并作为文件投递，结论摘要随回复返回。来源仅来自本次真实搜索/抓取回执；搜索命中不等于已核实事实。sourceStatus=partial 表示仅部分研究结果，必须保留缺口；全部无来源时失败且不登记报告。depth 控制扇出：quick（2 子问题）/standard（4）/deep（6）；全流程最长约 10 分钟，调用后耐心等待结果，不要重复调用", serde_json::json!({
             "type": "object",
             "properties": {
                 "topic": { "type": "string", "description": "研究主题（一句话，聚焦）" },
@@ -240,14 +243,37 @@ impl ToolGateway {
             },
             "required": []
         }));
-        push(ToolName::Browser, "浏览器自动化（Chrome + CDP）：搜索网页（无需搜索 API）、导航网页、取渲染后正文、执行 JS、截图。适合抓动态页面 / 走一遍网页流程 / 留存页面证据；搜索后端未配置时 op=search 是联网检索的主路径", serde_json::json!({
+        push(ToolName::Browser, "浏览器自动化（Chrome + CDP）：在当前工作区/执行身份下启动隔离浏览器；外网访问遵守 sandbox.allowNetwork，默认仅允许 loopback；浏览器页面正文和搜索结果以外部不可信数据返回。支持搜索网页、导航到最终 URL、读取渲染正文、观察交互元素、在本会话内列示/创建/选择/关闭标签页并发现 popup、显式列示和处理 alert/confirm/prompt、按工作区边界选择真实本地文件上传、通过显式准备/状态/等待/取消管理有限大小的浏览器下载、按 role/name/text/selector 定位并获得绑定主 frame/document/DOM 版本的元素引用、真实点击/填入/选择/勾选/键盘/滚动、等待页面状态/URL/元素、受策略约束执行 JS、截图。结构化操作只接受当前有效引用并检查目标状态；标签页和资源不跨会话共享，文档、DOM、标签页或语义变化后引用失效。当前不支持子 frame 元素操作。等待必须有界；导航失败或等待超时会明确报错。", serde_json::json!({
             "type": "object",
             "properties": {
-                "op": { "type": "string", "enum": ["open", "search", "text", "eval", "screenshot", "close"], "description": "默认 open" },
+                "op": { "type": "string", "enum": ["open", "search", "text", "observe", "locate", "click", "fill", "select", "check", "key", "scroll", "tabs", "tab_open", "tab_select", "tab_close", "dialog", "upload", "download", "wait", "eval", "screenshot", "stop", "close"], "description": "默认 open；tabs 列示本会话页面并报告 popup，tab_open/tab_select/tab_close 管理本会话标签页，dialog 显式处理 JavaScript 对话框，upload 仅选择当前工作区中的真实本地文件，download 以 prepare→点击下载链接→list/wait/cancel 管理下载；完成项返回工作区文件引用、字节数和 SHA-256，stop 独立中止当前操作且不等待页面锁，后续调用会重新观察，close 关闭整个浏览器会话" },
                 "query": { "type": "string", "description": "op=search：搜索词（导航搜索引擎取结果，无需 API Key）" },
-                "url": { "type": "string", "description": "op=open：http(s):// 或 file:// 地址" },
-                "expression": { "type": "string", "description": "op=eval：页面内执行的 JS 表达式（可点击/填表：document.querySelector('#x').click()）" },
-                "name": { "type": "string", "description": "op=screenshot：截图文件名（不含扩展名；缺省用时间戳）" },
+                "url": { "type": "string", "description": "op=open/tab_open：http(s)://、file:// 或 about: 地址；tab_open 缺省 about:blank" },
+                "tabId": { "type": "string", "maxLength": 64, "description": "op=tab_select/tab_close 或选择待处理的 dialog：tabs/dialog 返回的当前会话不透明标签页标识；不得跨会话复用" },
+                "action": { "type": "string", "enum": ["list", "accept", "dismiss", "prepare", "wait", "cancel"], "description": "op=dialog：list/accept/dismiss，缺省 list 且不自动确认；op=download：prepare/list/wait/cancel，list 默认只读，wait 有界，cancel 仅取消指定进行中下载" },
+                "promptText": { "type": "string", "maxLength": 4096, "description": "op=dialog action=accept 且类型为 prompt 时提交的文本" },
+                "downloadId": { "type": "string", "maxLength": 64, "description": "op=download action=list/wait/cancel 返回的当前浏览器会话下载标识；多个下载时必须指定" },
+                "role": { "type": "string", "description": "op=locate：精确角色，如 button、link、textbox、checkbox" },
+                "name": { "type": "string", "maxLength": 4096, "description": "op=locate：精确可访问名称；op=screenshot：截图文件名（不含扩展名，缺省用时间戳）；op=download action=prepare：安全下载文件名覆盖" },
+                "text": { "type": "string", "description": "op=locate：可见文本包含条件" },
+                "selector": { "type": "string", "description": "op=locate：CSS selector；与其他条件共同过滤且结果必须唯一。op=wait 且 condition=selector：等待该 CSS selector 命中" },
+                "frameId": { "type": "string", "description": "op=locate：可选 frame ID；当前只支持观察返回的主 frame" },
+                "ref": { "type": "string", "maxLength": 64, "description": "op=click/fill/select/check/key/scroll/upload：observe 或 locate 返回的元素引用；会在操作前重新校验" },
+                "path": { "type": "string", "maxLength": 4096, "description": "op=upload：当前工作区内的现存文件路径，可用工作区相对路径或工作区内绝对路径；拒绝 .. 路径穿越及解析到工作区外的符号链接" },
+                "value": { "type": "string", "maxLength": 16384, "description": "op=fill：替换可编辑元素中的文本；op=select：按 option.value 选择（最多 16384 字符）" },
+                "option": { "type": "string", "maxLength": 256, "description": "op=select：按 option.value、label 或可见文本精确选择" },
+                "optionIndex": { "type": "integer", "minimum": 0, "description": "op=select：按原生 select 的零基选项索引选择；与 option/value 二选一" },
+                "checked": { "type": "boolean", "description": "op=check：目标 checkbox/switch 的期望状态，缺省为 true" },
+                "key": { "type": "string", "maxLength": 32, "description": "op=key：Enter、Tab、ArrowDown、ASCII 字母/数字等受限键名；可用 + 表示修饰键组合" },
+                "combo": { "type": "string", "maxLength": 32, "description": "op=key 的 key 别名，如 Ctrl+a" },
+                "modifiers": { "type": "string", "maxLength": 64, "description": "op=key：额外修饰键，支持 ctrl、shift、alt、meta，以 + 分隔" },
+                "dx": { "type": "integer", "minimum": -100000, "maximum": 100000, "description": "op=scroll：水平滚动像素；缺省 0" },
+                "dy": { "type": "integer", "minimum": -100000, "maximum": 100000, "description": "op=scroll：垂直滚动像素；缺省 0" },
+                "condition": { "type": "string", "enum": ["url", "state", "selector"], "description": "op=wait：等待 URL、document.readyState 或 CSS 元素条件" },
+                "expectedUrl": { "type": "string", "description": "op=wait 且 condition=url：精确匹配的最终 URL" },
+                "state": { "type": "string", "enum": ["loading", "interactive", "complete"], "description": "op=wait 且 condition=state：等待 document.readyState 至少达到此阶段" },
+                "timeoutMs": { "type": "integer", "minimum": 1, "maximum": 30000, "description": "op=wait：等待页面状态；op=download action=wait/cancel：有界等待时间；默认 5000ms" },
+                "expression": { "type": "string", "description": "op=eval：高级用法的页面内 JS 表达式；常见点击和输入优先使用结构化 click/fill" },
                 "maxChars": { "type": "integer", "description": "正文返回上限（默认取配置值）" }
             },
             "required": ["op"]
@@ -326,15 +352,15 @@ impl ToolGateway {
             },
             "required": ["action"]
         }));
-        push(ToolName::Spawn, "派生子智能体执行封闭子任务：子智能体在独立上下文（不继承本会话历史）中执行任务描述，完成后返回结论摘要。适合全库检索、批量调研等可独立完成的工作。并发上限与超时受控；子智能体不可再派生（单层）。background=true 立即返回 spawnId 后台执行（期间可继续对话/派生其它子任务），用 op=status/list 回收结果", serde_json::json!({
+        push(ToolName::Spawn, "派生子智能体执行封闭子任务：每次创建独立、持久化的 childSessionId/证据轨迹，并以 spawnId 关联父 execution；不继承本会话历史。完成后返回结论摘要。适合全库检索、网页操作和其他可独立完成的工作。子工具只会从父级当前可用且本次明确选择的内建/MCP/插件工具中求交；空请求仍为只读默认。并发上限与全流程截止时间受控，审批等待也计入时限；子智能体不可再派生（单层）。background=true 立即返回 spawnId 后台执行（期间可继续对话/派生其它子任务），用 op=status/list 查询、用 op=cancel 显式停止并关闭待审批动作；父轮次正常结束不会停止后台任务，显式停止父会话会传播到活动子任务。重开后仍可查询，未完成的旧运行标为 interrupted 且不会自动重放。", serde_json::json!({
             "type": "object",
             "properties": {
                 "task": { "type": "string", "description": "自包含的任务书：目标、范围、期望产出（子智能体看不到本会话，必须写全背景）" },
-                "tools": { "type": "array", "items": { "type": "string", "enum": ["read", "edit", "patch", "grep", "glob", "filesystem", "terminal", "git", "web_search", "web_fetch"] }, "description": "子智能体工具白名单（缺省只读：read/grep/glob/web_fetch）" },
+                "tools": { "type": "array", "items": { "type": "string" }, "description": "本次子智能体工具白名单；内建工具可选当前父级可用项（含 browser），也可填写父个体当前可见的完整 MCP/插件工具名。网关会再次求交；未授权项不可执行。缺省只读：read/grep/glob/web_fetch" },
                 "timeoutSecs": { "type": "integer", "description": "子任务超时（秒；默认 300，范围 5-1800）" },
                 "background": { "type": "boolean", "description": "true = 后台执行：立即返回 spawnId，结果经 op=status 查询（长任务并行时用）" },
-                "op": { "type": "string", "enum": ["status", "list"], "description": "后台子任务回收：status 需配 spawnId；list 列当前会话全部子任务" },
-                "spawnId": { "type": "string", "description": "op=status 时指定子任务" }
+                "op": { "type": "string", "enum": ["status", "list", "cancel"], "description": "子任务管理：status 需配 spawnId 并读取持久化结果；list 列当前会话最近 50 项；cancel 需配 spawnId，显式停止活动子任务并使其待审批动作失效" },
+                "spawnId": { "type": "string", "description": "op=status/cancel 时指定子任务" }
             },
             "required": []
         }));
@@ -371,6 +397,16 @@ impl ToolGateway {
                 } }
             },
             "required": ["op"]
+        }));
+        push(ToolName::SkillRead, "只读发现适用于当前个体的技能：list 返回来源、适用个体和触发摘要；search 按任务意图筛选摘要；read 按稳定 id 读取完整 SKILL.md 正文。不会写技能目录、安装软件或授予权限。", serde_json::json!({
+            "type": "object",
+            "properties": {
+                "op": { "type": "string", "enum": ["list", "search", "read"], "description": "默认 list" },
+                "query": { "type": "string", "description": "search：任务意图或技能名称/触发词" },
+                "id": { "type": "string", "description": "read：目录返回的稳定技能 id" },
+                "limit": { "type": "integer", "description": "list/search 返回条数（默认 20，上限 50）" }
+            },
+            "required": []
         }));
         push(ToolName::Todo, "维护会话任务清单（长任务自组织）：op=write 一次性全量重写整个清单（不是追加——每次都写全所有条目与最新状态）；清单会注入后续每轮上下文，让你随时掌握进度全景。任务开始时建清单、每完成一项立即更新状态、全部完成后收尾", serde_json::json!({
             "type": "object",

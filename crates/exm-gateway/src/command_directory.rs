@@ -262,8 +262,29 @@ pub(crate) async fn get_capabilities(
     let project = if context.actor.roles.is_empty() {
         None
     } else {
-        context.project
+        context.project.clone()
     };
+    let may_disclose_project = !context.actor.roles.is_empty();
+    let task_project = context
+        .project
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            st.core
+                .registry()
+                .effective_workspace(&st.core.config().workspace_root)
+        });
+    let mut task_environment = st.core.task_capability_snapshot(
+        &context,
+        exm_core::types::ToolScope::Computer,
+        &task_project,
+    );
+    if !may_disclose_project {
+        task_environment.project = None;
+        task_environment.execution_identity.uid = None;
+        task_environment.execution_identity.gid = None;
+        task_environment.execution_identity.home = None;
+    }
     let snapshot = CapabilitySnapshot {
         protocol_version: COMMAND_PROTOCOL_VERSION,
         snapshot_id: exm_core::types::new_id(),
@@ -283,7 +304,10 @@ pub(crate) async fn get_capabilities(
             .map(|entry| entry.descriptor.name)
             .collect(),
     };
-    Json(snapshot).into_response()
+    let mut response = serde_json::to_value(snapshot).unwrap_or_else(|_| json!({}));
+    response["taskEnvironment"] =
+        serde_json::to_value(task_environment).unwrap_or(serde_json::Value::Null);
+    Json(response).into_response()
 }
 
 #[cfg(test)]
@@ -353,6 +377,16 @@ mod tests {
             .await
             .unwrap();
         let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let body_value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body_value["taskEnvironment"]["capabilities"].is_array());
+        assert_eq!(
+            body_value["taskEnvironment"]["project"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            body_value["taskEnvironment"]["executionIdentity"]["home"],
+            serde_json::Value::Null
+        );
         let capabilities: CapabilitySnapshot = serde_json::from_slice(&body).unwrap();
         assert_eq!(capabilities.entry, CommandEntry::Http);
         assert!(capabilities.commands.is_empty());
