@@ -541,18 +541,31 @@ pub async fn list_channels(State(st): State<AppState>) -> impl IntoResponse {
 
 /// GET /api/channels/flows：全部聊天流（控制台「外部对话」视图数据源）。
 /// 按最后活跃倒序；`?channel=<id>` 过滤单通道。
+#[derive(Deserialize)]
+pub struct ChannelFlowsQuery {
+    channel: Option<String>,
+    target: Option<String>,
+}
+
 pub async fn list_channel_flows(
     State(st): State<AppState>,
-    axum::extract::RawQuery(q): axum::extract::RawQuery,
+    Query(q): Query<ChannelFlowsQuery>,
 ) -> impl IntoResponse {
-    let filter = q
-        .as_deref()
-        .and_then(|s| s.split_once("channel="))
-        .map(|(_, v)| v.split('&').next().unwrap_or("").to_string());
+    if let Some(target) = q.target.as_deref() {
+        if let Err(error) = crate::operation_scope::validate(&st.core, target) { return error.into_response(); }
+    }
+    let channels = load_channels(&st.core);
     let flows: Vec<Value> = st
         .core
-        .channel_flows(filter.as_deref().map(|s| s.to_string()).as_deref())
+        .channel_flows(q.channel.as_deref())
         .iter()
+        .filter(|flow| q.target.as_deref().is_none_or(|target| {
+            if let Some(id) = &flow.active_session {
+                return st.core.store.get_session(id).ok().flatten().is_some_and(|s| s.group_id == target);
+            }
+            channels.iter().find(|c| c.id == flow.channel_id).is_some_and(|channel|
+                channel.group.as_deref().unwrap_or(&st.core.registry().active_scope()) == target)
+        }))
         .map(|f| {
             json!({
                 "id": f.id,

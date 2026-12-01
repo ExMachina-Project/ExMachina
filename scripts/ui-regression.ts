@@ -12,10 +12,10 @@ import type { ChatMessage, Session, SessionSearchHit, SessionSnapshot } from "..
 import type { ClientIdentity, ClientIdentityPreview } from "../webui/src/api/core";
 import type { ModelRouting } from "../webui/src/modelRouting";
 import type { CollaborationPage, CollaborationRoom, CollaborationTurnInput } from "../client/src/api/collaborations";
+import { prepareArtifactDirectory } from "./artifact-output";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const screenshotDir = process.env.UI_SCREENSHOT_DIR;
-if (screenshotDir) await fs.mkdir(screenshotDir, { recursive: true });
+const screenshotDir = await prepareArtifactDirectory(process.env.UI_SCREENSHOT_DIR, root);
 const servers = await Promise.all(["webui", "desktop"].map((client) => createServer({
   root: path.join(root, client),
   configFile: path.join(root, client, "vite.config.ts"),
@@ -136,7 +136,7 @@ async function fixture(desktop = false, viewport = { width: 1440, height: 900 },
       "/workspace": (() => {
         const header = route.request().headers()["x-exm-workspace"];
         return { workspace: header ? decodeURIComponent(header) : state.workspace, explicit: null, scoped: Boolean(header) };
-      })(), "/health": { ok: true, mock: true, agents: 1, features: ["session-workspace-v1", "session-target-v1"] },
+      })(), "/health": { ok: true, mock: true, agents: 1, features: ["session-workspace-v1", "session-target-v1", "operation-scope-v1"] },
       "/version": { version: "0.7.0", gitHash: "fixture" }, "/audit": { items: [] },
       "/approvals": (() => {
         const workspace = url.searchParams.get("workspace");
@@ -178,7 +178,7 @@ async function fixture(desktop = false, viewport = { width: 1440, height: 900 },
     page, state, errors,
     emit: (type: string, payload: Record<string, unknown> = {}, sessionId = "a") => state.sockets.at(-1)!.send(JSON.stringify({ type, payload, sessionId })),
     close: async () => { await context.close(); assert.deepEqual(errors, [], "No uncaught browser errors"); },
-    screenshot: async (name: string) => { if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, `${name}.png`) }); },
+    screenshot: async (name: string) => { if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, `${name}.png`), animations: "disabled" }); },
   };
 }
 
@@ -231,7 +231,301 @@ async function selectRoutingMode(page: Page, purpose: string, mode: string) {
   await page.locator(".ant-select-dropdown:visible").getByText(mode, { exact: true }).click();
 }
 
+async function chooseOperationScope(page: Page, key: string): Promise<void> {
+  await page.locator(".operation-target-trigger").click();
+  await page.getByRole("dialog", { name: "当前操作对象", exact: true }).locator(`[data-target-key="${key}"]:enabled`).click();
+}
+
+async function configureBrowsingScopes(f: Awaited<ReturnType<typeof fixture>>): Promise<void> {
+  const groups = ["a", "b", "empty"].map((id) => ({ id: `scope-${id}`, name: `Scope ${id.toUpperCase()}`, primary: "chief", builtin: false, createdAt: "" }));
+  f.state.sessions = ["a", "b"].flatMap((id) => [
+    { ...makeSession(`chat-${id}`), title: `Direct ${id.toUpperCase()}`, groupId: `scope-${id}`, running: true },
+    { ...makeSession(`flow-${id}`), title: `channel:flow-${id}`, groupId: `scope-${id}` },
+    { ...makeSession(`task-${id}`), title: `job-${id.toUpperCase()}`, groupId: `scope-${id}` },
+  ]);
+  for (const session of f.state.sessions) f.state.messages[session.id] = [message(session.id, `History ${session.id}`)];
+  Object.assign(f.state.target, { mode: "group", id: "scope-a" });
+  f.state.overrides.set("/groups", (_, fulfill) => fulfill({ active: "scope-a", groups }));
+  f.state.overrides.set("/singles", (_, fulfill) => fulfill({ singles: [{ identifier: "unused", name: "Unused Agent", domain: "", description: "" }] }));
+  f.state.overrides.set("/agents", (route, fulfill) => {
+    const target = new URL(route.request().url()).searchParams.get("target");
+    return fulfill(target === "single:unused" || target === "scope-empty" ? [] : [{ identifier: "chief", name: `Commander ${target}`, tier: "orchestrator", domain: "fixture", capabilities: [] }]);
+  });
+  f.state.overrides.set("/channels/flows", (route, fulfill) => {
+    const target = new URL(route.request().url()).searchParams.get("target");
+    return fulfill(["a", "b"].filter((id) => target === `scope-${id}`).map((id) => ({
+      id: `fixture:${id}`, channelId: "fixture", chatKey: id, displayName: `Flow ${id.toUpperCase()}`, activeSession: `flow-${id}`, createdAt: "", lastActiveAt: "",
+    })));
+  });
+  f.state.overrides.set("/cron", (route, fulfill) => {
+    const target = new URL(route.request().url()).searchParams.get("target");
+    return fulfill(["a", "b"].filter((id) => target === `scope-${id}`).map((id) => ({ id: `cron-${id}`, name: `Automation ${id.toUpperCase()}`, group: `scope-${id}`, prompt: "fixture", kind: "cron", cron: "0 9 * * *", enabled: true, createdAt: "" })));
+  });
+  f.state.overrides.set("/memory/md", (route, fulfill) => {
+    const target = new URL(route.request().url()).searchParams.get("target");
+    return fulfill({ content: `File ${target}`, path: `/fixture/${target}/MEMORY.md` });
+  });
+  for (const id of ["a", "b"]) f.state.overrides.set(`/sessions/chat-${id}/graph`, (_, fulfill) => fulfill({
+    id: `graph-${id}`, sessionId: `chat-${id}`, status: "done", createdAt: "", nodes: [{
+      id: `node-${id}`, sessionId: `chat-${id}`, graphId: `graph-${id}`, agentIdentifier: "chief", title: `Graph ${id.toUpperCase()}`,
+      objective: "fixture", acceptance: [], priority: "normal", dependsOn: [], status: "done", retryCount: 0, createdAt: "",
+    }],
+  }));
+  await f.page.evaluate(() => { sessionStorage.clear(); history.replaceState(null, "", "#/chat"); });
+  await f.page.reload({ waitUntil: "domcontentloaded" });
+  await f.page.locator(".chat-session-binding-name").getByText("Scope A", { exact: true }).waitFor();
+}
+
 try {
+  await test("WebUI operation scope rejects old gateways instead of showing global data", async () => {
+    const f = await fixture();
+    try {
+      f.state.overrides.set("/health", (_, fulfill) => fulfill({ ok: true, mock: true, agents: 1, features: ["session-target-v1"] }));
+      const baseline = f.state.requests.length;
+      await f.page.reload({ waitUntil: "domcontentloaded" });
+      for (const route of ["chat", "flows", "tasks", "graph", "automations", "memory"]) {
+        await f.page.evaluate((route) => { location.hash = `#/${route}`; }, route);
+        await f.page.getByRole("alert").getByText(/此网关不支持显式对象范围，请升级网关；未切换全局对象。/).waitFor();
+      }
+      await f.page.keyboard.press("Control+k");
+      assert.equal(await f.page.locator(".cmd-palette").count(), 0, "The palette must not bypass the gateway capability gate");
+      const scopedPaths = ["/sessions", "/agents", "/channels/flows", "/cron", "/memory", "/memory/stats", "/memory/md"];
+      assert.equal(f.state.requests.slice(baseline).some(({ path }) => scopedPaths.includes(path)), false, "Unsupported gateways must not receive scoped reads they could silently treat as global");
+      assert.equal(f.state.requests.slice(baseline).some(({ method, path }) => method !== "GET" && !path.startsWith("/auth/")), false);
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI operation scope clears palette results and ignores late result navigation", async () => {
+    const f = await fixture();
+    let release = () => {};
+    const delayed = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      await configureBrowsingScopes(f);
+      f.state.overrides.set("/sessions/search", (route, fulfill) => {
+        const url = new URL(route.request().url());
+        const id = url.searchParams.get("target") === "scope-a" ? "a" : "b";
+        return fulfill({ query: url.searchParams.get("q"), hits: [makeSearchHit(`chat-${id}`, `Direct ${id.toUpperCase()}`, `m-chat-${id}`, "fixture")] });
+      });
+      await f.page.keyboard.press("Control+k");
+      await f.page.locator(".cmd-palette input").fill("needle");
+      await f.page.locator(".cmd-item-title").getByText("Direct A", { exact: true }).waitFor();
+      await f.page.keyboard.press("Control+k");
+      await f.page.locator(".cmd-palette").waitFor({ state: "hidden" });
+      await chooseOperationScope(f.page, "group:scope-b");
+      await f.page.locator(".chat-session-binding-name").getByText("Scope B", { exact: true }).waitFor();
+      await f.page.keyboard.press("Control+k");
+      const input = f.page.locator(".cmd-palette input");
+      await input.waitFor();
+      assert.equal(await input.inputValue(), "", "An object switch must discard the previous palette query and results");
+      assert.equal(await f.page.locator(".cmd-item").count(), 0);
+      await input.fill("needle");
+      await f.page.locator(".cmd-item-title").getByText("Direct B", { exact: true }).waitFor();
+      let held = false;
+      f.state.overrides.set("/sessions/chat-b", async (_, fulfill) => {
+        held = true;
+        await delayed;
+        return fulfill(f.state.sessions.find(({ id }) => id === "chat-b"));
+      });
+      await f.page.locator(".cmd-item").click();
+      await eventually(() => held, "Result navigation must be held before the object changes");
+      await f.page.keyboard.press("Control+k");
+      await f.page.locator(".cmd-palette").waitFor({ state: "hidden" });
+      await chooseOperationScope(f.page, "group:scope-empty");
+      const returned = f.page.waitForResponse((response) => new URL(response.url()).pathname === "/api/sessions/chat-b");
+      release();
+      await returned;
+      await f.page.evaluate(() => new Promise(requestAnimationFrame));
+      await f.page.locator(".composer-send:disabled").waitFor();
+      assert.equal(await f.page.locator(".operation-target-trigger strong").innerText(), "Scope EMPTY");
+      assert.equal((await webState(f.page)).sessionId, null, "A late palette navigation must not undo an explicit object choice");
+    } finally { release(); await f.close(); }
+  });
+
+  await test("WebUI operation scope follows selection across all six scoped pages without writes", async () => {
+    const f = await fixture();
+    try {
+      await configureBrowsingScopes(f);
+      const bindings = f.state.sessions.map(({ id, groupId }) => ({ id, groupId }));
+      const baseline = f.state.requests.length;
+      for (const route of ["chat", "flows", "tasks", "graph", "automations", "memory"]) {
+        await f.page.evaluate((route) => { location.hash = `#/${route}`; }, route);
+        for (const id of ["b", "a"]) {
+          await chooseOperationScope(f.page, `group:scope-${id}`);
+          const label = id.toUpperCase();
+          if (route === "chat") {
+            await f.page.locator(".session-row").filter({ hasText: `Direct ${label}` }).waitFor();
+            await f.page.locator(".msg-bubble").filter({ hasText: `History chat-${id}` }).waitFor();
+            assert.equal(await f.page.locator(".session-row").count(), 1);
+          } else if (route === "flows") {
+            await f.page.locator(".flow-name").getByText(`Flow ${label}`, { exact: true }).waitFor();
+            await f.page.locator(".flows-messages").getByText(`History flow-${id}`, { exact: true }).waitFor();
+            assert.equal(await f.page.locator(".flow-item").count(), 1);
+          } else if (route === "tasks") {
+            const task = f.page.locator(".flow-item").filter({ hasText: `job-${label}` });
+            await task.click();
+            await f.page.locator(".flows-messages").getByText(`History task-${id}`, { exact: true }).waitFor();
+            assert.equal(await f.page.locator(".flow-item").count(), 1);
+          } else if (route === "graph") {
+            await f.page.locator(".graph-node").filter({ hasText: `Graph ${label}` }).waitFor();
+            assert.equal(await f.page.locator(".graph-node").count(), 1);
+          } else if (route === "automations") {
+            await f.page.locator("tr").filter({ hasText: `Automation ${label}` }).waitFor();
+            assert.equal(await f.page.locator(".ant-table-row").count(), 1);
+          } else {
+            await eventually(async () => await f.page.locator(".memory-wrap textarea").inputValue() === `File scope-${id}`, "Memory file must follow the object");
+          }
+          assert.equal(new URL(f.page.url()).hash, `#/${route}`, "Object changes must preserve the current page");
+          if (id === "b") await f.screenshot(`scope-${route}-b`);
+        }
+      }
+      assert.deepEqual(f.state.sessions.map(({ id, groupId }) => ({ id, groupId })), bindings);
+      assert.equal(f.state.requests.slice(baseline).some(({ method }) => method !== "GET"), false, "Browsing must not create, execute, stop or rebind resources");
+      const scopedPaths = ["/sessions", "/agents", "/channels/flows", "/cron", "/memory", "/memory/stats", "/memory/forgotten", "/memory/md"];
+      assert.ok(f.state.requests.filter(({ path }) => scopedPaths.includes(path)).every(({ query }) => Boolean(query.target)), "Scoped reads must never fall back to global data, even during boot");
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI operation scope ignores late sessions and roster during rapid A B A changes", async () => {
+    const f = await fixture();
+    let release = () => {};
+    const delayed = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      await configureBrowsingScopes(f);
+      let held = 0;
+      for (const endpoint of ["/sessions", "/agents"]) f.state.overrides.set(endpoint, async (route, fulfill) => {
+        const target = new URL(route.request().url()).searchParams.get("target");
+        if (target === "scope-b") { held += 1; await delayed; }
+        return fulfill(endpoint === "/sessions" ? f.state.sessions.filter((session) => session.groupId === target)
+          : [{ identifier: "chief", name: `Commander ${target}`, tier: "orchestrator", capabilities: [] }]);
+      });
+      await chooseOperationScope(f.page, "group:scope-b");
+      await eventually(() => held === 2, "Both B responses must be held");
+      await chooseOperationScope(f.page, "group:scope-a");
+      await f.page.locator(".chat-session-binding-name").getByText("Scope A", { exact: true }).waitFor();
+      const returned = ["/sessions", "/agents"].map((endpoint) => f.page.waitForResponse((response) => {
+        const url = new URL(response.url());
+        return url.pathname === `/api${endpoint}` && url.searchParams.get("target") === "scope-b";
+      }));
+      release();
+      await Promise.all(returned);
+      await f.page.evaluate(() => new Promise(requestAnimationFrame));
+      assert.equal((await webState(f.page)).sessionId, "chat-a");
+      const current = await f.page.evaluate(async (url) => {
+        const { useExm } = await import(url) as typeof import("../webui/src/store");
+        return { groups: useExm.getState().sessions.map((session) => session.groupId), names: useExm.getState().agents.map((agent) => agent.name) };
+      }, storeUrl(f.page));
+      assert.ok(current.groups.every((group) => group === "scope-a"));
+      assert.deepEqual(current.names, ["Commander scope-a"]);
+      assert.equal(f.state.requests.some(({ path, method }) => path === "/target" && method !== "GET"), false);
+    } finally { release(); await f.close(); }
+  });
+
+  await test("WebUI operation scope ignores a late dispatch-triggered session refresh", async () => {
+    const f = await fixture();
+    let release = () => {};
+    const delayed = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      await configureBrowsingScopes(f);
+      let held = false;
+      f.state.overrides.set("/sessions", async (route, fulfill) => {
+        const target = new URL(route.request().url()).searchParams.get("target");
+        if (target === "scope-a") { held = true; await delayed; }
+        return fulfill(f.state.sessions.filter((session) => session.groupId === target));
+      });
+      f.emit("dispatch.sent", { agentIdentifier: "chief", nodeId: "node-a", childSessionId: "new-child-a" }, "chat-a");
+      await eventually(() => held, "Dispatch must trigger a held A list refresh");
+      await chooseOperationScope(f.page, "group:scope-b");
+      await f.page.locator(".chat-session-binding-name").getByText("Scope B", { exact: true }).waitFor();
+      const returned = f.page.waitForResponse((response) => {
+        const url = new URL(response.url());
+        return url.pathname === "/api/sessions" && url.searchParams.get("target") === "scope-a";
+      });
+      release();
+      await returned;
+      await f.page.evaluate(() => new Promise(requestAnimationFrame));
+      await f.page.locator(".session-row").filter({ hasText: "Direct B" }).waitFor();
+      assert.equal(await f.page.locator(".session-row").filter({ hasText: "Direct A" }).count(), 0);
+      assert.equal((await webState(f.page)).sessionId, "chat-b");
+    } finally { release(); await f.close(); }
+  });
+
+  await test("WebUI operation scope detaches the old websocket and leaves empty targets empty", async () => {
+    const f = await fixture();
+    try {
+      await configureBrowsingScopes(f);
+      const oldSocket = f.state.sockets.at(-1)!;
+      let closed = false;
+      oldSocket.onClose(() => { closed = true; });
+      const baseline = f.state.requests.length;
+      await chooseOperationScope(f.page, "single:unused");
+      await f.page.locator(".composer-send:disabled").waitFor();
+      await eventually(() => closed, "Leaving an object must close its WS subscription");
+      const sockets = f.state.sockets.length;
+      await f.page.clock.install();
+      await f.page.clock.runFor(60_000);
+      assert.equal(f.state.sockets.length, sockets, "The detached socket must not reconnect");
+      const state = await webState(f.page);
+      assert.equal(state.sessionId, null);
+      assert.equal(state.running, false);
+      assert.deepEqual(state.messages, []);
+      assert.equal(f.state.sessions.find(({ id }) => id === "chat-a")?.running, true, "The original background run must remain active");
+      await f.page.clock.resume();
+      await f.page.evaluate(() => { location.hash = "#/automations"; });
+      await f.page.getByRole("button", { name: /新建任务/ }).waitFor();
+      assert.ok(await f.page.getByRole("button", { name: /新建任务/ }).isDisabled());
+      assert.equal(f.state.requests.slice(baseline).some(({ method }) => method !== "GET"), false);
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI operation scope guards file memory drafts on canceled and accepted switches", async () => {
+    const f = await fixture();
+    try {
+      f.state.overrides.set("/config", (_, fulfill) => fulfill({ ...config, memory: { ...config.memory, mdMaxChars: 120 } }));
+      await configureBrowsingScopes(f);
+      await f.page.evaluate(() => { location.hash = "#/memory"; });
+      const editor = f.page.locator(".memory-wrap textarea");
+      await eventually(async () => await editor.inputValue() === "File scope-a", "A file must load");
+      await f.page.getByText(/上限 120，超限请先精简内容/).waitFor();
+      await editor.fill("Unsaved A draft");
+      f.page.once("dialog", (dialog) => dialog.dismiss());
+      await chooseOperationScope(f.page, "group:scope-b");
+      assert.equal(await editor.inputValue(), "Unsaved A draft");
+      assert.equal(await f.page.locator(".operation-target-trigger strong").innerText(), "Scope A");
+      await f.page.getByRole("dialog", { name: "当前操作对象", exact: true }).getByRole("combobox").press("Escape");
+      f.page.once("dialog", (dialog) => dialog.accept());
+      await chooseOperationScope(f.page, "group:scope-b");
+      await eventually(async () => await editor.inputValue() === "File scope-b", "Accepted switch must discard only the old local draft");
+      await chooseOperationScope(f.page, "group:scope-a");
+      await eventually(async () => await editor.inputValue() === "File scope-a", "Discarding a draft must not save it to either object");
+      assert.equal(f.state.requests.some(({ path, method }) => path === "/memory/md" && method === "PUT"), false);
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI operation scope ignores a late deep link after an explicit object choice", async () => {
+    const f = await fixture();
+    let release = () => {};
+    const delayed = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      await configureBrowsingScopes(f);
+      let held = false;
+      f.state.overrides.set("/sessions/chat-b", async (_, fulfill) => {
+        held = true;
+        await delayed;
+        return fulfill(f.state.sessions.find(({ id }) => id === "chat-b"));
+      });
+      await f.page.evaluate(() => { location.hash = "#/chat/chat-b"; });
+      await eventually(() => held, "The deep-link lookup must be delayed");
+      await chooseOperationScope(f.page, "group:scope-empty");
+      const returned = f.page.waitForResponse((response) => new URL(response.url()).pathname === "/api/sessions/chat-b");
+      release();
+      await returned;
+      await f.page.evaluate(() => new Promise(requestAnimationFrame));
+      await f.page.locator(".composer-send:disabled").waitFor();
+      assert.equal(await f.page.locator(".operation-target-trigger strong").innerText(), "Scope EMPTY");
+      assert.equal((await webState(f.page)).sessionId, null, "The old deep link must not override the newer choice");
+    } finally { release(); await f.close(); }
+  });
+
   await test("WebUI operation context preserves memory and knowledge routes without claiming graph migration", async () => {
     const f = await fixture();
     try {
@@ -244,12 +538,14 @@ try {
         if (route === "memory") await f.page.getByRole("note").filter({ hasText: "实体与事实图谱尚未实现" }).waitFor();
       }
       await f.page.locator(".operation-target-trigger").click();
-      await f.page.getByRole("dialog", { name: "当前操作对象", exact: true }).getByText(/不创建会话或执行模型/).waitFor();
+      const picker = f.page.getByRole("dialog", { name: "当前操作对象", exact: true });
+      await picker.getByRole("combobox").waitFor();
+      assert.equal(await picker.locator(".operation-help, .operation-actions").count(), 0, "The picker contains only search, directory status and objects");
       assert.equal(f.state.requests.slice(baseline).some((request) => request.method !== "GET"), false);
     } finally { await f.close(); }
   });
 
-  await test("WebUI operation context selects typed targets without switching resources or writing configuration", async () => {
+  await test("WebUI operation context selects typed browsing scopes without rebinding resources or writing configuration", async () => {
     const f = await fixture();
     try {
       f.state.overrides.set("/singles", (_, fulfill) => fulfill({ singles: [
@@ -263,10 +559,10 @@ try {
       assert.equal(await popover.locator('[data-target-key="single:machina"]').innerText(), "Fixture Agent\n独立智能体 · machina");
       assert.equal(await popover.locator('[data-target-key="group:machina"]').innerText(), "Fixture Agent\n智能体组 · machina");
       const baseline = f.state.requests.length;
-      const state = await webState(f.page);
       const initialUrl = f.page.url();
       await popover.locator('[data-target-key="group:machina"]').click();
-      assert.equal((await webState(f.page)).sessionId, state.sessionId);
+      await f.page.waitForSelector(".chat-composer textarea", { state: "attached" });
+      assert.equal((await webState(f.page)).sessionId, null, "an empty target must detach the previous object's session");
       assert.equal(f.page.url(), initialUrl, "Selection must preserve the route (including an empty initial hash)");
       assert.equal(f.state.requests.slice(baseline).some((request) => request.method !== "GET"), false, "Selection must never create/switch/write/stop");
       await f.page.locator(".operation-target-trigger").click();
@@ -276,13 +572,151 @@ try {
       await f.page.locator(".operation-target-trigger").getByText("Unused Agent", { exact: true }).waitFor();
       await f.page.locator('.operation-selector[data-availability="available"]').waitFor();
       await f.page.waitForSelector(".chat-composer textarea", { state: "attached" });
-      await eventually(async () => (await webState(f.page)).sessionId !== null, "Session initialization must finish after reload");
-      assert.equal((await webState(f.page)).sessionId, state.sessionId, "Refreshing a UI default must not open a different conversation");
+      assert.equal((await webState(f.page)).sessionId, null, "an empty remembered target must stay empty after reload");
+      assert.equal(f.state.requests.some((request) => request.path === "/sessions" && request.method === "POST"), false);
       assert.equal(f.state.requests.some((request) => request.path === "/target" && request.method === "PUT"), false);
     } finally { await f.close(); }
   });
 
-  await test("WebUI operation context retains unavailable targets and exposes empty, search and retry states", async () => {
+  await test("WebUI ChatView switches browsing scope, resolves the bound commander name and preserves resource ownership", async () => {
+    const f = await fixture();
+    try {
+      f.state.sessions = [
+        { ...makeSession("a"), title: "Session A", groupId: "group-a" },
+        { ...makeSession("b"), title: "Session B", groupId: "group-b" },
+      ];
+      f.state.messages.a = [message("a", "Session A history")];
+      f.state.overrides.set("/groups", (_, fulfill) => fulfill({ active: "group-a", groups: [
+        { id: "group-a", name: "Group A 演算机", primary: "chief", builtin: false, createdAt: "" },
+        { id: "group-b", name: "Group B 演算机", primary: "chief", builtin: false, createdAt: "" },
+      ] }));
+      f.state.overrides.set("/singles", (_, fulfill) => fulfill({ singles: [] }));
+      f.state.overrides.set("/agents", (route, fulfill) => fulfill([{ identifier: "chief", name: new URL(route.request().url()).searchParams.get("target") === "group-b" ? "Commander B" : "Commander A", tier: "orchestrator", domain: "test", capabilities: [] }]));
+      Object.assign(f.state.target, { mode: "group", id: "group-a" });
+      await f.page.evaluate(() => sessionStorage.clear());
+
+      await f.page.reload({ waitUntil: "domcontentloaded" });
+      await f.page.locator(".chat-session-binding").waitFor();
+      await f.page.locator(".msg-bubble").filter({ hasText: "Session A history" }).getByText("Commander A", { exact: true }).waitFor();
+      const picker = f.page.locator(".operation-target-trigger");
+      await picker.click();
+      const popover = f.page.getByRole("dialog", { name: "当前操作对象", exact: true });
+      await popover.locator('[data-target-key="group:group-b"]').click();
+      await f.page.locator(".chat-session-binding-name").getByText("Group B 演算机", { exact: true }).waitFor();
+      assert.equal(await picker.locator("strong").innerText(), "Group B 演算机");
+      assert.equal(await f.page.locator(".console-session-scope-id").innerText(), "group:group-b");
+      assert.equal(await f.page.locator(".readout").filter({ has: f.page.locator(".k", { hasText: /^TGT$/ }) }).locator(".v").innerText(), "Commander B");
+      assert.equal(await f.page.locator(".readout").filter({ has: f.page.locator(".k", { hasText: /^GROUP$/ }) }).locator(".v").innerText(), "Group B 演算机");
+      const selected = await f.page.evaluate(async (url) => {
+        const { useExm } = await import(url) as typeof import("../webui/src/store");
+        return { sessionId: useExm.getState().sessionId, binding: useExm.getState().selectedSession?.groupId };
+      }, `${new URL(f.page.url()).origin}/src/store.ts`);
+      assert.deepEqual(selected, { sessionId: "b", binding: "group-b" });
+
+      await f.page.locator(".composer-textarea").fill("Send to session B");
+      const baseline = f.state.requests.length;
+      await f.page.locator(".composer-send").click();
+      await eventually(() => f.state.requests.some((request) => request.path === "/sessions/b/chat" && request.method === "POST"), "Chat send must use the selected object's bound session");
+      const sent = f.state.requests.slice(baseline).find((request) => request.path === "/sessions/b/chat");
+      assert.equal((sent?.body as { text?: string } | null)?.text, "Send to session B");
+      assert.deepEqual(f.state.sessions.map((session) => session.groupId), ["group-a", "group-b"], "browsing must not rebind either session");
+      assert.equal(f.state.requests.slice(baseline).some((request) => request.path === "/sessions" && request.method === "POST"), false, "changing the default must not create a session");
+      assert.equal(f.state.requests.some((request) => request.path === "/target" && request.method === "PUT"), false, "changing the default must not switch the server target");
+
+      await f.page.goto(`${new URL(f.page.url()).origin}/#/chat/a`, { waitUntil: "domcontentloaded" });
+      await f.page.locator(".chat-session-binding-name").waitFor();
+      assert.equal(new URL(f.page.url()).hash, "#/chat/a", "the legacy chat deep link must remain intact");
+      await f.page.locator(".chat-session-binding-name").getByText("Group A 演算机", { exact: true }).waitFor();
+      assert.equal(await f.page.locator(".operation-target-trigger strong").innerText(), "Group A 演算机", "an explicit deep link selects its owner without rebinding the session");
+      await f.screenshot("chat-commander-and-group-scoped");
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI automation scope preserves canceled drafts and clears old confirmations on an accepted switch", async () => {
+    const f = await fixture();
+    try {
+      const targets: Array<{ kind: "group"; id: string; name: string }> = [
+        { kind: "group", id: "group-a", name: "Group A" },
+        { kind: "group", id: "group-b", name: "Group B" },
+        { kind: "group", id: "group-c", name: "Group C" },
+      ];
+      await f.page.evaluate(async ({ storeUrl, contextUrl, targets }) => {
+        const { useExm } = await import(storeUrl) as typeof import("../webui/src/store");
+        const { operationContext } = await import(contextUrl) as typeof import("../webui/src/operationContext");
+        useExm.setState({ groups: targets.map(({ id, name }) => ({ id, name, builtin: false, description: "", createdAt: "" })), activeGroup: "group-a" });
+        operationContext.setState({ target: targets[0], directory: targets, status: "ready", error: null, chosen: true });
+      }, {
+        storeUrl: `${new URL(f.page.url()).origin}/src/store.ts`,
+        contextUrl: `${new URL(f.page.url()).origin}/src/operationContext.ts`,
+        targets,
+      });
+      const selectOperationTarget = (target: typeof targets[number]) => f.page.evaluate(async ({ contextUrl, target }) => {
+        const { operationContext } = await import(contextUrl) as typeof import("../webui/src/operationContext");
+        if (!operationContext.getState().select(target)) throw new Error(`Could not select ${target.kind}:${target.id}`);
+      }, { contextUrl: `${new URL(f.page.url()).origin}/src/operationContext.ts`, target });
+      f.state.overrides.set("/groups", (_, fulfill) => fulfill({ active: "group-a", groups: targets.map((target) => ({ ...target, builtin: false, createdAt: "" })) }));
+      await f.page.evaluate(() => { location.hash = "#/automations"; });
+      await f.page.locator(".page-title").filter({ hasText: "自动化" }).waitFor();
+      await f.page.getByRole("button", { name: "新建任务" }).click();
+      const modal = f.page.locator(".ant-modal:visible").last();
+      const groupField = modal.locator(".ant-select").last();
+      const selectedGroup = () => groupField.innerText();
+      assert.match(await selectedGroup(), /Group A/);
+      await f.page.getByLabel("任务名").fill("Frozen target A");
+      await f.page.getByLabel(/提示词/).fill("Keep this draft after cancel");
+      await f.page.getByPlaceholder("0 9 * * *").fill("0 9 * * *");
+
+      // The same guard used by the picker must leave both the scope and draft intact on cancel.
+      f.page.once("dialog", (dialog) => dialog.dismiss());
+      await f.page.locator(".operation-target-trigger").dispatchEvent("click");
+      const picker = f.page.getByRole("dialog", { name: "当前操作对象", exact: true });
+      await picker.locator('[data-target-key="group:group-b"]').click({ force: true });
+      assert.equal(await f.page.locator(".operation-target-trigger strong").innerText(), "Group A");
+      await f.page.locator(".operation-target-trigger").dispatchEvent("click");
+      assert.match(await selectedGroup(), /Group A/, "canceling the target switch must preserve the A snapshot");
+      await modal.locator(".ant-modal-footer button").first().click();
+      await f.page.getByRole("button", { name: "继续编辑" }).click();
+      assert.equal(await f.page.getByLabel("任务名").inputValue(), "Frozen target A");
+      assert.equal(await f.page.getByLabel(/提示词/).inputValue(), "Keep this draft after cancel");
+      assert.match(await selectedGroup(), /Group A/);
+      assert.equal(f.state.requests.some((request) => request.path === "/cron" && request.method === "POST"), false, "canceling the discard confirmation must not write");
+      await modal.locator(".ant-modal-footer .ant-btn-primary").click();
+      assert.equal(f.state.requests.find((request) => request.path === "/cron" && request.method === "POST")?.body && (f.state.requests.find((request) => request.path === "/cron" && request.method === "POST")!.body as { group?: string }).group, "group-a");
+
+      await selectOperationTarget(targets[1]);
+      await f.page.getByRole("button", { name: "新建任务" }).click();
+      assert.match(await selectedGroup(), /Group B/);
+      await groupField.click();
+      await groupField.press("ArrowDown");
+      await groupField.press("Enter");
+      assert.match(await selectedGroup(), /Group C/);
+      assert.match(await selectedGroup(), /Group C/, "the explicit manual override stays in the draft");
+      await f.page.getByRole("button", { name: "重置为当前默认" }).click();
+      assert.match(await selectedGroup(), /Group B/, "reset uses the current scope");
+
+      await groupField.click();
+      await groupField.press("ArrowDown");
+      await groupField.press("Enter");
+      await f.page.getByLabel("任务名").fill("Manual target C");
+      await f.page.getByLabel(/提示词/).fill("Explicit group override");
+      await f.page.getByPlaceholder("0 9 * * *").fill("0 10 * * *");
+      await modal.locator(".ant-modal-footer .ant-btn-primary").click();
+      const submittedGroups = f.state.requests.filter((request) => request.path === "/cron" && request.method === "POST").map((request) => (request.body as { group?: string } | null)?.group);
+      assert.deepEqual(submittedGroups, ["group-a", "group-c"]);
+
+      await selectOperationTarget(targets[0]);
+      await f.state.overrides.set("/cron", (_, fulfill) => fulfill([{ id: "job-a", name: "Frozen target A", prompt: "fixture", kind: "cron", cron: "0 9 * * *", group: "group-a", enabled: true, createdAt: "" }]));
+      await f.page.getByRole("button", { name: "刷新" }).click();
+      const job = f.page.locator("tr").filter({ hasText: "Frozen target A" });
+      await job.getByRole("button").last().click();
+      await f.page.getByText("确认删除该任务？").waitFor();
+      await selectOperationTarget(targets[1]);
+      await f.page.locator(".ant-popconfirm-buttons .ant-btn-primary").waitFor({ state: "hidden" });
+      assert.equal(f.state.requests.some((request) => request.path === "/cron/job-a" && request.method === "DELETE"), false, "the old object's confirmation must disappear without deleting anything");
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI operation context retains unavailable targets and refreshes the directory when reopened", async () => {
     const f = await fixture();
     try {
       await f.page.locator('.operation-selector[data-availability="available"]').waitFor();
@@ -293,13 +727,12 @@ try {
       assert.equal(await f.page.locator(".operation-target-trigger strong").innerText(), "Fixture Agent");
       f.state.overrides.set("/singles", (_, fulfill) => fulfill({ singles: [] }));
       f.state.overrides.set("/groups", (_, fulfill) => fulfill({ active: "default", groups: [] }));
-      await popover.getByRole("button", { name: "刷新目录", exact: true }).click();
+      await f.page.locator(".operation-target-trigger").click();
+      await f.page.locator(".operation-target-trigger").click();
       await popover.getByText("没有可用对象。", { exact: true }).waitFor();
       await popover.getByRole("alert").filter({ hasText: "当前对象已失效，请重新选择。" }).waitFor();
       assert.equal(await f.page.locator(".operation-target-trigger strong").innerText(), "Fixture Agent");
-      await popover.getByRole("button", { name: "不设默认对象", exact: true }).click();
-      await f.page.locator(".operation-target-trigger strong").getByText("不设默认对象", { exact: true }).waitFor();
-      await f.page.locator(".operation-target-trigger").click();
+      assert.equal(await popover.getByRole("button").count(), 0, "Removed footer actions must stay absent");
       await popover.getByRole("combobox").fill("unknown");
       await popover.getByText("没有匹配的对象。", { exact: true }).waitFor();
     } finally { await f.close(); }
@@ -317,6 +750,8 @@ try {
         const menu = await f.page.locator(".nav-menu").getByRole("menuitem").allTextContents();
         const index = menu.findIndex((item) => item.includes("自动化"));
         assert.ok(index >= 0 && menu[index + 1].includes("记忆图") && menu[index + 2].includes("知识库"), "Three-character navigation items must stay adjacent and ordered");
+        const nexusIndex = menu.findIndex((item) => item.includes("智能连结"));
+        assert.ok(nexusIndex >= 0 && menu[nexusIndex + 1].includes("模型配置") && menu[nexusIndex + 2].includes("插件扩展"), "Model configuration and plugins must immediately follow Nexus");
         await f.page.locator('.operation-selector[data-availability="available"]').waitFor();
         const trigger = f.page.locator(".operation-target-trigger");
         await trigger.focus(); await trigger.press("Enter");
@@ -556,14 +991,14 @@ try {
       const concurrency = f.page.locator('[data-config-field="maxConcurrency"]').getByRole("spinbutton");
       await concurrency.fill("4");
       f.page.once("dialog", (dialog) => { void dialog.dismiss(); });
-      await f.page.locator(".nav-menu").getByText("模型", { exact: true }).click();
+       await f.page.locator(".nav-menu").getByText("模型配置", { exact: true }).click();
       assert.ok(f.page.url().endsWith("#/settings"));
       assert.equal(await concurrency.inputValue(), "4");
       await f.page.locator(".settings-savebar-global").getByRole("button", { name: "保存设置", exact: true }).click();
       await f.page.locator(".settings-savebar-global").waitFor({ state: "hidden" });
       const update = f.state.requests.findLast((request) => request.path === "/config" && request.method === "PUT")!.body;
       assert.deepEqual(update, { maxConcurrency: 4 });
-      await f.page.locator(".nav-menu").getByText("模型", { exact: true }).click();
+       await f.page.locator(".nav-menu").getByText("模型配置", { exact: true }).click();
       await f.page.locator(".provider-workspace").waitFor();
     } finally { await f.close(); }
   });
@@ -1615,7 +2050,7 @@ try {
       await reopened.locator(".cmd-item").first().waitFor();
       assert.equal(await reopened.locator(".cmd-item").count(), 12, "Palette must cap visible results at twelve");
       const paletteSearch = f.state.requests.findLast((request) => request.path === "/sessions/search");
-      assert.deepEqual(paletteSearch?.query, { q: "needle", limit: "12" }, "Palette should request the configured query and twelve-result cap");
+      assert.deepEqual(paletteSearch?.query, { q: "needle", limit: "12", target: "single:machina" }, "Palette should request the configured query and twelve-result cap within the selected object");
       await search.press("ArrowDown");
       assert.ok(await reopened.locator(".cmd-item").nth(1).evaluate((element) => element.classList.contains("on")), "Down arrow should select the next hit");
       await search.press("ArrowUp");

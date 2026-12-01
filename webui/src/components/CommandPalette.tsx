@@ -9,6 +9,7 @@ import { useExm } from "../store";
 import { useT } from "../i18n/core";
 import { relativeTime } from "../time";
 import { Highlight, useSessionSearch } from "./sessionSearch";
+import { operationContext } from "../operationState";
 
 export function CommandPalette(): React.ReactElement {
   const t = useT();
@@ -65,7 +66,9 @@ export function CommandPalette(): React.ReactElement {
     if (!h) return;
     // Publish the destination session before requesting message focus. ChatView
     // consumes focus requests while the previous session may still be selected.
+    const revision = operationContext.getState().revision;
     await selectSession(h.sessionId);
+    if (revision !== operationContext.getState().revision) return;
     requestNav("chat", h.sessionId, h.snippets[0]?.messageId);
     close();
   };

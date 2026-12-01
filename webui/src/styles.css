@@ -292,7 +292,6 @@ input, textarea { caret-color: var(--accent); }
 .operation-target-trigger strong { font-size: 12px; font-weight: 500; }
 .operation-selector[data-availability="unavailable"] .operation-target-trigger { border-color: var(--red); }
 .operation-popover { width: min(290px, calc(100vw - 44px)); max-height: calc(100dvh - 56px); overflow-y: auto; }
-.operation-help { margin: 0 0 8px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .operation-directory-state { font-size: 12px; overflow-wrap: anywhere; }
 .operation-directory-state:not(:empty) { padding: 6px 0; }
 .operation-options { max-height: min(280px, 42dvh); overflow-y: auto; margin: 5px 0; }
@@ -304,7 +303,6 @@ input, textarea { caret-color: var(--accent); }
 .operation-option.focused, .operation-option[aria-selected="true"] { border-color: var(--line); background: var(--bg-elevated); }
 .operation-option:disabled { opacity: .6; cursor: not-allowed; }
 .operation-target-trigger:focus-visible, .operation-option:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.operation-actions { display: flex; justify-content: space-between; gap: 8px; border-top: 1px solid var(--line); padding-top: 6px; }
 .mobile-operation-target { display: flex; align-items: center; gap: 5px; min-width: 0; max-width: 36vw; margin-left: auto; border: 1px solid var(--line); color: var(--text); background: transparent; font: 11px var(--mono); padding: 4px 6px; cursor: pointer; }
 .mobile-operation-target span:not(.anticon) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .brand-tag {
@@ -726,6 +724,29 @@ textarea.ant-input:focus,
 }
 .rail-hint { margin-top: 8px; font-size: 12.5px; color: var(--muted); line-height: 1.7; }
 .rail-no { color: var(--accent); font-family: var(--mono); font-size: 10.5px; font-weight: 600; }
+.chat-session-binding {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--bg-sunken);
+}
+.chat-session-binding-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-hi);
+  font-size: 13px;
+}
+.chat-session-binding-id {
+  flex: none;
+  color: var(--muted);
+  font-size: 10.5px;
+}
 .chat-rail .new-session-btn { width: 100%; margin: 0 0 10px; }
 .session-list { flex: 1; overflow: auto; }
 /* 行结构（桌面与窄屏共用）：bar(窄屏) · avatar · main(标题/副标题) · time · ops(⋮)
@@ -788,6 +809,9 @@ textarea.ant-input:focus,
 .console-bar .readout { flex: none; }
 .console-sep { width: 1px; height: 14px; background: var(--line); flex: none; }
 .console-bar .readout + .readout { margin-left: 2px; }
+.console-session-scope { min-width: 0; max-width: min(42vw, 360px); }
+.console-session-scope .v { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.console-session-scope-id { color: var(--muted); font-size: 10.5px; }
 .ws-alert { margin-bottom: 8px; }
 /* 滚动容器：relative 是「回到底部」悬浮按钮的定位基准
  * （缺失时按钮会落到输入区上，压住发送键） */
@@ -2835,7 +2859,7 @@ body:has(.ant-modal-root) .app-content { overflow: hidden; }
   /* ── 对话竖屏：列表页 / 会话页 两个独立页面互斥显示 ──────────────────
    * 抽屉方案的问题：会话列表只是覆盖在对话之上，返回语义弱、两个汉堡按钮撞脸。
    * 现改为 data-screen 驱动的整页切换（对标主流移动端）：
-   *   screen=list    → 只显示会话列表（含交互目标与新建）
+   *   screen=list    → 只显示会话列表与新建入口
    *   screen=thread  → 只显示该会话的对话，页头带返回按钮
    * 桌面端不受影响：两栏并排常驻。 */
   .app-content { display: flex; flex-direction: column; min-height: 0; }
@@ -2884,22 +2908,12 @@ body:has(.ant-modal-root) .app-content { overflow: hidden; }
   }
   .rail-head-title { font-size: 16px; font-weight: 600; color: var(--text-hi); }
   .rail-head-count { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-  /* 窄屏隐藏编号标签与「主智能体」提示行：目标选择器本身已说清归属，
-     再挂两行说明只会把列表压到首屏之外 */
+  /* 窄屏隐藏编号标签与辅助提示行；会话绑定徽标仍保留实际资源范围。 */
   .chat-rail .rail-label,
   .chat-rail .rail-hint { display: none; }
-  /* 目标（=项目）选择。antd v6 的 Select 内部节点是 .ant-select-content */
+  /* 会话绑定徽标在窄屏保留紧凑的名称与不可混淆的 kind:id。 */
   .chat-rail > .rail-section { margin-bottom: 8px; }
-  .target-select {
-    height: 38px;   /* antd Select 根元素自带额外高度，需与内容一起压到 38 */
-  }
-  .target-select .ant-select-content {
-    min-height: 38px;
-    border-radius: var(--r-sm) !important;
-    background: var(--bg-panel);
-    border: 1px solid var(--line);
-    font-size: 13px;
-  }
+  .chat-session-binding { min-height: 38px; box-sizing: border-box; }
   /* 工具条：搜索 + 类型过滤同一行 */
   .rail-toolbar {
     display: flex; align-items: center; gap: 6px;
@@ -3924,13 +3938,6 @@ mark.search-hit {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-.sider-subpanel .chat-rail .target-select.ant-select-single { height: 26px; }
-.sider-subpanel .chat-rail .target-select.ant-select-single .ant-select-selector { height: 26px; font-size: 12px; }
-.sider-subpanel .chat-rail .target-select.ant-select-single .ant-select-selection-item,
-.sider-subpanel .chat-rail .target-select.ant-select-single .ant-select-selection-placeholder {
-  line-height: 24px;
-  font-size: 12px;
 }
 /* 工具条贴紧目标区，列表拿回纵向空间 */
 .sider-subpanel .chat-rail .rail-toolbar { margin-bottom: 2px; }

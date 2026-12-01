@@ -352,7 +352,17 @@ impl MemoryStore {
     }
 
     pub fn stats(&self) -> Result<serde_json::Value> {
-        let entries: Vec<MemoryEntry> = self.db.list(ENTRIES)?;
+        self.stats_filtered(None, None)
+    }
+
+    pub fn stats_filtered(&self, group: Option<&str>, agent: Option<&str>) -> Result<serde_json::Value> {
+        let entries = self.list_filtered(None, agent, usize::MAX, group)?;
+        let terms = if group.is_none() && agent.is_none() {
+            self.db.bucket_key_count(TERMS)?
+        } else {
+            entries.iter().flat_map(|e| tokens(&format!("{} {} {}", e.title, e.body, e.tags.join(" "))))
+                .collect::<std::collections::HashSet<_>>().len()
+        };
         let mut by_kind = serde_json::Map::new();
         for k in MemoryKind::all() {
             let n = entries.iter().filter(|e| e.kind == k).count();
@@ -374,7 +384,7 @@ impl MemoryStore {
             "shared": shared,
             "groupScoped": entries.iter().filter(|e| e.group_id.is_some()).count(),
             "byGroup": by_group,
-            "terms": self.db.bucket_key_count(TERMS)?,
+            "terms": terms,
             "indexBuckets": crate::fsdb::TERM_BUCKETS,
             "byKind": by_kind,
             "dbPath": self.root(),

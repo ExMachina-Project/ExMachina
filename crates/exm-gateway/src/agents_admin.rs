@@ -4,8 +4,22 @@ use super::*;
 
 // ---------------------------------------------------------------- 编制
 
-pub(crate) async fn list_agents(State(st): State<AppState>) -> impl IntoResponse {
-    Json(serde_json::to_value(st.core.registry().list_active()).unwrap_or(Value::Null))
+#[derive(Deserialize)]
+pub(crate) struct AgentListQuery {
+    target: Option<String>,
+}
+
+pub(crate) async fn list_agents(State(st): State<AppState>, Query(q): Query<AgentListQuery>) -> impl IntoResponse {
+    let reg = st.core.registry();
+    let agents = match q.target.as_deref() {
+        None => reg.list_active(),
+        Some(target) => match target.strip_prefix("single:") {
+            Some(id) if reg.single_exists(id) => reg.single(id).into_iter().collect(),
+            None if reg.group_exists(target) => reg.agents_in_group(target),
+            _ => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "操作对象不存在" }))).into_response(),
+        },
+    };
+    Json(json!(agents)).into_response()
 }
 
 #[derive(Deserialize)]

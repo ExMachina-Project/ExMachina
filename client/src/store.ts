@@ -117,6 +117,8 @@ export interface ExmState {
   createGroup: (body: { name: string; id?: string; description?: string }) => Promise<void>;
   refreshAgents: () => Promise<void>;
   selectSession: (id: string) => Promise<void>;
+  /** Detach this client's selection and subscription, without stopping the server-side run. */
+  clearSession: () => void;
   /** Refresh selected-session history only; stale responses cannot replace newer live events. */
   refreshSessionMessages: (id: string) => Promise<void>;
   newSession: () => Promise<void>;
@@ -294,6 +296,13 @@ function socketRuntime(life: Lifecycle, api: StoreApi, serverBase: () => string,
   return {
     connect,
     reconnect: connect,
+    disconnect: () => {
+      ++life.wsGen;
+      if (life.wsRetry !== null) { clearTimeout(life.wsRetry); life.wsRetry = null; }
+      if (life.wsHeartbeat !== null) { clearInterval(life.wsHeartbeat); life.wsHeartbeat = null; }
+      life.ws?.close(); life.ws = null;
+      state().setWs(false);
+    },
     dispose: () => {
       ++life.wsGen;
       if (life.wsRetry !== null) clearTimeout(life.wsRetry);
@@ -310,11 +319,15 @@ export function createExmStore(options: Pick<ExmClient, "serverBase" | "accessKe
   api: StoreApi;
   tr: Translate;
   project?: { id: string; workspace: string };
+  autoCreateSession?: boolean;
+  initializeSessions?: boolean;
+  sessionTarget?: () => string | null | undefined;
   onEvent?: (event: WsEvent, state: ExmState) => void;
 }) {
 const { api, serverBase, accessKey, tr, project } = options;
 const draftScope = project?.id ?? "default";
-const belongs = (session: Session) => !project || session.workspace === project.workspace;
+const belongs = (session: Session) => (!project || session.workspace === project.workspace)
+  && (!options.sessionTarget || session.groupId === options.sessionTarget());
 let disposed = false;
 
 const lifecycle: Lifecycle = { ws: null, wsGen: 0, selectSeq: 0, stateRevision: 0, approvalRevision: 0, approvalRequest: 0,
@@ -323,7 +336,7 @@ const lifecycle: Lifecycle = { ws: null, wsGen: 0, selectSeq: 0, stateRevision: 
 async function createSession(target?: string) {
   const selection = lifecycle.selectSeq;
   const session = await api.createSession(tr("session.new"), target ? { target } : undefined);
-  if (disposed) return;
+  if (disposed || selection !== lifecycle.selectSeq) return;
   if (!belongs(session)) throw new Error("网关没有将新会话绑定到当前项目");
   useExm.setState((state) => ({ sessions: [session, ...state.sessions] }));
   if (selection === lifecycle.selectSeq) await useExm.getState().selectSession(session.id);
@@ -368,6 +381,14 @@ const useExm = create<ExmState>((set, get) => ({
   activeGroup: "default",
 
   init: async () => {
+    if (options.initializeSessions === false) {
+      const config = await api.getConfig();
+      if (disposed) return;
+      set({ config });
+      await get().loadGroups();
+      get().markSessionsLoaded();
+      return;
+    }
     const [sessions, agents, config] = await Promise.all([
       api.listSessions(),
       api.agents(),
@@ -382,7 +403,7 @@ const useExm = create<ExmState>((set, get) => ({
     const main = sessions.find((session) => session.id === preferred) ?? firstMainSession(sessions);
     if (main) {
       await get().selectSession(main.id);
-    } else {
+    } else if (options.autoCreateSession !== false) {
       await get().newSession();
     }
   },
@@ -461,7 +482,19 @@ const useExm = create<ExmState>((set, get) => ({
   },
 
   refreshAgents: async () => {
-    set({ agents: await api.agents() });
+    const sequence = lifecycle.selectSeq;
+    const agents = await api.agents();
+    if (!disposed && sequence === lifecycle.selectSeq) set({ agents });
+  },
+
+  clearSession: () => {
+    ++lifecycle.selectSeq;
+    ++lifecycle.stateRevision;
+    connection.disconnect();
+    set({ sessionId: null, selectedSession: null, messages: [], graph: null, ledger: null, running: false,
+      liveOrch: "", liveThinking: "", liveParts: {}, runToolCalls: [], runProgress: null, terminalJobs: [], approvals: [],
+      plan: null, planSession: null, planApplied: null, planPending: false, workflow: null, contextSources: null,
+      contextGaps: [], todo: null, spawns: [], taskQueue: null, timeline: [], timelineSession: null, lastRecall: [], focusMessage: null });
   },
 
   selectSession: async (id) => {
@@ -839,7 +872,8 @@ const useExm = create<ExmState>((set, get) => ({
     try {
       await api.pinSession(sessionId, pinned);
     } catch {
-      set({ sessions: prev });
+      const previous = prev.find((session) => session.id === sessionId)?.pinned;
+      set((state) => ({ sessions: state.sessions.map((session) => session.id === sessionId ? { ...session, pinned: previous } : session) }));
     }
   },
 
@@ -1106,9 +1140,12 @@ const useExm = create<ExmState>((set, get) => ({
         });
         // 子会话是运行中新出现的会话：列表补拉一次（派发频率低，开销可忽略）
         if (!lifecycle.replayingActivity && childSessionId && !get().sessions.some((s) => s.id === childSessionId)) {
+          const sequence = lifecycle.selectSeq;
           void api
             .listSessions()
-            .then((list) => set({ sessions: list }))
+            .then((list) => {
+              if (!disposed && sequence === lifecycle.selectSeq && list.every(belongs)) set({ sessions: list });
+            })
             .catch(() => {
               /* 列表补拉失败静默 */
             });

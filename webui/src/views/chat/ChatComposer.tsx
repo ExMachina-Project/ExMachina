@@ -224,7 +224,7 @@ export function ChatComposer(p: ChatComposerProps): React.ReactElement {
             className="composer-send"
             shape="circle"
             icon={<ArrowUpOutlined />}
-            disabled={isSubSession || !text.trim()}
+            disabled={isSubSession || !text.trim() || !sessionId}
             onClick={doSend}
             aria-label={t("chat.send")}
           />

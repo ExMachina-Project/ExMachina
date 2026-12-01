@@ -819,6 +819,16 @@ impl Store {
         limit: usize,
         workspace: Option<&str>,
     ) -> Result<Vec<SessionSearchHit>> {
+        self.search_sessions_scoped(query, limit, workspace, None)
+    }
+
+    pub fn search_sessions_scoped(
+        &self,
+        query: &str,
+        limit: usize,
+        workspace: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<Vec<SessionSearchHit>> {
         let q = query.trim();
         if q.is_empty() {
             return Ok(Vec::new());
@@ -833,6 +843,7 @@ impl Store {
                 .filter(|s| s.workspace.is_none())
                 .collect()
         };
+        if let Some(target) = target { sessions.retain(|session| session.group_id == target); }
         sessions.truncate(200);
         let mut hits: Vec<SessionSearchHit> = Vec::new();
         for s in sessions {

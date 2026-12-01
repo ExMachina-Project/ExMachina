@@ -8,10 +8,10 @@ import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import { createServer } from "vite";
 import type { Session } from "../webui/src/types";
+import { prepareArtifactDirectory } from "./artifact-output";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const screenshotDir = process.env.UI_SCREENSHOT_DIR;
-if (screenshotDir) await fs.mkdir(screenshotDir, { recursive: true });
+const screenshotDir = await prepareArtifactDirectory(process.env.UI_SCREENSHOT_DIR, root);
 
 const randomPort = await new Promise<number>((resolve, reject) => {
   const probe = createPortServer();

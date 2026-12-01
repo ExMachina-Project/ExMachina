@@ -40,23 +40,22 @@ import {
 import { PageHeader } from "../components/PageHeader";
 import { useExm } from "../store";
 import { tr, useT } from "../i18n/core";
+import { useOperationContext } from "../operationContext";
+import { useUnsavedChanges } from "../settingsNavigation";
 
 function MdEditor(): React.ReactElement {
   const t = useT();
+  const maxChars = useExm((s) => s.config?.memory?.mdMaxChars ?? 5000);
   const [content, setContent] = useState("");
   const [path, setPath] = useState("");
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  useUnsavedChanges(dirty);
 
   useEffect(() => {
     void (async () => {
       try {
-        const key = localStorage.getItem("exm.key") ?? "";
-        const resp = await fetch("/api/memory/md", {
-          headers: key ? { "X-Auth-Key": key } : {},
-        });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const data = (await resp.json()) as { content?: string; path?: string; deepEnabled?: boolean };
+        const data = await api.memoryMd();
         if (typeof data.content !== "string") throw new Error("Invalid memory response");
         setContent(data.content);
         setPath(typeof data.path === "string" ? data.path : "");
@@ -69,18 +68,10 @@ function MdEditor(): React.ReactElement {
   const save = async () => {
     setSaving(true);
     try {
-      const key = localStorage.getItem("exm.key") ?? "";
-      const resp = await fetch("/api/memory/md", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json", ...(key ? { "X-Auth-Key": key } : {}) },
-        body: JSON.stringify({ content }),
-      });
-      const data = (await resp.json()) as { ok?: boolean; compacting?: boolean; error?: string };
+      const data = await api.saveMemoryMd(content);
       setDirty(false);
       if (data.compacting) {
         message.info(t("memory.mdCompacting"));
-      } else if (data.error) {
-        message.error(data.error);
       } else {
         message.success(t("memory.mdSaved"));
       }
@@ -109,7 +100,7 @@ function MdEditor(): React.ReactElement {
         }
       >
         <div className="dim" style={{ marginBottom: 8 }}>
-          {t("memory.mdHint", { path: path || "memory.md", n: content.length })}
+          {t("memory.mdHint", { path: path || "memory.md", n: Array.from(content).length, max: maxChars })}
         </div>
         <Input.TextArea
           value={content}
@@ -142,7 +133,7 @@ export function MemoryView(): React.ReactElement {
   const memoryVersion = useExm((s) => s.memoryVersion);
   const agents = useExm((s) => s.agents);
   const groups = useExm((s) => s.groups);
-  const activeGroup = useExm((s) => s.activeGroup);
+  const activeGroup = useOperationContext((s) => s.target?.kind === "group" ? s.target.id : null);
   const [entries, setEntries] = useState<MemoryEntry[]>([]);
   const [stats, setStats] = useState<MemoryStats | null>(null);
   // 已遗忘清单（capability-parity 6.6）：条目从常规列表消失后，「撤销遗忘」只能从这里进
@@ -767,7 +758,7 @@ export function MemoryView(): React.ReactElement {
         )}
       </Modal>
 
-      <Card size="small" className="memory-card" title={t("memory.reliabilityCard")}>
+      {stats?.agentStatsScope !== "unavailable" && <Card size="small" className="memory-card" title={t("memory.reliabilityCard")}>
         <Descriptions size="small" column={1} className="memory-dbpath">
           <Descriptions.Item label={t("memory.dbLabel")}>{stats?.memory?.dbPath ?? "-"}</Descriptions.Item>
         </Descriptions>
@@ -793,7 +784,7 @@ export function MemoryView(): React.ReactElement {
             },
           ]}
         />
-      </Card>
+      </Card>}
 
       <Modal
         title={t("memory.editTitle")}

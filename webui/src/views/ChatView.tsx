@@ -1,6 +1,6 @@
-/** 对话视图（整合控制台）：左栏 = 组切换 + 会话列表；右侧 = 消息流 + 实时流 + 输入 */
+/** 对话视图（整合控制台）：左栏 = 会话列表；右侧 = 消息流 + 实时流 + 输入 */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Button, Card, Dropdown, Input, Modal, Select, message } from "antd";
+import { Alert, Button, Card, Dropdown, Input, Modal, message } from "antd";
 import { ApartmentOutlined, ArrowLeftOutlined, CloudUploadOutlined, DeleteOutlined, DeploymentUnitOutlined, EditOutlined, ExportOutlined, InboxOutlined, MessageOutlined, MoreOutlined, PaperClipOutlined, PlusOutlined, PushpinOutlined, RobotOutlined, SearchOutlined, TeamOutlined, UnorderedListOutlined, UserOutlined } from "@ant-design/icons";
 import { createPortal } from "react-dom";
 import { useIsNarrow, NARROW_QUERY } from "../useIsNarrow";
@@ -11,13 +11,31 @@ import { useAttachments } from "../hooks/useAttachments";
 import { useSubbarSlot } from "../components/Subbar";
 
 import { api, type LlmProfile, assetUrl, authHeaders, downloadUrl, serverBase } from "../api";
-import { agentIdEn } from "../models";
 import { isTaskSideTitle } from "../session";
 import { useExm, type TimelineItem } from "../store";
 import { useT } from "../i18n/core";
 import { relativeTime } from "../time";
+import { useOperationContext } from "../operationContext";
 
 interface TargetInfo { mode: "group" | "single"; id: string; name?: string }
+
+function sessionTarget(
+  binding: string | undefined,
+  groups: { id: string; name: string; primary?: string }[],
+  agents: { identifier: string; name: string }[],
+  directory: { kind: "single" | "group"; id: string; name: string }[],
+): TargetInfo | null {
+  if (!binding) return null;
+  if (binding.startsWith("single:")) {
+    const id = binding.slice("single:".length);
+    const known = directory.find((item) => item.kind === "single" && item.id === id);
+    const agent = agents.find((item) => item.identifier === id);
+    return { mode: "single", id, name: known?.name ?? agent?.name ?? id };
+  }
+  const group = groups.find((item) => item.id === binding);
+  const known = directory.find((item) => item.kind === "group" && item.id === binding);
+  return { mode: "group", id: binding, name: known?.name ?? group?.name ?? binding };
+}
 
 import { PlanCard } from "../components/PlanCard";
 import { ContextSourcesCard } from "../components/ContextSourcesCard";
@@ -168,7 +186,7 @@ export function ChatView(): React.ReactElement {
   const {     messages, focusMessage, liveOrch, liveThinking, liveParts, runToolCalls, runProgress, terminalJobs, approvals,
     timeline, timelineSession, running, send, wsConnected, decideApproval,
     sessions, sessionId, selectSession, newSession,
-    groups, activeGroup, setTarget, agents,
+    groups, activeGroup, agents, selectedSession,
     toggleSessionPin, unreadCounts, markAllRead,
     loadGroups,
     sessionsLoaded,
@@ -180,6 +198,8 @@ export function ChatView(): React.ReactElement {
     spawns, clearSpawns,
     graph,
   } = useExm();
+  const operationDirectory = useOperationContext((state) => state.directory);
+  const operationTarget = useOperationContext((state) => state.target);
   const streamKey = useMemo(() => ({ liveOrch, liveThinking, liveParts, runToolCalls, timeline, runProgress, terminalJobs, spawns }), [liveOrch, liveThinking, liveParts, runToolCalls, timeline, runProgress, terminalJobs, spawns]);
   const { bottomRef, stickRef, showBottomBtn, usage } = useChatStream(sessionId ?? undefined, messages, running, approvals, streamKey);
   const { images, addImage, removeImage, setImages } = useAttachments(sessionId);
@@ -216,33 +236,17 @@ export function ChatView(): React.ReactElement {
       message.error(t("ctx.actionFailed", { error: String(e).slice(0, 160) }));
     }
   }, [sessionId, refreshContextSource, contextSources, t]);
-  const [target, setTargetInfo] = useState<TargetInfo>({ mode: "group", id: activeGroup });
-  const [singles, setSinglesList] = useState<{ identifier: string; name: string; modelHint?: string | null }[]>([]);
   const [profiles, setProfiles] = useState<LlmProfile[]>([]);
   const [activeProfileId, setActiveProfileId] = useState("");
-
-  const loadTarget = useCallback(async () => {
-    try {
-      const t = await api.getTarget();
-      setTargetInfo({ mode: t.mode, id: t.id, name: t.name });
-      const s = await api.listSingles();
-      setSinglesList(s.singles.map((x) => ({ identifier: x.identifier, name: x.name, modelHint: x.modelHint })));
-    } catch {
-      // 目标接口不可用时退回组模式展示
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadTarget();
-  }, [loadTarget, activeGroup]);
   // 会话管理抽屉操作（归档/恢复/删除/重命名/置顶）后同步左栏：轻量重拉列表
   // （同一后端事实源；归档态在服务端默认过滤，左栏自然隐藏）
   useEffect(() => {
+    let active = true;
     const h = () => {
-      api.listSessions().then((list) => useExm.setState({ sessions: list })).catch(() => undefined);
+      api.listSessions().then((list) => { if (active) useExm.setState({ sessions: list }); }).catch(() => undefined);
     };
     window.addEventListener("exm:flows-refresh", h);
-    return () => window.removeEventListener("exm:flows-refresh", h);
+    return () => { active = false; window.removeEventListener("exm:flows-refresh", h); };
   }, []);
   useEffect(() => {
     api.llmProfiles().then((r) => {
@@ -251,12 +255,6 @@ export function ChatView(): React.ReactElement {
     }).catch(() => undefined);
   }, []);
 
-  const changeTarget = async (value: string) => {
-    const [mode, id] = value.startsWith("single:") ? (["single", value.slice(7)] as const) : (["group", value.slice(6)] as const);
-    await setTarget(mode, id);
-    message.success(mode === "single" ? t("chat.switchedSingle", { id }) : t("chat.switchedGroup", { id }));
-    await loadTarget();
-  };
   // 检索命中定位（session-search）：消息就绪后滚动到目标消息并短暂高亮；
   // 切到其它会话时丢弃过期请求（导航可能晚于用户再次切换）。
   useEffect(() => {
@@ -444,8 +442,13 @@ export function ChatView(): React.ReactElement {
     [mention, mentionNodes, mentionIdx, applyMention],
   );
 
+  const boundSession = selectedSession ?? (sessionId ? sessions.find((session) => session.id === sessionId) : null);
+  // 会话绑定是资源事实源；它必须先于侧栏默认值，避免选择 B 后把 A 的消息、模型
+  // 或发送路径误认为已改绑。没有会话的极短初始化窗口才使用当前组作渲染兜底。
+  const target = sessionTarget(boundSession?.groupId, groups, agents, operationDirectory)
+    ?? { mode: operationTarget?.kind ?? "group", id: operationTarget?.id ?? activeGroup, name: operationTarget?.name ?? activeGroup };
   const currentModel = target.mode === "single"
-    ? (singles.find((x) => x.identifier === target.id)?.modelHint ?? "")
+    ? (agents.find((x) => x.identifier === target.id)?.modelHint ?? "")
     : (groups.find((g) => g.id === target.id)?.model ?? "");
   // 单智能体模式：交互主体 = 该个体，过程（工具/思考）与正文同源——
   // liveOrch 卡已聚合 thinking 与工具栏（runToolCalls），liveParts 若再建卡
@@ -453,12 +456,11 @@ export function ChatView(): React.ReactElement {
   const liveUnitEntries = Object.entries(liveParts).filter(
     ([agent, v]) => v.length > 0 && !(target.mode === "single" && agent === target.id),
   );
-  const activeMeta = groups.find((g) => g.id === activeGroup);
-  // 指挥体显示名（10）：智能体模式显示该智能体名；组模式显示「指挥体 [组名]」
+  const activeMeta = groups.find((g) => g.id === target.id);
+  // 对话主体是会话所属组的主智能体，不是组的显示名；组名另行显示。
   const orchLabel = target.mode === "single"
-    ? (singles.find((x) => x.identifier === target.id)?.name ?? target.id)
-    : t("chat.orchGroup", { group: activeMeta?.name ?? target.id });
-  const targetValue = target.mode === "single" ? `single:${target.id}` : `group:${target.id}`;
+    ? (target.name ?? target.id)
+    : agents.find((agent) => agent.identifier === activeMeta?.primary)?.name ?? activeMeta?.primary ?? t("chat.role.orchestrator");
   const activeProfile = profiles.find((p) => p.id === activeProfileId);
   const modelOptions = [
     {
@@ -481,26 +483,12 @@ export function ChatView(): React.ReactElement {
       } else {
         await api.setGroupModel(target.id, value);
       }
-      await Promise.all([loadTarget(), loadGroups()]);
+      await loadGroups();
       message.success(t("common.saved"));
     } catch (e) {
       message.error(t("common.saveFailed", { err: String(e).slice(0, 120) }));
     }
   };
-  const targetOptions = [
-    {
-      label: t("chat.groupLabel"),
-      options: groups.map((g) => ({
-        value: `group:${g.id}`,
-        label: `${g.name}（${g.id}${g.builtin ? ` · ${t("chat.builtin")}` : ""}）`,
-      })),
-    },
-    {
-      label: t("chat.singlesLabel"),
-      options: singles.map((s) => ({ value: `single:${s.identifier}`, label: s.name })),
-    },
-  ];
-
   /** 会话归属的组名（列表副标题） */
   const groupNameOf = useCallback(
     (gid: string) => groups.find((g) => g.id === gid)?.name ?? gid,
@@ -697,26 +685,29 @@ export function ChatView(): React.ReactElement {
           <span className="rail-head-count">{visibleSessions.length}</span>
         </div>
         <div className="rail-section">
-          {/* 标题行：左「01 交互目标」右「主智能体」提示，普通流 flex 同排（窄面板不叠字） */}
+          {/* 这里展示资源事实，不再复制侧栏的操作默认选择器。 */}
           <div className="rail-target-row">
             <div className="rail-label">
-              <span className="rail-no">01</span> {t("chat.target")} <span className="rail-label-en">[TARGET]</span>
+              <span className="rail-no">01</span> {t("chat.sessions")} <span className="rail-label-en">[SESSION]</span>
             </div>
             {target.mode === "single" ? (
-              <div className="rail-hint">{t("chat.soloMode")} · <span className="mono">{agentIdEn(target.id)}</span></div>
+              <div className="rail-hint">{t("operation.single")} · <span className="mono">{target.id}</span></div>
             ) : (
               activeMeta && (
-                <div className="rail-hint">{t("chat.primary")}：<span className="mono">{activeMeta.primary ? agentIdEn(activeMeta.primary) : t("chat.unset")}</span></div>
+                <div className="rail-hint">{t("chat.primary")}：<span className="mono">{activeMeta.primary ?? t("chat.unset")}</span></div>
               )
             )}
           </div>
-          <Select
-            value={targetValue}
-            style={{ width: "100%" }}
-            className="target-select"
-            onChange={(v) => void changeTarget(v)}
-            options={targetOptions}
-          />
+          <div
+            className="chat-session-binding"
+            data-scope="session-binding"
+            role="status"
+            aria-label={`${t("chat.sessions")} ${t("chat.target")}: ${target.name ?? target.id}`}
+            title={`${target.name ?? target.id} · ${target.mode}:${target.id}`}
+          >
+            <span className="chat-session-binding-name">{target.name ?? target.id}</span>
+            <span className="mono chat-session-binding-id">{target.mode}:{target.id}</span>
+          </div>
         </div>
         {/* 聊天流（chat flow）：外部 IM 的对话单元——一个群/私聊一条流，点流跳到绑定会话 */}
         {/* 聊天流已迁「聊天」页（信息架构 2026-11：对话页只留用户直连会话） */}
@@ -917,6 +908,11 @@ export function ChatView(): React.ReactElement {
           <span className="console-title">{t("nav.chat")}</span>
           <span className="page-en console-en">CHAT</span>
           <span className="console-sep" />
+          <span className="readout console-session-scope" data-scope="session-binding" title={`${target.name ?? target.id} · ${target.mode}:${target.id}`}>
+            <span className="k">{t("chat.sessions")}</span>
+            <span className="v">{target.name ?? target.id}</span>
+            <span className="mono console-session-scope-id">{target.mode}:{target.id}</span>
+          </span>
           <span className="readout console-mode"><span className="k">MODE</span> <span className="v">{target.mode === "single" ? "SOLO" : "GROUP"}</span></span>
           <span className="readout console-state"><span className="k">STATE</span> <span className={`v${running ? " v-live" : ""}`}>{running ? "RUNNING" : "IDLE"}</span></span>
           <Button className="agent-work-trigger" size="small" type="text" icon={<DeploymentUnitOutlined />} disabled={!sessionId}

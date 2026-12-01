@@ -60,6 +60,17 @@ impl Core {
         limit: Option<usize>,
         agent: Option<&str>,
     ) -> anyhow::Result<Vec<RecallHit>> {
+        let gid = self.registry.active_group();
+        self.memory_recall_debug_in(query, limit, agent, &gid).await
+    }
+
+    pub async fn memory_recall_debug_in(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+        agent: Option<&str>,
+        group: &str,
+    ) -> anyhow::Result<Vec<RecallHit>> {
         let caller = crate::model_routing::ModelCaller {
             agent_id: agent
                 .map(str::to_string)
@@ -70,14 +81,13 @@ impl Core {
         let qe = crate::model_routing::MODEL_CALLER
             .scope(caller, router.memory_query_model_embedding(query))
             .await;
-        let gid = self.registry.active_group();
         let cfg = self.config();
         let limit = limit.unwrap_or(cfg.memory_recall_limit);
         self.memory.recall_with_model(
             agent,
             query,
             limit,
-            Some(&gid),
+            Some(group),
             qe.as_ref().map(|(m, v)| (m.as_str(), v.as_slice())),
         )
     }

@@ -778,6 +778,8 @@ export interface StoredEvent {
 }
 
 export interface MemoryStats {
+  /** Identifier-only legacy outcomes cannot be attributed to a selected group. */
+  agentStatsScope?: "identifier" | "unavailable";
   memory: {
     total: number;
     pinned: number;

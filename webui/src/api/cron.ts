@@ -2,8 +2,9 @@
 
 import { req } from "./core";
 import type { CronJob, CronRun } from "./core";
+import { operationBinding, targetQuery } from "../operationState";
 export const apiCron = {
-  listCron: () => req<CronJob[]>("/cron"),
+  listCron: () => operationBinding() === null ? Promise.resolve([] as CronJob[]) : req<CronJob[]>(targetQuery("/cron")),
 
   createCron: (body: {
     name: string;
@@ -33,6 +34,6 @@ export const apiCron = {
     const p = new URLSearchParams();
     if (job) p.set("job", job);
     p.set("limit", String(limit));
-    return req<CronRun[]>(`/cron/runs?${p.toString()}`);
+    return req<CronRun[]>(targetQuery(`/cron/runs?${p.toString()}`));
   },
 };

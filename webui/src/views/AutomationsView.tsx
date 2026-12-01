@@ -7,6 +7,9 @@ import { api, type Channel, type CronJob, type CronRun } from "../api";
 import { PageHeader } from "../components/PageHeader";
 import { useExm } from "../store";
 import { useT } from "../i18n/core";
+import { operationContext, useOperationContext } from "../operationContext";
+import { beginOperationTargetDraft, overrideOperationTargetDraft, resetOperationTargetDraft, type OperationTargetDraft } from "../operationTargetDraft";
+import { confirmDiscard, useUnsavedChanges } from "../settingsNavigation";
 
 /** 常用 cron 模板（4.4）：一键填入表达式 */
 const CRON_TEMPLATES: { expr: string; labelKey: "cron.tpl.daily" | "cron.tpl.weekday" | "cron.tpl.hourly" | "cron.tpl.weekly" | "cron.tpl.monthly" }[] = [
@@ -19,7 +22,8 @@ const CRON_TEMPLATES: { expr: string; labelKey: "cron.tpl.daily" | "cron.tpl.wee
 
 export function AutomationsView(): React.ReactElement {
   const t = useT();
-  const { groups, activeGroup, sessions } = useExm();
+  const { groups, sessions } = useExm();
+  const operationTarget = useOperationContext((state) => state.target);
   const requestNav = useExm((st) => st.requestNav);
   const [jobs, setJobs] = useState<CronJob[]>([]);
   const [channels, setChannels] = useState<Channel[]>([]);
@@ -28,7 +32,40 @@ export function AutomationsView(): React.ReactElement {
   const [saving, setSaving] = useState(false);
   const [runsFor, setRunsFor] = useState<CronJob | null>(null);
   const [runs, setRuns] = useState<CronRun[]>([]);
+  const [targetDraft, setTargetDraft] = useState<OperationTargetDraft>(() => beginOperationTargetDraft(null));
+  const [formEdited, setFormEdited] = useState(false);
   const [form] = Form.useForm();
+  useUnsavedChanges(modal && formEdited);
+
+  const currentDefaultTarget = useCallback(() => {
+    const current = operationContext.getState();
+    if (current.target) return current.target.kind === "group" ? current.target : null;
+    if (current.chosen) return null;
+    const legacy = useExm.getState().groups.find((group) => group.id === useExm.getState().activeGroup);
+    return legacy ? { kind: "group" as const, id: legacy.id, name: legacy.name } : null;
+  }, []);
+
+  const openCreate = () => {
+    form.resetFields();
+    const nextDraft = beginOperationTargetDraft(currentDefaultTarget());
+    setTargetDraft(nextDraft);
+    setFormEdited(false);
+    form.setFieldsValue({ group: nextDraft.target?.kind === "group" ? nextDraft.target.id : undefined });
+    setModal(true);
+  };
+
+  const cancelCreate = () => confirmDiscard(formEdited, () => {
+    setModal(false);
+    setFormEdited(false);
+    form.resetFields();
+  });
+
+  const resetTargetToDefault = () => {
+    const nextDraft = resetOperationTargetDraft(targetDraft, currentDefaultTarget());
+    setTargetDraft(nextDraft);
+    setFormEdited(true);
+    form.setFieldsValue({ group: nextDraft.target?.kind === "group" ? nextDraft.target.id : undefined });
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -70,6 +107,7 @@ export function AutomationsView(): React.ReactElement {
       });
       message.success(t("cron.created"));
       setModal(false);
+      setFormEdited(false);
       form.resetFields();
       await load();
     } catch (e) {
@@ -106,7 +144,7 @@ export function AutomationsView(): React.ReactElement {
         desc={t("cron.desc")}
         actions={
           <>
-            <Button type="primary" icon={<PlusOutlined />} onClick={() => setModal(true)}>
+            <Button type="primary" icon={<PlusOutlined />} onClick={openCreate} disabled={operationTarget?.kind !== "group"} title={operationTarget?.kind === "single" ? t("cron.groupOnly") : undefined}>
               {t("cron.new")}
             </Button>
             <Button icon={<ReloadOutlined />} onClick={() => void load()}>
@@ -237,13 +275,19 @@ export function AutomationsView(): React.ReactElement {
       <Modal
         open={modal}
         title={t("cron.modalNew")}
-        onCancel={() => setModal(false)}
+        onCancel={cancelCreate}
         onOk={() => void submit()}
         confirmLoading={saving}
         okText={t("cron.create")}
         destroyOnHidden
       >
-        <Form form={form} layout="vertical" onFinish={() => void submit()} initialValues={{ mode: "cron" }}>
+        <Form form={form} layout="vertical" onFinish={() => void submit()} initialValues={{ mode: "cron" }} onValuesChange={(changed) => {
+          if (Object.prototype.hasOwnProperty.call(changed, "group")) {
+            const group = groups.find((item) => item.id === changed.group);
+            setTargetDraft((draft) => overrideOperationTargetDraft(draft, group ? { kind: "group", id: group.id, name: group.name } : null));
+          }
+          setFormEdited(true);
+        }}>
           <Form.Item name="name" label={t("cron.f.name")} rules={[{ required: true }]}>
             <Input placeholder={t("cron.f.namePh")} />
           </Form.Item>
@@ -324,13 +368,21 @@ export function AutomationsView(): React.ReactElement {
               )
             }
           </Form.Item>
-          <Form.Item name="group" label={t("cron.f.group")} initialValue={activeGroup}>
+          <Form.Item name="group" label={t("cron.f.group")}>
             <Select
               allowClear
               placeholder={t("cron.f.groupPh")}
               options={groups.map((g) => ({ value: g.id, label: `${g.name}（${g.id}）` }))}
             />
           </Form.Item>
+          <div className="settings-context-note" role="status" aria-live="polite">
+            <span>
+              {targetDraft.source === "default" ? "默认对象快照" : "手动覆盖"}
+              {targetDraft.target ? ` · ${targetDraft.target.kind === "group" ? t("operation.group") : t("operation.single")} ${targetDraft.target.name}（${targetDraft.target.id}）` : " · 未选择执行组"}
+              {operationTarget && targetDraft.source === "default" && operationTarget.id !== targetDraft.target?.id ? " · 侧栏默认已变化；此草稿保持原目标" : ""}
+            </span>
+            <Button size="small" type="link" onClick={resetTargetToDefault}>重置为当前默认</Button>
+          </div>
 
           <Collapse
             ghost

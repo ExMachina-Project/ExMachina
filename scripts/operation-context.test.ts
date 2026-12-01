@@ -4,6 +4,8 @@ import { createOperationContext, operationStorageKey, targetAvailability, type O
 import { resolveOperationScope } from "../client/src/operationScope";
 import { createSessionsApi } from "../client/src/api/sessions";
 import type { RequestJson } from "../client/src/api/core";
+import { beginOperationTargetDraft, overrideOperationTargetDraft, resetOperationTargetDraft } from "../webui/src/operationTargetDraft";
+import { createOperationRequestGuard, type OperationRequestScope } from "../webui/src/operationRequestScope";
 
 const agent: OperationTarget = { kind: "single", id: "a", name: "Same name" };
 const group: OperationTarget = { kind: "group", id: "a", name: "Same name" };
@@ -152,4 +154,50 @@ test("explicit-target APIs carry the project and validate returned binding inste
   returnedTarget = "single:a"; returnedWorkspace = "/other-project";
   await assert.rejects(api.createSessionForTarget("new", "single:a"), /operation.scopeMismatch/);
   assert.equal(calls.some(({ path }) => path === "/target"), false);
+});
+
+test("operation-target form drafts freeze the initial default and only change on explicit override/reset", () => {
+  const a = { kind: "group", id: "group-a", name: "Group A" } as const;
+  const b = { kind: "group", id: "group-b", name: "Group B" } as const;
+  const c = { kind: "group", id: "group-c", name: "Group C" } as const;
+  const draft = beginOperationTargetDraft(a);
+  assert.deepEqual(draft.target, a);
+  assert.deepEqual(overrideOperationTargetDraft(draft, c), { target: c, source: "override" });
+  assert.deepEqual(draft.target, a, "overriding does not mutate the captured target");
+  assert.deepEqual(resetOperationTargetDraft(overrideOperationTargetDraft(draft, c), b), { target: b, source: "default" });
+  assert.deepEqual(beginOperationTargetDraft(null), { target: null, source: "default" });
+});
+
+test("operation request generations isolate stale defaults without detaching pinned resources", () => {
+  let scope: OperationRequestScope = {
+    instance: "https://console.example/",
+    project: "/project-a",
+    target: "group:a",
+    targetGeneration: 4,
+  };
+  const defaultRequestGuard = createOperationRequestGuard(() => scope);
+  const lateAResponse = defaultRequestGuard.begin();
+  const draft = beginOperationTargetDraft(agent);
+  const pinned = { sessionId: "session-a", wsConnected: true };
+
+  scope = { ...scope, target: "group:b", targetGeneration: 5 };
+  const shouldApplyToDefault = defaultRequestGuard.isCurrent(lateAResponse);
+  if (shouldApplyToDefault) scope = { ...scope, target: "group:a" };
+  assert.equal(shouldApplyToDefault, false, "A's late target-scoped response cannot replace B");
+  assert.equal(scope.target, "group:b");
+  assert.deepEqual(draft.target, agent, "an in-progress A draft remains frozen");
+  assert.deepEqual(pinned, { sessionId: "session-a", wsConnected: true }, "default guards do not clear A's pinned resource or live connection");
+
+  const pinnedResourceGuard = createOperationRequestGuard(() => scope);
+  const pinnedAResponse = pinnedResourceGuard.begin({ targetSensitive: false });
+  scope = { ...scope, target: "group:c", targetGeneration: 6 };
+  assert.equal(pinnedResourceGuard.isCurrent(pinnedAResponse), true, "A resource reads remain valid when only the default changes");
+
+  const staleProjectRequest = pinnedResourceGuard.begin({ targetSensitive: false });
+  scope = { ...scope, project: "/project-b" };
+  assert.equal(pinnedResourceGuard.isCurrent(staleProjectRequest), false, "a response from another project cannot update this scope");
+
+  const staleInstanceRequest = pinnedResourceGuard.begin({ targetSensitive: false });
+  scope = { ...scope, instance: "https://other.example/" };
+  assert.equal(pinnedResourceGuard.isCurrent(staleInstanceRequest), false, "a response from another instance cannot update this scope");
 });

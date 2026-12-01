@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
-import { Button, Input, Popover, Spin } from "antd";
-import { DownOutlined, ReloadOutlined, SearchOutlined, TeamOutlined, UserOutlined } from "@ant-design/icons";
+import { Input, Popover, Spin } from "antd";
+import { DownOutlined, SearchOutlined, TeamOutlined, UserOutlined } from "@ant-design/icons";
 import { targetAvailability, targetKey, type OperationTarget } from "../../../client/src/operationContext";
 import { operationContext, refreshOperationDirectory, suggestBoundTarget, useOperationContext } from "../operationContext";
 import { useExm } from "../store";
 import { useT } from "../i18n/core";
 import { useIsNarrow } from "../useIsNarrow";
+import { canLeaveSettings } from "../settingsNavigation";
 
 export function OperationTargetSelector(): ReactElement {
   const t = useT();
@@ -23,11 +24,12 @@ export function OperationTargetSelector(): ReactElement {
   const options = useMemo(() => state.directory.filter((item) =>
     `${item.name} ${item.id} ${t(item.kind === "single" ? "operation.single" : "operation.group")}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())), [state.directory, query, t]);
   const close = () => { setOpen(false); requestAnimationFrame(() => trigger.current?.focus()); };
-  const select = (target: OperationTarget | null) => { if (operationContext.getState().select(target)) close(); };
+  const select = (target: OperationTarget | null) => {
+    if (canLeaveSettings() && operationContext.getState().select(target)) close();
+  };
   const content = <div className="operation-popover" role="dialog" aria-label={t("operation.label")} onKeyDown={(event) => {
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); }
   }}>
-    <p className="operation-help">{t("operation.help")}</p>
     <Input ref={search} prefix={<SearchOutlined />} value={query} aria-label={t("operation.search")}
       onChange={(event) => { setQuery(event.target.value); setCursor(0); }}
       onKeyDown={(event) => {
@@ -51,10 +53,6 @@ export function OperationTargetSelector(): ReactElement {
       </button>)}
       {state.status === "ready" && options.length === 0 && <p role="status">{t(query ? "operation.noMatch" : "operation.empty")}</p>}
     </div>
-    <div className="operation-actions">
-      <Button type="text" size="small" onClick={() => select(null)}>{t("operation.none")}</Button>
-      <Button size="small" aria-label={t("operation.refresh")} icon={<ReloadOutlined />} loading={state.status === "loading"} onClick={() => void refreshOperationDirectory()}>{t("operation.refresh")}</Button>
-    </div>
   </div>;
   return <div className="operation-selector" data-availability={availability}>
     <Popover trigger="click" placement={narrow ? "bottomLeft" : "rightTop"} open={open} content={content} onOpenChange={(next) => {
@@ -62,7 +60,7 @@ export function OperationTargetSelector(): ReactElement {
       if (next) { setQuery(""); setCursor(0); void refreshOperationDirectory(); }
     }} afterOpenChange={(next) => { if (next) search.current?.focus(); }}>
       <button ref={trigger} type="button" className="operation-target-trigger" aria-haspopup="dialog" aria-expanded={open}
-        aria-label={`${t("operation.label")}：${state.target?.name ?? t("operation.none")}`} title={state.target ? `${state.target.name} · ${state.target.kind}:${state.target.id}` : t("operation.help")}>
+        aria-label={`${t("operation.label")}：${state.target?.name ?? t("operation.none")}`} title={state.target ? `${state.target.name} · ${state.target.kind}:${state.target.id}` : t("operation.pickTarget")}>
         {state.target?.kind === "group" ? <TeamOutlined /> : <UserOutlined />}
         <span><small>{t("operation.label")}</small><strong>{state.target?.name ?? t("operation.none")}</strong></span>
         {state.status === "loading" ? <Spin size="small" /> : <DownOutlined />}

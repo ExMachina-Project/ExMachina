@@ -1,4 +1,4 @@
-/** 主框架：导航与UI操作默认对象；已有资源的归属不随默认选择改变。 */
+/** 主框架：导航与对象范围；页面随选择切换，已有资源的归属不变。 */
 import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { message, Menu, Tag } from "antd";
 import {
@@ -35,6 +35,9 @@ import { Emblem } from "./components/Emblem";
 import { OrbitRings } from "./components/OrbitRings";
 import { TelemetryBar } from "./components/TelemetryBar";
 import { OperationTargetSelector, OperationTargetMobileButton } from "./components/OperationTargetSelector";
+import { OperationScopedView } from "./components/OperationScopedView";
+import { openOperationSession, refreshOperationDirectory, useOperationContext, useOperationScope } from "./operationContext";
+import { targetKey } from "../../client/src/operationContext";
 /* 视图懒加载（React.lazy + 动态 import）：按视图切分 chunk，首屏只拉 shell + 当前视图，
  * 其余视图在导航到时才加载（vendor 三方库另行在 vite.config.ts 的 manualChunks 分组缓存） */
 const LoginView = lazy(() => import("./views/LoginView").then((m) => ({ default: m.LoginView })));
@@ -121,13 +124,13 @@ export const NAV_ITEMS: {
   { key: "tasks", en: "TASKS", labelKey: "nav.tasks", icon: <ThunderboltOutlined /> },
   { key: "agent", en: "AGENTS", labelKey: "nav.agent", icon: <UserOutlined /> },
   { key: "nexus", en: "NEXUS", labelKey: "nav.nexus", icon: <ClusterOutlined /> },
+  { key: "models", en: "MODELS", labelKey: "nav.models", icon: <ApiOutlined /> },
+  { key: "plugins", en: "PLUGINS", labelKey: "nav.plugins", icon: <AppstoreAddOutlined /> },
   { key: "graph", en: "DAG", labelKey: "nav.dag", icon: <ApartmentOutlined /> },
   { key: "automations", en: "CRON", labelKey: "nav.cron", icon: <ClockCircleOutlined /> },
   { key: "memory", en: "MEMORY GRAPH", labelKey: "nav.memory", icon: <DatabaseOutlined /> },
   { key: "knowledge", en: "KNOWLEDGE BASE", labelKey: "nav.knowledge", icon: <BookOutlined /> },
   { key: "skills", en: "SKILLS", labelKey: "nav.skills", icon: <DeploymentUnitOutlined /> },
-  { key: "plugins", en: "PLUGINS", labelKey: "nav.plugins", icon: <AppstoreAddOutlined /> },
-  { key: "models", en: "MODELS", labelKey: "nav.models", icon: <ApiOutlined /> },
   { key: "approvals", en: "APPROVALS", labelKey: "nav.approvals", icon: <BellOutlined /> },
   { key: "ledger", en: "LEDGER", labelKey: "nav.ledger", icon: <FundOutlined /> },
   { key: "activity", en: "EVENTS", labelKey: "nav.events", icon: <FileTextOutlined /> },
@@ -135,6 +138,9 @@ export const NAV_ITEMS: {
 ];
 
 export default function App(): React.ReactElement {
+  const operationTarget = useOperationContext((state) => state.target);
+  const operationScopeReady = useOperationScope((scope) => !scope.loading && !scope.error
+    && scope.key === (operationTarget ? targetKey(operationTarget) : null));
   const config = useExm((s) => s.config);
   const wsConnected = useExm((s) => s.wsConnected);
   const init = useExm((s) => s.init);
@@ -143,11 +149,16 @@ export default function App(): React.ReactElement {
   const [flowUnread, setFlowUnread] = useState(0);
   useEffect(() => {
     let dead = false;
-    const tick = () =>
+    let sequence = 0;
+    setFlowUnread(0);
+    if (!operationTarget || !operationScopeReady) return;
+    const tick = () => {
+      const request = ++sequence;
       void api
         .listChannelFlows()
-        .then((fs) => !dead && setFlowUnread(fs.reduce((n, f) => n + (f.unread ?? 0), 0)))
+        .then((fs) => !dead && request === sequence && setFlowUnread(fs.reduce((n, f) => n + (f.unread ?? 0), 0)))
         .catch(() => undefined);
+    };
     void tick();
     const h = () => void tick();
     const iv = setInterval(h, 60000);
@@ -157,7 +168,7 @@ export default function App(): React.ReactElement {
       clearInterval(iv);
       window.removeEventListener("exm:flows-refresh", h);
     };
-  }, []);
+  }, [operationTarget?.kind, operationTarget?.id, operationScopeReady]);
   const refreshPendingApprovals = useExm((s) => s.refreshPendingApprovals);
   // 审批待办轮询（60s 兜底）：WS 丢事件/页面刷新后角标仍可恢复——
   // 审批等待窗内（approvalWaitSecs）错过提示 = 工具受阻，必须有可靠提醒面
@@ -175,11 +186,13 @@ export default function App(): React.ReactElement {
   const currentView = useRef(view);
   currentView.current = view;
   const acceptedHash = useRef(location.hash);
+  const navigationSequence = useRef(0);
   /** 切视图并同步 hash（app-shell-routing）
    *  保留 `#/chat/<sessionId>` 的会话段：此前三元恒为空串，深链进来第一跳就被抹平，
    *  移动端无法判断「是否深链直入会话页」，只能一律落在列表页。 */
   const setView = useCallback((v: ViewKey, confirmed = false) => {
     if (!confirmed && v !== currentView.current && !canLeaveSettings()) return false;
+    ++navigationSequence.current;
     setViewState(v);
     const seg = location.hash.startsWith("#/chat/") ? location.hash.slice("#/chat/".length) : "";
     const target = "#/" + v + (v === "chat" && seg ? "/" + seg : "");
@@ -189,6 +202,14 @@ export default function App(): React.ReactElement {
     acceptedHash.current = location.hash;
     return true;
   }, []);
+  const openSessionRoute = useCallback(async (id: string, navigate = true) => {
+    const sequence = ++navigationSequence.current;
+    const session = await openOperationSession(id);
+    if (!session || sequence !== navigationSequence.current) return;
+    const destination = session.title.startsWith("channel:") ? "flows" : isTaskSideTitle(session.title) ? "tasks" : "chat";
+    if (navigate) setView(destination, true);
+    else setViewState(destination);
+  }, [setView]);
   // 二级侧边栏（上下文）：当前 view 有页面侧栏内容才提供入口
   const ctxKind = view === "chat" ? "chat" : view === "flows" ? "flows" : view === "tasks" ? "tasks" : view === "settings" ? "settings" : null;
   const navRequest = useExm((st) => st.navRequest);
@@ -199,35 +220,25 @@ export default function App(): React.ReactElement {
       // 路由感知（信息架构 2026-11）：目标会话若不是用户直连会话，落到对应页——
       // 通道流会话 → 「聊天」页；任务会话（job-* / 心跳巡检）→ 「任务」页。
       // 否则对话页左栏（已过滤这两类）看不到跳转目标，呈现「跳了但没到」。
-      const sid = navRequest.sessionId;
-      void api
-        .getSession(sid)
-        .then((s) => {
-          const dest = s.title.startsWith("channel:")
-            ? "flows"
-            : isTaskSideTitle(s.title)
-              ? "tasks"
-              : "chat";
-          setView(dest as ViewKey, true);
-        })
-        .catch(() => setView("chat", true));
-      void useExm.getState().selectSession(sid);
+      void openSessionRoute(navRequest.sessionId).catch((error) => message.warning(String(error)));
     } else {
       setView(navRequest.view as ViewKey, true);
     }
     useExm.setState({ navRequest: null });
-  }, [navRequest, setView]);
+  }, [navRequest, setView, openSessionRoute]);
   // hashchange：前进/后退导航（hashchange 时不回写 hash，避免回环）
   useEffect(() => {
     const onHash = () => {
-      const { view: v } = parseHash();
+      const { view: v, session } = parseHash();
       if (!canLeaveSettings()) { history.replaceState(null, "", acceptedHash.current || "#/chat"); return; }
+      ++navigationSequence.current;
       acceptedHash.current = location.hash;
       setViewState(v);
+      if (v === "chat" && session) void openSessionRoute(session, false).catch((error) => message.warning(String(error)));
     };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
-  }, []);
+  }, [openSessionRoute]);
 
   // 键盘跳页（kbd-nav）：G 武装后接页首字母（gc=对话 gf=聊天 gt=任务
   // ga=智能体 gn=智能连结 gd=编排 gm=模型 gp=审批），或 1-9 直达前九项。
@@ -260,6 +271,7 @@ export default function App(): React.ReactElement {
       const dest = /^[1-9]$/.test(key) ? order[Number(key) - 1] : goMap[key];
       if (dest && dest !== view) {
         if (!canLeaveSettings()) return;
+        ++navigationSequence.current;
         setViewState(dest);
         history.replaceState(null, "", "#/" + dest);
         acceptedHash.current = location.hash;
@@ -292,6 +304,12 @@ export default function App(): React.ReactElement {
   const [gate, setGate] = useState<"checking" | "setup" | "locked" | "open">("checking");
   /** 通道就绪 = 全局端点已配置密钥（apiKey 由服务端掩码回显，非空即已配置） */
   const llmReady = !!config?.llm?.apiKey;
+  const initializeConsole = useCallback(async () => {
+    await init();
+    await refreshOperationDirectory();
+    const { view, session } = parseHash();
+    if (view === "chat" && session) await openSessionRoute(session, false).catch((error) => message.warning(String(error)));
+  }, [init, openSessionRoute]);
 
   useEffect(() => {
     void (async () => {
@@ -306,27 +324,13 @@ export default function App(): React.ReactElement {
         const r = st.keyConfigured ? await api.verifyAuth(key) : { ok: true };
         setGate(r.ok ? "open" : "locked");
         if (r.ok) {
-          await init();
-          // 会话深链（app-shell-routing）：#/chat/<sessionId> → 选中该会话；
-          // 目标若是通道/任务会话，视图同步落到「聊天」「任务」页（与 navRequest 同口径）
-          const { view, session } = parseHash();
-          if (view === "chat" && session) {
-            const exists = useExm.getState().sessions.some((s) => s.id === session);
-            if (exists) {
-              const s = await api.getSession(session).catch(() => null);
-              await useExm.getState().selectSession(session);
-              if (s?.title.startsWith("channel:")) setViewState("flows");
-              else if (s && isTaskSideTitle(s.title)) setViewState("tasks");
-            } else {
-              message.info("深链会话不存在，已切换到最近会话");
-            }
-          }
+          await initializeConsole();
         }
       } catch {
         setGate("locked");
       }
     })();
-  }, [init]);
+  }, [initializeConsole]);
 
   if (gate === "checking") {
     return (
@@ -353,7 +357,7 @@ export default function App(): React.ReactElement {
         <SetupKeyView
           onEnter={() => {
             setGate("open");
-            void init();
+            void initializeConsole();
           }}
         />
       </ViewSuspense>
@@ -365,7 +369,7 @@ export default function App(): React.ReactElement {
         <LoginView
           onUnlock={() => {
             setGate("open");
-            void init();
+            void initializeConsole();
           }}
         />
       </ViewSuspense>
@@ -387,7 +391,7 @@ export default function App(): React.ReactElement {
       <aside id="app-navigation" className={`app-sider ${navOpen ? "open" : ""} top-open`}>
         {/* 字符流放在侧栏背景里（见 styles.css 的层级说明） */}
         <CharStream />
-        {/* 品牌行下方为只读目录选择器，不切换服务器激活对象或当前会话。 */}
+        {/* 品牌行下方切换浏览范围，不改服务器激活态或资源归属。 */}
         <div className="brand">
           <div className="brand-row">
             <span className="brand-led" />
@@ -486,23 +490,26 @@ export default function App(): React.ReactElement {
       <main className="app-content">
         <ViewSuspense>
           {/* key 驱动：切视图即重挂载 → 入场动效（淡入 + 上移）每次都完整播放 */}
-          <div className="view-stage" key={view}>
+          <div className="view-stage" key={["chat", "flows", "tasks", "graph", "automations", "memory"].includes(view) ? `${view}:${operationTarget ? targetKey(operationTarget) : "none"}` : view}>
+            {["chat", "flows", "tasks", "graph", "automations", "memory"].includes(view) ? <OperationScopedView>
             {view === "chat" && <ChatView />}
             {view === "flows" && <FlowsView />}
             {view === "tasks" && <TasksView />}
             {view === "graph" && <GraphView />}
+            {view === "automations" && <AutomationsView />}
+            {view === "memory" && <MemoryView />}
+            </OperationScopedView> : <>
             {view === "agent" && <SinglesView />}
             {view === "nexus" && <NexusView />}
             {view === "skills" && <SkillsView />}
             {view === "plugins" && <PluginsView />}
             {view === "models" && <ModelsView />}
-            {view === "automations" && <AutomationsView />}
             {view === "approvals" && <ApprovalsView />}
             {view === "ledger" && <LedgerView />}
-            {view === "memory" && <MemoryView />}
             {view === "knowledge" && <KnowledgeView />}
             {view === "activity" && <ActivityView />}
             {view === "settings" && <SettingsView />}
+            </>}
           </div>
         </ViewSuspense>
       </main>
@@ -516,7 +523,7 @@ export default function App(): React.ReactElement {
       {/* Telemetry occupies its own grid row, never overlays content. */}
       <TelemetryBar />
       {/* 全局会话速查（Ctrl/Cmd+K）：Modal 自带 portal，挂根部即可 */}
-      <CommandPalette />
+      {operationScopeReady && operationTarget && <CommandPalette key={targetKey(operationTarget)} />}
       </div>
     </SubbarSlotContext.Provider>
   );

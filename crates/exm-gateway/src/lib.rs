@@ -88,6 +88,7 @@ pub mod groups_admin;
 pub mod knowledge_admin;
 pub mod mcp_admin;
 pub mod memory_admin;
+mod operation_scope;
 pub mod persona;
 pub mod playbooks;
 pub mod selfcheck;

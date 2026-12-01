@@ -21,6 +21,7 @@ pub(crate) struct SearchParams {
     /// 结果会话上限（缺省 20，钳制 1~50）
     limit: Option<usize>,
     workspace: Option<String>,
+    target: Option<String>,
 }
 
 /// 会话内容检索（GET /api/sessions/search）：标题 + 最近 200 条消息正文，
@@ -31,6 +32,9 @@ pub(crate) async fn search_sessions(
     Query(p): Query<SearchParams>,
 ) -> impl IntoResponse {
     let query = p.q.unwrap_or_default().trim().to_string();
+    if let Some(target) = p.target.as_deref() {
+        if let Err(error) = crate::operation_scope::validate(&st.core, target) { return error.into_response(); }
+    }
     if query.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -48,10 +52,11 @@ pub(crate) async fn search_sessions(
         Ok(root) => root,
         Err(response) => return response,
     };
-    match st.core.store.search_sessions_in(
+    match st.core.store.search_sessions_scoped(
         &query,
         limit,
         root.as_deref().and_then(std::path::Path::to_str),
+        p.target.as_deref(),
     ) {
         Ok(hits) => Json(json!({ "query": query, "hits": hits })).into_response(),
         Err(e) => (

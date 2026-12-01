@@ -488,12 +488,18 @@ impl MemoryStore {
     /// 时间衰减（固定项豁免），下限 floor。
     /// 衰减数学收敛在 [`decay_factor`]/[`decayed_importance`] 两个纯函数里，边界行为有单测锁定。
     pub fn decay(&self, half_life_days: f64, floor: f64) -> Result<usize> {
+        self.decay_filtered(half_life_days, floor, None, None)
+    }
+
+    pub fn decay_filtered(&self, half_life_days: f64, floor: f64, group: Option<&str>, agent: Option<&str>) -> Result<usize> {
         // 整轮持写锁：衰减是「读全部条目 → 逐条改写」的维护操作，
         // 与 remember 的命中提升并发时会互相覆盖 importance
         let _guard = self.write_lock.lock();
         let entries: Vec<MemoryEntry> = self.db.list(ENTRIES)?;
         let mut changed = 0;
         for mut e in entries {
+            if group.is_some_and(|g| e.group_id.as_deref().is_some_and(|id| id != g))
+                || agent.is_some_and(|a| e.agent_id.as_deref().is_some_and(|id| id != a)) { continue; }
             if e.pinned {
                 continue;
             }

@@ -1,6 +1,7 @@
 //! Memory CRUD, retrieval, statistics, indexing, and rendering APIs.
 
-import { req } from "./core";
+import { req as request } from "./core";
+import { targetQuery } from "../operationState";
 import type {
   MemoryEntry,
   MemoryRestoreReceipt,
@@ -9,6 +10,7 @@ import type {
   MemoryVersionsResponse,
   RecallHit,
 } from "./core";
+const req = <T>(path: string, init?: RequestInit) => request<T>(targetQuery(path), init);
 export const apiMemory = {  listMemory: (opts?: { kind?: string; agent?: string; limit?: number }) => {
     const p = new URLSearchParams();
     if (opts?.kind) p.set("kind", opts.kind);
@@ -24,6 +26,8 @@ export const apiMemory = {  listMemory: (opts?: { kind?: string; agent?: string;
     }),
 
   memoryStats: () => req<MemoryStats>("/memory/stats"),
+  memoryMd: () => req<{ content: string; path: string }>("/memory/md"),
+  saveMemoryMd: (content: string) => req<{ ok: boolean; compacting?: boolean }>("/memory/md", { method: "PUT", body: JSON.stringify({ content }) }),
 
   addMemory: (body: {
     kind?: string;
