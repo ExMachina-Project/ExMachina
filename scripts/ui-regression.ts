@@ -276,7 +276,190 @@ async function configureBrowsingScopes(f: Awaited<ReturnType<typeof fixture>>): 
   await f.page.locator(".chat-session-binding-name").getByText("Scope A", { exact: true }).waitFor();
 }
 
+const refreshFixtureApprovals = (page: Page) => page.evaluate(async (url) => {
+  const { useExm } = await import(url) as typeof import("../webui/src/store");
+  await useExm.getState().refreshPendingApprovals();
+}, storeUrl(page));
+const makeApproval = (id: string, sessionId = "a", command = `echo ${id}`) => ({ id, sessionId, agentId: "fixture-agent", command, status: "pending" });
+
 try {
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }, { width: 420, height: 480 }]) {
+    await test(`WebUI session approvals places both tools at the right and fits ${viewport.width}x${viewport.height}`, async () => {
+      const f = await fixture(false, viewport);
+      try {
+        if (viewport.width === 1440) await f.page.evaluate(async (url) => {
+          const { useTheme } = await import(url) as typeof import("../webui/src/theme");
+          useTheme.getState().setPreset("minimal");
+        }, `${base}/src/theme.ts`);
+        f.state.approvals = [makeApproval("a1"), makeApproval("a2", "a", `echo ${"long-command-".repeat(40)}`), makeApproval("b1", "b"), makeApproval("unbound", "")];
+        await refreshFixtureApprovals(f.page);
+        await f.page.locator(".console-actions .ant-badge-count").getByText("2", { exact: true }).waitFor();
+        assert.equal(await f.page.locator(".approval-card").count(), 2, "Only requests owned by the open conversation appear inline");
+        assert.equal(await f.page.locator(".chat-acquire").count(), 0, "Pending approvals must not overlap an empty-conversation placeholder");
+        assert.equal((await f.page.locator(".nav-menu").innerText()).includes("APPROVALS"), false, "Approvals no longer has a separate navigation page");
+        assert.equal(await f.page.locator(".console-bar > .agent-work-trigger").count(), 0);
+        const geometry = await f.page.locator(".console-bar").evaluate((bar) => {
+          const work = bar.querySelector(".agent-work-trigger")!.getBoundingClientRect();
+          const approvals = bar.querySelector(".session-approvals-trigger")!.getBoundingClientRect();
+          const led = bar.querySelector(".status-led")!.getBoundingClientRect();
+          const actions = bar.querySelector(".console-actions")!.getBoundingClientRect();
+          const bounds = bar.getBoundingClientRect();
+          return { ordered: work.right <= approvals.left && approvals.right <= led.left,
+            fits: actions.left >= 0 && actions.right <= innerWidth, rightAligned: bounds.right - actions.right <= 8,
+            scopeLabelFits: bar.querySelector(".console-session-scope .k")!.getBoundingClientRect().height <= 18 };
+        });
+        assert.deepEqual(geometry, { ordered: true, fits: true, rightAligned: true, scopeLabelFits: true });
+        await screenshot(f.page, `chat-approval-header-${viewport.width}x${viewport.height}`);
+        await f.page.locator(".agent-work-trigger").click();
+        await f.page.locator(".agent-work-drawer").waitFor();
+        await f.page.locator(".agent-work-drawer .ant-drawer-close").click();
+        await f.page.locator(".session-approvals-trigger").click();
+        const drawer = f.page.locator(".session-approvals-drawer");
+        await drawer.locator(".approval-batch-item").first().waitFor();
+        assert.equal(await drawer.locator(".approval-batch-item").count(), 2);
+        await screenshot(f.page, `chat-approval-drawer-${viewport.width}x${viewport.height}`);
+        assert.equal(await drawer.getByRole("button", { name: "批准所选", exact: true }).isDisabled(), true);
+        const footer = await drawer.locator(".approval-batch-footer").boundingBox();
+        assert.ok(footer && footer.x >= 0 && footer.x + footer.width <= viewport.width + 1 && footer.y + footer.height <= viewport.height + 1);
+        assert.equal(await drawer.evaluate((element) => element.scrollWidth <= element.clientWidth + 1), true);
+        await drawer.getByRole("checkbox", { name: "全选", exact: true }).check();
+        await drawer.getByRole("button", { name: "批准所选", exact: true }).click();
+        const confirm = f.page.locator(".approval-batch-confirm");
+        await confirm.getByRole("button", { name: "批准并执行", exact: true }).waitFor();
+        await confirm.getByRole("button", { name: "取消", exact: true }).click();
+        assert.equal(f.state.requests.some(({ path, method }) => path.startsWith("/approvals/") && method === "POST"), false, "Opening and canceling a batch never decides a request");
+        await drawer.locator(".ant-drawer-close").click();
+        await f.page.evaluate(() => { location.hash = "#/approvals"; });
+        await f.page.locator('.app-shell[data-view="chat"] .chat-shell').waitFor({ state: "attached" });
+        assert.equal(await f.page.locator('.app-shell[data-view="approvals"]').count(), 0, "Old page links safely fall back to chat");
+      } finally { await f.close(); }
+    });
+  }
+
+  await test("WebUI session approvals batches only the selected source-session commands once", async () => {
+    const f = await fixture();
+    try {
+      f.state.approvals = [makeApproval("a1"), makeApproval("a2", "a", "[root] rm /fixture/example"), makeApproval("b1", "b"), makeApproval("unbound", "")];
+      await refreshFixtureApprovals(f.page);
+      await f.page.locator(".session-approvals-trigger").click();
+      const drawer = f.page.locator(".session-approvals-drawer");
+      await drawer.getByRole("checkbox", { name: "全选", exact: true }).check();
+      f.state.approvals.push(makeApproval("arrived-after-selection"));
+      await refreshFixtureApprovals(f.page);
+      await drawer.getByText("已选 2 项", { exact: true }).waitFor();
+      assert.equal(await drawer.locator(".approval-batch-item").count(), 3);
+      assert.equal(await drawer.locator('[data-approval-id="arrived-after-selection"] input').isChecked(), false);
+      await drawer.getByRole("button", { name: "批准所选", exact: true }).click();
+      const confirm = f.page.locator(".approval-batch-confirm");
+      await confirm.getByText("批准并执行这 2 项请求？", { exact: true }).waitFor();
+      assert.equal(await confirm.locator(".approval-batch-preview pre").count(), 2);
+      await confirm.getByRole("button", { name: "批准并执行", exact: true }).hover();
+      await screenshot(f.page, "chat-approval-confirm-once");
+      await confirm.getByRole("button", { name: "批准并执行", exact: true }).click();
+      await drawer.getByText("已选 0 项", { exact: true }).waitFor();
+      await eventually(() => f.state.requests.filter(({ path, method }) => path.startsWith("/approvals/") && method === "POST").length === 2, "Only the two confirmed requests should be submitted");
+      const writes = f.state.requests.filter(({ path, method }) => path.startsWith("/approvals/") && method === "POST");
+      assert.deepEqual(writes.map(({ path, body }) => ({ path, body })), [
+        { path: "/approvals/a1/approve", body: { scope: "once" } }, { path: "/approvals/a2/approve", body: { scope: "once" } },
+      ]);
+      assert.deepEqual(f.state.approvals.map(({ id }) => id).sort(), ["arrived-after-selection", "b1", "unbound"]);
+      await drawer.locator(".ant-drawer-close").click();
+      await f.page.locator(".approval-card").getByText("echo arrived-after-selection", { exact: true }).waitFor();
+      await f.page.locator(".approval-card").getByRole("button", { name: "拒绝", exact: true }).click();
+      await eventually(() => !f.state.approvals.some(({ id }) => id === "arrived-after-selection"), "Single approvals remain actionable inside the conversation");
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI session approvals reports partial failures and can reject remaining requests", async () => {
+    const f = await fixture();
+    try {
+      f.state.approvals = [makeApproval("ok"), makeApproval("http-fail"), makeApproval("exec-fail")];
+      f.state.overrides.set("/approvals/http-fail/approve", (_, fulfill) => fulfill({ error: "fixture rejection" }, 500));
+      f.state.overrides.set("/approvals/exec-fail/approve", (_, fulfill) => {
+        f.state.approvals = f.state.approvals.filter(({ id }) => id !== "exec-fail");
+        return fulfill({ id: "exec-fail", status: "failed", result: "fixture execution failed" });
+      });
+      await refreshFixtureApprovals(f.page);
+      await f.page.locator(".session-approvals-trigger").click();
+      const drawer = f.page.locator(".session-approvals-drawer");
+      await drawer.getByRole("checkbox", { name: "全选", exact: true }).check();
+      await drawer.getByRole("button", { name: "批准所选", exact: true }).click();
+      await f.page.locator(".approval-batch-confirm").getByRole("button", { name: "批准并执行", exact: true }).click();
+      await f.page.getByText("已处理 1 项，失败 2 项，已失效或跳过 0 项。", { exact: true }).waitFor();
+      assert.equal(await drawer.locator(".approval-batch-item").count(), 1);
+      assert.equal(await drawer.locator('[data-approval-id="http-fail"] input').isChecked(), true, "An HTTP failure stays pending and selected for an explicit retry");
+      await drawer.getByRole("button", { name: "拒绝所选", exact: true }).click();
+      const confirm = f.page.locator(".approval-batch-confirm");
+      await confirm.getByText(/不会执行这些命令/).waitFor();
+      await confirm.getByRole("button", { name: "拒绝", exact: true }).click();
+      await drawer.getByText("当前会话暂无待审批请求", { exact: true }).waitFor();
+      assert.deepEqual(f.state.requests.find(({ path }) => path === "/approvals/http-fail/deny")?.body, {});
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI session approvals skips resolved requests without expanding the confirmed batch", async () => {
+    const f = await fixture();
+    try {
+      f.state.approvals = [makeApproval("a1"), makeApproval("a2")];
+      await refreshFixtureApprovals(f.page);
+      await f.page.locator(".session-approvals-trigger").click();
+      const drawer = f.page.locator(".session-approvals-drawer");
+      await drawer.getByRole("checkbox", { name: "全选", exact: true }).check();
+      await drawer.getByRole("button", { name: "批准所选", exact: true }).click();
+      f.state.approvals = [makeApproval("a1"), makeApproval("a3")];
+      await refreshFixtureApprovals(f.page);
+      await f.page.locator(".approval-batch-confirm").getByRole("button", { name: "批准并执行", exact: true }).click();
+      await f.page.getByText("已处理 1 项，失败 0 项，已失效或跳过 1 项。", { exact: true }).waitFor();
+      assert.deepEqual(f.state.requests.filter(({ path, method }) => path.startsWith("/approvals/") && method === "POST").map(({ path }) => path), ["/approvals/a1/approve"]);
+      assert.equal(await drawer.locator('[data-approval-id="a3"] input').isChecked(), false);
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI session approvals closes stale confirmations and stops unsent decisions on navigation", async () => {
+    const f = await fixture();
+    let release = () => {};
+    const delayed = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      f.state.approvals = [makeApproval("a1"), makeApproval("a2"), makeApproval("b1", "b")];
+      await refreshFixtureApprovals(f.page);
+      await f.page.locator(".session-approvals-trigger").click();
+      const drawer = f.page.locator(".session-approvals-drawer");
+      await drawer.getByRole("checkbox", { name: "全选", exact: true }).check();
+      await drawer.getByRole("button", { name: "批准所选", exact: true }).click();
+      await f.page.evaluate(() => { location.hash = "#/chat/b"; });
+      await eventually(async () => (await webState(f.page)).sessionId === "b", "A route change must select B");
+      await f.page.locator(".approval-batch-confirm").waitFor({ state: "hidden" });
+      assert.equal(f.state.requests.some(({ path, method }) => path.startsWith("/approvals/") && method === "POST"), false);
+      await f.page.locator(".session-approvals-trigger").click();
+      await drawer.locator('[data-approval-id="b1"]').waitFor();
+      assert.equal(await drawer.locator("input:checked").count(), 0, "Selection must not carry into B");
+      await drawer.locator(".ant-drawer-close").click();
+      await f.page.evaluate(() => { location.hash = "#/chat/a"; });
+      await eventually(async () => (await webState(f.page)).sessionId === "a", "A route change must select A");
+      let held = false;
+      f.state.overrides.set("/approvals/a1/approve", async (_, fulfill) => {
+        held = true;
+        await delayed;
+        f.state.approvals = f.state.approvals.filter(({ id }) => id !== "a1");
+        return fulfill({ id: "a1", status: "executed" });
+      });
+      await f.page.locator(".session-approvals-trigger").click();
+      await drawer.getByRole("checkbox", { name: "全选", exact: true }).check();
+      await drawer.getByRole("button", { name: "批准所选", exact: true }).click();
+      await f.page.locator(".approval-batch-confirm").getByRole("button", { name: "批准并执行", exact: true }).click();
+      await eventually(() => held, "The first approved command must be in flight");
+      await f.page.evaluate(() => { location.hash = "#/chat/b"; });
+      await eventually(async () => (await webState(f.page)).sessionId === "b", "Navigation must detach the batch while its first request is pending");
+      const returned = f.page.waitForResponse((response) => new URL(response.url()).pathname === "/api/approvals/a1/approve");
+      release();
+      await returned;
+      await f.page.locator(".approval-card").getByText("echo b1", { exact: true }).waitFor();
+      await eventually(async () => !(await webState(f.page)).approvals.some(({ approvalId }) => approvalId === "a1"), "The confirmed in-flight decision may finish");
+      assert.equal(f.state.requests.some(({ path }) => path === "/approvals/a2/approve"), false, "Unsent A decisions must stop after navigation");
+      assert.equal(await f.page.locator(".session-approvals-drawer").count(), 0);
+    } finally { release(); await f.close(); }
+  });
+
   await test("WebUI operation scope rejects old gateways instead of showing global data", async () => {
     const f = await fixture();
     try {
@@ -1116,11 +1299,11 @@ try {
           const current = useExm.getState().config;
           if (current) useExm.setState({ config: { ...current, memory: { ...current.memory, enabled: true } } });
         }, storeUrl(f.page));
-        const routes = ["chat", "flows", "tasks", "agent", "nexus", "graph", "automations", "skills", "plugins", "models", "approvals", "ledger", "memory", "knowledge", "activity", "settings"];
+        const routes = ["chat", "flows", "tasks", "agent", "nexus", "graph", "automations", "skills", "plugins", "models", "ledger", "memory", "knowledge", "activity", "settings"];
         const contentSelectors: Record<string, string> = {
           chat: ".chat-shell", flows: ".flows-rail .flow-item", tasks: ".flows-rail .flow-item", agent: ".agent-directory-card",
           nexus: ".ant-table", graph: ".graph-empty", automations: ".ant-table-tbody > .ant-table-row",
-          skills: ".skill-card", plugins: ".card-grid .ant-card", models: ".provider-model-entry", approvals: ".ant-table-tbody > .ant-table-row",
+          skills: ".skill-card", plugins: ".card-grid .ant-card", models: ".provider-model-entry",
           ledger: ".ledger-wrap .ant-card", memory: ".memory-stats", knowledge: ".memory-hits .ant-list-item", activity: ".event-stream", settings: ".cfg-panel",
         };
         for (const route of routes) {

@@ -31,7 +31,6 @@ const VIEWS = [
   { name: "plugins", hash: "#/plugins", selectors: [".app-shell[data-view=plugins]", ".page-head"] },
   { name: "models", hash: "#/models", selectors: [".app-shell[data-view=models]", ".page-head"] },
   { name: "automations", hash: "#/automations", selectors: [".app-shell[data-view=automations]", ".page-head"] },
-  { name: "approvals", hash: "#/approvals", selectors: [".app-shell[data-view=approvals]", ".page-head"] },
   { name: "ledger", hash: "#/ledger", selectors: [".app-shell[data-view=ledger]", ".page-head"] },
   { name: "memory", hash: "#/memory", selectors: [".app-shell[data-view=memory]", ".page-head"] },
   { name: "knowledge", hash: "#/knowledge", selectors: [".app-shell[data-view=knowledge]", ".page-head"] },

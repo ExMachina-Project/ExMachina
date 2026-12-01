@@ -14,7 +14,7 @@ import type {
   ToolCallItem,
   RunProgress,
 } from "./types";
-import type { ContextSource, ContextSourceGap, GatewayConfig, GroupMeta, PlanAppliedItem, PlanInfo, QueuedTaskItem, RecallHit, SpawnBgItem, TodoItem, WorkflowRelation } from "./api";
+import type { ApprovalRequest, ContextSource, ContextSourceGap, GatewayConfig, GroupMeta, PlanAppliedItem, PlanInfo, QueuedTaskItem, RecallHit, SpawnBgItem, TodoItem, WorkflowRelation } from "./api";
 import type { ExmClient } from "./api/client";
 import type { Translate } from "./translate";
 
@@ -140,7 +140,7 @@ export interface ExmState {
   /** 全部已读（清 unreadCounts 全表） */
   markAllRead: () => void;
   saveConfig: (body: Record<string, unknown>) => Promise<void>;
-  decideApproval: (id: string, approve: boolean, scope?: "once" | "session" | "allowlist") => Promise<void>;
+  decideApproval: (id: string, approve: boolean, scope?: "once" | "session" | "allowlist") => Promise<ApprovalRequest | null>;
   handleEvent: (evt: WsEvent) => void;
   setWs: (ok: boolean) => void;
   bumpMemory: () => void;
@@ -692,15 +692,17 @@ const useExm = create<ExmState>((set, get) => ({
 
   decideApproval: async (id, approve, scope = "once") => {
     try {
-      await api.decideApproval(id, approve, scope);
+      const result = await api.decideApproval(id, approve, scope);
       lifecycle.approvalRevision += 1;
       // 乐观移除（approval.resolved 事件到达时幂等）
       set({ approvals: get().approvals.filter((a) => a.approvalId !== id) });
       void get().refreshPendingApprovals();
-      // 审批页列表自刷新（若正看着该页，行状态即刻流转）
+      // 所有审批呈现共用这次状态更新；保留通知链路供其他客户端订阅。
       options.onEvent?.({ type: "approval.resolved", sessionId: "", payload: { approvalId: id } }, get());
+      return result;
     } catch (e) {
       message.error(String(e));
+      return null;
     }
   },
 
@@ -887,10 +889,10 @@ const useExm = create<ExmState>((set, get) => ({
       }
       return;
     }
-    // 审批不受当前会话限制：子会话（子个体）里的审批请求同样要在视图内可裁决
+    // 审批集合跨会话同步；会话视图按来源筛选，不在无关会话中呈现或批量处理。
     if (evt.type === "approval.required") {
       lifecycle.approvalRevision += 1;
-      // 全局计数即时刷新（侧栏角标；不依赖轮询周期）
+      // 待办集合与计数即时刷新（不依赖轮询周期）
       void get().refreshPendingApprovals();
       // Project clients only surface the server-filtered pending list, including child approvals.
       if (project) return;

@@ -3,7 +3,6 @@ import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 
 import { message, Menu, Tag } from "antd";
 import {
   ApartmentOutlined,
-  BellOutlined,
   BookOutlined,
   ClusterOutlined,
   CloseOutlined,
@@ -55,7 +54,6 @@ const SinglesView = lazy(() => import("./views/SinglesView").then((m) => ({ defa
 const SkillsView = lazy(() => import("./views/SkillsView").then((m) => ({ default: m.SkillsView })));
 const PluginsView = lazy(() => import("./views/PluginsView").then((m) => ({ default: m.PluginsView })));
 const AutomationsView = lazy(() => import("./views/AutomationsView").then((m) => ({ default: m.AutomationsView })));
-const ApprovalsView = lazy(() => import("./views/ApprovalsView").then((m) => ({ default: m.ApprovalsView })));
 const ActivityView = lazy(() => import("./views/ActivityView").then((m) => ({ default: m.ActivityView })));
 /** 智能连结页（nexus-channels-merge）：通道已并入，三页签合一 */
 const NexusView = lazy(() => import("./views/channels/ChannelsView").then((m) => ({ default: m.ChannelsView })));
@@ -87,7 +85,6 @@ type ViewKey =
   | "plugins"
   | "models"
   | "automations"
-  | "approvals"
   | "ledger"
   | "memory"
   | "knowledge"
@@ -97,7 +94,7 @@ type ViewKey =
 /** 合法视图键（hash 路由白名单校验） */
 const VIEW_KEYS: ViewKey[] = [
   "chat", "flows", "tasks", "agent", "nexus", "graph", "automations",
-  "skills", "plugins", "models", "approvals", "ledger", "memory", "knowledge", "activity", "settings",
+  "skills", "plugins", "models", "ledger", "memory", "knowledge", "activity", "settings",
 ];
 
 /** 从 hash 解析视图：#/chat/<sessionId> → { view: chat, session }; 非法回落 chat */
@@ -131,7 +128,6 @@ export const NAV_ITEMS: {
   { key: "memory", en: "MEMORY GRAPH", labelKey: "nav.memory", icon: <DatabaseOutlined /> },
   { key: "knowledge", en: "KNOWLEDGE BASE", labelKey: "nav.knowledge", icon: <BookOutlined /> },
   { key: "skills", en: "SKILLS", labelKey: "nav.skills", icon: <DeploymentUnitOutlined /> },
-  { key: "approvals", en: "APPROVALS", labelKey: "nav.approvals", icon: <BellOutlined /> },
   { key: "ledger", en: "LEDGER", labelKey: "nav.ledger", icon: <FundOutlined /> },
   { key: "activity", en: "EVENTS", labelKey: "nav.events", icon: <FileTextOutlined /> },
   { key: "settings", en: "CONFIG", labelKey: "nav.settings", icon: <SettingOutlined /> },
@@ -144,7 +140,6 @@ export default function App(): React.ReactElement {
   const config = useExm((s) => s.config);
   const wsConnected = useExm((s) => s.wsConnected);
   const init = useExm((s) => s.init);
-  const pendingApprovals = useExm((s) => s.pendingApprovals);
   // 聊天未读徽标：通道流未读总数（30s 轮询 + run.finished 事件驱动的刷新链路）
   const [flowUnread, setFlowUnread] = useState(0);
   useEffect(() => {
@@ -170,8 +165,7 @@ export default function App(): React.ReactElement {
     };
   }, [operationTarget?.kind, operationTarget?.id, operationScopeReady]);
   const refreshPendingApprovals = useExm((s) => s.refreshPendingApprovals);
-  // 审批待办轮询（60s 兜底）：WS 丢事件/页面刷新后角标仍可恢复——
-  // 审批等待窗内（approvalWaitSecs）错过提示 = 工具受阻，必须有可靠提醒面
+  // 审批待办轮询（60s 兜底）：恢复当前会话的内联卡与批量入口，防止 WS 丢事件。
   useEffect(() => {
     void refreshPendingApprovals();
     const h = setInterval(() => void refreshPendingApprovals(), 60000);
@@ -222,7 +216,7 @@ export default function App(): React.ReactElement {
       // 否则对话页左栏（已过滤这两类）看不到跳转目标，呈现「跳了但没到」。
       void openSessionRoute(navRequest.sessionId).catch((error) => message.warning(String(error)));
     } else {
-      setView(navRequest.view as ViewKey, true);
+      setView(VIEW_KEYS.find((key) => key === navRequest.view) ?? "chat", true);
     }
     useExm.setState({ navRequest: null });
   }, [navRequest, setView, openSessionRoute]);
@@ -241,7 +235,7 @@ export default function App(): React.ReactElement {
   }, [openSessionRoute]);
 
   // 键盘跳页（kbd-nav）：G 武装后接页首字母（gc=对话 gf=聊天 gt=任务
-  // ga=智能体 gn=智能连结 gd=编排 gm=模型 gp=审批），或 1-9 直达前九项。
+  // ga=智能体 gn=智能连结 gd=编排 gm=模型），或 1-9 直达前九项。
   // 输入框/文本域聚焦与修饰键按下时不触发，不干扰正常输入与浏览器快捷键。
   // 映射手选不自动派生：首字母冲突页（graph/automations 等）一律走数字直达。
   useEffect(() => {
@@ -255,7 +249,6 @@ export default function App(): React.ReactElement {
       n: "nexus",
       d: "graph",
       m: "models",
-      p: "approvals",
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -414,9 +407,6 @@ export default function App(): React.ReactElement {
                 label: (
                   <>
                     <span>{t(it.labelKey)}</span> <span className="label-en">[{it.en}]</span>
-                    {it.key === "approvals" && pendingApprovals > 0 && (
-                      <span className="nav-badge" title={`${pendingApprovals}`}>{pendingApprovals > 99 ? "99+" : pendingApprovals}</span>
-                    )}
                     {it.key === "flows" && flowUnread > 0 && (
                       <span className="nav-badge" title={`${flowUnread}`}>{flowUnread > 99 ? "99+" : flowUnread}</span>
                     )}
@@ -504,7 +494,6 @@ export default function App(): React.ReactElement {
             {view === "skills" && <SkillsView />}
             {view === "plugins" && <PluginsView />}
             {view === "models" && <ModelsView />}
-            {view === "approvals" && <ApprovalsView />}
             {view === "ledger" && <LedgerView />}
             {view === "knowledge" && <KnowledgeView />}
             {view === "activity" && <ActivityView />}

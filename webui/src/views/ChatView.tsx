@@ -1,7 +1,7 @@
 /** 对话视图（整合控制台）：左栏 = 会话列表；右侧 = 消息流 + 实时流 + 输入 */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Button, Card, Dropdown, Input, Modal, message } from "antd";
-import { ApartmentOutlined, ArrowLeftOutlined, CloudUploadOutlined, DeleteOutlined, DeploymentUnitOutlined, EditOutlined, ExportOutlined, InboxOutlined, MessageOutlined, MoreOutlined, PaperClipOutlined, PlusOutlined, PushpinOutlined, RobotOutlined, SearchOutlined, TeamOutlined, UnorderedListOutlined, UserOutlined } from "@ant-design/icons";
+import { Alert, Badge, Button, Card, Dropdown, Input, Modal, message } from "antd";
+import { ApartmentOutlined, ArrowLeftOutlined, BellOutlined, CloudUploadOutlined, DeleteOutlined, DeploymentUnitOutlined, EditOutlined, ExportOutlined, InboxOutlined, MessageOutlined, MoreOutlined, PaperClipOutlined, PlusOutlined, PushpinOutlined, RobotOutlined, SearchOutlined, TeamOutlined, UnorderedListOutlined, UserOutlined } from "@ant-design/icons";
 import { createPortal } from "react-dom";
 import { useIsNarrow, NARROW_QUERY } from "../useIsNarrow";
 import { ChatMessages } from "./chat/ChatMessages";
@@ -51,6 +51,7 @@ import { SkeletonList } from "../components/SkeletonList";
 import { TurnOps } from "../components/HistoryOps";
 import { SessionManagementDrawer } from "../components/SessionManagementDrawer";
 import { AgentWorkDrawer } from "../components/AgentWorkDrawer";
+import { SessionApprovalsDrawer } from "../components/SessionApprovalsDrawer";
 
 import type { ChatMessage } from "../types";
 
@@ -296,6 +297,9 @@ export function ChatView(): React.ReactElement {
   /** 会话管理直接从对话打开，列表与消息流保持同一上下文。 */
   const [sessionManagerOpen, setSessionManagerOpen] = useState(false);
   const [agentWorkOpen, setAgentWorkOpen] = useState(false);
+  const [approvalsOpen, setApprovalsOpen] = useState(false);
+  const sessionApprovals = approvals.filter((item) => sessionId && item.sessionId === sessionId);
+  useEffect(() => { setApprovalsOpen(false); }, [sessionId]);
   /** 竖屏导航 = 列表页 / 会话页 两个独立页面（对标主流移动端）：
    *  进入应用先落在会话列表，点某条会话才进入该会话页，会话页有返回按钮回到列表。
    *  带深链（#/chat/<id>）时直接进会话页；桌面端两栏并排，screen 恒为 thread。 */
@@ -915,9 +919,6 @@ export function ChatView(): React.ReactElement {
           </span>
           <span className="readout console-mode"><span className="k">MODE</span> <span className="v">{target.mode === "single" ? "SOLO" : "GROUP"}</span></span>
           <span className="readout console-state"><span className="k">STATE</span> <span className={`v${running ? " v-live" : ""}`}>{running ? "RUNNING" : "IDLE"}</span></span>
-          <Button className="agent-work-trigger" size="small" type="text" icon={<DeploymentUnitOutlined />} disabled={!sessionId}
-            aria-label={t("agentWork.open" as never)} title={t("agentWork.open" as never)} onClick={() => setAgentWorkOpen(true)} />
-
           {usage && (
             <span className="readout console-usage">
               <span className="k">TOKENS</span>
@@ -926,14 +927,22 @@ export function ChatView(): React.ReactElement {
               <span className="v">{usage.measured ? usage.estimate : `~${usage.estimate}`}</span>
             </span>
           )}
-          {/* 竖屏：返回会话列表页（列表页与本页是两个页面，不是叠加抽屉） */}
-          {narrow && (
-            <button className="rail-back" onClick={() => setScreen("list")} aria-label={t("chat.sessions")}>
-              <ArrowLeftOutlined />
-              <span className="rail-back-label">{t("chat.sessionsShort")}</span>
-            </button>
-          )}
-          <span className={`status-led ${wsConnected ? "ok" : "bad"}`} style={{ marginLeft: "auto" }} />
+          <div className="console-actions">
+            {/* 竖屏：返回会话列表页；会话工具入口在连接指示灯前保持相邻。 */}
+            {narrow && (
+              <button className="rail-back" onClick={() => setScreen("list")} aria-label={t("chat.sessions")}>
+                <ArrowLeftOutlined />
+                <span className="rail-back-label">{t("chat.sessionsShort")}</span>
+              </button>
+            )}
+            <Button className="agent-work-trigger" size="small" type="text" icon={<DeploymentUnitOutlined />} disabled={!sessionId}
+              aria-label={t("agentWork.open" as never)} title={t("agentWork.open" as never)} onClick={() => setAgentWorkOpen(true)} />
+            <Badge count={sessionApprovals.length} size="small">
+              <Button className="session-approvals-trigger" size="small" type="text" icon={<BellOutlined />} disabled={!sessionId}
+                aria-label={t("chat.approvalsOpen")} title={t("chat.approvalsOpen")} onClick={() => setApprovalsOpen(true)} />
+            </Badge>
+            <span className={`status-led ${wsConnected ? "ok" : "bad"}`} />
+          </div>
         </div>
         {!wsConnected && <Alert type="warning" title={t("chat.wsDown")} showIcon className="ws-alert app-banner" />}
         {/* 计划模式（plan-mode-tools）：模式决定权归 agent——用户对话中要求先计划、
@@ -1054,7 +1063,7 @@ export function ChatView(): React.ReactElement {
           terminalJobs={terminalJobs}
           spawns={spawns}
           onClearSpawns={clearSpawns}
-          approvals={approvals}
+          approvals={sessionApprovals}
           sessionId={sessionId}
           showBottomBtn={showBottomBtn}
           bottomRef={bottomRef}
@@ -1125,6 +1134,9 @@ export function ChatView(): React.ReactElement {
           </Modal>
         )}
         {sessionManagerOpen && <SessionManagementDrawer open onClose={() => setSessionManagerOpen(false)} />}
+        {approvalsOpen && sessionId && <SessionApprovalsDrawer key={sessionId} sessionId={sessionId}
+          sessionTitle={selectedSession?.title ?? sessions.find((session) => session.id === sessionId)?.title ?? ""}
+          onClose={() => setApprovalsOpen(false)} />}
         {agentWorkOpen && <AgentWorkDrawer open onClose={() => setAgentWorkOpen(false)} sessionId={sessionId}
           sessionTitle={sessions.find((session) => session.id === sessionId)?.title ?? ""} running={running} graph={graph}
           liveParts={liveParts} toolCalls={runToolCalls} messages={messages} timeline={timeline} agents={agents} targetLabel={orchLabel} />}
