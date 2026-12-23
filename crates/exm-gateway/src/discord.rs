@@ -11,10 +11,10 @@
 //! 监督循环每 5 秒对账：新增账号拉起会话，删除/停用/token 变更的账号回收任务。
 
 use crate::channel_util::{
-    builtin_command, classify_attachment, first_seen, media_placeholder, voice_transcript_note,
+    builtin_command_inbound as builtin_command, classify_attachment, first_seen, media_placeholder, voice_transcript_note,
 };
 use crate::platform::{
-    admit, caps, report_status, spawn_reply, Channel, ChannelRun, GateDecision, InboundCtx,
+    admit_inbound, caps, report_status, spawn_reply, Channel, ChannelRun, GateDecision, InboundCtx,
     MediaItem,
 };
 use exm_core::Core;
@@ -310,36 +310,46 @@ async fn session_loop(core: Arc<Core>, ch: Channel) {
                                         let sender_mark = crate::channel_util::sender_origin(
                                             is_group, &display, &external_id,
                                         );
+                                        let destination = crate::platform::freeze_inbound_input(&core, &ch, &channel_id, &text);
                                         let gate_ctx = InboundCtx { text: &text, external_id: &external_id, display_name: &display, is_group, mentioned, chat_key: channel_id.as_str(), flow_name: None, media: &[] };
-                                        match admit(core.as_ref(), &ch, &gate_ctx).await {
+                                        match admit_inbound(core.as_ref(), &ch, &gate_ctx, destination.as_ref()).await {
                                             GateDecision::Allow(clean, _proactive) => {
                                                 text = clean;
                                             }
                                             GateDecision::Ignore => continue,
-                                            GateDecision::Deny(reply) => {
+                                             GateDecision::Deny(reply) => {
                                                 let client2 = client.clone();
                                                 let token2 = token.clone();
-                                                let cid = channel_id.clone();
-                                                tokio::spawn(async move { send_message(&client2, &token2, &cid, &reply).await });
+                                                 let cid = channel_id.clone();
+                                                 let reply_core = core.clone(); let channel_owner = ch.id.clone();
+                                                 tokio::spawn(async move {
+                                                     if crate::channel_util::inbound_reply_current(&reply_core, &channel_owner, &cid, destination.as_ref(), &text, &reply) {
+                                                         send_message(&client2, &token2, &cid, &reply).await;
+                                                     }
+                                                 });
                                                 continue;
                                             }
                                         }
                                         // 内置命令（/new /status）：闸门放行后、进入会话执行前拦截
-                                        if let Some(reply) = builtin_command(&core, &ch, &channel_id, &text).await {
+                                        if let Some(reply) = builtin_command(&core, &ch, &channel_id, &text, destination.as_ref()).await {
                                             let client2 = client.clone();
                                             let token2 = token.clone();
-                                            let cid = channel_id.clone();
-                                            tokio::spawn(async move { send_message(&client2, &token2, &cid, &reply).await });
+                                             let cid = channel_id.clone();
+                                             let reply_core = core.clone(); let channel_owner = ch.id.clone();
+                                             tokio::spawn(async move {
+                                                 if crate::channel_util::inbound_reply_current(&reply_core, &channel_owner, &cid, destination.as_ref(), &text, &reply) {
+                                                     send_message(&client2, &token2, &cid, &reply).await;
+                                                 }
+                                             });
                                             continue;
                                         }
                                         // 审批/计划快捷指令直裁（approval-ergonomics）：在 begin/回帖
                                         // 任务之前处理，避免原轮次审批等待中新建回帖任务造成重复
                                         // 投递与最终答复丢失。
                                         if crate::platform::is_quick_directive(&text) {
-                                            let sid = core.flow_active_session(&ch.id, &channel_id);
-                                            let reply = crate::platform::quick_directive_reply(
+                                            let reply = crate::platform::quick_directive_inbound(
                                                 &core,
-                                                sid.as_deref(),
+                                                &ch, &channel_id, destination.as_ref(),
                                                 Some(&external_id),
                                                 &text,
                                             )
@@ -350,7 +360,12 @@ async fn session_loop(core: Arc<Core>, ch: Channel) {
                                             let client2 = client.clone();
                                             let token2 = token.clone();
                                             let cid = channel_id.clone();
-                                            tokio::spawn(async move { send_message(&client2, &token2, &cid, &reply).await });
+                                            let reply_core = core.clone(); let channel_owner = ch.id.clone();
+                                            tokio::spawn(async move {
+                                                if destination.as_ref().is_some_and(|input| input.matches_input(&reply_core, &channel_owner, &cid, None)) {
+                                                    send_message(&client2, &token2, &cid, &reply).await;
+                                                }
+                                            });
                                             continue;
                                         }
                                         let core = core.clone();
@@ -360,21 +375,24 @@ async fn session_loop(core: Arc<Core>, ch: Channel) {
                                         let sender_mark = sender_mark.clone();
                                         tokio::spawn(async move {
                                             // 附件下载落 inbox（闸门已过，不浪费白名单外流量）；
-                                            // 语音附件（audio/*，Discord 按住说话即此形态）顺带转写——telegram 同款能力
+                                            // 语音只保留附件和转写能力障碍；不以平台接收权代替模型外发授权。
                                             let mut saved: Vec<(String, String, String)> = Vec::new();
                                             let mut transcript_note = String::new();
-                                            for (kind, url, name) in atts {
-                                                if let Some(bytes) = crate::platform::download_bytes(&url).await {
-                                                    if let Some(p) = crate::platform::save_inbound_media(&core, &ch2, &name, bytes.clone()).await {
-                                                        saved.push((kind.clone(), p, name.clone()));
-                                                    }
-                                                    if kind == "voice" {
-                                                        transcript_note.push_str(&voice_transcript_note(&core, &ch2, bytes, &name).await);
-                                                    }
+                                            let excess = atts.len() > 16;
+                                            for (kind, url, name) in atts.into_iter().take(16) {
+                                                if destination.is_none() {
+                                                    saved.push(crate::platform::unavailable_inbound_media(&name)); continue;
                                                 }
+                                                if let Some(bytes) = crate::platform::download_bound_inbound(&core, destination.as_ref(), &url, None).await {
+                                                    if let Some(p) = crate::platform::save_inbound_media(&core, destination.as_ref(), &name, bytes.clone()).await {
+                                                        saved.push((kind.clone(), p, name.clone()));
+                                                        if kind == "voice" { transcript_note.push_str(&voice_transcript_note(&core, &ch2, bytes, &name).await); }
+                                                    } else { saved.push(crate::platform::unavailable_inbound_media(&name)); }
+                                                } else { saved.push(crate::platform::unavailable_inbound_media(&name)); }
                                             }
+                                            if excess { transcript_note.push_str("\n（附件超过16项，超出部分未下载或读取）"); }
                                             let text = if transcript_note.is_empty() { text } else { format!("{text}{transcript_note}") };
-                                            handle_message(&core, &ch2, &client2, &token2, &channel_id, &external_id, saved, &text, sender_mark.as_deref()).await;
+                                            handle_message(&core, &ch2, &client2, &token2, &channel_id, &external_id, saved, destination.as_ref(), &text, sender_mark.as_deref()).await;
                                         });
                                     }
                                     _ => {}
@@ -477,6 +495,7 @@ async fn handle_message(
     channel_id: &str,
     external_id: &str,
     media: Vec<(String, String, String)>,
+    destination: Option<&crate::platform::InboundMediaDestination>,
     text: &str,
     sender_mark: Option<&str>,
 ) {
@@ -488,7 +507,7 @@ async fn handle_message(
             .send()
             .await;
     }
-    let Some((run, rx)) = ChannelRun::begin(core, ch, channel_id).await else {
+    let Some((run, rx)) = ChannelRun::begin_inbound(core, ch, channel_id, destination, None, None).await else {
         return;
     };
     // 会话来源登记：与其他适配器同口径（绑定身份用 id，未绑定回退通道主体键）——

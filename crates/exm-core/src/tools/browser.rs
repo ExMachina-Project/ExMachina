@@ -515,12 +515,12 @@ impl ToolGateway {
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 match session.screenshot(&root, name).await {
                     Ok(rel) => {
-                        // 产物登记（D12）：截图自动进入会话 outbox，通道投递
-                        let _ = self
-                            .store
-                            .outbox_push(session_id, "image", &rel, "网页截图");
+                        // 仅登记原会话来源；没有平台读取/上传授权。
+                        if self.store.outbox_push(session_id, "image", &rel, "网页截图").is_err() {
+                            return ToolResult::err("截图已保存，但原会话耐久来源登记失败；未作为可预览或可交付产物发布，不自动重试");
+                        }
                         ToolResult::ok(format!(
-                            "截图已保存：{rel}（可用 read 查看路径，或用 browser screenshot 再次覆盖）"
+                            "截图已保存并登记：{rel}（媒体面板可显式核对真实字节；未自动读取或外发）"
                         ))
                         .with_images(vec![rel])
                     }

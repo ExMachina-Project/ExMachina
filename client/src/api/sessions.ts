@@ -3,6 +3,7 @@
 import type { RequestJson } from "./core";
 import type { ChatMessage, ContextSourceSetResponse, ContextSourcesResponse, ContextSourceRefreshReport, EvidenceItem, PlanAppliedItem, PlanInfo, QueuedTask, Session, SessionSearchHit, SessionSnapshot, StoredEvent, TaskGraph, WorkflowRelation } from "./core";
 import type { Translate } from "../translate";
+import type { PeerStartOptions } from "./peer";
 
 /** Persisted tool records use ok:bool; the chat UI uses the three-state status. */
 export function hydrateToolStatuses(message: ChatMessage): ChatMessage {
@@ -133,16 +134,22 @@ export function createSessionsApi(transport: { req: RequestJson; serverBase: () 
   stopSession: (id: string) =>
     req<{ ok: boolean; toolsExecuted: number }>(`/sessions/${id}/stop`, { method: "POST", body: JSON.stringify({}) }),
 
-  chat: (id: string, text: string, images?: string[], mode?: string, agent?: string) =>
-    req<{ accepted: boolean }>(`/sessions/${id}/chat`, {
+  chat: async (id: string, text: string, images?: string[], mode?: string, agent?: string, peer?: PeerStartOptions) => {
+    if (peer) {
+      const health = await req<{ features?: string[] }>("/health");
+      if (!Array.isArray(health.features) || !health.features.includes("peer-agent-groups-v1")) throw new Error("网关不支持本次平级实例选择");
+    }
+    return req<{ accepted: boolean }>(`/sessions/${id}/chat`, {
       method: "POST",
       body: JSON.stringify({
         text,
         ...(images?.length ? { images } : {}),
         ...(mode ? { mode } : {}),
         ...(agent ? { agent } : {}),
+        ...(peer ? { peer } : {}),
       }),
-    }),
+    });
+  },
 
   graph: (id: string) => req<TaskGraph>(`/sessions/${id}/graph`),
 

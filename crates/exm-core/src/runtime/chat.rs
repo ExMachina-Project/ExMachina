@@ -84,6 +84,15 @@ impl AgentRuntime {
     /// Dispatch node loop with the effective model input budget when known.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_with_context_budget<F>(
+        &self, def: &AgentDefinition, order: &DispatchOrder, chain: crate::provider::ModelChain,
+        session_id: &str, trace: &str, attach_images: bool, scope: ToolScope,
+        context_budget_chars: Option<usize>, on_delta: F,
+    ) -> anyhow::Result<SyncReport> where F: FnMut(StreamDelta) {
+        crate::context_pruning::execution::scope(&def.identifier, session_id, trace, self.execute_with_context_budget_inner(def, order, chain, session_id, trace, attach_images, scope, context_budget_chars, on_delta)).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_with_context_budget_inner<F>(
         &self,
         def: &AgentDefinition,
         order: &DispatchOrder,
@@ -156,9 +165,6 @@ impl AgentRuntime {
                 + std::time::Duration::from_millis(order.constraints.timeout_ms)
         });
         let mut rewrites: u32 = 0;
-        let mut usage_prompt: u64 = 0;
-        let mut usage_completion: u64 = 0;
-        let mut last_model = String::new();
         let mut budget_warned = false;
         // 原生 function calling：按白名单生成工具 schema + 该个体可见的 MCP 工具
         // （web_search / computer 仅在后端就绪时下发——不承诺不存在的能力；
@@ -168,11 +174,12 @@ impl AgentRuntime {
             self.registry.active_group_meta().as_ref(),
             scope,
         );
-        let scoped_allowlist = scope
+        let mut scoped_allowlist = scope
             .filter_allowlist(&order.tool_allowlist)
             .into_iter()
             .filter(|tool| specialist_allowlist.contains(tool))
             .collect::<Vec<_>>();
+        if !attach_images { scoped_allowlist.retain(|tool| *tool != ToolName::DeviceCameraCapture); }
         if scope.allows_tools() {
             system_prompt.push_str("\n\n");
             system_prompt.push_str(TASK_PROGRESS_NOTE);
@@ -200,6 +207,7 @@ impl AgentRuntime {
             self.experiments.dynamic_compaction,
             self.experiments.sliding_context_window,
             self.experiments.meta_agent,
+            self.experiments.context_pruning,
         );
         // 声明式自定义工具（按 agents 可见性）与 MCP 第三方工具一并下发；
         // 仅聊天档连 schema 都不下发——不承诺、不执行任何工具。
@@ -208,6 +216,7 @@ impl AgentRuntime {
             specs.extend(self.tools.mcp().tool_snapshot_for(&def.identifier));
             // 会话级注入工具（视频观看会话等按会话收窄的插件工具）
             specs.extend(self.tools.session_tool_specs(session_id));
+            specs.extend(self.tools.device_tool_specs(&def.identifier, session_id, &scoped_allowlist));
         }
         self.tools
             .filter_delegated_tool_specs(session_id, &mut specs);
@@ -218,12 +227,14 @@ impl AgentRuntime {
             system_prompt.push_str(&tool_surface_note(&names));
         }
         let order_json = serde_json::to_string_pretty(order)?;
+        let pruning_history = if self.experiments.context_pruning { self.tools.pruning_execution_history(&def.identifier, session_id).await? } else { Vec::new() };
         let mut messages = vec![
             ChatMessage::system(system_prompt),
-            ChatMessage::user(format!(
-                "【要求】以下是本节点的调度指令（DispatchOrder）。严格在边界内执行，最终只输出 SyncReport JSON。\n```json\n{order_json}\n```"
-            )),
         ];
+        messages.extend(pruning_history);
+        messages.push(ChatMessage::user(format!(
+                "【要求】以下是本节点的调度指令（DispatchOrder）。严格在边界内执行，最终只输出 SyncReport JSON。\n```json\n{order_json}\n```"
+            )));
         // 步数预算预告（unit-step-budget）：步数是硬上限，用完即失败回流——
         // 模型不知道预算多大就会在外围探索里烧完步数（部署实测：interaction-agent
         // 16 步全花在「找怎么发审批」的路上的外围翻查，44 个工具调用零收束）。
@@ -237,8 +248,6 @@ impl AgentRuntime {
         for _step in 0..max_steps {
             // 停止检查点：会话被请求停止时终止本节点执行
             if crate::round_trace::is_cancelled(session_id) {
-                self.tools
-                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
                 anyhow::bail!("本轮已被用户停止");
             }
             self.apply_pending_steering(session_id, &mut messages);
@@ -255,8 +264,6 @@ impl AgentRuntime {
             // 时限检查点：派发预算耗尽即快速失败（把并发槽还给调度器），而非等 LLM 挂到天荒地老
             if let Some(dl) = deadline {
                 if std::time::Instant::now() >= dl {
-                    self.tools
-                        .record_usage(trace, usage_prompt, usage_completion, &last_model);
                     anyhow::bail!(
                         "个体 {} 超过派发时限 {}ms（{} 步内未产出合法 SyncReport）",
                         def.identifier,
@@ -268,11 +275,9 @@ impl AgentRuntime {
             if let Err(error) =
                 self.enforce_context_budget(session_id, &mut messages, &specs, context_budget_chars)
             {
-                self.tools
-                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
                 return Err(error);
             }
-            let (text, calls, usage, used_model) = match self
+            let (text, calls, _, _) = match self
                 .call_llm(
                     session_id,
                     &messages,
@@ -287,21 +292,14 @@ impl AgentRuntime {
                 Ok(v) => v,
                 Err(e) => {
                     // LLM 调用失败（含超时）：已消耗的用量照记，失败原因回流调度器
-                    self.tools
-                        .record_usage(trace, usage_prompt, usage_completion, &last_model);
                     return Err(e);
                 }
             };
-            usage_prompt += usage.0;
-            usage_completion += usage.1;
-            last_model = used_model;
 
             // Dispatch execution uses a separate evidence trace. Re-check the
             // root/session cancellation token after the provider returns and
             // before a late native tool call can produce any side effect.
             if crate::round_trace::is_cancelled(session_id) {
-                self.tools
-                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
                 anyhow::bail!("本轮已被用户停止");
             }
 
@@ -400,8 +398,6 @@ impl AgentRuntime {
                         &self.tools.store.list_terminal_jobs().unwrap_or_default(),
                         &self.tools.store.outbox_snapshot(trace).unwrap_or_default(),
                     );
-                    self.tools
-                        .record_usage(trace, usage_prompt, usage_completion, &last_model);
                     return Ok(report);
                 }
                 Err(err) => {
@@ -422,8 +418,6 @@ impl AgentRuntime {
                     });
                     rewrites += 1;
                     if rewrites > SYNC_REWRITE_LIMIT {
-                        self.tools
-                            .record_usage(trace, usage_prompt, usage_completion, &last_model);
                         anyhow::bail!("SyncReport 契约连续校验失败（{rewrites} 次）：{err}");
                     }
                     messages.push(ChatMessage::assistant(text));
@@ -435,8 +429,6 @@ impl AgentRuntime {
         }
 
         if crate::round_trace::is_cancelled(session_id) {
-            self.tools
-                .record_usage(trace, usage_prompt, usage_completion, &last_model);
             anyhow::bail!("本轮已被用户停止");
         }
         // Tool steps are exhausted, not the evidence already collected. Give the
@@ -448,11 +440,9 @@ impl AgentRuntime {
             if let Err(error) =
                 self.enforce_context_budget(session_id, &mut messages, &[], context_budget_chars)
             {
-                self.tools
-                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
                 return Err(error);
             }
-            if let Ok((text, calls, usage, used_model)) = self
+            let final_response = self
                 .call_llm(
                     session_id,
                     &messages,
@@ -462,11 +452,18 @@ impl AgentRuntime {
                     deadline,
                     &mut on_delta,
                 )
-                .await
-            {
-                usage_prompt += usage.0;
-                usage_completion += usage.1;
-                last_model = used_model;
+                .await;
+            let final_response = match final_response {
+                Ok(response) => Some(response),
+                Err(error) => {
+                    if error.is::<crate::tools::ModelUsageCommitUnconfirmed>() || crate::peer::current().is_some()
+                        || self.experiments.context_pruning || self.experiments.instruction_memory {
+                        return Err(error);
+                    }
+                    None
+                }
+            };
+            if let Some((text, calls, _, _)) = final_response {
                 if calls.is_empty() {
                     if let Ok(mut report) = parse::parse_sync_report(&text) {
                         report.source_agent = def.identifier.clone();
@@ -479,15 +476,11 @@ impl AgentRuntime {
                             &self.tools.store.list_terminal_jobs().unwrap_or_default(),
                             &self.tools.store.outbox_snapshot(trace).unwrap_or_default(),
                         );
-                        self.tools
-                            .record_usage(trace, usage_prompt, usage_completion, &last_model);
                         return Ok(report);
                     }
                 }
             }
         }
-        self.tools
-            .record_usage(trace, usage_prompt, usage_completion, &last_model);
         // 步数耗尽降级回流（unit-step-budget）：不再直接判死——用已收集的
         // 过程轨迹构造 blocked SyncReport。部署实测：个体 16 步里做了 44 个
         // 工具调用的大量真实工作，只差「最终收束」一步，判死等于把成果全扔
@@ -734,6 +727,16 @@ impl AgentRuntime {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn chat_execute_with_context_budget_outcome<F>(
+        &self, def: &AgentDefinition, system_prompt: String, history: Vec<ChatMessage>, session_id: &str, trace: &str,
+        chain: crate::provider::ModelChain, attach_images: bool, scope: ToolScope, already_has_context: bool,
+        context_budget_chars: Option<usize>, on_delta: F,
+    ) -> anyhow::Result<ChatExecutionOutcome> where F: FnMut(StreamDelta) {
+        crate::context_pruning::execution::scope(&def.identifier, session_id, trace, self.chat_execute_with_context_budget_outcome_inner(def, system_prompt, history, session_id, trace, chain,
+            attach_images, scope, already_has_context, context_budget_chars, on_delta)).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn chat_execute_with_context_budget_outcome_inner<F>(
         &self,
         def: &AgentDefinition,
         system_prompt: String,
@@ -752,6 +755,10 @@ impl AgentRuntime {
     {
         let agent_hint = Some(def.identifier.clone());
         let mut system_prompt = system_prompt;
+        if let Some(intent) = history.iter().rev().find(|message| message.role == "user") {
+            let memory = self.tools.memory_prompt_for_session(&def.identifier, session_id, &intent.content, 8000);
+            if !memory.is_empty() { system_prompt.push_str("\n\n"); system_prompt.push_str(&memory); }
+        }
         // 单轮工具预算清零（agent-budget-audit）：每轮用户输入一个新预算周期
         self.tools.reset_turn_tool_budget(session_id);
         // Direct chat and spawned children use the same bounded skill selector as
@@ -770,6 +777,8 @@ impl AgentRuntime {
             {
                 for injection in crate::skill_selection::discover_for_task(
                     &self.registry,
+                    &self.tools.store,
+                    session_id,
                     &def.identifier,
                     intent,
                 ) {
@@ -847,9 +856,6 @@ impl AgentRuntime {
             });
         // 步数耗尽时回显已完成的工具调用清单（便于归因）
         let mut done_tools: Vec<String> = Vec::new();
-        let mut usage_prompt: u64 = 0;
-        let mut usage_completion: u64 = 0;
-        let mut last_model = String::new();
         // 元认知反思态（每轮一次上限）：连续失败计数 + 全轮产出统计（条件②用）
         let mut consecutive_failures: u32 = 0;
         let mut reflected = false;
@@ -858,11 +864,12 @@ impl AgentRuntime {
 
         // 原生 function calling：按白名单生成工具 schema + 该个体可见的 MCP 工具
         // （后端未就绪 / 模式不支持的工具不下发——不承诺不存在的能力）
-        let scoped_allowlist = crate::tools::ToolGateway::scoped_runtime_allowlist(
+        let mut scoped_allowlist = crate::tools::ToolGateway::scoped_runtime_allowlist(
             def,
             self.registry.active_group_meta().as_ref(),
             scope,
         );
+        if !attach_images { scoped_allowlist.retain(|tool| *tool != ToolName::DeviceCameraCapture); }
         if scope.allows_tools() {
             system_prompt.push_str("\n\n");
             system_prompt.push_str(TASK_PROGRESS_NOTE);
@@ -890,6 +897,7 @@ impl AgentRuntime {
             self.experiments.dynamic_compaction,
             self.experiments.sliding_context_window,
             self.experiments.meta_agent,
+            self.experiments.context_pruning,
         );
         // 仅聊天档连自定义 / MCP schema 都不下发
         if scope.allows_tools() {
@@ -897,6 +905,7 @@ impl AgentRuntime {
             specs.extend(self.tools.mcp().tool_snapshot_for(&def.identifier));
             // 会话级注入工具（视频观看会话等按会话收窄的插件工具）
             specs.extend(self.tools.session_tool_specs(session_id));
+            specs.extend(self.tools.device_tool_specs(&def.identifier, session_id, &scoped_allowlist));
         }
         self.tools
             .filter_delegated_tool_specs(session_id, &mut specs);
@@ -914,19 +923,15 @@ impl AgentRuntime {
         for _step in 0..max_steps {
             // 停止检查点:会话被请求停止时终止本循环
             if crate::round_trace::is_cancelled(session_id) {
-                self.tools
-                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
                 anyhow::bail!("本轮已被用户停止");
             }
             self.apply_pending_steering(session_id, &mut messages);
             if let Err(error) =
                 self.enforce_context_budget(session_id, &mut messages, &specs, context_budget_chars)
             {
-                self.tools
-                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
                 return Err(error);
             }
-            let (text, calls, usage, used_model) = match self
+            let (text, calls, _, _) = match self
                 .call_llm(
                     session_id,
                     &messages,
@@ -940,18 +945,11 @@ impl AgentRuntime {
             {
                 Ok(result) => result,
                 Err(error) => {
-                    self.tools
-                        .record_usage(trace, usage_prompt, usage_completion, &last_model);
                     return Err(error);
                 }
             };
-            usage_prompt += usage.0;
-            usage_completion += usage.1;
-            last_model = used_model;
 
             if crate::round_trace::is_cancelled(session_id) {
-                self.tools
-                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
                 anyhow::bail!("本轮已被用户停止");
             }
 
@@ -1020,11 +1018,11 @@ impl AgentRuntime {
                     reflected = true;
                     let hint = if consecutive_failures >= 2 {
                         self.meta_reflect(session_id, &consecutive_failures, &done_tools)
-                            .await
+                            .await?
                     } else {
                         let ratio = productive_calls as f64 / total_calls.max(1) as f64;
                         self.meta_reflect_low_yield(session_id, &done_tools, ratio)
-                            .await
+                            .await?
                     };
                     if let Some(h) = hint {
                         messages.push(ChatMessage::user(h));
@@ -1036,8 +1034,6 @@ impl AgentRuntime {
                     messages.push(um);
                 }
                 if let Some(feedback) = awaiting_decision {
-                    self.tools
-                        .record_usage(trace, usage_prompt, usage_completion, &last_model);
                     return Ok(ChatExecutionOutcome::awaiting_decision(feedback));
                 }
                 continue;
@@ -1073,12 +1069,6 @@ impl AgentRuntime {
                             messages.push(um);
                         }
                         if approval_blocked {
-                            self.tools.record_usage(
-                                trace,
-                                usage_prompt,
-                                usage_completion,
-                                &last_model,
-                            );
                             return Ok(ChatExecutionOutcome::awaiting_decision(
                                 messages
                                     .iter()
@@ -1090,7 +1080,7 @@ impl AgentRuntime {
                         }
                         // 元认知反思钩子（实验性 metaAgent，两条件与主路径同口径）：
                         // 条件① 连续失败 ≥2；条件② 步数 ≥8 且产出占比 <30%。
-                        // 每轮一次上限；反思调用失败静默降级 continue。
+                        // 每轮一次上限；普通网络失败可跳过，费用未知或原轮次失效必须停止。
                         total_calls += 1;
                         if !result.ok {
                             consecutive_failures += 1;
@@ -1106,7 +1096,7 @@ impl AgentRuntime {
                             reflected = true;
                             if let Some(hint) = self
                                 .meta_reflect(session_id, &consecutive_failures, &done_tools)
-                                .await
+                                .await?
                             {
                                 messages.push(ChatMessage::user(hint));
                             }
@@ -1125,8 +1115,6 @@ impl AgentRuntime {
                 self.append_steering_inputs(session_id, &mut messages, pending);
                 continue;
             }
-            self.tools
-                .record_usage(trace, usage_prompt, usage_completion, &last_model);
             return Ok(ChatExecutionOutcome::completed(text));
         }
 
@@ -1139,18 +1127,14 @@ impl AgentRuntime {
         messages.push(wrap_note);
         for _ in 0..=32 {
             if crate::round_trace::is_cancelled(session_id) {
-                self.tools
-                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
                 anyhow::bail!("本轮已被用户停止");
             }
             if let Err(error) =
                 self.enforce_context_budget(session_id, &mut messages, &[], context_budget_chars)
             {
-                self.tools
-                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
                 return Err(error);
             }
-            let (text, calls, usage, used_model) = match self
+            let (text, calls, _, _) = match self
                 .call_llm(
                     session_id,
                     &messages,
@@ -1164,14 +1148,9 @@ impl AgentRuntime {
             {
                 Ok(result) => result,
                 Err(error) => {
-                    self.tools
-                        .record_usage(trace, usage_prompt, usage_completion, &last_model);
                     return Err(error);
                 }
             };
-            usage_prompt += usage.0;
-            usage_completion += usage.1;
-            last_model = used_model;
             let pending = crate::round_trace::take_or_close_steering(session_id);
             if !pending.is_empty() {
                 messages.push(ChatMessage::assistant(text));
@@ -1182,8 +1161,6 @@ impl AgentRuntime {
                 continue;
             }
             if !calls.is_empty() {
-                self.tools
-                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
                 let text = if text.trim().is_empty() {
                     "工具调用步数已耗尽，收束阶段仍请求了未执行的工具；任务尚未验证完成。"
                         .to_string()
@@ -1193,12 +1170,8 @@ impl AgentRuntime {
                 return Ok(ChatExecutionOutcome::in_progress(text));
             }
             if !text.trim().is_empty() {
-                self.tools
-                    .record_usage(trace, usage_prompt, usage_completion, &last_model);
                 return Ok(ChatExecutionOutcome::in_progress(text));
             }
-            self.tools
-                .record_usage(trace, usage_prompt, usage_completion, &last_model);
             anyhow::bail!(
                 "个体 {} 已达最大工具步数 {max_steps} 仍未产出最终回复；已完成的工具调用：{}",
                 def.identifier,
@@ -1209,23 +1182,22 @@ impl AgentRuntime {
                 }
             )
         }
-        self.tools
-            .record_usage(trace, usage_prompt, usage_completion, &last_model);
         anyhow::bail!("本轮 steering 输入过于频繁，已达到安全收束上限")
     }
 
     /// 元认知反思（实验性 metaAgent）：连续失败触发的单次非流式调用,
-    /// 输出策略 JSON → 注入后续循环的系统提示。失败/解析失败 → None(静默降级)。
+    /// 输出策略 JSON → 注入后续循环的系统提示。普通网络/解析失败可跳过；
+    /// 用量提交未知、截止或原轮次失效不能静默吞掉后继续请求。
     pub(crate) async fn meta_reflect(
         &self,
         session_id: &str,
         failures: &u32,
         done_tools: &[String],
-    ) -> Option<String> {
+    ) -> anyhow::Result<Option<String>> {
         let hint = self
             .meta_reflect_call(session_id, failures, done_tools, "consecutive_failures")
             .await?;
-        Some(hint)
+        Ok(hint)
     }
 
     /// 条件②（低产出）触发入口：步数 ≥8 且产出型工具结果占比 <30%。
@@ -1235,13 +1207,13 @@ impl AgentRuntime {
         session_id: &str,
         done_tools: &[String],
         productive_ratio: f64,
-    ) -> Option<String> {
+    ) -> anyhow::Result<Option<String>> {
         let failures = &0u32;
         let hint = self
             .meta_reflect_call(session_id, failures, done_tools, "low_yield")
             .await?;
         let pct = (productive_ratio * 100.0).round() as u64;
-        Some(format!("{hint}（产出占比 {pct}%）"))
+        Ok(hint.map(|hint| format!("{hint}（产出占比 {pct}%）")))
     }
 
     async fn meta_reflect_call(
@@ -1250,19 +1222,35 @@ impl AgentRuntime {
         failures: &u32,
         done_tools: &[String],
         trigger: &str,
-    ) -> Option<String> {
-        let trace = crate::round_trace::snapshot_tool_trace(session_id);
-        let (provider, model) = self
+    ) -> anyhow::Result<Option<String>> {
+        let fence = crate::round_trace::ModelRequestFence::capture(session_id);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+        let validate = || -> anyhow::Result<()> {
+            fence.check()?;
+            self.tools.validate_context_policy_current()?;
+            anyhow::ensure!(tokio::time::Instant::now() < deadline, "原策略检查请求已过截止");
+            Ok(())
+        };
+        validate()?;
+        let evidence_session = crate::context_pruning::execution::active_trace(session_id).unwrap_or_else(|| session_id.into());
+        let trace = crate::round_trace::snapshot_tool_trace(&evidence_session);
+        let target = self
             .tools
-            .agent_aux_model(
+            .agent_aux_model_full(
                 crate::model_routing::ModelPurpose::Review,
                 "工具连续失败后的策略检查",
                 Some((self.provider.clone(), self.model.clone())),
             )
-            .await
-            .ok()?;
-        let req = crate::provider::ChatRequest::new(
-            model,
+            .await;
+        let (profile, provider, model) = match target {
+            Ok(target) => target,
+            Err(error) if error.is::<crate::tools::ModelUsageCommitUnconfirmed>() || crate::peer::current().is_some()
+                || self.experiments.context_pruning || self.experiments.instruction_memory => return Err(error),
+            Err(_) => { validate()?; return Ok(None); }
+        };
+        validate()?;
+        let mut req = crate::provider::ChatRequest::new(
+            model.clone(),
             vec![
                 crate::provider::ChatMessage::system(
                     "你是元认知反思器。基于本轮工具轨迹判断策略是否需要调整。只输出 JSON:\n{\"strategy\": \"replan\"|\"redirect\"|\"compact\"|\"continue\", \"note\": \"一句话说明\"}\nreplan=重新分解任务;redirect=换工具/换路径;compact=先压缩上下文;continue=保持现策略",
@@ -1272,18 +1260,35 @@ impl AgentRuntime {
                 )),
             ],
         );
-        let out = provider.chat(req).await.ok()?;
+        req.max_tokens = Some(2048);
+        let response = if crate::peer::current().is_some() {
+            crate::peer::chat_checked(provider.as_ref(), req, || validate()).await
+        } else {
+            tokio::select! {
+                biased;
+                _ = crate::round_trace::wait_for_cancel(fence.cancellation()) => anyhow::bail!("原策略检查请求已停止"),
+                response = crate::provider::chat_single_attempt_checked(provider.as_ref(), req, deadline, 1024 * 1024, || validate()) => response,
+            }
+        };
+        let out = match response {
+            Ok(response) => response,
+            Err(error) if crate::peer::current().is_some() || self.experiments.context_pruning || self.experiments.instruction_memory
+                || error.is::<crate::tools::ModelUsageCommitUnconfirmed>() => return Err(error),
+            Err(_) => { validate()?; return Ok(None); }
+        };
+        let model_reference = if profile.is_empty() { model.clone() } else { format!("{profile}/{model}") };
+        self.tools.record_model_response_usage(session_id, out.prompt_tokens, out.completion_tokens, &model_reference)?;
+        validate()?;
         let trimmed = out.content.trim();
-        let start = trimmed.find('{')?;
-        let end = trimmed.rfind('}')?;
-        let v: serde_json::Value = serde_json::from_str(&trimmed[start..=end]).ok()?;
-        let strategy = v.get("strategy")?.as_str()?.to_string();
+        let Some((start, end)) = trimmed.find('{').zip(trimmed.rfind('}')).filter(|(start, end)| start <= end) else { return Ok(None); };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]) else { return Ok(None); };
+        let Some(strategy) = v.get("strategy").and_then(serde_json::Value::as_str) else { return Ok(None); };
         let note = v
             .get("note")
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string();
-        let hint = match strategy.as_str() {
+        let hint = match strategy {
             "replan" => {
                 "【元认知】连续失败提示当前分解方式可能有误:请重新审视任务分解,换一条更稳的路径。"
             }
@@ -1293,12 +1298,14 @@ impl AgentRuntime {
             }
             _ => {
                 // continue = 不注入提示,但仍发事件（审计可见反思发生过并选择保持策略）
-                self.emit_meta_reflect(session_id, &strategy, &note, failures, trigger);
-                return None;
+                self.emit_meta_reflect(session_id, strategy, &note, failures, trigger);
+                validate()?;
+                return Ok(None);
             }
         };
-        self.emit_meta_reflect(session_id, &strategy, &note, failures, trigger);
-        Some(format!("{hint}（{note}）"))
+        self.emit_meta_reflect(session_id, strategy, &note, failures, trigger);
+        validate()?;
+        Ok(Some(format!("{hint}（{note}）")))
     }
 
     /// meta.reflect 事件：广播 + 落库（事件页可查——与 auto.eval 同口径；

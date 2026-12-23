@@ -9,24 +9,25 @@ import { tr } from "./i18n/core";
 import type { Session } from "./types";
 export { operationContext, operationBinding, useOperationContext } from "./operationState";
 
-export const useOperationScope = create<{ key: string | null; loading: boolean; error: string | null }>(() => ({ key: null, loading: true, error: null }));
+export const useOperationScope = create<{ key: string | null; hasData: boolean; loading: boolean; error: string | null }>(() => ({ key: null, hasData: false, loading: true, error: null }));
 let scopeSequence = 0;
 let selectedKey: string | null | undefined;
-let scopeLoad: Promise<void> = Promise.resolve();
 let sessionOpenSequence = 0;
 
 export async function refreshOperationScope(): Promise<void> {
   const binding = operationBinding();
-  const target = operationContext.getState().target;
+  const selection = operationContext.getState();
+  const target = selection.target;
   if (binding === undefined) return;
-  const available = target && operationContext.getState().status === "ready"
-    && operationContext.getState().directory.some((item) => targetKey(item) === targetKey(target));
+  // 目录重新核验不是候选查询的新结果；未就绪时既不查询，也不抹掉同对象已成功读取的空快照/错误。
+  // 新操作的可用性仍由目录状态控制，保留旧读取事实不是续签权限或自动重试。
+  if (target && selection.status !== "ready") return;
+  const available = target && selection.directory.some((item) => targetKey(item) === targetKey(target));
   const sequence = ++scopeSequence;
-  useExm.getState().clearSession();
-  useExm.setState({ sessions: [], agents: [] });
-  useOperationScope.setState({ key: target ? targetKey(target) : null, loading: Boolean(target), error: null });
+  const key = target ? targetKey(target) : null;
+  useOperationScope.setState((previous) => ({ key, hasData: previous.key === key && previous.hasData, loading: Boolean(target), error: null }));
   if (!available || !target || binding === null) {
-    useOperationScope.setState({ loading: false });
+    useOperationScope.setState({ hasData: false, loading: false });
     return;
   }
   const current = () => sequence === scopeSequence && operationBinding() === binding;
@@ -34,16 +35,12 @@ export async function refreshOperationScope(): Promise<void> {
     const health = await req<{ features?: string[] }>("/health");
     if (!current()) return;
     if (!health.features?.includes("operation-scope-v1")) throw new Error(tr("operation.unsupported"));
-    const [sessions, agents] = await Promise.all([
-      api.listSessions(),
-      api.agents(),
-    ]);
+    const sessions = await api.listSessions();
     if (!current()) return;
-    useExm.setState({ sessions, agents });
-    // Opening a scope is read-only. An empty object does not silently create a session.
-    const next = sessions.find((session) => !session.title.startsWith("channel:") && !/^(sub:|job-|心跳巡检)/.test(session.title));
-    if (next) await useExm.getState().selectSession(next.id);
-    if (current()) useOperationScope.setState({ loading: false });
+    // 只刷新候选目录，保留已打开但不匹配新默认的资源及其 WS/草稿/实时活动。
+    useExm.setState((state) => ({ sessions: state.selectedSession && !sessions.some((item) => item.id === state.selectedSession!.id)
+      ? [state.selectedSession, ...sessions] : sessions }));
+    if (current()) useOperationScope.setState({ hasData: true, loading: false });
   } catch (error) {
     if (current()) useOperationScope.setState({ loading: false, error: String(error) });
   }
@@ -56,29 +53,52 @@ operationContext.subscribe((state) => {
   const scopeKey = available ? key : null;
   if (scopeKey === selectedKey) return;
   selectedKey = scopeKey;
-  scopeLoad = refreshOperationScope();
+  void refreshOperationScope();
 });
 
-/** An explicit resource link selects its owner first; a scope switch never rebinds it. */
+/** 显式资源链接只打开该资源，不顺带修改侧栏默认。 */
 export async function openOperationSession(id: string): Promise<Session | null> {
   const sequence = ++sessionOpenSequence;
-  const initialRevision = operationContext.getState().revision;
+  const selection = useExm.getState().sessionSelectionRevision;
   const focus = useExm.getState().focusMessage;
   const session = await api.getSession(id);
-  if (sequence !== sessionOpenSequence || initialRevision !== operationContext.getState().revision) return null;
-  const target = operationContext.getState().directory.find((item) =>
-    (item.kind === "single" ? `single:${item.id}` : item.id) === session.groupId);
-  if (!target) throw new Error(tr("operation.unavailable"));
-  const key = targetKey(target);
-  if (selectedKey !== key && !operationContext.getState().select(target)) throw new Error(tr("operation.unavailable"));
-  const revision = operationContext.getState().revision;
-  const current = () => sequence === sessionOpenSequence && revision === operationContext.getState().revision
-    && operationBinding() === session.groupId;
-  await scopeLoad;
-  if (!current() || useOperationScope.getState().error) return null;
+  if (sequence !== sessionOpenSequence || selection !== useExm.getState().sessionSelectionRevision) return null;
   await useExm.getState().selectSession(id);
-  if (current() && focus?.sessionId === id) useExm.setState({ focusMessage: focus });
-  return current() ? session : null;
+  if (sequence !== sessionOpenSequence || useExm.getState().sessionId !== id) return null;
+  useExm.setState((state) => ({ sessions: state.sessions.some((item) => item.id === id) ? state.sessions : [session, ...state.sessions],
+    ...(focus?.sessionId === id ? { focusMessage: focus } : {}) }));
+  return session;
+}
+
+/** 仅由点击调用；固定本次目标，不用全局切换兼容旧网关。 */
+export async function openOperationTargetSession(create: boolean): Promise<boolean> {
+  const state = operationContext.getState();
+  const target = state.target;
+  if (!target || state.status !== "ready" || !state.directory.some((item) => targetKey(item) === targetKey(target))) {
+    throw new Error(tr("operation.unavailable"));
+  }
+  const sequence = ++sessionOpenSequence;
+  const revision = state.revision;
+  const binding = target.kind === "single" ? `single:${target.id}` : target.id;
+  const selected = useExm.getState().sessionId;
+  const selection = useExm.getState().sessionSelectionRevision;
+  const current = () => sequence === sessionOpenSequence && revision === operationContext.getState().revision
+    && useExm.getState().sessionId === selected && selection === useExm.getState().sessionSelectionRevision;
+  const health = await req<{ features?: string[] }>("/health");
+  if (!current()) return false;
+  if (!health.features?.includes("session-target-v1")) throw new Error(tr("operation.unsupported"));
+  let session: Session;
+  if (create) session = await api.createSession(tr("session.new"), { target: binding });
+  else {
+    const sessions = await req<Session[]>(`/sessions?${new URLSearchParams({ target: binding })}`);
+    if (sessions.some((item) => item.groupId !== binding)) throw new Error(tr("operation.scopeMismatch"));
+    const existing = sessions.find((item) => !item.archivedAt && !item.title.startsWith("channel:") && !/^(sub:|job-|心跳巡检)/.test(item.title));
+    if (!existing) throw new Error(tr("operation.noSession"));
+    session = existing;
+  }
+  if (session.groupId !== binding) throw new Error(tr("operation.scopeMismatch"));
+  if (!current()) return false;
+  return Boolean(await openOperationSession(session.id));
 }
 
 function currentRequestScope() {
@@ -127,9 +147,8 @@ export async function refreshOperationDirectory(): Promise<void> {
     // Restored selections need an initial load after the directory validates them.
     if (selectedKey === undefined && operationContext.getState().chosen) {
       selectedKey = operationContext.getState().target ? targetKey(operationContext.getState().target!) : null;
-      scopeLoad = refreshOperationScope();
+      await refreshOperationScope();
     }
-    await scopeLoad;
   } catch (error) {
     if (!directoryRequestGuard.isCurrent(scopeRequest)) return;
     operationContext.getState().failDirectory(request, String(error));

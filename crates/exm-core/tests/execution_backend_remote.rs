@@ -72,6 +72,20 @@ async fn start(
     if state.mode == 3 {
         return disconnect();
     }
+    if state.mode == 6 {
+        return (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/json")],
+            format!(r#"{{"schemaVersion":1,"jobId":"{id}","result":{{"accepted":false,"accepted":true}}}}"#)).into_response();
+    }
+    if state.mode == 7 {
+        return (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/json")],
+            format!(r#"{{"schemaVersion":1,"jobId":"job-wrong","jobId":"{id}","result":{{"accepted":true}}}}"#)).into_response();
+    }
+    if state.mode == 9 {
+        let mut response = frame(&id, json!({"accepted":true}));
+        response.headers_mut().append(axum::http::header::CONTENT_ENCODING, axum::http::HeaderValue::from_static("identity"));
+        response.headers_mut().append(axum::http::header::CONTENT_ENCODING, axum::http::HeaderValue::from_static("gzip"));
+        return response;
+    }
     frame(&id, json!({ "accepted": true }))
 }
 
@@ -99,11 +113,18 @@ async fn status(State(state): State<Arc<Stub>>, Path(id): Path<String>) -> Respo
 
 async fn cancel(State(state): State<Arc<Stub>>, Path(id): Path<String>) -> Response {
     state.cancels.fetch_add(1, Ordering::SeqCst);
+    if state.mode == 8 {
+        return (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/json")],
+            format!(r#"{{"schemaVersion":1,"jobId":"{id}","result":{{"stopped":false,"stopped":true}}}}"#)).into_response();
+    }
     frame(&id, json!({"stopped": state.mode != 2}))
 }
 
 async fn reap(State(state): State<Arc<Stub>>, Path(id): Path<String>) -> Response {
     state.reaps.fetch_add(1, Ordering::SeqCst);
+    if state.mode == 5 {
+        return disconnect();
+    }
     frame(
         &id,
         JobOutcome {
@@ -369,7 +390,32 @@ async fn 远端替身_未验证依赖与非本适配器句柄均不执行() {
 }
 
 #[tokio::test]
-async fn 后端事件_真实core归属与拒绝审计不泄漏到其他会话() {
+async fn 远端替身_回收断连保留所有权并返回unknown_不伪造已回收() {
+    let fixture = fixture(5, true).await;
+    let backend = Arc::new(
+        RemoteBackendLauncher::connect(&fixture.endpoint, String::new())
+            .await
+            .unwrap(),
+    );
+    let job = prepared(&fixture, &backend).unwrap();
+    let supervisor = ExecJobSupervisor::new(backend);
+    let started = supervisor.start(job).await.unwrap();
+
+    let first = supervisor.reap(&started.job_id).await.unwrap();
+    assert_eq!(first.state, JobState::Unknown);
+    assert_eq!(first.end_reason, Some(JobEndReason::ReapFailed));
+    assert!(!first.reaped, "回收断连不能清除本地待核验状态");
+
+    // 保留远端适配器所有权，后续显式核验仍使用原作业 ID；不启动第二次作业。
+    let second = supervisor.reap(&started.job_id).await.unwrap();
+    assert_eq!(second.state, JobState::Unknown);
+    assert!(!second.reaped);
+    assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.state.reaps.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn 后端事件_真实core拒绝远端自报就绪且拒绝审计不泄漏到其他会话() {
     let fixture = fixture(0, true).await;
     let mut config = exm_core::config::ExmConfig::load(&fixture.root);
     config.agents_dir = fixture.root.join("entities");
@@ -380,6 +426,10 @@ async fn 后端事件_真实core归属与拒绝审计不泄漏到其他会话() 
     config.llm.base_url.clear();
     config.llm_profiles.clear();
     config.active_profile.clear();
+    config.workspace_root = fixture.root.clone();
+    config.memory_md_path = fixture.root.join("MEMORY.md");
+    config.memory_enabled = false; config.mcp_servers.clear();
+    config.nexus.links.clear(); config.nexus.devices.clear();
     let core = Arc::new(exm_core::Core::with_config(config).unwrap());
     let session = core
         .store
@@ -438,24 +488,123 @@ async fn 后端事件_真实core归属与拒绝审计不泄漏到其他会话() 
         BackendRejectCode::AuthorizationMismatch
     );
     let supervisor = core.execution_supervisor(backend);
-    let started = supervisor.start(job).await.unwrap();
-    supervisor.poll(&started.job_id).await.unwrap();
-    supervisor.reap(&started.job_id).await.unwrap();
+    let refusal = supervisor.start(job).await.unwrap_err();
+    assert_eq!(refusal.code, "forbidden");
+    assert!(refusal.job_id.is_none(), "没有可信原轮次/调用身份/本机注册适配器时，不能先启动再补授权");
     let events = core.store.list_events(&session.id).unwrap();
     assert!(events
         .iter()
         .any(|event| event["payload"]["type"] == "execution.backend.rejected"));
-    let snapshots: Vec<_> = events
-        .iter()
-        .filter(|event| event["payload"]["type"] == "execution.backend.changed")
-        .map(|event| &event["payload"]["payload"])
-        .collect();
-    assert!(snapshots
-        .iter()
-        .any(|snapshot| snapshot["state"] == "succeeded"));
-    assert!(snapshots
-        .iter()
-        .all(|snapshot| snapshot["evidence"]["sessionId"] == session.id));
+    assert!(!events.iter().any(|event| event["payload"]["type"] == "execution.backend.changed"),
+        "不能用自报readiness的loopback正例冒充真实Core生产授权；协议成功仍由独立监督器测试覆盖");
+    assert!(core.execution_backend_jobs(&session.id).unwrap().is_empty());
     assert!(core.store.list_events(&other.id).unwrap().is_empty());
+    assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.state.queries.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.state.cancels.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.state.reaps.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn 远端适配器同作业并发启动只领取一次发送权_不依赖对端去重() {
+    let fixture = fixture(0, true).await;
+    let backend = RemoteBackendLauncher::connect(&fixture.endpoint, String::new()).await.unwrap();
+    let job = prepared(&fixture, &backend).unwrap();
+    let (first, second) = tokio::join!(backend.start(&job, "job-one-send"), backend.start(&job, "job-one-send"));
+    assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
+    assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 1);
+    let handle = first.ok().or_else(|| second.ok()).unwrap();
+    backend.cancel(&handle).await.unwrap(); backend.reap(&handle).await.unwrap();
+    assert!(backend.start(&job, "job-one-send").await.is_err(), "回收墓碑不能重新签发同ID发送权");
+    assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn 远端启动回执未知后同ID重复和换描述都不发第二次POST() {
+    let fixture = fixture(3, true).await;
+    let backend = RemoteBackendLauncher::connect(&fixture.endpoint, String::new()).await.unwrap();
+    let job = prepared(&fixture, &backend).unwrap();
+    assert!(backend.start(&job, "job-lost-start-receipt").await.is_err());
+    assert!(backend.start(&job, "job-lost-start-receipt").await.is_err());
+    let other = prepared_for_session(&fixture, &backend, "another-isolated-session").unwrap();
+    assert!(backend.start(&other, "job-lost-start-receipt").await.is_err());
+    assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 1);
+    let handle = BackendJobHandle { job_id: "job-lost-start-receipt".into(), backend_id: "remote".into(), reference: "job-lost-start-receipt".into() };
+    backend.cancel(&handle).await.unwrap(); backend.reap(&handle).await.unwrap();
+    assert!(backend.start(&job, "job-lost-start-receipt").await.is_err());
+    assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn 远端非法作业ID在领取发送权和HTTP前拒绝_不留下可控制占位() {
+    let fixture = fixture(0, true).await;
+    let backend = RemoteBackendLauncher::connect(&fixture.endpoint, String::new()).await.unwrap();
+    let job = prepared(&fixture, &backend).unwrap();
+    for id in ["", "../job", "job/other", "job?key", "job\nline"] {
+        assert!(backend.start(&job, id).await.is_err());
+        let handle = BackendJobHandle { job_id: id.into(), backend_id: "remote".into(), reference: id.into() };
+        assert!(backend.cancel(&handle).await.is_err());
+    }
+    assert!(backend.start(&job, &"a".repeat(161)).await.is_err());
+    assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.state.cancels.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn 远端256发送记录满额后拒257_回收首项仍保留不可重发墓碑() {
+    let fixture = fixture(0, true).await;
+    let backend = RemoteBackendLauncher::connect(&fixture.endpoint, String::new()).await.unwrap();
+    let job = prepared(&fixture, &backend).unwrap();
+    for index in 0..256 {
+        let handle = backend.start(&job, &format!("job-capacity-{index}")).await.unwrap();
+        if index == 0 { backend.reap(&handle).await.unwrap(); }
+    }
+    assert!(backend.start(&job, "job-capacity-256").await.is_err());
+    assert!(backend.start(&job, "job-capacity-0").await.is_err());
+    assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 256);
+    assert_eq!(fixture.state.reaps.load(Ordering::SeqCst), 1);
+    let original = BackendJobHandle { job_id: "job-capacity-1".into(), backend_id: "remote".into(), reference: "job-capacity-1".into() };
+    backend.cancel(&original).await.unwrap();
+    assert_eq!(fixture.state.cancels.load(Ordering::SeqCst), 1, "满额不能丢失原未知作业的控制owner");
+}
+
+#[tokio::test]
+async fn 远端原始正文重复接受字段不能被Value折叠成有效回执() {
+    let fixture = fixture(6, true).await;
+    let backend = RemoteBackendLauncher::connect(&fixture.endpoint, String::new()).await.unwrap();
+    let job = prepared(&fixture, &backend).unwrap();
+    assert!(backend.start(&job, "job-duplicate-accepted").await.is_err());
+    assert!(backend.start(&job, "job-duplicate-accepted").await.is_err());
+    assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn 远端原始frame重复任务ID不能覆盖错关联_未知仍只发一次() {
+    let fixture = fixture(7, true).await;
+    let backend = RemoteBackendLauncher::connect(&fixture.endpoint, String::new()).await.unwrap();
+    let job = prepared(&fixture, &backend).unwrap();
+    assert!(backend.start(&job, "job-duplicate-identity").await.is_err());
+    assert!(backend.start(&job, "job-duplicate-identity").await.is_err());
+    assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn 远端重复停止字段不能把仅接收取消覆盖成已确认停止() {
+    let fixture = fixture(8, true).await;
+    let backend = RemoteBackendLauncher::connect(&fixture.endpoint, String::new()).await.unwrap();
+    let job = prepared(&fixture, &backend).unwrap(); let handle = backend.start(&job, "job-duplicate-stop").await.unwrap();
+    assert!(backend.cancel(&handle).await.is_err());
+    assert!(backend.start(&job, "job-duplicate-stop").await.is_err());
+    assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.state.cancels.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn 远端重复编码头不能以首个identity遮挡后续gzip并采信成功() {
+    let fixture = fixture(9, true).await;
+    let backend = RemoteBackendLauncher::connect(&fixture.endpoint, String::new()).await.unwrap();
+    let job = prepared(&fixture, &backend).unwrap();
+    assert!(backend.start(&job, "job-duplicate-encoding").await.is_err());
+    assert!(backend.start(&job, "job-duplicate-encoding").await.is_err());
     assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 1);
 }

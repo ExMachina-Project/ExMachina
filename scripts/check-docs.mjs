@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
+import { checkConnectionDocs } from "./check-connection-docs.mjs";
 
 // New long-lived documents must be reviewed with the index and ignore rules.
 const allowed = new Set([
@@ -14,6 +15,16 @@ const allowed = new Set([
   "docs/客户端兼容身份.md",
   "docs/智能体模型分配.md",
   "docs/设备连接.md",
+  "docs/记忆图.md",
+  "docs/平级组.md",
+  "docs/上下文片段投影.md",
+  "docs/会话临时指令.md",
+  "docs/桌面对话能力对齐.md",
+  "docs/execution-backends.md",
+  "docs/媒体预览与交付.md",
+  "docs/连接事件订阅.md",
+  "docs/连接器参考协议.md",
+  "docs/外部任务协议.md",
   "docs/command-directory.md",
   "docs/command-entry-matrix.md",
   "docs/生产环境验证手册.md",
@@ -41,3 +52,5 @@ if (rejected.length) {
   process.exit(1);
 }
 console.log(`Documentation policy passed (${paths.size} paths${args.includes("--history") ? ", all local refs" : ""}).`);
+// 暂存与历史模式只审查对应 Git 路径，不拿工作区的内容为它们背书。
+if (!args.length) console.log(`连接器支持矩阵与示例检查通过（${checkConnectionDocs()} 条接入路径）。`);

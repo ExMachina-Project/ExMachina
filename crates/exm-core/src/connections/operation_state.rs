@@ -11,7 +11,7 @@ use super::identity::{ConnectionRef, RegistrationBinding};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
-const SCHEMA_VERSION: u16 = 2;
+const SCHEMA_VERSION: u16 = 3;
 const MAX_EVENTS: usize = 128;
 const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
 
@@ -329,6 +329,9 @@ enum ChangeData {
         remote: RemoteCorrelation,
     },
     DispatchStarted {},
+    AdapterResult {
+        evidence: EvidenceData,
+    },
     Transition {
         execution: ExecutionState,
     },
@@ -359,6 +362,10 @@ impl HostChange {
     /// 初次发送可能尚无远端任务 ID；绑定远端和排队本身都不表示发送。
     pub(crate) fn dispatch_started() -> Self {
         Self(ChangeData::DispatchStarted {})
+    }
+    /// 同步协议的实际完整回读；不虚构远端 task ID，也不自动判定效果/验收。
+    pub(crate) fn adapter_result(evidence: HostEvidenceRef) -> Self {
+        Self(ChangeData::AdapterResult { evidence: evidence.0 })
     }
     pub(crate) fn transition(execution: ExecutionState) -> Self {
         Self(ChangeData::Transition { execution })
@@ -467,6 +474,15 @@ impl ConnectionOperation {
             && self.acceptance == AcceptanceState::Verified
             && matches!(self.effect, EffectState::Applied | EffectState::NotApplied)
     }
+    pub(super) fn has_evidence(&self, record_ref: &str, provenance: EvidenceProvenance) -> bool {
+        let matches = |evidence: &EvidenceData| evidence.record_ref == record_ref && evidence.provenance == provenance;
+        self.changes.iter().any(|change| match change {
+            ChangeData::AdapterResult { evidence } | ChangeData::Observe { evidence, .. }
+                | ChangeData::Effect { evidence, .. } | ChangeData::Cancel { evidence, .. } => matches(evidence),
+            ChangeData::Evaluate { receipt, required, .. } => receipt.iter().chain(required).any(matches),
+            _ => false,
+        })
+    }
     /// 纯值 CAS：错误时整个值不变；成功只追加记录，不执行/持久化任何动作。
     pub(crate) fn record_host(
         &mut self,
@@ -507,6 +523,15 @@ impl ConnectionOperation {
                 );
                 // 必须在真实传输调用前记录；一旦可能已发送，超时/取消就不能再叫 NotSent。
                 self.effect = EffectState::Unknown;
+            }
+            ChangeData::AdapterResult { evidence } => {
+                evidence.validate(&self.identity)?;
+                ensure!(evidence.provenance == EvidenceProvenance::AdapterReadback
+                    && !self.admission_closed() && self.effect != EffectState::NotSent
+                    && matches!(self.execution, ExecutionState::Queued | ExecutionState::Accepted
+                        | ExecutionState::Running | ExecutionState::AwaitingInput),
+                    "同步结果须来自已发送原操作的完整适配器回读");
+                self.execution = ExecutionState::ResultReceived;
             }
             ChangeData::Transition { execution } => {
                 ensure!(!self.admission_closed(), "终态不能恢复进度");
@@ -664,7 +689,8 @@ impl ConnectionOperation {
         ensure!(bytes.len() <= MAX_SNAPSHOT_BYTES, "操作状态快照过大");
         let snapshot: TrustedSnapshot = serde_json::from_slice(bytes)?;
         ensure!(
-            snapshot.schema_version == SCHEMA_VERSION && snapshot.changes.len() <= MAX_EVENTS,
+            matches!(snapshot.schema_version, 2 | SCHEMA_VERSION) && snapshot.changes.len() <= MAX_EVENTS
+                && (snapshot.schema_version == SCHEMA_VERSION || !snapshot.changes.iter().any(|change| matches!(change, ChangeData::AdapterResult { .. }))),
             "操作快照版本或记录数量无效"
         );
         let identity = OperationIdentity::validated(snapshot.identity)?;
@@ -740,6 +766,26 @@ mod tests {
     }
     fn proof(op: &ConnectionOperation, provenance: EvidenceProvenance) -> HostEvidenceRef {
         HostEvidenceRef::new(op.identity(), "host:record-1".into(), provenance).unwrap()
+    }
+    #[test]
+    fn 同步完整回读不虚构远端任务且不能单独证明成功() {
+        let mut op = operation();
+        change(&mut op, HostChange::transition(ExecutionState::Queued)).unwrap();
+        let evidence = proof(&op, EvidenceProvenance::AdapterReadback);
+        assert!(change(&mut op, HostChange::adapter_result(evidence.clone())).is_err(), "未发送不能认领结果");
+        change(&mut op, HostChange::dispatch_started()).unwrap();
+        let remote_report = proof(&op, EvidenceProvenance::RemoteReport);
+        assert!(change(&mut op, HostChange::adapter_result(remote_report)).is_err());
+        change(&mut op, HostChange::adapter_result(evidence)).unwrap();
+        assert_eq!(op.execution(), ExecutionState::ResultReceived);
+        assert_eq!(op.effect(), EffectState::Unknown); assert!(!op.is_success()); assert!(op.remote().is_none());
+        let bytes = op.trusted_snapshot().unwrap();
+        let restored = ConnectionOperation::restore_trusted(INSTANCE, &bytes).unwrap();
+        assert_eq!(restored, op);
+        let mut downgrade: Value = serde_json::from_slice(&bytes).unwrap(); downgrade["schemaVersion"] = 2.into();
+        assert!(ConnectionOperation::restore_trusted(INSTANCE, &serde_json::to_vec(&downgrade).unwrap()).is_err());
+        let mut legacy: Value = serde_json::from_slice(&operation().trusted_snapshot().unwrap()).unwrap(); legacy["schemaVersion"] = 2.into();
+        assert!(ConnectionOperation::restore_trusted(INSTANCE, &serde_json::to_vec(&legacy).unwrap()).is_ok());
     }
     fn change(op: &mut ConnectionOperation, change: HostChange) -> Result<()> {
         op.record_host(op.revision(), change)

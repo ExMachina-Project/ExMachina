@@ -31,7 +31,7 @@ pub struct PlanItem {
 /// 判定工具调用在 plan 模式下是否拦截（写类）
 pub fn is_write_tool(tool: ToolName, args: &serde_json::Value) -> bool {
     match tool {
-        ToolName::Edit | ToolName::Patch => true,
+        ToolName::Edit | ToolName::Patch | ToolName::DeviceAudioPlay | ToolName::DeviceCameraCapture => true,
         // programmatic 子步骤可能含写：计划模式下整体拦截（子步骤展开发生在
         // 批准后的回放执行期——回放时计划模式已退出，子调用各自走闸门）
         ToolName::Programmatic => true,

@@ -203,6 +203,8 @@ mod tests {
 
     fn session() -> Session {
         Session {
+            group_type: Default::default(),
+            group_snapshot: None,
             id: "s1".into(),
             title: "轨迹测试".into(),
             status: "idle".into(),

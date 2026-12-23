@@ -36,6 +36,7 @@ export interface ChatComposerProps {
   messages: ChatMessage[];
   recallIdxRef: React.MutableRefObject<number | null>;
   isSubSession: boolean;
+  peerMode?: boolean;
   running: boolean;
   doSend: () => void;
   addImage: (file: File) => void;
@@ -50,7 +51,7 @@ export function ChatComposer(p: ChatComposerProps): React.ReactElement {
   const {
     mention, mentionNodes, mentionLoading, mentionIdx, setMentionIdx, applyMention,
     images, removeImage, text, setText, detectMention, onBlurMention, onMentionKey,
-    sessionId, setDraft, messages, recallIdxRef, isSubSession, running, doSend,
+    sessionId, setDraft, messages, recallIdxRef, isSubSession, peerMode = false, running, doSend,
     addImage, currentModel, changeModel, modelOptions, profiles, t,
   } = p;
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -100,7 +101,7 @@ export function ChatComposer(p: ChatComposerProps): React.ReactElement {
             e.preventDefault();
             // running 时同样允许发送（capability-parity 3.5）：/chat 已分流
             // steering——运行中补充的普通消息引导当前任务，不取消不开新轮。
-            if (text.trim() && !isSubSession) {
+            if (text.trim() && !isSubSession && !(peerMode && running)) {
               doSend();
             }
           }
@@ -141,7 +142,7 @@ export function ChatComposer(p: ChatComposerProps): React.ReactElement {
             title={t("chat.attachTip")}
             aria-label={t("chat.attachTip")}
             icon={<PlusOutlined />}
-            disabled={isSubSession}
+            disabled={isSubSession || peerMode}
             onClick={() => fileInputRef.current?.click()}
           />
           <input
@@ -151,7 +152,7 @@ export function ChatComposer(p: ChatComposerProps): React.ReactElement {
             multiple
             style={{ display: "none" }}
             onChange={(e) => {
-              Array.from(e.target.files ?? []).slice(0, 4).forEach(addImage);
+              if (!peerMode && !isSubSession) Array.from(e.target.files ?? []).slice(0, 4).forEach(addImage);
               e.target.value = "";
             }}
           />
@@ -172,7 +173,7 @@ export function ChatComposer(p: ChatComposerProps): React.ReactElement {
         </div>
         <div className="composer-actions">
           <span className="composer-hint">
-            {running && !isSubSession ? t("chat.steeringHint") : t("chat.enterHint")}
+            {running && peerMode ? t("peer.sendBlocked") : running && !isSubSession ? t("chat.steeringHint") : t("chat.enterHint")}
           </span>
           {/* 加入队列（capability-parity 3.5）：显式排队为后续独立任务——与普通
               发送的 steering 语义严格分离（session-steering spec「应用界面显式
@@ -182,7 +183,7 @@ export function ChatComposer(p: ChatComposerProps): React.ReactElement {
             className="composer-queue"
             title={t("chat.queueTip")}
             aria-label={t("chat.queue")}
-            disabled={isSubSession || !text.trim() || !sessionId}
+            disabled={isSubSession || peerMode || !text.trim() || !sessionId}
             onClick={() => {
               const task = text.trim();
               if (!sessionId || !task) return;
@@ -224,7 +225,7 @@ export function ChatComposer(p: ChatComposerProps): React.ReactElement {
             className="composer-send"
             shape="circle"
             icon={<ArrowUpOutlined />}
-            disabled={isSubSession || !text.trim() || !sessionId}
+             disabled={isSubSession || (peerMode && running) || !text.trim() || !sessionId}
             onClick={doSend}
             aria-label={t("chat.send")}
           />

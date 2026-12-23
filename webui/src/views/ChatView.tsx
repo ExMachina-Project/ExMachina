@@ -6,16 +6,27 @@ import { createPortal } from "react-dom";
 import { useIsNarrow, NARROW_QUERY } from "../useIsNarrow";
 import { ChatMessages } from "./chat/ChatMessages";
 import { ChatComposer } from "./chat/ChatComposer";
+import { PeerBoard } from "../../../client/src/components/PeerBoard";
+import { ContextPruningPanel } from "../../../client/src/components/ContextPruningPanel";
+import { contextPruningApi } from "../api/contextPruning";
+import { InstructionMemoryPanel } from "../../../client/src/components/InstructionMemoryPanel";
+import { MediaDeliveryPanel } from "../../../client/src/components/MediaDeliveryPanel";
+import { mediaApi } from "../api/media";
+import { instructionsApi } from "../api/instructions";
+import { PeerStartSelector } from "../../../client/src/components/PeerStartSelector";
+import type { PeerStartOptions } from "../../../client/src/api/peer";
+import { peerApi } from "../api/peer";
 import { useChatStream } from "../hooks/useChatStream";
 import { useAttachments } from "../hooks/useAttachments";
 import { useSubbarSlot } from "../components/Subbar";
 
-import { api, type LlmProfile, assetUrl, authHeaders, downloadUrl, serverBase } from "../api";
+import { api, type LlmProfile, authHeaders, serverBase } from "../api";
 import { isTaskSideTitle } from "../session";
 import { useExm, type TimelineItem } from "../store";
 import { useT } from "../i18n/core";
 import { relativeTime } from "../time";
-import { useOperationContext } from "../operationContext";
+import { openOperationTargetSession, refreshOperationScope, useOperationContext, useOperationScope } from "../operationContext";
+import { ReadState, ScopeBadge } from "../components/PageState";
 
 interface TargetInfo { mode: "group" | "single"; id: string; name?: string }
 
@@ -52,6 +63,7 @@ import { TurnOps } from "../components/HistoryOps";
 import { SessionManagementDrawer } from "../components/SessionManagementDrawer";
 import { AgentWorkDrawer } from "../components/AgentWorkDrawer";
 import { SessionApprovalsDrawer } from "../components/SessionApprovalsDrawer";
+import { SuperAgentStatus } from "../../../client/src/components/SuperAgentStatus";
 
 import type { ChatMessage } from "../types";
 
@@ -116,33 +128,11 @@ export function MessageBubble({ m, turn, ops, orchLabel }: { m: ChatMessage; tur
         turn={m.turn ?? turn}
       />
       <Markdown text={m.statements.map((s) => s.text).join("\n\n")} />
-      {/* 产物附件（send-file 能力）：文件/图片卡片，点击下载（工作区相对路径经
-          /api/asset/download；IM 通道直发不进这里，仅控制台会话） */}
+      {/* Event metadata does not authorize bytes. Never auto-read generated
+          files or synthesize generic asset URLs from these historical paths. */}
       {m.artifacts && m.artifacts.length > 0 && (
         <div className="msg-artifacts">
-          {m.artifacts.map((a, i) => {
-            const name = a.path.split("/").pop() || a.path;
-            // 后端登记统一为工作区相对路径；绝对路径兜底截取（旧数据容错）
-            const rel = a.path;
-            const href = downloadUrl(rel);
-            return a.kind === "image" ? (
-              <a key={i} className="msg-artifact image" href={href} target="_blank" rel="noreferrer">
-                <img src={assetUrl(rel)} alt={a.caption || name} />
-                {a.caption && <span className="msg-artifact-caption">{a.caption}</span>}
-              </a>
-            ) : a.kind === "voice" ? (
-              <div key={i} className="msg-artifact voice">
-                <div className="msg-artifact-caption">{a.caption || "语音回复"}</div>
-                <audio controls preload="none" src={assetUrl(rel)} />
-              </div>
-            ) : (
-              <a key={i} className="msg-artifact file" href={href} download={name}>
-                <PaperClipOutlined />
-                <span className="msg-artifact-name">{name}</span>
-                {a.caption && <span className="msg-artifact-caption">{a.caption}</span>}
-              </a>
-            );
-          })}
+          <span className="msg-artifact file"><PaperClipOutlined />{tb("media.registeredHint")}</span>
         </div>
       )}
     </Card>
@@ -186,7 +176,7 @@ export function ChatView(): React.ReactElement {
   const t = useT();
   const {     messages, focusMessage, liveOrch, liveThinking, liveParts, runToolCalls, runProgress, terminalJobs, approvals,
     timeline, timelineSession, running, send, wsConnected, decideApproval,
-    sessions, sessionId, selectSession, newSession,
+    sessions, sessionId, selectSession, sessionLoading, sessionError, sessionSelectionRevision,
     groups, activeGroup, agents, selectedSession,
     toggleSessionPin, unreadCounts, markAllRead,
     loadGroups,
@@ -197,10 +187,23 @@ export function ChatView(): React.ReactElement {
     todo,
     taskQueue,
     spawns, clearSpawns,
-    graph,
+    graph, peerVersion, contextPruningVersion, instructionMemoryVersion, mediaVersion, superHalt,
   } = useExm();
   const operationDirectory = useOperationContext((state) => state.directory);
   const operationTarget = useOperationContext((state) => state.target);
+  const operationStatus = useOperationContext((state) => state.status);
+  const operationScope = useOperationScope();
+  const [openingTarget, setOpeningTarget] = useState(false);
+  const openingTargetRef = useRef(false);
+  const canOpenTarget = operationStatus === "ready" && Boolean(operationTarget && operationDirectory.some((item) => item.kind === operationTarget.kind && item.id === operationTarget.id));
+  const openTarget = async (create: boolean) => {
+    if (openingTargetRef.current || !canOpenTarget) return;
+    openingTargetRef.current = true;
+    setOpeningTarget(true);
+    try { if (await openOperationTargetSession(create)) setScreen("thread"); }
+    catch (error) { message.error(String(error)); }
+    finally { openingTargetRef.current = false; setOpeningTarget(false); }
+  };
   const streamKey = useMemo(() => ({ liveOrch, liveThinking, liveParts, runToolCalls, timeline, runProgress, terminalJobs, spawns }), [liveOrch, liveThinking, liveParts, runToolCalls, timeline, runProgress, terminalJobs, spawns]);
   const { bottomRef, stickRef, showBottomBtn, usage } = useChatStream(sessionId ?? undefined, messages, running, approvals, streamKey);
   const { images, addImage, removeImage, setImages } = useAttachments(sessionId);
@@ -242,12 +245,9 @@ export function ChatView(): React.ReactElement {
   // 会话管理抽屉操作（归档/恢复/删除/重命名/置顶）后同步左栏：轻量重拉列表
   // （同一后端事实源；归档态在服务端默认过滤，左栏自然隐藏）
   useEffect(() => {
-    let active = true;
-    const h = () => {
-      api.listSessions().then((list) => { if (active) useExm.setState({ sessions: list }); }).catch(() => undefined);
-    };
+    const h = () => { void refreshOperationScope(); };
     window.addEventListener("exm:flows-refresh", h);
-    return () => { active = false; window.removeEventListener("exm:flows-refresh", h); };
+    return () => { window.removeEventListener("exm:flows-refresh", h); };
   }, []);
   useEffect(() => {
     api.llmProfiles().then((r) => {
@@ -285,6 +285,7 @@ export function ChatView(): React.ReactElement {
   }, [focusMessage, sessionId, messages]);
 
   const [text, setText] = useState("");
+  const [peerChoice, setPeerChoice] = useState<{ session: string; options: PeerStartOptions } | null>(null);
   const sendPendingRef = useRef(false);
   /** `@` 文件提及（对话即编码）：输入 @ 触发候选弹层，选中插入路径 */
   const [mention, setMention] = useState<MentionState>({ open: false, query: "", start: 0 });
@@ -319,7 +320,7 @@ export function ChatView(): React.ReactElement {
   /** 上箭头召回的游标（null = 未处于召回态） */
   const recallIdxRef = useRef<number | null>(null);
   // 子会话 = 派发运行台账：只读查看子个体过程流（不允许在子会话里开工新轮次）
-  const isSubSession = Boolean(sessions.find((s) => s.id === sessionId)?.title.startsWith("sub:"));
+  const isSubSession = Boolean((selectedSession?.groupType === "peer" && selectedSession.parentSession && selectedSession.parentUpto == null) || sessions.find((s) => s.id === sessionId)?.title.startsWith("sub:"));
 
   const doSend = () => {
     if (isSubSession || sendPendingRef.current) return;
@@ -328,7 +329,7 @@ export function ChatView(): React.ReactElement {
       const submittedImages = [...images];
       if (sessionId) useExm.getState().setDraft(sessionId, submittedText);
       sendPendingRef.current = true;
-      void send(submittedText, submittedImages)
+      void send(submittedText, submittedImages, undefined, undefined, peerChoice?.session === sessionId ? peerChoice.options : undefined)
         .then((accepted) => {
           if (!accepted) return;
           if (useExm.getState().sessionId === sessionId) {
@@ -447,6 +448,7 @@ export function ChatView(): React.ReactElement {
   );
 
   const boundSession = selectedSession ?? (sessionId ? sessions.find((session) => session.id === sessionId) : null);
+  const isPeer = boundSession?.groupType === "peer";
   // 会话绑定是资源事实源；它必须先于侧栏默认值，避免选择 B 后把 A 的消息、模型
   // 或发送路径误认为已改绑。没有会话的极短初始化窗口才使用当前组作渲染兜底。
   const target = sessionTarget(boundSession?.groupId, groups, agents, operationDirectory)
@@ -462,7 +464,7 @@ export function ChatView(): React.ReactElement {
   );
   const activeMeta = groups.find((g) => g.id === target.id);
   // 对话主体是会话所属组的主智能体，不是组的显示名；组名另行显示。
-  const orchLabel = target.mode === "single"
+  const orchLabel = isPeer ? t("peer.peer") : target.mode === "single"
     ? (target.name ?? target.id)
     : agents.find((agent) => agent.identifier === activeMeta?.primary)?.name ?? activeMeta?.primary ?? t("chat.role.orchestrator");
   const activeProfile = profiles.find((p) => p.id === activeProfileId);
@@ -616,7 +618,7 @@ export function ChatView(): React.ReactElement {
       if (id === sessionId) {
         const next = visibleSessions.find((session) => session.id !== id);
         if (next) await selectSession(next.id);
-        else await newSession();
+        else useExm.getState().clearSession();
       }
       window.dispatchEvent(new Event("exm:flows-refresh"));
     } catch (error) {
@@ -630,15 +632,20 @@ export function ChatView(): React.ReactElement {
       content: t("sessions.deleteConfirmBody"),
       okButtonProps: { danger: true, disabled: id === sessionId && running },
       onOk: async () => {
-        await api.deleteSession(id);
-        useExm.setState((state) => ({ sessions: state.sessions.filter((session) => session.id !== id) }));
-        if (id === sessionId) {
-          const next = visibleSessions.find((session) => session.id !== id);
-          if (next) await selectSession(next.id);
-          else await newSession();
+        try {
+          await api.deleteSession(id);
+          useExm.setState((state) => ({ sessions: state.sessions.filter((session) => session.id !== id) }));
+          if (id === sessionId) {
+            const next = visibleSessions.find((session) => session.id !== id);
+            if (next) await selectSession(next.id);
+            else useExm.getState().clearSession();
+          }
+          message.success(t("sessions.deletedOne", { name: title }));
+          window.dispatchEvent(new Event("exm:flows-refresh"));
+        } catch (error) {
+          // 原请求失败保留原资源/草稿；static Modal结束旧确认，不泄漏未处理拒绝或自动重放。
+          message.error(t("common.saveFailed", { err: `${id} · ${String(error)}` }));
         }
-        message.success(t("sessions.deletedOne", { name: title }));
-        window.dispatchEvent(new Event("exm:flows-refresh"));
       },
     });
   };
@@ -689,6 +696,12 @@ export function ChatView(): React.ReactElement {
           <span className="rail-head-count">{visibleSessions.length}</span>
         </div>
         <div className="rail-section">
+          <ScopeBadge source="default" value={operationTarget ? `${operationTarget.name} · ${operationTarget.kind}:${operationTarget.id}` : t("operation.none")} />
+          <ReadState loading={operationScope.loading} hasData={operationScope.hasData} error={operationScope.error} onRetry={() => void refreshOperationScope()} />
+          <div className="page-toolbar operation-session-actions">
+            <Button aria-label={t("operation.openSession")} size="small" disabled={!canOpenTarget} loading={openingTarget} onClick={() => void openTarget(false)}>{t("operation.openSession")}</Button>
+            <Button aria-label={t("operation.newSession")} size="small" icon={<PlusOutlined />} disabled={!canOpenTarget} loading={openingTarget} onClick={() => void openTarget(true)}>{t("operation.newSession")}</Button>
+          </div>
           {/* 这里展示资源事实，不再复制侧栏的操作默认选择器。 */}
           <div className="rail-target-row">
             <div className="rail-label">
@@ -706,11 +719,11 @@ export function ChatView(): React.ReactElement {
             className="chat-session-binding"
             data-scope="session-binding"
             role="status"
-            aria-label={`${t("chat.sessions")} ${t("chat.target")}: ${target.name ?? target.id}`}
-            title={`${target.name ?? target.id} · ${target.mode}:${target.id}`}
+             aria-label={boundSession ? `${t("chat.sessions")} ${t("chat.target")}: ${target.name ?? target.id}` : t("scope.noSession")}
+             title={boundSession ? `${target.name ?? target.id} · ${target.mode}:${target.id}` : t("scope.noSession")}
           >
-            <span className="chat-session-binding-name">{target.name ?? target.id}</span>
-            <span className="mono chat-session-binding-id">{target.mode}:{target.id}</span>
+            <span className="chat-session-binding-name">{boundSession ? target.name ?? target.id : t("scope.noSession")}</span>
+            {boundSession && <span className="mono chat-session-binding-id">{target.mode}:{target.id}</span>}
           </div>
         </div>
         {/* 聊天流（chat flow）：外部 IM 的对话单元——一个群/私聊一条流，点流跳到绑定会话 */}
@@ -766,10 +779,9 @@ export function ChatView(): React.ReactElement {
                         size="small"
                         icon={<PlusOutlined />}
                         className="rail-new-session"
-                        onClick={() => {
-                          void newSession();
-                          setScreen("thread"); // 竖屏：新建后直接进会话页
-                        }}
+                        disabled={!canOpenTarget}
+                        loading={openingTarget}
+                        onClick={() => void openTarget(true)}
                       >
                         {t("session.new")}
                       </Button>
@@ -779,9 +791,12 @@ export function ChatView(): React.ReactElement {
                 {g.items.map((s) => (
                   <div
                     key={s.id}
-                    className={`session-row ${s.id === sessionId ? "active" : ""}`}
+                     className={`session-row ${s.id === sessionId ? "active" : ""}`}
+                     role="button"
+                     tabIndex={0}
+                     onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void selectSession(s.id).catch((error) => message.error(String(error))); if (narrow) setScreen("thread"); } }}
                     onClick={() => {
-                      void selectSession(s.id);
+                       void selectSession(s.id).catch((error) => message.error(String(error)));
                       if (narrow) setScreen("thread"); // 竖屏：点会话才进入该会话页
                     }}
                   >
@@ -886,10 +901,9 @@ export function ChatView(): React.ReactElement {
                   <Button
                     type="primary"
                     icon={<PlusOutlined />}
-                    onClick={() => {
-                      void newSession();
-                      setScreen("thread");
-                    }}
+                    disabled={!canOpenTarget}
+                    loading={openingTarget}
+                    onClick={() => void openTarget(true)}
                   >
                     {t("session.new")}
                   </Button>
@@ -912,12 +926,12 @@ export function ChatView(): React.ReactElement {
           <span className="console-title">{t("nav.chat")}</span>
           <span className="page-en console-en">CHAT</span>
           <span className="console-sep" />
-          <span className="readout console-session-scope" data-scope="session-binding" title={`${target.name ?? target.id} · ${target.mode}:${target.id}`}>
+          <span className="readout console-session-scope" data-scope="session-binding" title={boundSession ? `${target.name ?? target.id} · ${target.mode}:${target.id}` : t("scope.noSession")}>
             <span className="k">{t("chat.sessions")}</span>
-            <span className="v">{target.name ?? target.id}</span>
-            <span className="mono console-session-scope-id">{target.mode}:{target.id}</span>
+            <span className="v">{boundSession ? target.name ?? target.id : t("scope.noSession")}</span>
+            {boundSession && <span className="mono console-session-scope-id">{target.mode}:{target.id}</span>}
           </span>
-          <span className="readout console-mode"><span className="k">MODE</span> <span className="v">{target.mode === "single" ? "SOLO" : "GROUP"}</span></span>
+          <span className="readout console-mode"><span className="k">MODE</span> <span className="v">{!boundSession ? "NONE" : target.mode === "single" ? "SOLO" : "GROUP"}</span></span>
           <span className="readout console-state"><span className="k">STATE</span> <span className={`v${running ? " v-live" : ""}`}>{running ? "RUNNING" : "IDLE"}</span></span>
           {usage && (
             <span className="readout console-usage">
@@ -944,7 +958,18 @@ export function ChatView(): React.ReactElement {
             <span className={`status-led ${wsConnected ? "ok" : "bad"}`} />
           </div>
         </div>
+        <ReadState loading={sessionLoading} hasData={Boolean(selectedSession)} error={sessionError} />
         {!wsConnected && <Alert type="warning" title={t("chat.wsDown")} showIcon className="ws-alert app-banner" />}
+        {boundSession && !isSubSession && !sessionLoading && <ContextPruningPanel key={`pruning:${boundSession.id}:${boundSession.workspace}:${sessionSelectionRevision}`} api={contextPruningApi}
+          sessionId={boundSession.id} workspace={boundSession.workspace ?? ""} refreshVersion={contextPruningVersion} connected={wsConnected} t={t} />}
+        {boundSession && !isSubSession && !sessionLoading && <InstructionMemoryPanel key={`instructions:${boundSession.id}:${boundSession.workspace}:${sessionSelectionRevision}`} api={instructionsApi}
+          sessionId={boundSession.id} workspace={boundSession.workspace ?? ""} refreshVersion={instructionMemoryVersion} connected={wsConnected} t={t} />}
+        {boundSession && !isSubSession && <MediaDeliveryPanel api={mediaApi} sessionId={boundSession.id}
+          workspace={boundSession.workspace ?? ""} refreshVersion={mediaVersion} connected={wsConnected} t={t} />}
+        {isPeer && boundSession && !isSubSession && !sessionLoading && <PeerBoard key={`${boundSession.id}:${boundSession.workspace}:${sessionSelectionRevision}`} api={peerApi}
+          sessionId={boundSession.id} groupId={boundSession.groupId} workspace={boundSession.workspace ?? ""} approvals={approvals} refreshVersion={peerVersion} connected={wsConnected}
+          onEvidence={(id) => void selectSession(id, { rootId: boundSession.id, groupId: boundSession.groupId, workspace: boundSession.workspace ?? "" })
+            .catch((error: unknown) => message.error(String(error)))} t={t} />}
         {/* 计划模式（plan-mode-tools）：模式决定权归 agent——用户对话中要求先计划、
             或 agent 判断任务复杂/高风险时自行切换（plan__mode 工具）。
             UI 只呈现状态徽标（plan.mode 事件实时刷新），不再提供硬开关；
@@ -1045,6 +1070,7 @@ export function ChatView(): React.ReactElement {
           onEnable={onContextEnable}
           onRefresh={(key) => void onContextRefresh(key)}
         />
+        <SuperAgentStatus halt={superHalt} sessionId={sessionId} running={running} t={t} />
         <ChatMessages
           renderMessages={renderMessages}
           running={running}
@@ -1081,7 +1107,11 @@ export function ChatView(): React.ReactElement {
           TimelineRows={TimelineRows}
         />
 
+        {isPeer && boundSession && !isSubSession && <PeerStartSelector key={boundSession.id} agents={agents}
+          value={peerChoice?.session === boundSession.id ? peerChoice.options : undefined}
+          onChange={(options) => setPeerChoice({ session: boundSession.id, options })} disabled={running || sessionLoading} t={t} />}
         <ChatComposer
+          peerMode={isPeer}
           mention={mention}
           mentionNodes={mentionNodes}
           mentionLoading={mentionLoading}

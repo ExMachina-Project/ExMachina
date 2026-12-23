@@ -48,7 +48,7 @@ pub struct ContextFileStatus {
 }
 
 /// 敏感文件名判定：默认排除（不自动注入）。
-fn is_sensitive_name(name: &str) -> bool {
+pub(crate) fn is_sensitive_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == ".env"
         || lower.ends_with(".env")

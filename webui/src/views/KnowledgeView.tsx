@@ -2,7 +2,7 @@
  * 知识库视图：实例级共享知识的清单 / 检索 / 新增 / 删除
  * 与记忆的分工：记忆 = 本组经历（分区隔离）；知识 = 全智能体通用客观结论
  */
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useRef, useState } from "react";
 import {
   Button,
   Card,
@@ -23,55 +23,38 @@ import {
   ReloadOutlined,
   SearchOutlined,
 } from "@ant-design/icons";
-import { api, type KnowledgeEntry } from "../api";
+import { api } from "../api";
 import { PageHeader } from "../components/PageHeader";
 import { useT } from "../i18n/core";
+import { ReadState, ScopeBadge } from "../components/PageState";
+import { useReadResource } from "../hooks/useReadResource";
+import { confirmDiscard, useUnsavedChanges } from "../settingsNavigation";
 
 export function KnowledgeView(): React.ReactElement {
   const t = useT();
-  const [entries, setEntries] = useState<KnowledgeEntry[]>([]);
   const [query, setQuery] = useState("");
-  const [searching, setSearching] = useState(false);
+  const [appliedQuery, setAppliedQuery] = useState("");
+  const resource = useReadResource(`knowledge:${appliedQuery}`, () => api.listKnowledge({ q: appliedQuery || undefined, limit: 50 }));
+  const entries = resource.data?.items ?? [];
+  const reload = resource.refresh;
   // 新增弹窗
   const [adding, setAdding] = useState(false);
   const [addTitle, setAddTitle] = useState("");
   const [addBody, setAddBody] = useState("");
   const [addTags, setAddTags] = useState("");
   const [saving, setSaving] = useState(false);
-
-  const reload = useCallback(async () => {
-    try {
-      if (query.trim()) {
-        const r = await api.listKnowledge({ q: query.trim(), limit: 50 });
-        setEntries(r.items);
-      } else {
-        const r = await api.listKnowledge({ limit: 50 });
-        setEntries(r.items);
-      }
-    } catch (e) {
-      message.error(String(e));
-    }
-  }, [query]);
-
-  useEffect(() => {
-    void reload();
-  }, [reload]);
-
-  const doSearch = async () => {
-    setSearching(true);
-    try {
-      await reload();
-    } finally {
-      setSearching(false);
-    }
-  };
+  const pending = useRef(false);
+  const dirty = adding && Boolean(addTitle || addBody || addTags);
+  useUnsavedChanges(dirty, saving);
+  const doSearch = () => { if (appliedQuery === query.trim()) void reload(); else setAppliedQuery(query.trim()); };
 
   const doAdd = async () => {
+    if (pending.current) return;
     if (!addTitle.trim() || !addBody.trim()) {
       message.warning(t("knowledge.addRequired"));
       return;
     }
-    setSaving(true);
+    pending.current = true; setSaving(true);
     try {
       const tags = addTags
         .split(",")
@@ -89,13 +72,15 @@ export function KnowledgeView(): React.ReactElement {
     } catch (e) {
       message.error(String(e));
     } finally {
+      pending.current = false;
       setSaving(false);
     }
   };
 
   return (
-    <div className="memory-wrap">
-      <PageHeader en="KNOWLEDGE BASE" title={t("nav.knowledge")} desc={t("knowledge.desc")} />
+    <div className="memory-wrap scope-managed-page knowledge-pane">
+      <PageHeader en="KNOWLEDGE BASE" title={t("nav.knowledge")} desc={t("knowledge.desc")} scope={<ScopeBadge source="instance">{t("scope.instanceHint")}</ScopeBadge>} />
+      <ReadState loading={resource.loading} hasData={Boolean(resource.data)} error={resource.error} onRetry={() => void reload()} />
       <Card
         size="small"
         className="memory-card"
@@ -114,14 +99,15 @@ export function KnowledgeView(): React.ReactElement {
         <Space.Compact style={{ width: "100%" }}>
           <Input
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+             allowClear aria-label={t("knowledge.searchPh")}
+             onChange={(e) => { setQuery(e.target.value); if (!e.target.value) setAppliedQuery(""); }}
             placeholder={t("knowledge.searchPh")}
             onPressEnter={() => void doSearch()}
           />
           <Button
             type="primary"
             icon={<SearchOutlined />}
-            loading={searching}
+            loading={resource.loading}
             onClick={() => void doSearch()}
           >
             {t("knowledge.search")}
@@ -131,7 +117,8 @@ export function KnowledgeView(): React.ReactElement {
           className="memory-hits"
           size="small"
           dataSource={entries}
-          locale={{ emptyText: <BrandEmpty description={t("knowledge.empty")} /> }}
+          pagination={{ pageSize: 10, hideOnSinglePage: true }}
+          locale={{ emptyText: resource.error ? t("read.failed") : resource.loading ? t("read.loading") : <BrandEmpty description={appliedQuery ? t("ux.noResults") : t("knowledge.empty")} /> }}
           renderItem={(e) => (
             <List.Item
               actions={[
@@ -147,7 +134,7 @@ export function KnowledgeView(): React.ReactElement {
                     }
                   }}
                 >
-                  <Button size="small" type="text" danger icon={<DeleteOutlined />} />
+                  <Button size="small" type="text" danger aria-label={`${t("common.delete")} · ${e.title}`} icon={<DeleteOutlined />} />
                 </Popconfirm>,
               ]}
             >
@@ -163,7 +150,7 @@ export function KnowledgeView(): React.ReactElement {
                     <Tag key={tg}>{tg}</Tag>
                   ))}
                 </Space>
-                <span className="memory-body">{e.body.slice(0, 200)}</span>
+                <details><summary>{e.body.slice(0, 160)}</summary><div className="page-full-text">{e.body}</div></details>
                 <span className="memory-reason">
                   {e.id} · {e.updatedAt}
                 </span>
@@ -176,7 +163,7 @@ export function KnowledgeView(): React.ReactElement {
       <Modal
         title={t("knowledge.addTitle")}
         open={adding}
-        onCancel={() => setAdding(false)}
+        onCancel={() => { if (!saving) confirmDiscard(dirty, () => setAdding(false)); }}
         onOk={() => void doAdd()}
         confirmLoading={saving}
         okText={t("common.save")}

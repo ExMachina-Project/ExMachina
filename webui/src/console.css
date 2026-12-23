@@ -13,6 +13,9 @@ button, input, textarea, select { font-family: inherit; }
   min-width: 0; min-height: 0;
 }
 .app-sider { grid-column: 1; grid-row: 1; width: 100%; min-height: 0; overflow: hidden; }
+@media (min-width: 861px) {
+  .app-shell[data-nav-collapsed="true"] { grid-template-columns: 72px minmax(0, 1fr) auto; }
+}
 .app-shell > .app-content {
   grid-column: 2; grid-row: 1; min-width: 0; min-height: 0;
   padding: 0 14px 12px; overflow: auto; scrollbar-gutter: stable;
@@ -276,6 +279,7 @@ button, input, textarea, select { font-family: inherit; }
   .mobile-nav-btn { display: inline-flex; position: static; width: 30px; height: 30px; margin: 0; box-shadow: none; }
   .app-shell > .app-content { grid-column: 1; grid-row: 2; display: block; padding: 0 10px 12px !important; }
   .app-shell .app-sider { width: min(280px, 85vw); bottom: 0; }
+  .app-sider .brand { padding-inline-start: 52px; }
   .app-shell .chat-shell, .app-shell .flows-shell { padding: 8px 0 0; }
   .app-shell .chat-wrap { min-height: 0; height: 100%; }
   .page-head-main { flex-basis: 200px; }

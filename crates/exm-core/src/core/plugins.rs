@@ -16,7 +16,8 @@ impl Core {
         source: &crate::plugin::install::InstallSource,
         overwrite: bool,
     ) -> anyhow::Result<crate::plugin::install::InstallOutcome> {
-        let plugins_dir = self.config().workspace_root.join("plugins");
+        let expected = self.config();
+        let plugins_dir = expected.workspace_root.join("plugins");
         let pm = self.plugins();
         let host = crate::plugin::host_version_pub();
         let out = crate::plugin::install::install_from_source(
@@ -29,22 +30,22 @@ impl Core {
         .await
         .map_err(anyhow::Error::msg)?;
         // 来源记录 + 声明式工具回接
-        let mut cfg = (*self.config()).clone();
+        let mut cfg = (*expected).clone();
         cfg.plugins
             .installations
             .insert(out.id.clone(), source.to_installation());
-        self.apply_config(cfg)?;
+        self.apply_config_if_current(&expected, cfg)?;
         Ok(out)
     }
     /// 更新插件：来源取 installation 记录（缺记录报无法更新）；已是最新不落盘；
     /// 更新保 data/ 与启用状态。返回 (是否更新, 消息)。
     pub async fn plugin_update(&self, id: &str) -> anyhow::Result<(bool, String)> {
-        let cfg = self.config();
-        let Some(inst) = cfg.plugins.installations.get(id).cloned() else {
+        let expected = self.config();
+        let Some(inst) = expected.plugins.installations.get(id).cloned() else {
             anyhow::bail!("插件 {id} 无安装来源记录（手工拷入的插件无法自动更新）");
         };
         let source = crate::plugin::install::installation_to_source(&inst);
-        let plugins_dir = cfg.workspace_root.join("plugins");
+        let plugins_dir = expected.workspace_root.join("plugins");
         let pm = self.plugins();
         let host = crate::plugin::host_version_pub();
         // 本地版本
@@ -70,10 +71,10 @@ impl Core {
             .map_err(anyhow::Error::msg)?;
         // 启用状态保持 + 持久化
         pm.set_enabled(id, was_enabled);
-        let mut cfg = (*self.config()).clone();
+        let mut cfg = (*expected).clone();
         cfg.plugins.state.insert(id.to_string(), was_enabled);
         cfg.plugins.installations.insert(id.to_string(), inst);
-        self.apply_config(cfg)?;
+        self.apply_config_if_current(&expected, cfg)?;
         Ok((true, format!("{id} 已更新到 {remote_v}（原 {local_v}）")))
     }
     /// 卸载插件（与 REST DELETE 同语义，CLI 用）：禁用 → 终止进程（provider 摘除）→
@@ -89,7 +90,8 @@ impl Core {
         let Some(dir) = e.dir.clone() else {
             anyhow::bail!("插件目录未知，无法卸载");
         };
-        let plugins_root = self.config().workspace_root.join("plugins");
+        let expected = self.config();
+        let plugins_root = expected.workspace_root.join("plugins");
         if !dir.starts_with(&plugins_root) || dir == plugins_root {
             anyhow::bail!("插件目录越界，拒绝卸载");
         }
@@ -97,11 +99,11 @@ impl Core {
         pm.remove_provider(id);
         pm.remove_entry(id);
         std::fs::remove_dir_all(&dir)?;
-        let mut cfg = (*self.config()).clone();
+        let mut cfg = (*expected).clone();
         cfg.plugins.state.remove(id);
         cfg.plugins.installations.remove(id);
         cfg.plugins.credentials.remove(id);
-        self.apply_config(cfg)?;
+        self.apply_config_if_current(&expected, cfg)?;
         Ok(true)
     }
 }

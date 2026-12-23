@@ -24,17 +24,18 @@ mod execution_completion_tests {
         };
 
         let first = snapshot(1, 13, 5, "done");
-        assert_eq!(Orchestrator::turn_usage_delta((13, 5), &[]), (13, 5));
+        assert_eq!(Store::turn_usage_delta((13, 5), &[]).unwrap(), (13, 5));
+        assert!(Store::turn_usage_delta((12, 5), std::slice::from_ref(&first)).is_err());
 
         let second = snapshot(2, 25, 7, "done");
         assert_eq!(
-            Orchestrator::turn_usage_delta((38, 12), std::slice::from_ref(&first)),
+            Store::turn_usage_delta((38, 12), std::slice::from_ref(&first)).unwrap(),
             (25, 7)
         );
 
         let failed_third = snapshot(3, 32, 8, "failed");
         assert_eq!(
-            Orchestrator::turn_usage_delta((70, 20), &[first, second]),
+            Store::turn_usage_delta((70, 20), &[first, second]).unwrap(),
             (32, 8),
             "失败轮已确认的模型用量仍须精确进入该轮快照"
         );
@@ -60,7 +61,7 @@ mod execution_completion_tests {
                 .unwrap();
             let previous = store.list_turn_snapshots(session).unwrap();
             let cumulative = store.usage_total(session);
-            let delta = Orchestrator::turn_usage_delta((cumulative.0, cumulative.1), &previous);
+            let delta = Store::turn_usage_delta((cumulative.0, cumulative.1), &previous).unwrap();
             let turn = index + 1;
             store
                 .put_turn_snapshot(&TurnSnapshot {
@@ -899,6 +900,7 @@ mod five_stage_smoke {
                 source: String::new(),
                 version: 0,
                 updated_at: String::new(),
+                visibility: None,
             }
         }
 

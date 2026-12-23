@@ -64,6 +64,21 @@ mod knowledge_tool_tests {
         }
     }
 
+    #[test]
+    fn 模型用量耐久写入失败返回错误_不静默继续为已结算() {
+        let rig = rig();
+        let session = rig.gw.store.create_session("usage fixture", "t").unwrap();
+        rig.gw.record_usage(&session.id, 3, 2, "fixture/model").unwrap();
+        assert_eq!(rig.gw.store.usage_total_checked(&session.id).unwrap(), (3, 2, 1));
+        let blocked = rig.gw.store.create_session("blocked usage", "t").unwrap();
+        let path = std::path::PathBuf::from(rig.gw.store.root()).join("usage").join(format!("{}.jsonl", blocked.id));
+        std::fs::create_dir_all(&path).unwrap();
+        let error = rig.gw.record_usage(&blocked.id, 3, 2, "fixture/model").unwrap_err();
+        assert!(error.to_string().contains("耐久提交待核验"));
+        assert!(path.is_dir(), "不得删除未知证据目录或重建为零用量");
+        assert!(rig.gw.store.usage_total_checked(&blocked.id).is_err());
+    }
+
     async fn k_write(gw: &ToolGateway, title: &str, body: &str, tags: &[&str]) -> ToolResult {
         gw.execute(
             "t",
@@ -540,11 +555,50 @@ mod memory_tool_tests {
         );
         registry.set_primary("t", "orch-1").unwrap();
         registry.set_active_group("t").unwrap();
+        let mut unit = registry.agents_in_group("t").into_iter().find(|agent| agent.identifier == "orch-1").unwrap();
+        unit.identifier = "unit-1".into(); unit.name = "unit-1".into(); unit.tier = Tier::Unit;
+        registry.upsert_agent("t", unit, None).unwrap();
+        // 旧工具用例也使用真实的冻结会话；不存在的session不再借激活组读取或写入。
+        let mut session = store.create_session("工具夹具会话", "t").unwrap(); session.id = "test-session".into();
+        crate::fsdb::FsDb::open(dir.join("data")).unwrap().put("sessions", &session.id, &session).unwrap();
         let (events, _rx) = tokio::sync::broadcast::channel(64);
         let memory = Arc::new(crate::memory::MemoryStore::open(dir.join("data")).unwrap());
         let gw = ToolGateway::new(&dir, store, registry, events, SecurityConfig::default())
             .with_memory(memory);
         TestRig { gw, dir }
+    }
+
+    /// 只编写不运行：缺独立owner时不需要Summary路由，更不能把一次工具来源
+    /// 写入再当作模型活动重复扣根工具预算。派生会话仍用原根桶。
+    #[tokio::test]
+    async fn 图外发owner缺失时仅登记待处理且派生工具只计一次根预算() {
+        use crate::memory::graph::*;
+        let mut r = rig();
+        r.gw.security.tool_call_budget = crate::config::ToolCallBudget { per_turn: 4, per_session: 8, per_window: 0, window_secs: 0 };
+        assert!(r.gw.memory_graph_egress.read().is_none());
+        let root = r.gw.store.create_session("根会话", "t").unwrap();
+        let child = r.gw.store.create_session("派生证据会话", "t").unwrap();
+        let _binding = r.gw.bind_child_budget(&root.id, &child.id);
+        let args = serde_json::json!({"kind":"fact","title":"批准数据库来源","body":"项目A使用数据库B"});
+        let write = r.gw.execute("orch-1", &child.id, &[ToolName::MemoryWrite], ToolName::MemoryWrite, &args).await;
+        assert!(write.ok, "{:?}", write.error);
+        assert!(write.output.contains("缺少独立材料外发/硬费用预算owner，未选择或调用模型"), "{}", write.output);
+        let budget = r.gw.tool_budget_snapshot(&root.id);
+        assert_eq!(budget["turnUsed"], 1); assert_eq!(budget["sessionUsed"], 1);
+        assert_eq!(r.gw.tool_budget_snapshot(&child.id), budget, "没有新开子预算桶");
+        struct Scope;
+        impl GraphManagementAuthority for Scope { fn can_read_domain(&self, _: &GraphDomain) -> anyhow::Result<bool> { Ok(true) } }
+        let memory = r.gw.memory.as_ref().unwrap();
+        assert_eq!(memory.graph_processing_counts(&Scope).unwrap(), GraphProcessingCounts { pending: 1, running: 0, complete: 0, failed: 0 });
+        let context = GraphAgentContext::for_session(&child, Some("orch-1")).unwrap();
+        let graph = memory.graph_query_agent(&context, &GraphQuery { seeds: vec![], seed_scores: Default::default(), search: Some("项目A".into()),
+            include_inactive: false, at_ms: 100, limits: GraphQueryLimits::default() }).unwrap();
+        assert!(graph.entities.is_empty() && graph.assertions.is_empty(), "pending不伪造事实");
+        let read = r.gw.execute("orch-1", &child.id, &[ToolName::MemoryRead], ToolName::MemoryRead,
+            &serde_json::json!({"query":"数据库"})).await;
+        assert!(read.ok); assert_eq!(r.gw.tool_budget_snapshot(&root.id)["turnUsed"], 2);
+        assert_eq!(memory.graph_processing_counts(&Scope).unwrap().pending, 1, "读取不触发抽取或改变状态");
+        assert_eq!(r.gw.store.usage_total(&child.id), (0, 0, 0));
     }
 
     /// send_file（文件投递）：工作区文件 → outbox 登记（收束时投递）；
@@ -705,6 +759,7 @@ mod memory_tool_tests {
 
     fn group_meta(primary: &str, builtin: bool) -> GroupMeta {
         GroupMeta {
+            group_type: Default::default(),
             id: "exmachina".into(),
             name: "测试组".into(),
             description: String::new(),
@@ -983,16 +1038,13 @@ mod memory_tool_tests {
             &mk("redis 持久化教训", "redis 未开 AOF 重启丢数据"),
         );
         // 群体共享条目（无个体归属）：来源应标 "组:t"
+        let mut shared = crate::memory::MemoryDraft::new(crate::memory::MemoryKind::Fact, "redis 端口约定", "统一用 6379").group("t");
+        shared.scope = "global".into();
         r.gw.memory
             .as_ref()
             .unwrap()
             .remember(
-                &crate::memory::MemoryDraft::new(
-                    crate::memory::MemoryKind::Fact,
-                    "redis 端口约定",
-                    "统一用 6379",
-                )
-                .group("t"),
+                &shared,
             )
             .unwrap();
 
@@ -1003,16 +1055,9 @@ mod memory_tool_tests {
         );
         assert!(out.ok, "{}", out.error.unwrap_or_default());
         let text = out.output;
-        assert!(
-            text.contains("2 条命中") || text.contains("3 条命中"),
-            "应含全部 redis 条目：{text}"
-        );
         assert!(text.contains("redis 部署手册"), "标题命中应排前：{text}");
-        assert!(
-            text.contains("个体:unit-1"),
-            "主智能体可见个体私有层并标注来源：{text}"
-        );
-        assert!(text.contains("组:t"), "群体条目标注来源：{text}");
+        assert!(!text.contains("redis 持久化教训"), "主智能体不是管理投影，不读取另一个体的私有来源：{text}");
+        assert!(text.contains("redis 端口约定"), "共享来源可见：{text}");
         // 个体视角：只见自己私有 + 群体，不见他体私有
         let unit_view = r.gw.tool_memory_read(
             "unit-1",
@@ -1038,9 +1083,12 @@ mod memory_tool_tests {
             .create_group(Some("other".into()), "他组", "")
             .is_ok());
         r.gw.registry.set_active_group("other").unwrap();
+        let agent = r.gw.registry.agents_in_group("t").into_iter().find(|agent| agent.identifier == "orch-1").unwrap();
+        r.gw.registry.upsert_agent("other", agent, None).unwrap();
+        let other = r.gw.store.create_session("其他组会话", "other").unwrap();
         let out = r.gw.tool_memory_read(
             "orch-1",
-            "test-session",
+            &other.id,
             &serde_json::json!({ "query": "机密暗号 xyzzy" }),
         );
         assert!(
@@ -1048,10 +1096,13 @@ mod memory_tool_tests {
             "越组检索不得返回他组条目：{}",
             out.output
         );
-        // 写入归属切换后的组：不串组
+        // 即使激活组已切换，旧会话仍读取自己的来源。
+        let frozen = r.gw.tool_memory_read("orch-1", "test-session", &serde_json::json!({"query":"机密暗号 xyzzy"}));
+        assert!(frozen.ok && frozen.output.contains("机密暗号"));
+        // 新组写入只能使用其自己的会话，不能借侧栏改旧会话归属。
         let w2 = r.gw.tool_memory_write(
             "orch-1",
-            "test-session",
+            &other.id,
             &serde_json::json!({ "kind": "fact", "title": "他组约定", "body": "other 组的约定" }),
         );
         assert!(w2.ok);
@@ -1129,8 +1180,11 @@ mod memory_tool_tests {
             .create_group(Some("elsewhere".into()), "他组", "")
             .is_ok());
         r.gw.registry.set_active_group("elsewhere").unwrap();
+        let agent = r.gw.registry.agents_in_group("t").into_iter().find(|agent| agent.identifier == "orch-1").unwrap();
+        r.gw.registry.upsert_agent("elsewhere", agent, None).unwrap();
+        let elsewhere = r.gw.store.create_session("其他组会话", "elsewhere").unwrap();
         let c =
-            r.gw.tool_memory_write("orch-1", "test-session", &mk("他组条目", "other 组的决策"));
+            r.gw.tool_memory_write("orch-1", &elsewhere.id, &mk("他组条目", "other 组的决策"));
         r.gw.registry.set_active_group("exmachina").unwrap();
         assert!(c.ok);
         let id_c = id_of(&c);
@@ -1140,7 +1194,7 @@ mod memory_tool_tests {
             &serde_json::json!({ "op": "link", "from": id_a, "to": id_c, "relation": "related" }),
         );
         assert!(!denied.ok, "越组关联应被拒绝");
-        assert!(denied.error.unwrap_or_default().contains("越组隔离"));
+        assert!(denied.error.unwrap_or_default().contains("当前执行范围"));
 
         let _ = std::fs::remove_dir_all(&r.dir);
     }
@@ -3160,7 +3214,7 @@ mod terminal_gate_tests {
         let allow = [ToolName::Terminal, ToolName::ContextCompact];
         let specs =
             ToolGateway::tool_specs_gated(&allow, false, false, false, false, false, false, true);
-        let specs = ToolGateway::tool_specs_experiments(specs, false, false, false);
+        let specs = ToolGateway::tool_specs_experiments(specs, false, false, false, false);
         assert!(
             specs.iter().all(|s| s.name != "context_compact"),
             "开关关闭时 context_compact 不应下发"
@@ -3168,12 +3222,12 @@ mod terminal_gate_tests {
         // 开启时保留
         let specs =
             ToolGateway::tool_specs_gated(&allow, false, false, false, false, false, false, true);
-        let specs = ToolGateway::tool_specs_experiments(specs, true, false, false);
+        let specs = ToolGateway::tool_specs_experiments(specs, true, false, false, false);
         assert!(specs.iter().any(|s| s.name == "context_compact"));
         // 滑动窗口互斥：dynamic=true + sliding=true 仍不下发
         let specs =
             ToolGateway::tool_specs_gated(&allow, false, false, false, false, false, false, true);
-        let specs = ToolGateway::tool_specs_experiments(specs, true, true, false);
+        let specs = ToolGateway::tool_specs_experiments(specs, true, true, false, false);
         assert!(
             specs.iter().all(|s| s.name != "context_compact"),
             "滑动窗口开启时 context_compact 不应下发（互斥）"

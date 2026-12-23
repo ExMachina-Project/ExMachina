@@ -923,6 +923,7 @@ fn temp_registry(tag: &str) -> exm_core::registry::LocalRegistry {
     let dir = std::env::temp_dir().join(format!("exm-reg-test-{}-{tag}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let meta = GroupMeta {
+        group_type: Default::default(),
         id: "exmachina".into(),
         name: "测试组".into(),
         description: String::new(),

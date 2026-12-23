@@ -14,9 +14,9 @@
 //! 入站附件按扩展名归 image/file，落 inbox 注入（官方 bot 无语音消息形态）。
 //! 监督循环每 5 秒对账：新增账号拉起会话，删除/停用/凭证变更的账号回收任务。
 
-use crate::channel_util::{builtin_command, first_seen, media_placeholder};
+use crate::channel_util::{builtin_command_inbound as builtin_command, first_seen, media_placeholder};
 use crate::platform::{
-    admit, report_status, spawn_reply_with_approval, ApprovalPrompt, Channel, ChannelRun,
+    admit_inbound, report_status, spawn_reply_with_approval, ApprovalPrompt, Channel, ChannelRun,
     GateDecision, InboundCtx, MediaItem,
 };
 use exm_core::Core;
@@ -306,34 +306,43 @@ async fn session_loop(core: Arc<Core>, ch: Channel) {
                                         if !first_seen(&format!("qqbot:{}", ch.id), &msg_id) {
                                             continue;
                                         }
+                                        if !ch.allowed_chats.is_empty() && !ch.allowed_chats.iter().any(|allowed| allowed == peer.key()) { continue; }
+                                        let destination = crate::platform::freeze_inbound_input(&core, &ch, peer.key(), &content);
                                         // 入站媒体（组 6.4）：attachments 下载。
                                         // 同轮指纹去重（inbound-media-dedup）：平台同消息
                                         // 多附件重推致同字节重复——按 (channel, SHA-256[..16])
                                         // 判重，同指纹只留首个
                                         let mut inbound: Vec<(String, String, String, Vec<u8>)> = Vec::new();
+                                        let mut unavailable = Vec::new();
+                                        let mut inbound_bytes = 0u64;
                                         let mut seen_fp: std::collections::HashSet<String> = std::collections::HashSet::new();
                                         if let Some(atts) = d.get("attachments").and_then(|x| x.as_array()) {
-                                            for att in atts {
+                                            for att in atts.iter().take(16) {
                                                 let url = att.get("url").and_then(|x| x.as_str()).unwrap_or("");
                                                 let name = att.get("filename").and_then(|x| x.as_str()).unwrap_or("attachment.bin");
-                                                if url.is_empty() {
-                                                    continue;
+                                                if url.is_empty() || destination.is_none() {
+                                                    unavailable.push(crate::platform::unavailable_inbound_media(name)); continue;
                                                 }
                                                 let full = if url.starts_with("http") { url.to_string() } else { format!("https://multimedia.qq.com{url}") };
                                                 let kind = if is_image_name(name) { "image" } else { "file" };
-                                                if let Some(bytes) = crate::platform::download_bytes(&full).await {
-                                                    let fp = crate::platform::media_fingerprint(&bytes);
-                                                    if !seen_fp.insert(fp) {
-                                                        continue; // 同轮重复：静默丢弃（debug 级语义）
+                                                if let Some(bytes) = crate::platform::download_bound_inbound(&core, destination.as_ref(), &full, None).await {
+                                                    inbound_bytes = inbound_bytes.saturating_add(bytes.len() as u64);
+                                                    if inbound_bytes > exm_core::media_delivery::MAX_MEDIA_BYTES {
+                                                        unavailable.push(crate::platform::unavailable_inbound_media(name)); break;
                                                     }
+                                                    let fp = crate::platform::media_fingerprint(&bytes);
+                                                    if seen_fp.contains(&fp) && inbound.iter().any(|(_, _, _, previous)| previous == &bytes) { continue; }
+                                                    seen_fp.insert(fp); // 截断指纹只是索引；命中仍须完整字节相同。
                                                     inbound.push((kind.into(), name.into(), peer.key().to_string(), bytes));
-                                                }
+                                                } else { unavailable.push(crate::platform::unavailable_inbound_media(name)); }
                                             }
+                                            if atts.len() > 16 { unavailable.push(crate::platform::unavailable_inbound_media("超出16项的附件")); }
                                         }
                                         // 纯媒体消息（官方平台发图常无 caption）：占位正文兜底，
                                         // 曾直接空内容丢弃——用户「只发一张图」会得不到任何响应
                                         let kinds: Vec<&str> = inbound.iter().map(|(k, _, _, _)| k.as_str()).collect();
                                         let mut text = if content.trim().is_empty() { media_placeholder(&kinds) } else { content.trim().to_string() };
+                                        if !unavailable.is_empty() { text.push_str("\n（部分入站附件未接收，见附件状态；未读取或注入其内容）"); }
                                         if text.trim().is_empty() && inbound.is_empty() {
                                             continue;
                                         }
@@ -366,7 +375,7 @@ async fn session_loop(core: Arc<Core>, ch: Channel) {
                                             flow_name: None,
                                             media: &[],
                                         };
-                                        match admit(core.as_ref(), &ch, &gate_ctx).await {
+                                        match admit_inbound(core.as_ref(), &ch, &gate_ctx, destination.as_ref()).await {
                                             GateDecision::Allow(clean, _proactive) => {
                                                 text = clean;
                                             }
@@ -376,21 +385,25 @@ async fn session_loop(core: Arc<Core>, ch: Channel) {
                                                 let peer2 = peer.clone();
                                                 let msg_id2 = msg_id.clone();
                                                 let seq2 = Arc::new(AtomicU64::new(0));
+                                                let reply_core = core.clone(); let channel_owner = ch.id.clone();
                                                 tokio::spawn(async move {
-                                                    send_passive(&creds2, base, &peer2, &msg_id2, &seq2, &reply).await;
+                                                    let current = || crate::channel_util::inbound_reply_current(&reply_core, &channel_owner, peer2.key(), destination.as_ref(), &text, &reply);
+                                                    send_passive(&creds2, base, &peer2, &msg_id2, &seq2, &reply, &current).await;
                                                 });
                                                 continue;
                                             }
                                         }
                                         // 内置命令（/new /status）：闸门放行后、进入会话执行前拦截
                                         // ——未绑定 / 被拒用户已被闸门挡住，这里只服务合法用户
-                                        if let Some(reply) = builtin_command(&core, &ch, peer.key(), &text).await {
+                                        if let Some(reply) = builtin_command(&core, &ch, peer.key(), &text, destination.as_ref()).await {
                                             let creds2 = creds.clone();
                                             let peer2 = peer.clone();
                                             let msg_id2 = msg_id.clone();
                                             let seq2 = Arc::new(AtomicU64::new(0));
+                                            let reply_core = core.clone(); let channel_owner = ch.id.clone();
                                             tokio::spawn(async move {
-                                                send_passive(&creds2, base, &peer2, &msg_id2, &seq2, &reply).await;
+                                                let current = || crate::channel_util::inbound_reply_current(&reply_core, &channel_owner, peer2.key(), destination.as_ref(), &text, &reply);
+                                                send_passive(&creds2, base, &peer2, &msg_id2, &seq2, &reply, &current).await;
                                             });
                                             continue;
                                         }
@@ -407,10 +420,9 @@ async fn session_loop(core: Arc<Core>, ch: Channel) {
                                             let creds2 = creds.clone();
                                             let msg_id2 = msg_id.clone();
                                             tokio::spawn(async move {
-                                                let sid = core2.flow_active_session(&ch2.id, peer2.key());
-                                                let reply = crate::platform::quick_directive_reply(
+                                                let reply = crate::platform::quick_directive_inbound(
                                                     &core2,
-                                                    sid.as_deref(),
+                                                    &ch2, peer2.key(), destination.as_ref(),
                                                     Some(&external_id2),
                                                     &text2,
                                                 )
@@ -418,8 +430,8 @@ async fn session_loop(core: Arc<Core>, ch: Channel) {
                                                 .unwrap_or_else(|| {
                                                     "【报告】当前无待审批计划或审批单。".into()
                                                 });
-                                                send_passive(&creds2, base, &peer2, &msg_id2, &Arc::new(AtomicU64::new(0)), &reply)
-                                                    .await;
+                                                let current = || destination.as_ref().is_some_and(|input| input.matches_input(&core2, &ch2.id, peer2.key(), None));
+                                                send_passive(&creds2, base, &peer2, &msg_id2, &Arc::new(AtomicU64::new(0)), &reply, &current).await;
                                             });
                                             continue;
                                         }
@@ -427,13 +439,13 @@ async fn session_loop(core: Arc<Core>, ch: Channel) {
                                         let ch2 = ch.clone();
                                         let creds2 = creds.clone();
                                         tokio::spawn(async move {
-                                            let mut saved: Vec<(String, String, String)> = Vec::new();
+                                            let mut saved: Vec<(String, String, String)> = unavailable;
                                             for (kind, name, _ck, bytes) in inbound {
-                                                if let Some(p) = crate::platform::save_inbound_media(&core, &ch2, &name, bytes).await {
+                                                if let Some(p) = crate::platform::save_inbound_media(&core, destination.as_ref(), &name, bytes).await {
                                                     saved.push((kind, p, name));
-                                                }
+                                                } else { saved.push(crate::platform::unavailable_inbound_media(&name)); }
                                             }
-                                            handle_message(&core, &ch2, &creds2, base, peer, &external_id, saved, msg_id, &text, sender_mark.as_deref()).await;
+                                            handle_message(&core, &ch2, &creds2, base, peer, &external_id, saved, destination.as_ref(), msg_id, &text, sender_mark.as_deref()).await;
                                         });
                                     }
                                     _ => {}
@@ -565,11 +577,12 @@ async fn handle_message(
     peer: Peer,
     external_id: &str,
     media: Vec<(String, String, String)>,
+    destination: Option<&crate::platform::InboundMediaDestination>,
     msg_id: String,
     text: &str,
     sender_mark: Option<&str>,
 ) {
-    let Some((run, rx)) = ChannelRun::begin(core, ch, peer.key()).await else {
+    let Some((run, rx)) = ChannelRun::begin_inbound(core, ch, peer.key(), destination, None, None).await else {
         return;
     };
     core.stamp_session_origin(
@@ -600,6 +613,7 @@ async fn handle_message(
     let ap_peer = peer.clone();
     let ap_msg_id = msg_id.clone();
     let ap_seq = seq.clone();
+    let approval_run = run.clone();
     // 富媒体直发（qqbot-media-files）：官方 files 上行支持 file_data（二进制
     // base64）——先 POST /files 换 file_info，再 msg_type=7 携带发送。全程
     // 出站请求，无需公网入站可达（URL 上传要 QQ 服务器来拉文件，NAT 后不可行）。
@@ -609,23 +623,27 @@ async fn handle_message(
     let md_peer = peer.clone();
     let md_msg_id = msg_id.clone();
     let md_seq = seq.clone();
+    let media_run = run.clone();
     let media_send: crate::platform::channel::MediaHook = Box::new(move |item: MediaItem| {
         let creds = md_creds.clone();
         let base = md_base.clone();
         let peer = md_peer.clone();
         let msg_id = md_msg_id.clone();
         let seq = md_seq.clone();
+        let run = media_run.clone();
         Box::pin(async move {
-            if item.kind != "image" {
+            if item.kind != "image" || run.check_binding().is_err() {
                 return false;
             }
             let Some(token) = creds.token().await else {
                 eprintln!("[qqbot] 媒体发送失败：access_token 获取失败");
                 return false;
             };
+            if run.check_binding().is_err() { return false; }
             let Ok(bytes) = tokio::fs::read(&item.path).await else {
                 return false;
             };
+            if run.check_binding().is_err() { return false; }
             // 图片格式护栏：官方 png/jpg；其它扩展名（svg/webp…）直接拒——
             // 上传后平台侧展示失败，不如在此诚实回落
             let ext = item
@@ -698,7 +716,7 @@ async fn handle_message(
                 "msg_seq": next,
                 "media": { "file_info": file_info },
             });
-            post_message(&creds, &base, &msg_path, &msg_body).await
+            post_message(&creds, &base, &msg_path, &msg_body, &|| run.check_binding().is_ok()).await
         })
     });
     let approval_send: crate::platform::channel::ApprovalHook = Box::new(
@@ -710,11 +728,13 @@ async fn handle_message(
             let peer = ap_peer.clone();
             let msg_id = ap_msg_id.clone();
             let seq = ap_seq.clone();
+            let run = approval_run.clone();
             Box::pin(async move {
-                send_passive_approval(&creds, &base, &peer, &msg_id, seq.as_ref(), &prompt).await
+                send_passive_approval(&creds, &base, &peer, &msg_id, seq.as_ref(), &prompt, &|| run.check_binding().is_ok()).await
             })
         },
     );
+    let reply_run = run.clone();
     let reply = spawn_reply_with_approval(
         &run,
         rx,
@@ -725,8 +745,9 @@ async fn handle_message(
             let peer = peer.clone();
             let msg_id = msg_id.clone();
             let seq = seq.clone();
+            let run = reply_run.clone();
             async move {
-                send_passive(&creds, &base, &peer, &msg_id, seq.as_ref(), &text).await;
+                send_passive(&creds, &base, &peer, &msg_id, seq.as_ref(), &text, &|| run.check_binding().is_ok()).await;
             }
         },
         media_send,
@@ -744,11 +765,15 @@ async fn handle_message(
 }
 
 /// 被动消息 POST（返回是否成功）：普通文本与审批富消息共用。
-async fn post_message(creds: &BotCreds, base: &str, path: &str, body: &Value) -> bool {
+async fn post_message(creds: &BotCreds, base: &str, path: &str, body: &Value,
+    check: &(dyn Fn() -> bool + Send + Sync)) -> bool {
+    if !check() { return false; }
     let Some(token) = creds.token().await else {
         eprintln!("[qqbot] 回复失败：access_token 获取失败");
         return false;
     };
+    // token刷新可能等待网络；不能把刷新前的发言权带到实际POST或格式回退。
+    if !check() { return false; }
     match creds
         .client
         .post(format!("{base}{path}"))
@@ -783,7 +808,9 @@ async fn send_passive(
     msg_id: &str,
     seq: &AtomicU64,
     content: &str,
+    check: &(dyn Fn() -> bool + Send + Sync),
 ) {
+    if !check() { return; }
     let next = || seq.fetch_add(1, Ordering::Relaxed) + 1;
     match peer {
         Peer::Group(g) => {
@@ -795,7 +822,7 @@ async fn send_passive(
                     "msg_id": msg_id,
                     "msg_seq": next(),
                 });
-                if post_message(creds, base, &path, &body).await {
+                if post_message(creds, base, &path, &body, check).await {
                     return;
                 }
             }
@@ -805,7 +832,7 @@ async fn send_passive(
                 "msg_id": msg_id,
                 "msg_seq": next(),
             });
-            let _ = post_message(creds, base, &path, &body).await;
+            let _ = post_message(creds, base, &path, &body, check).await;
         }
         Peer::C2C(u) => {
             let path = format!("/v2/users/{u}/messages");
@@ -816,7 +843,7 @@ async fn send_passive(
                     "msg_id": msg_id,
                     "msg_seq": next(),
                 });
-                if post_message(creds, base, &path, &body).await {
+                if post_message(creds, base, &path, &body, check).await {
                     return;
                 }
             }
@@ -826,12 +853,12 @@ async fn send_passive(
                 "msg_id": msg_id,
                 "msg_seq": next(),
             });
-            let _ = post_message(creds, base, &path, &body).await;
+            let _ = post_message(creds, base, &path, &body, check).await;
         }
         Peer::Guild(c) => {
             let path = format!("/channels/{c}/messages");
             let body = json!({ "content": content, "msg_id": msg_id, "msg_seq": next() });
-            let _ = post_message(creds, base, &path, &body).await;
+            let _ = post_message(creds, base, &path, &body, check).await;
         }
     }
 }
@@ -877,7 +904,9 @@ async fn send_passive_approval(
     msg_id: &str,
     seq: &std::sync::atomic::AtomicU64,
     prompt: &ApprovalPrompt,
+    check: &(dyn Fn() -> bool + Send + Sync),
 ) -> bool {
+    if !check() { return false; }
     // 频道消息 API 的键盘形态与群/单聊不同，保守回落纯文本。
     let path = match peer {
         Peer::Group(g) => format!("/v2/groups/{g}/messages"),
@@ -886,12 +915,12 @@ async fn send_passive_approval(
     };
     // ① markdown + 键盘
     let body_md = approval_body_markdown(prompt, msg_id, seq.fetch_add(1, Ordering::Relaxed) + 1);
-    if post_message(creds, base, &path, &body_md).await {
+    if post_message(creds, base, &path, &body_md, check).await {
         return true;
     }
     // ② 纯文本 + 键盘：正文保持原文（无 markdown 修饰），指令指引保留
     let body_kb = approval_body_text(prompt, msg_id, seq.fetch_add(1, Ordering::Relaxed) + 1);
-    post_message(creds, base, &path, &body_kb).await
+    post_message(creds, base, &path, &body_kb, check).await
     // ③ 两级都失败 → false，调用方走分段纯文本回落（不在这里重试纯文本，
     //    避免与调用方回落叠加造成同内容重复投递）。
 }

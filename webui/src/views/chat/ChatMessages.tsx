@@ -189,10 +189,10 @@ export function ChatMessages(p: ChatMessagesProps): React.ReactElement {
           流式输出期间用户盯着底部，上方的卡根本看不到（审批交互不可见 bug）。
           仅在审批所属会话呈现；批量处理也在当前会话右上角，不混入其他会话或无归属的单。 */}
       {sessionApprovals.map((a) => (
-        <Card key={a.approvalId} size="small" className="approval-card">
+        <Card key={a.approvalId} size="small" className="approval-card" data-inline-approval={a.approvalId}>
           <div className="approval-head">
             <span className="approval-title">⏸ {t("chat.approvalTitle")}</span>
-            <span className="approval-agent mono">{a.agentId}</span>
+            <span className="approval-agent mono">{a.agentId} · {a.approvalId}</span>
           </div>
           {a.command.startsWith("[root] ") && (
             <div className="approval-root-flag" role="alert">

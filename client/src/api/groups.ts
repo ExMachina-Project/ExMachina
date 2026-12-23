@@ -2,11 +2,25 @@
 
 import type { RequestJson } from "./core";
 import type { AgentDefinition, GroupCapabilities, GroupMeta, GroupOverview, PersonaInfo, TemplateInfo, ModelRouting } from "./core";
-export function createGroupsApi(req: RequestJson) { return {
-  agents: () => req<AgentDefinition[]>("/agents"),  groups: () => req<{ active: string; groups: GroupMeta[] }>("/groups"),
 
-  createGroup: (body: { name: string; id?: string; description?: string; template?: string }) =>
-    req<GroupMeta>("/groups", { method: "POST", body: JSON.stringify(body) }),
+export function isPeerGroup(group: GroupMeta): boolean {
+  return group.groupType === "peer" && typeof group.id === "string" && !!group.id.trim()
+    && group.primary == null && !group.builtin && !group.selfOptimize;
+}
+
+export function createGroupsApi(req: RequestJson) { return {
+  agents: (target?: string) => req<AgentDefinition[]>(target ? `/agents?${new URLSearchParams({ target })}` : "/agents"),
+  groups: () => req<{ active: string; groups: GroupMeta[] }>("/groups"),
+
+  createGroup: async (body: { name: string; id?: string; description?: string; template?: string; groupType?: "hierarchical" | "peer"; members?: AgentDefinition[]; memberIds?: string[]; prompts?: Record<string, string> }) => {
+    if (body.groupType === "peer") {
+      const health = await req<{ features?: string[] }>("/health");
+      if (!Array.isArray(health.features) || !health.features.includes("peer-agent-groups-v1")) throw new Error("网关不支持平级组；未创建或回落为层级组");
+    }
+    const result = await req<GroupMeta>("/groups", { method: "POST", body: JSON.stringify(body) });
+    if (body.groupType === "peer" && (!isPeerGroup(result) || (body.id && result.id !== body.id))) throw new Error("组类型回执不符，请核验，不自动重发");
+    return result;
+  },
   /** 编成模板清单(unit=子个体模板,group=组模板) */
 
   listTemplates: () => req<{ templates: TemplateInfo[] }>("/templates"),
@@ -59,6 +73,14 @@ export function createGroupsApi(req: RequestJson) { return {
 
   updateGroup: (gid: string, body: { name: string; id?: string }) =>
     req<GroupMeta>(`/groups/${gid}`, { method: "PUT", body: JSON.stringify(body) }),
+  convertGroupType: async (gid: string, body: { expectedType: "hierarchical" | "peer"; groupType: "hierarchical" | "peer"; primary?: string }) => {
+    const health = await req<{ features?: string[] }>("/health");
+    if (!Array.isArray(health.features) || !health.features.includes("peer-agent-groups-v1")) throw new Error("网关不支持显式组类型转换");
+    const result = await req<GroupMeta>(`/groups/${encodeURIComponent(gid)}/type`, { method: "PUT", body: JSON.stringify(body) });
+    if (result.id !== gid || result.groupType !== body.groupType
+      || (body.groupType === "peer" ? !isPeerGroup(result) : !body.primary || result.primary !== body.primary)) throw new Error("组类型提交回执不符，请核验，不自动重发");
+    return result;
+  },
   /** 自我优化开关（group-self-optimize）：开启后主智能体可自行增删改子个体 */
 
   setGroupSelfOptimize: (gid: string, enabled: boolean) =>
@@ -67,7 +89,7 @@ export function createGroupsApi(req: RequestJson) { return {
       body: JSON.stringify({ enabled }),
     }),
 
-  getTarget: () => req<{ mode: "group" | "single"; id: string; name?: string; primary?: string }>("/target"),
+  getTarget: () => req<{ mode: "group" | "single"; id: string; name?: string; primary?: string; groupType?: "hierarchical" | "peer" }>("/target"),
 
   setTarget: (mode: "group" | "single", id?: string) =>
     req<{ ok: boolean }>("/target", { method: "PUT", body: JSON.stringify({ mode, id }) }),

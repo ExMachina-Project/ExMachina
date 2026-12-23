@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+/// 真实模型回执已经发生，但用量的耐久提交未知；不得被普通模型失败/降级路径吞掉。
+#[derive(Debug, thiserror::Error)]
+#[error("model_usage_commit_unconfirmed: 模型用量耐久提交待核验；不退款、不重发或继续回退")]
+pub(crate) struct ModelUsageCommitUnconfirmed;
+
 // ---------------------------------------------------------------- 拆分再导出
 // tools.rs 已按领域拆为子模块（纯搬移零重写）；此处 re-export 保持
 // `exm_core::tools::X` 路径与 crate 外全部既有引用兼容。
@@ -56,6 +61,7 @@ pub(crate) use custom::{
 };
 #[allow(unused_imports)]
 pub(crate) use sandbox::execute_shell_for_session;
+pub(crate) use terminal_jobs::put_terminal_job as persist_terminal_job;
 #[allow(unused_imports)]
 pub(crate) use sandbox::{build_shell_command, resolve_execution_cwd};
 #[allow(unused_imports)]
@@ -67,6 +73,7 @@ mod agents;
 mod allowlist;
 mod custom;
 mod dynamic;
+mod devices;
 mod files;
 mod gateway;
 mod git;
@@ -105,6 +112,11 @@ mod web;
 #[cfg(test)]
 mod extension_image_tests;
 #[cfg(test)]
+mod graph_summary_tests;
+#[cfg(test)]
 mod redaction_path_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod terminal_execution_integration_tests;

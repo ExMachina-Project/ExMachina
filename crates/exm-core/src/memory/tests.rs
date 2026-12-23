@@ -331,6 +331,103 @@ mod tests {
     }
 
     #[test]
+    fn 学习记忆按冻结绑定分离去重且未核验时不进入通用召回或浅层文件() {
+        let dir = std::env::temp_dir().join(format!("exm-mem-learning-binding-{}", uuid::Uuid::new_v4()));
+        let store = MemoryStore::open(&dir).unwrap();
+        let mut learned = MemoryDraft::new(MemoryKind::Lesson, "冻结经验", "原登记内才能注入的经验").group("group-a");
+        learned.source_ref = Some("learning-candidate:candidate-a".into());
+        learned.learning_source_scope = Some(crate::types::LearningSourceScope { version: 1,
+            source_session: "source-a".into(), source_created_at: "created-a".into(), source_generation: None, domain: "a".repeat(64),
+            session_only: true, agent: None });
+        let learned_entry = store.remember(&learned).unwrap();
+        let ordinary = store.remember(&MemoryDraft::new(MemoryKind::Lesson, "冻结经验", "原登记内才能注入的经验").group("group-a")).unwrap();
+        assert_ne!(learned_entry.id, ordinary.id, "候选内容不得去重接管无冻结来源的普通记忆");
+        assert_eq!(store.recall("冻结经验", 10, None, Some("group-a"), None).unwrap().len(), 1,
+            "未提供来源核验器的通用召回不暴露学习记忆");
+
+        let path = dir.join("memory.md");
+        store.render_memory_md(&path).unwrap();
+        let rendered = std::fs::read_to_string(path).unwrap();
+        assert_eq!(rendered.matches("原登记内才能注入的经验").count(), 1,
+            "同内容普通记忆仍可渲染；未核验学习记忆不能进入共享浅层文件");
+
+        let mut legacy = learned.clone(); legacy.title = "缺少范围的旧学习记忆".into();
+        legacy.body = "旧学习来源正文标记".into(); legacy.learning_source_scope = None;
+        store.remember(&legacy).unwrap();
+        assert!(store.recall("旧学习来源正文标记", 20, None, Some("group-a"), None).unwrap()
+            .iter().all(|hit| hit.entry.title != legacy.title));
+        store.render_memory_md(dir.join("memory.md")).unwrap();
+        assert!(!std::fs::read_to_string(dir.join("memory.md")).unwrap().contains(&legacy.body));
+
+        store.update(&learned_entry.id, None, Some("更新后的冻结经验"), None, None).unwrap();
+        store.forget(&learned_entry.id).unwrap();
+        let forgotten = store.history_snapshot(&learned_entry.id).unwrap();
+        assert!(forgotten.current.is_none());
+        assert_eq!(forgotten.forgotten.as_ref().map(MemoryEntry::version_label), Some(3));
+        assert_eq!(forgotten.versions.last().map(|row| row.change.as_str()), Some("forgotten"));
+        let restored = store.restore(&learned_entry.id).unwrap();
+        let restored_snapshot = store.history_snapshot(&learned_entry.id).unwrap();
+        assert_eq!(restored_snapshot.current.as_ref().map(MemoryEntry::version_label), Some(restored.version_label()));
+        assert!(restored_snapshot.forgotten.is_none());
+        assert_eq!(restored.learning_source_scope, learned.learning_source_scope,
+            "更新、遗忘和恢复沿用原冻结绑定，不因版本操作丢失");
+        assert!(store.history(&learned_entry.id).unwrap().iter().all(|row|
+            row.learning_source_scope == learned.learning_source_scope && row.source_ref == learned.source_ref),
+            "逐版历史必须保留原冻结来源和候选身份");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 学习记忆历史来源不一致或尾行未完成时拒绝读取和回滚() {
+        let dir = std::path::PathBuf::from("/tmp/opencode")
+            .join(format!("exm-memory-history-provenance-{}", uuid::Uuid::new_v4()));
+        let store = MemoryStore::open(&dir).unwrap();
+        let mut draft = MemoryDraft::new(MemoryKind::Lesson, "来源历史", "只保留原候选身份");
+        draft.source_ref = Some("learning-candidate:candidate-original".into());
+        draft.learning_source_scope = Some(crate::types::LearningSourceScope { version: 1,
+            source_session: "source-original".into(), source_created_at: "created-original".into(), source_generation: None, domain: "b".repeat(64),
+            session_only: true, agent: None });
+        let entry = store.remember(&draft).unwrap();
+        let path = dir.join(HISTORY).join(format!("{}.jsonl", entry.id));
+        let mut row = store.history(&entry.id).unwrap().remove(0);
+        row.source_ref = Some("learning-candidate:candidate-substituted".into());
+        std::fs::write(&path, format!("{}\n", serde_json::to_string(&row).unwrap())).unwrap();
+        assert!(store.history(&entry.id).is_err(), "候选引用被替换后历史读取关闭");
+        assert!(store.rollback(&entry.id, 1).is_err(), "不能用被替换来源的历史回滚");
+
+        row.source_ref = draft.source_ref.clone();
+        std::fs::write(&path, serde_json::to_string(&row).unwrap()).unwrap();
+        assert!(store.history(&entry.id).is_err(), "无换行的尾部记录不能当作完整版本提交");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 版本历史缺少已提交版本或中间版本时关闭读取和回滚() {
+        let (store, dir) = open_store("history-gap");
+        let entry = store.remember(&MemoryDraft::new(MemoryKind::Fact, "完整版本链", "第一版")).unwrap();
+        store.update(&entry.id, None, Some("第二版"), None, None).unwrap();
+        store.update(&entry.id, None, Some("第三版"), None, None).unwrap();
+        let rows = store.history(&entry.id).unwrap();
+        let path = dir.join(HISTORY).join(format!("{}.jsonl", entry.id));
+        let encode = |rows: &[MemoryHistoryRow]| format!("{}\n", rows.iter()
+            .map(|row| serde_json::to_string(row).unwrap()).collect::<Vec<_>>().join("\n"));
+
+        std::fs::write(&path, encode(&[rows[0].clone(), rows[2].clone()])).unwrap();
+        assert!(store.history(&entry.id).is_err(), "中间版本缺口不可当作完整链");
+        assert!(store.rollback(&entry.id, 1).is_err(), "损坏版本链不得继续回滚");
+
+        std::fs::write(&path, encode(&rows[..2])).unwrap();
+        assert!(store.history(&entry.id).is_err(), "当前已提交版本缺失时拒绝返回部分历史");
+        let mut latest_mismatch = rows.clone();
+        latest_mismatch[2].body.push_str(" 被外部替换");
+        std::fs::write(&path, encode(&latest_mismatch)).unwrap();
+        assert!(store.history(&entry.id).is_err(), "历史末版必须匹配当前条目内容");
+        std::fs::write(&path, "").unwrap();
+        assert!(store.history(&entry.id).is_err(), "新格式条目不能把全缺历史读成旧数据");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn 衰减数学_边界自洽() {
         // 曲线自洽：一个半衰期恰好减半，两个半衰期剩四分之一
         assert!((decay_factor(0.0, 30.0) - 1.0).abs() < 1e-9, "零龄不衰减");

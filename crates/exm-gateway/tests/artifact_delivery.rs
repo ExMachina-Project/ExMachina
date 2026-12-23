@@ -359,8 +359,8 @@ async fn 数据产物经真实网页下载和文件登记后从鉴权端点逐�
         .await;
         assert_eq!(
             no_owner.status(),
-            StatusCode::NOT_FOUND,
-            "不能把会话产物误取自实例默认目录"
+            StatusCode::BAD_REQUEST,
+            "缺原会话明确拒绝，不能把会话产物误取自实例默认目录"
         );
     }
     assert_eq!(
@@ -431,7 +431,7 @@ async fn 文件交付拒绝虚构链接越界符号链接超大文件和错误�
     .unwrap();
     std::fs::File::create(fixture.project().join("oversized.bin"))
         .unwrap()
-        .set_len(200 * 1024 * 1024 + 1)
+        .set_len(exm_core::media_delivery::MAX_MEDIA_BYTES + 1)
         .unwrap();
     for path in [
         "https://example.test/made-up.csv",
@@ -478,8 +478,8 @@ async fn 文件交付拒绝虚构链接越界符号链接超大文件和错误�
                 asset(&app, endpoint, path, Some(&session), None, Some(KEY), false).await;
             assert_eq!(
                 response.status(),
-                StatusCode::FORBIDDEN,
-                "{endpoint}: {path}"
+                StatusCode::NOT_FOUND,
+                "{endpoint}: 未登记路径在接触字节前统一拒绝，不泄漏是否存在：{path}"
             );
             assert!(!String::from_utf8_lossy(
                 &to_bytes(response.into_body(), 10000).await.unwrap()
@@ -519,7 +519,8 @@ async fn 文件交付拒绝虚构链接越界符号链接超大文件和错误�
         )
         .await
         .status(),
-        StatusCode::PAYLOAD_TOO_LARGE
+        StatusCode::NOT_FOUND,
+        "未登记的大文件也不能通过通用端点读取或探测大小"
     );
     assert_eq!(
         asset(

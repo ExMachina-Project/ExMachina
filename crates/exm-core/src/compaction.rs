@@ -12,6 +12,8 @@ use crate::store::Store;
 use crate::types::{ChatMessage, MessageRole, Session};
 use std::sync::Arc;
 
+pub mod trigger;
+
 /// LLM 协议消息（provider 层）：压缩调用使用
 type Wire = crate::provider::ChatMessage;
 
@@ -242,21 +244,23 @@ pub(crate) fn compact_trigger(
     msgs: &[ChatMessage],
     params: &CompactParams,
 ) -> (bool, &'static str) {
-    // token 判据（0 或无预算基数 = 关闭）
-    if let Some(budget) = params.budget_chars {
-        if params.trigger_ratio > 0.0 {
-            let threshold = (budget as f32 * params.trigger_ratio) as usize;
-            let total = history_chars_of(msgs);
-            if total > threshold {
-                return (true, "token-ratio");
-            }
-        }
-    }
-    // 条数兜底
-    if msgs.len() > params.trigger {
-        return (true, "count-fallback");
-    }
-    (false, "")
+    // 关闭占比时仍避免遍历正文；显式策略尚未通过配置owner开放。
+    let chars = if params.budget_chars.is_some() && params.trigger_ratio > 0.0 {
+        history_chars_of(msgs)
+    } else {
+        0
+    };
+    let reason = trigger::inherited(
+        chars,
+        msgs.len(),
+        trigger::LegacyCondition {
+            ratio: params.trigger_ratio,
+            budget_chars: params.budget_chars,
+            count_above: params.trigger,
+            comparison: trigger::LegacyComparison::Rolling,
+        },
+    );
+    (reason.is_some(), reason.map_or("", trigger::RoutineReason::key))
 }
 
 /// 是否需要为当前旧消息区间解析摘要模型。模型路由与实际压缩共用相同游标判定。

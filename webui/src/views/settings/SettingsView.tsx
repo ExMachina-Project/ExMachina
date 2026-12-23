@@ -17,6 +17,7 @@ import { useSubbarSlot } from "../../components/Subbar";
 import { useIsNarrow } from "../../useIsNarrow";
 import { SettingsSaveBar } from "../../components/SettingsDialog";
 import { useUnsavedChanges } from "../../settingsNavigation";
+import { ScopeBadge } from "../../components/PageState";
 
 /** 分组元数据。ui 是本地偏好分区，不属于后端 config schema */
 import { SECTIONS, FIELD_I18N, ENUM_OVERRIDES, readCurrent } from "./schema";
@@ -45,6 +46,7 @@ export function SettingsView(): React.ReactElement {
   const [schemaLoading, setSchemaLoading] = useState(true);
   /** 有未保存改动时，config 变化不再回填表单（避免把用户正在编辑的值冲掉） */
   const dirtyRef = useRef(false);
+  const submitPending = useRef(false);
   const dirty = Object.keys(values).some((key) => JSON.stringify(values[key]) !== JSON.stringify(baseline[key]));
   useUnsavedChanges(dirty);
 
@@ -56,7 +58,7 @@ export function SettingsView(): React.ReactElement {
       setSchemaErr(null);
       setSchema({ ...s, groups: s.groups.filter((g) => g.key !== "llm") });
     } catch (e) {
-      setSchemaErr(String(e).slice(0, 160));
+      setSchemaErr(String(e));
     } finally {
       setSchemaLoading(false);
     }
@@ -97,6 +99,8 @@ export function SettingsView(): React.ReactElement {
   })) : [];
 
   const save = async () => {
+    if (submitPending.current || !dirty) return;
+    submitPending.current = true;
     setSaving(true);
     try {
       const body: Record<string, unknown> = {};
@@ -128,13 +132,14 @@ export function SettingsView(): React.ReactElement {
     } catch (e) {
       message.error(t("common.saveFailed", { err: String(e) }));
     } finally {
+      submitPending.current = false;
       setSaving(false);
     }
   };
 
   return (
     <div className="pane-wrap settings-page general-settings-page">
-      <PageHeader en="CONFIG" title={t("settings.title")} desc={t("ux.settingsDescription")} />
+      <PageHeader en="CONFIG" title={t("settings.title")} desc={t("ux.settingsDescription")} scope={<ScopeBadge source="instance">{t("scope.settingsHint")}</ScopeBadge>} />
       <div className="settings-directory-toolbar"><Input prefix={<SearchOutlined />} aria-label={t("ux.searchSettings")} placeholder={t("ux.searchSettings")} value={query} onChange={(event) => setQuery(event.target.value)} allowClear /></div>
       {query.trim() && <div className="settings-search-results">
         {searchResults.map(({ group, field, name }) => <button type="button" className="settings-search-result" key={field.key} onClick={() => { setSelected(group.key); setQuery(""); setFocusField(field.key); }}><strong>{name}</strong><small>{SECTIONS[group.key] ? t(SECTIONS[group.key]!.titleKey) : group.label}</small></button>)}

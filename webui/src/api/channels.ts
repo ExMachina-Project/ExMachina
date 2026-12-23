@@ -9,10 +9,14 @@ export const apiChannels = {
 
   listChannels: () => req<Channel[]>("/channels"),
 
-  channelStatus: () => req<Record<string, ChannelStatus>>("/channels/status"),
+  channelStatus: (signal?: AbortSignal) => req<Record<string, ChannelStatus>>("/channels/status", { signal }),
   /** 聊天流列表（按最后活跃倒序；?channel= 过滤单通道） */
 
-   listChannelFlows: () => operationBinding() == null ? Promise.resolve([] as ChannelFlow[]) : req<ChannelFlow[]>(targetQuery("/channels/flows")),
+   listChannelFlows: (target?: string | null) => {
+     const binding = target === undefined ? operationBinding() : target;
+     if (target === undefined && binding == null) return Promise.resolve([] as ChannelFlow[]);
+     return req<ChannelFlow[]>(binding ? targetQuery("/channels/flows", binding) : "/channels/flows");
+   },
 
   readChannelFlow: (id: string) => req<{ ok: boolean }>(`/channels/flows/${encodeURIComponent(id)}/read`, { method: "POST" }),
   /** B 站扫码登录：出码（返回二维码内容 URL）→ 前端渲染二维码 → 轮询到 confirmed 拿登录 Cookie */

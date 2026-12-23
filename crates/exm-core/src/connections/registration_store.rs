@@ -238,6 +238,11 @@ impl ConnectionRegistrationStore {
         &self.inner.instance_id
     }
 
+    /// 初始化时固定的规范化宿主目录；不能采用请求正文或热更新中的新路径。
+    pub(crate) fn data_root(&self) -> &Path {
+        self.inner.db.root()
+    }
+
     /// 供关系/目录等宿主服务在持锁期间检查当前登记，不能在闭包内重入本服务。
     /// 返回旧副本供稍后执行不能替代执行前重新校验。
     pub fn with_registry<T>(
@@ -245,6 +250,18 @@ impl ConnectionRegistrationStore {
         read: impl FnOnce(&RegistrationRegistry) -> Result<T>,
     ) -> Result<T> {
         read(&self.inner.state.lock().registry)
+    }
+
+    /// 传输同步段内同时检查当前完整登记及凭据引用；None 也须精确匹配“无凭据”。
+    /// 不解析秘密，不返回可缓存的执行许可；回调不能重入登记服务。
+    pub(crate) fn with_current_credential<T>(&self, binding: &RegistrationBinding,
+        expected: Option<&CredentialReference>, read: impl FnOnce() -> Result<T>) -> Result<T> {
+        let state = self.inner.state.lock();
+        state.registry.validate_binding(binding)?;
+        let current = state.credentials.iter().find(|entry| &entry.connection == binding.connection())
+            .map(|entry| &entry.credential);
+        ensure!(current == expected, "凭据引用或 revision 已变化，原传输不能发送或交付正文");
+        read()
     }
 
     /// 受信本地身份快照，不是跨实例导出格式。本服务不提供快照写回/restore 接口。
@@ -277,7 +294,9 @@ impl ConnectionRegistrationStore {
     }
 
     pub fn set_enabled(&self, reference: &ConnectionRef, enabled: bool) -> Result<()> {
-        self.update(|next| next.registry.set_enabled(reference, enabled))
+        self.update(|next| next.registry.set_enabled(reference, enabled))?;
+        if !enabled { self.close_operations(reference)?; }
+        Ok(())
     }
 
     pub fn delete(&self, reference: &ConnectionRef) -> Result<()> {
@@ -286,7 +305,15 @@ impl ConnectionRegistrationStore {
             next.credentials
                 .retain(|binding| binding.connection != *reference);
             Ok(())
-        })
+        })?;
+        self.close_operations(reference)
+    }
+
+    fn close_operations(&self, reference: &ConnectionRef) -> Result<()> {
+        if let Some(ledger) = super::operation_ledger::ConnectionOperationLedger::open_existing(self.inner.db.root())? {
+            ledger.close_for_connection(reference).context("登记已失效，但连接操作停止尚未确认")?;
+        }
+        Ok(())
     }
 
     /// 身份检查不是 grant 发放，来源/主体/能力/凭据的准入仍由各自 owner 完成。
@@ -333,7 +360,11 @@ impl ConnectionRegistrationStore {
                 });
             }
             Ok(())
-        })
+        })?;
+        if self.get(reference).is_some_and(|registration| !registration.is_grant_eligible()) {
+            self.close_operations(reference)?;
+        }
+        Ok(())
     }
 
     /// 仅宿主凭据服务可消费此引用；不能加入目录/模型/普通事件响应。

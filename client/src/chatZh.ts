@@ -1,5 +1,15 @@
 /** Shared conversation vocabulary, independent of either application's settings UI. */
+import { peerZh } from "./i18n/peer";
+import { superAgentZh } from "./i18n/superAgent";
+import { contextPruningZh } from "./i18n/contextPruning";
+import { instructionsZh } from "./i18n/instructions";
+import { mediaZh } from "./i18n/media";
 export const chatZh = {
+  ...superAgentZh,
+  ...peerZh,
+  ...contextPruningZh,
+  ...instructionsZh,
+  ...mediaZh,
   "api.synthFailed": "合成失败 ({status})",
   "session.new": "新会话",
   "common.close": "关闭",

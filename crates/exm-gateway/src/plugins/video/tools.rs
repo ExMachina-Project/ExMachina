@@ -513,7 +513,7 @@ pub(crate) fn watch_tool_specs(kind: &str) -> Vec<CustomTool> {
 pub(crate) fn act_tool_spec() -> CustomTool {
     spec(
         "video__act",
-        "互动动作：发表评论或回复（回复目标必须是本会话已见评论）。评论须像真人的随手短评：一句一个具体点，无套话无排比无总结升华，延续你自己的说话方式；受每日配额/字数清洗/dry-run/审批闸门约束",
+        "互动草案：拟写评论或回复（回复目标必须是本会话已见评论），受每日配额/字数清洗/dry-run/审批闸门约束。生产外发连接器和独立owner尚未接线，旧开关或审批通过不能实际发布；不得声称已发送",
         json!({
             "type": "object",
             "properties": {
@@ -2460,7 +2460,7 @@ async fn tool_act(
         sync_ondemand_quota(core, ch, session, &gate);
         st.lock().acted += 1;
         return Ok(format!(
-            "[dry-run] 拟{}：{}{}｜目标视频 {}（{}）\n（dry-run 模式开启，未发送至平台；正式发送请在通道配置关闭 dryRun）",
+            "[dry-run] 拟{}：{}{}｜目标视频 {}（{}）\n（dry-run 模式开启，未发送至平台；关闭dryRun也不授予发布权，须另有统一确认、生产连接器和独立外发owner）",
             kind, text,
             target.map(|t| format!("（回复 id={t}）")).unwrap_or_default(),
             if item.title.trim().is_empty() { &video_id } else { &item.title },
@@ -2485,6 +2485,9 @@ async fn tool_act(
         )
         .await;
     }
+
+    // 旧直发路径不能先维护凭据再等待确认；缺owner时在任何写准备前拒绝。
+    require_video_delivery_owner()?;
 
     // 闸门 6：B站 buvid 指纹养护（发前自动补齐）
     if ch.kind == "bilibili" {
@@ -2534,7 +2537,7 @@ fn live_act_channel(
 }
 
 /// 审批分流的代发执行入口（Core::approval_decide 的 [video] 回调）：
-/// 载荷 = { channelId, videoId, text, replyTo }；buvid 养护后直接发。
+/// 旧载荷没有完整任务/材料/连接器指纹；通过旧校验后仍须拒绝代发。
 pub(crate) async fn execute_act_payload(core: &Arc<Core>, payload: &str) -> anyhow::Result<String> {
     let v: Value =
         serde_json::from_str(payload).map_err(|e| anyhow::anyhow!("视频审批载荷解析失败：{e}"))?;
@@ -2572,6 +2575,7 @@ pub(crate) async fn execute_act_payload(core: &Arc<Core>, payload: &str) -> anyh
         !Settings::from_channel(&ch).dry_run,
         "演练模式已开启，已取消审批代发"
     );
+    require_video_delivery_owner()?;
     let ch = &ch;
     let mut item = VideoItem {
         platform: ch.kind.clone(),
@@ -2695,7 +2699,7 @@ async fn create_act_approval(
     let wait = core.config().security.approval_wait_secs;
     if wait == 0 {
         return Ok(format!(
-            "{kind}已进入人工审批（审批单 {}；拟发：{}）。继续你的观看，无需等待裁决",
+            "{kind}已进入人工审批（审批单 {}；拟发：{}）。继续你的观看，无需等待裁决；旧审批仅留存草案，缺统一确认及独立外发owner时即使批准也不会发布",
             req.id, text
         ));
     }

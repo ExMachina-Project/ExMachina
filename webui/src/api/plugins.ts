@@ -5,22 +5,22 @@ import type { PluginCredentials, PluginDetail, PluginIndexEntry, PluginSummary }
 export const apiPlugins = {
   plugins: () => req<{ plugins: PluginSummary[] }>("/plugins"),
 
-  pluginDetail: (id: string) => req<PluginDetail>(`/plugins/${id}`),
+  pluginDetail: (id: string) => req<PluginDetail>(`/plugins/${encodeURIComponent(id)}`),
 
   setPluginEnabled: (id: string, enabled: boolean) =>
-    req<{ id: string; enabled: boolean }>(`/plugins/${id}`, {
+    req<{ id: string; enabled: boolean }>(`/plugins/${encodeURIComponent(id)}`, {
       method: "PUT",
       body: JSON.stringify({ enabled }),
     }),
 
   deletePlugin: (id: string) =>
-    req<{ id: string; removed: boolean }>(`/plugins/${id}`, { method: "DELETE" }),
+    req<{ id: string; removed: boolean }>(`/plugins/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   pluginCredentials: (id: string) =>
-    req<PluginCredentials>(`/plugins/${id}/credentials`),
+    req<PluginCredentials>(`/plugins/${encodeURIComponent(id)}/credentials`),
 
   setPluginCredentials: (id: string, credentials: Record<string, string>) =>
-    req<{ id: string; saved: boolean }>(`/plugins/${id}/credentials`, {
+    req<{ id: string; saved: boolean }>(`/plugins/${encodeURIComponent(id)}/credentials`, {
       method: "PUT",
       body: JSON.stringify({ credentials }),
     }),
@@ -34,7 +34,7 @@ export const apiPlugins = {
     }),
 
   updatePlugin: (id: string) =>
-    req<{ id: string; updated: boolean; message: string }>(`/plugins/${id}/update`, {
+    req<{ id: string; updated: boolean; message: string }>(`/plugins/${encodeURIComponent(id)}/update`, {
       method: "POST",
     }),
 };

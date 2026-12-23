@@ -504,6 +504,8 @@ impl super::AgentRuntime {
         tools: &[ToolSpec],
         max_chars: Option<usize>,
     ) -> anyhow::Result<()> {
+        // 新模式在call_llm发送检查点投影副本；这里不破坏可恢复的原始轮内wire。
+        if self.experiments.context_pruning { return Ok(()); }
         let Some(max_chars) = max_chars else {
             return Ok(());
         };

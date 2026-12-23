@@ -157,6 +157,10 @@ pub enum ToolName {
     /// 模型自行判断时机，把窗口外旧历史主动压成滚动摘要
     #[serde(rename = "context_compact")]
     ContextCompact,
+    #[serde(rename = "context_view")]
+    ContextView,
+    #[serde(rename = "context_prune")]
+    ContextPrune,
     /// 会话级任务清单（spec: agent-todo）：长任务自组织——全量重写条目（内容+状态），
     /// 清单非空时每轮注入系统提示（✅/🔄/⬜ 渲染），模型随时看到进度全景
     Todo,
@@ -199,6 +203,10 @@ pub enum ToolName {
     /// 子调用走 execute_named 全链（授权/审批/沙箱/脱敏/审计原样生效）。
     #[serde(rename = "programmatic")]
     Programmatic,
+    #[serde(rename = "device.audio.play")]
+    DeviceAudioPlay,
+    #[serde(rename = "device.camera.capture")]
+    DeviceCameraCapture,
 }
 
 impl ToolName {
@@ -228,6 +236,8 @@ impl ToolName {
             SkillManage,
             SkillRead,
             ContextCompact,
+            ContextView,
+            ContextPrune,
             Todo,
             MetaObserve,
             MetaPropose,
@@ -239,6 +249,8 @@ impl ToolName {
             RenderChart,
             ResearchReport,
             Programmatic,
+            DeviceAudioPlay,
+            DeviceCameraCapture,
         ]
     }
 
@@ -266,6 +278,8 @@ impl ToolName {
             ToolName::SkillManage => "skill_manage",
             ToolName::SkillRead => "skill_read",
             ToolName::ContextCompact => "context_compact",
+            ToolName::ContextView => "context_view",
+            ToolName::ContextPrune => "context_prune",
             ToolName::Todo => "todo",
             ToolName::MetaObserve => "meta_observe",
             ToolName::MetaPropose => "meta_propose",
@@ -277,6 +291,8 @@ impl ToolName {
             ToolName::RenderChart => "render_chart",
             ToolName::ResearchReport => "research_report",
             ToolName::Programmatic => "programmatic",
+            ToolName::DeviceAudioPlay => "device.audio.play",
+            ToolName::DeviceCameraCapture => "device.camera.capture",
         }
     }
 
@@ -294,6 +310,7 @@ impl ToolName {
                 | ToolName::MetaObserve
                 | ToolName::KnowledgeRead
                 | ToolName::SkillRead
+                | ToolName::ContextView
         )
     }
 
@@ -321,6 +338,8 @@ impl ToolName {
             "skill_manage" => Some(ToolName::SkillManage),
             "skill_read" => Some(ToolName::SkillRead),
             "context_compact" => Some(ToolName::ContextCompact),
+            "context_view" => Some(ToolName::ContextView),
+            "context_prune" => Some(ToolName::ContextPrune),
             "meta_observe" => Some(ToolName::MetaObserve),
             "meta_propose" => Some(ToolName::MetaPropose),
             "meta_build" => Some(ToolName::MetaBuild),
@@ -332,6 +351,8 @@ impl ToolName {
             "render_chart" => Some(ToolName::RenderChart),
             "research_report" => Some(ToolName::ResearchReport),
             "programmatic" => Some(ToolName::Programmatic),
+            "device.audio.play" => Some(ToolName::DeviceAudioPlay),
+            "device.camera.capture" => Some(ToolName::DeviceCameraCapture),
             _ => None,
         }
     }
@@ -364,6 +385,8 @@ impl ToolName {
             ToolName::SkillManage,
             ToolName::SkillRead,
             ToolName::ContextCompact,
+            ToolName::ContextView,
+            ToolName::ContextPrune,
             ToolName::Todo,
             ToolName::MetaObserve,
             ToolName::MetaPropose,
@@ -665,10 +688,17 @@ pub struct TemplateInfo {
     pub kind: String,
 }
 
+/// 缺省只兼容旧层级组；未知类型必须反序列化失败，不能降格执行。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupType { #[default] Hierarchical, Peer }
+
 /// 智能体组元数据：组是隔离与切换的基本单位（docs/09）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupMeta {
+    #[serde(default)]
+    pub group_type: GroupType,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -699,6 +729,15 @@ pub struct GroupMeta {
 }
 
 impl GroupMeta {
+    pub fn validate_members(&self, members: &[AgentDefinition]) -> anyhow::Result<()> {
+        if self.group_type == GroupType::Peer {
+            anyhow::ensure!(!self.builtin && self.primary.is_none(), "平级组不能是内置组或设置固定primary");
+            let ids: std::collections::BTreeSet<_> = members.iter().map(|member| &member.identifier).collect();
+            anyhow::ensure!(members.len() >= 2 && ids.len() == members.len(), "平级组须至少两位不重复成员");
+            anyhow::ensure!(!self.self_optimize_enabled(), "平级协作不授予自动修改编成权");
+        }
+        Ok(())
+    }
     /// 自我优化是否生效：显式开启才生效（缺省/None = 关）
     pub fn self_optimize_enabled(&self) -> bool {
         self.self_optimize.unwrap_or(false)
@@ -841,6 +880,12 @@ pub struct SessionLedger {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
+    /// 新会话由registry捕获；旧会话缺省层级语义，转换组不能改绑旧会话。
+    #[serde(default)]
+    pub group_type: GroupType,
+    /// 只冻结执行类型/primary及当时模型默认，不是当前管理权限。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_snapshot: Option<GroupMeta>,
     pub id: String,
     pub title: String,
     pub status: String,
@@ -941,6 +986,7 @@ pub struct ChatMessage {
 
 /// 入站附件条目（im-inbound-attach）：随 user 消息落库的媒体元数据
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct InboundAttachment {
     /// image | voice | file
     pub kind: String,
@@ -948,6 +994,10 @@ pub struct InboundAttachment {
     pub path: String,
     /// 原始文件名（展示层 caption / 下载名）
     pub name: String,
+    /// Original receiving session, assigned by the host before persistence.
+    /// Fork/copy preserves this value; a parent relation is not a read grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session: Option<String>,
 }
 
 // ---------------------------------------------------------------- 会话检索（session-search）
@@ -1332,6 +1382,45 @@ pub fn new_id() -> String {
 
 // ---------------------------------------------------------------- 技能包（SKILL.md 通用格式）
 
+/// 学习来源的冻结私域；摘要不含消息正文，也不是可脱离当前Store使用的授权票据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LearningSourceScope {
+    pub version: u32,
+    pub source_session: String,
+    pub source_created_at: String,
+    /// 宿主在来源写入时签发的耐久代际；旧缺证明记录只可治理，读取不得补签。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_generation: Option<String>,
+    pub domain: String,
+    /// 缺项目、派生或协作会话不能被猜测扩散到同名组的其他会话。
+    pub session_only: bool,
+    /// 个体候选在提交时冻结登记定义与组代际；摘要本身不是当前登记或执行授权。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<LearningAgentScope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LearningAgentScope {
+    pub version: u32,
+    pub identifier: String,
+    pub definition: String,
+    /// 由宿主耐久登记签发；旧摘要缺此字段可被读取治理，但不能补作当前授权。
+    #[serde(default)]
+    pub registration: String,
+    /// 组的登记代际；独立个体没有组登记，不能拿侧栏补值。
+    pub group_created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "binding", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SkillVisibility {
+    /// 仅显式全局治理批准的学习候选使用；不是由空agents推断。
+    Global,
+    Scoped(LearningSourceScope),
+}
+
 /// 技能包：任务目标命中触发词时，把指令注入相关个体的派发指令。
 /// 存储格式 = SKILL.md（YAML frontmatter + Markdown 正文=instructions，跨工具通用标准）；
 /// 旧 `*.json` 单文件仍可读（热转换，迁移零成本）。热装载，扩编不写代码。
@@ -1367,7 +1456,7 @@ pub struct SkillDef {
     /// 最近一次使用时间（ISO）
     #[serde(default)]
     pub last_used_at: String,
-    /// 来源：manual（手工）/ agent（智能体沉淀）/ import（外部导入）
+    /// 来源：manual / agent / import / learning；标签本身不授予读取或发布权。
     #[serde(default)]
     pub source: String,
     /// 单调递增版本号（capability-parity 6.5 受控写入）：每次成功更新 +1，
@@ -1377,6 +1466,9 @@ pub struct SkillDef {
     /// 最近一次版本变更时间（ISO）
     #[serde(default)]
     pub updated_at: String,
+    /// 缺字段的手工/导入技能保留兼容；旧learning技能缺范围时拒绝自动/模型读取。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<SkillVisibility>,
 }
 
 impl SkillDef {
@@ -1387,6 +1479,21 @@ impl SkillDef {
     pub fn matches(&self, text: &str) -> bool {
         crate::skill_selection::skill_match_score(self, text) > 0
     }
+}
+
+/// 管理面内容编辑：不可通过编辑请求替换source、冻结visibility或创建身份。
+/// 可选字段缺席时保留原值；expectedVersion在同一技能写锁内比较，删除后不能隐式新建。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SkillContentUpdate {
+    pub expected_version: u64,
+    pub name: String,
+    pub instructions: String,
+    pub description: Option<String>,
+    pub triggers: Option<Vec<String>>,
+    pub agents: Option<Vec<String>>,
+    pub required_tools: Option<Vec<String>>,
+    pub dependencies: Option<Vec<String>>,
 }
 
 /// 协议文档（`<组目录>/protocol/*.md`）：frontmatter 元数据 + 正文。
@@ -1691,7 +1798,7 @@ pub struct EventTrigger {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnSnapshot {
-    /// `{sessionId}:{turn}`
+    /// 旧记录为 `{sessionId}:{turn}`；撤销后轮号可复用，新记录追加本次快照的唯一代号。
     pub id: String,
     pub session_id: String,
     /// 轮次序号（从 1 递增）

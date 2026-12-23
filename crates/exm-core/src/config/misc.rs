@@ -237,7 +237,7 @@ impl Default for CompactionConfig {
 }
 
 /// 物理设备连接实验配置。默认关闭；关闭时不扫描、不连接、不向 Agent 暴露动作。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceConnectivityConfig {
     #[serde(default)]
@@ -259,6 +259,23 @@ pub struct DeviceConnectivityConfig {
 }
 
 impl DeviceConnectivityConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.clone().bounded() == *self, "experiments.deviceConnectivity 资源上限无效");
+        Ok(())
+    }
+
+    /// 管理配置按字段合并；省略保留，null/未知字段/错误类型或超限不静默回默认。
+    pub fn patched(&self, patch: &serde_json::Value) -> anyhow::Result<Self> {
+        self.validate()?;
+        let object = patch.as_object().ok_or_else(|| anyhow::anyhow!("deviceConnectivity 必须为对象"))?;
+        let mut merged = serde_json::to_value(self)?;
+        for (name, value) in object {
+            anyhow::ensure!(merged.get(name).is_some() && !value.is_null(), "deviceConnectivity 字段无效");
+            merged[name] = value.clone();
+        }
+        let next: Self = serde_json::from_value(merged)?; next.validate()?; Ok(next)
+    }
+
     /// 对直接编辑配置文件的输入施加硬资源上限（schema 范围不是安全边界）。
     pub fn bounded(mut self) -> Self {
         self.max_discovery_secs = self.max_discovery_secs.clamp(1, 300);
@@ -331,6 +348,16 @@ pub struct ExperimentsConfig {
     /// 主动把指定范围历史压成滚动摘要。关闭时仍用条数阈值的自动压缩。
     #[serde(default)]
     pub dynamic_compaction: bool,
+    /// 片段投影实验；只改变模型视图，不删除原始历史。
+    #[serde(default)]
+    pub context_pruning: bool,
+    #[serde(default)]
+    pub context_pruning_limits: ContextPruningLimits,
+    /// 会话临时指令账本，独立于长期记忆和上下文投影；默认不维护、不注入。
+    #[serde(default)]
+    pub instruction_memory: bool,
+    #[serde(default)]
+    pub instruction_memory_limits: InstructionMemoryLimits,
     /// 智能体组共享上下文：派发子个体时携带组主会话的滚动摘要与最近对话窗口，
     /// 子个体不再只有 objective 孤岛视角。会放大每轮派发的 token 开销。
     #[serde(default)]
@@ -367,9 +394,65 @@ pub struct ExperimentsConfig {
 }
 
 impl ExperimentsConfig {
+    pub fn validate_context_policy(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.context_pruning || (!self.dynamic_compaction && !self.sliding_context_window),
+            "contextPruning 与 dynamicCompaction/slidingContextWindow 互斥；原配置未修改");
+        self.context_pruning_limits.validate()?;
+        self.instruction_memory_limits.validate()
+    }
     pub(super) fn bounded_device_connectivity(mut self) -> Self {
         self.device_connectivity = self.device_connectivity.bounded();
         self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContextPruningLimits {
+    pub max_candidates: usize,
+    pub max_calls: u32,
+    pub timeout_ms: u64,
+    pub max_input_chars: usize,
+    pub max_output_tokens: u32,
+    pub cooldown_ms: u64,
+}
+impl Default for ContextPruningLimits {
+    fn default() -> Self { Self { max_candidates: 32, max_calls: 2, timeout_ms: 15_000,
+        max_input_chars: 32_768, max_output_tokens: 2048, cooldown_ms: 30_000 } }
+}
+impl ContextPruningLimits {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!((1..=32).contains(&self.max_candidates) && (1..=2).contains(&self.max_calls)
+            && (1..=15_000).contains(&self.timeout_ms) && (256..=32_768).contains(&self.max_input_chars)
+            && (64..=2048).contains(&self.max_output_tokens) && (1000..=300_000).contains(&self.cooldown_ms),
+            "contextPruningLimits 超过治理硬上限");
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct InstructionMemoryLimits {
+    pub max_entries: usize,
+    pub max_entry_chars: usize,
+    pub max_total_chars: usize,
+    pub max_input_chars: usize,
+    pub max_calls: u32,
+    pub timeout_ms: u64,
+    pub max_output_tokens: u32,
+}
+impl Default for InstructionMemoryLimits {
+    fn default() -> Self { Self { max_entries: 64, max_entry_chars: 1000, max_total_chars: 8000,
+        max_input_chars: 16_384, max_calls: 2, timeout_ms: 10_000, max_output_tokens: 2048 } }
+}
+impl InstructionMemoryLimits {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!((1..=64).contains(&self.max_entries) && (1..=1000).contains(&self.max_entry_chars)
+            && (1..=8000).contains(&self.max_total_chars) && self.max_entry_chars <= self.max_total_chars
+            && (256..=16_384).contains(&self.max_input_chars) && (1..=2).contains(&self.max_calls)
+            && (1..=10_000).contains(&self.timeout_ms) && (64..=2048).contains(&self.max_output_tokens),
+            "instructionMemoryLimits 超过维护硬上限");
+        Ok(())
     }
 }
 

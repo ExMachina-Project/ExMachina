@@ -32,6 +32,7 @@ pub async fn get_target(State(st): State<AppState>) -> impl IntoResponse {
                 "mode": "group",
                 "id": st.core.active_group(),
                 "name": meta.as_ref().map(|m| m.name.clone()),
+                "groupType": meta.as_ref().map(|m| m.group_type),
                 "primary": meta.and_then(|m| m.primary),
             }))
             .into_response()

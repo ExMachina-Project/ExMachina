@@ -143,28 +143,6 @@ pub(crate) fn expected_scope_of(core: &exm_core::Core, target: &str) -> Option<S
     group.filter(|g| core.group_meta(g).is_some())
 }
 
-/// 切换全局交互上下文到通道绑定目标（单智能体或组），返回是否发生了切换。
-/// 目标不存在/未配置时不动当前上下文（回落调用方各自的默认）。
-pub(crate) fn switch_context_to(core: &exm_core::Core, target: &str) -> bool {
-    let (single, group) = parse_target(target);
-    if let Some(id) = single {
-        if core.registry().active_single().as_deref() != Some(id.as_str()) {
-            return core.registry().set_active_single(Some(&id)).is_ok();
-        }
-        return false;
-    }
-    if let Some(g) = group {
-        // 进入组模式前清掉单智能体上下文（set_active_group 不清，会残留 single 模式）
-        if core.registry().single_mode() {
-            let _ = core.registry().set_active_single(None);
-        }
-        if g != core.active_group() && core.group_meta(&g).is_some() {
-            return core.registry().set_active_group(&g).is_ok();
-        }
-    }
-    false
-}
-
 /// 通道绑定目标是否存在（校验用）：单智能体查 singles 表，组查组表
 pub(crate) fn target_exists(core: &exm_core::Core, target: &str) -> bool {
     let (single, group) = parse_target(target);
@@ -248,12 +226,12 @@ pub(crate) fn caps(kind: &str) -> ChannelCaps {
     }
 }
 
-/// 媒体降级决策：平台支持则原生直发；否则按类型降级（spec: 图片→链接/文本描述、文件→链接、语音→文本摘要）
+/// 仅描述平台格式能力，不代表已装配连接器、用户确认或媒体外发授权。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaFallback {
-    /// 平台原生直发
+    /// 平台协议支持；不能据此调用上传或发送
     Native,
-    /// 降级：文本描述 + 可访问链接（由调用方拼装）
+    /// 无原生格式能力；只报告缺口，不编造链接
     LinkNote,
 }
 

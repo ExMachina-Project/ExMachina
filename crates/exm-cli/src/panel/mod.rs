@@ -582,7 +582,7 @@ impl Panel {
     ) -> anyhow::Result<Flow> {
         let body = line.trim().trim_start_matches('/');
         let (name, raw_args) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
-        if crate::command_cmd::is_extension(name) {
+        if crate::command_cmd::is_service_command(name) {
             use exm_core::command::{CommandEntry, CommandOutputFormat};
             let directory =
                 crate::command_cmd::directory(core, CommandEntry::Tui, Some(&state.session_id))?;
@@ -609,6 +609,30 @@ impl Panel {
             );
             return Ok(Flow::Continue);
         }
+        if let Some(input) = body.strip_prefix("devices").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+            let context = core.local_device_context(&state.session_id,exm_core::command::CommandEntry::Tui)?;
+            println!("{}", core.device_command(&context,input).await?);
+            return Ok(Flow::Continue);
+        }
+        if let Some(input) = body.strip_prefix("media").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+            let entered = tokio::time::Instant::now();
+            let context = core.local_media_context(&state.session_id, exm_core::command::CommandEntry::Tui)?;
+            println!("{}", core.media_command_entered(&context, input, entered).await?);
+            return Ok(Flow::Continue);
+        }
+        if let Some(input) = body.strip_prefix("context prune").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+            let project = core.store.get_session(&state.session_id)?.and_then(|session| session.workspace).ok_or_else(|| anyhow::anyhow!("原会话缺少冻结项目"))?;
+            let context = exm_core::command_service::CommandTransportContext { entry: exm_core::command::CommandEntry::Tui,
+                actor: exm_core::command::CommandActor { id: "local-console".into(), kind: exm_core::command::CommandActorKind::User, roles: vec!["owner".into()] },
+                authenticated: true, session: Some(state.session_id.clone()), project: Some(project), flow: None, capabilities: Vec::new() };
+            println!("{}", core.context_pruning_command(&context, input).await?);
+            return Ok(Flow::Continue);
+        }
+        if let Some(input) = body.strip_prefix("instructions").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+            let context = core.local_instruction_context(&state.session_id, exm_core::command::CommandEntry::Tui)?;
+            println!("{}", core.instruction_command(&context, input).await?);
+            return Ok(Flow::Continue);
+        }
         let tokens = tokenize(body);
         if tokens.is_empty() {
             self.print_help(core, state);
@@ -632,6 +656,15 @@ impl Panel {
                 self.print_banner();
             }
             "status" => self.print_status(core, state),
+            "peer" => {
+                // 使用原文而非tokenize后的JSON，避免去引号改变CAS裁决载荷。
+                let input = body.get(tokens[0].len()..).unwrap_or("").trim();
+                let workspace = self.workspace.canonicalize()?.to_string_lossy().into_owned();
+                let context = exm_core::command_service::CommandTransportContext { entry: exm_core::command::CommandEntry::Tui,
+                    actor: exm_core::command::CommandActor { id: "local-console".into(), kind: exm_core::command::CommandActorKind::User, roles: vec!["owner".into()] },
+                    authenticated: true, session: Some(state.session_id.clone()), project: Some(workspace), flow: None, capabilities: Vec::new() };
+                println!("{}", core.peer_command(&context, input).await?);
+            }
             "quiet" => {
                 match rest.first().map(|s| s.as_str()) {
                     Some("on") | Some("1") | Some("true") => self.quiet = true,
@@ -897,7 +930,7 @@ impl Panel {
                 } else {
                     // 规范路径（capability-parity 3.6「真实回执」）：不再只发
                     // receipt 形状的事件——那没有 admit，轮次根本收不到引导。
-                    match core.admit_steering(&state.session_id, &instruction, Some("cli")) {
+                    match core.admit_local_user_steering(&state.session_id, &instruction, exm_core::command::CommandEntry::Tui, Some("cli")) {
                         Ok(exm_core::SteeringAdmission::Running) => {
                             // admit_steering 内部已发 steering.accepted 事件并落库，
                             // 此处只做终端回执（与 REST /steer 202 同语义）

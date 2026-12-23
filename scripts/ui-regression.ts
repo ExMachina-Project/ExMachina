@@ -5,7 +5,7 @@ import fs from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium, type Page, type Route, type WebSocketRoute } from "playwright-core";
+import { chromium, type BrowserContext, type Locator, type Page, type Request, type Route, type WebSocketRoute } from "playwright-core";
 import { createServer } from "vite";
 import type {} from "../desktop/src/native";
 import type { ChatMessage, Session, SessionSearchHit, SessionSnapshot } from "../webui/src/types";
@@ -13,12 +13,53 @@ import type { ClientIdentity, ClientIdentityPreview } from "../webui/src/api/cor
 import type { ModelRouting } from "../webui/src/modelRouting";
 import type { CollaborationPage, CollaborationRoom, CollaborationTurnInput } from "../client/src/api/collaborations";
 import { prepareArtifactDirectory } from "./artifact-output";
+import { createUiFixtureCaches } from "./ui-fixture-cache";
+import { retireFixturePage, runIsolatedUiCase, within } from "./ui-runner-lifecycle";
+import { emptyMemoryGraphFixture, memoryGraphFixture, memoryGraphScopeRepairFixture, MEMORY_GRAPH_SCOPE_REPAIR_FEATURE } from "./fixtures/memory-graph";
+import { peerFixture } from "./fixtures/peer";
+import { registerFlowPeerRegressions } from "./fixtures/flow-peer-regression";
+import { registerPeerManagementRegressions } from "./fixtures/peer-management-regression";
+import { registerMaintenanceScopeRegressions } from "./fixtures/maintenance-scope-regression";
+import { registerDeviceManagementRegressions } from "./fixtures/device-management-regression";
+import { confirmButton, settledModal } from "./fixtures/settled-modal";
+import { registerConsoleDetailRegressions } from "./fixtures/console-detail-regression";
+import { registerConsoleScopeRegressions } from "./fixtures/console-scope-regression";
+import { registerConsoleFinalRegressions } from "./fixtures/console-final-regression";
+import { registerMemoryManagementRegressions } from "./fixtures/memory-management-regression";
+import { registerChannelPerformanceRegressions } from "./fixtures/channel-performance-regression";
+import { nonAuthenticationWrites } from "./fixtures/request-oracle";
+import { contextPruningFixture, contextPruningOriginal, contextRecoveryFixture } from "./fixtures/context-pruning";
+import { instructionFixture } from "./fixtures/instructions";
+import { deviceFixture } from "./fixtures/devices";
+import { mediaFixture } from "./fixtures/media";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const screenshotDir = await prepareArtifactDirectory(process.env.UI_SCREENSHOT_DIR, root);
+const fixtureCaches = await createUiFixtureCaches(root);
+console.log(`UI fixture caches (exclusive, retained): ${JSON.stringify(fixtureCaches)}`);
+const unmockedApiRequests: string[] = [];
+const observedApiRequests: { test: string; phase: string; client: string; method: string; path: string; page: string }[] = [];
+let activeTestName = "runner startup";
 const servers = await Promise.all(["webui", "desktop"].map((client) => createServer({
   root: path.join(root, client),
   configFile: path.join(root, client, "vite.config.ts"),
+  cacheDir: client === "webui" ? fixtureCaches.webui : fixtureCaches.desktop,
+  plugins: [{ name: "ui-fixture-no-backend", configResolved(config) { config.server.proxy = {}; }, configureServer(server) {
+    server.httpServer?.prependListener("upgrade", (request, socket) => {
+      if (!/^\/(?:api|ws)(?:\/|\?|$)/.test(request.url ?? "")) return;
+      unmockedApiRequests.push(`${client}:upgrade:${request.url ?? ""}`);
+      socket.end("HTTP/1.1 599 Unmocked fixture upgrade\r\nConnection: close\r\n\r\n");
+    });
+    server.middlewares.use((request, response, next) => {
+      if (!/^\/(?:api|ws)(?:\/|\?|$)/.test(request.url ?? "")) return next();
+      unmockedApiRequests.push(`${client}:${JSON.stringify({ path: request.url ?? "", method: request.method,
+        test: activeTestName, phase: fixturePhase, referer: request.headers.referer ?? null, origin: request.headers.origin ?? null,
+        fetchMode: request.headers["sec-fetch-mode"] ?? null, fetchDest: request.headers["sec-fetch-dest"] ?? null,
+        remotePort: request.socket.remotePort })}`);
+      response.statusCode = 599; response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify({ error: "Unmocked fixture request; no backend is available" }));
+    });
+  } }],
   server: { host: "127.0.0.1", port: 0, strictPort: false },
   logLevel: "error",
 })));
@@ -29,6 +70,7 @@ await Promise.all(servers.map((server) => server.listen()));
 const [base, desktopBase] = servers.map((server) => `http://127.0.0.1:${(server.httpServer!.address() as AddressInfo).port}`);
 
 const ledger = { task: { goal: "fixture", acceptance: ["works"], constraints: [], forbidden: [], priorities: [] }, evidence: { confirmed: [], gaps: [] }, risk: { openAssertions: [], impact: [], revertPaths: [], blockers: [] } };
+const emptyLedger = { task: { goal: "", acceptance: [], constraints: [], forbidden: [], priorities: [] }, evidence: { confirmed: [], gaps: [] }, risk: { openAssertions: [], impact: [], revertPaths: [], blockers: [] } };
 const makeSession = (id: string, workspace = "/fixture/project"): Session => ({ id, title: `Conversation ${id}`, groupId: "single:machina", workspace, status: "active", running: false, ledger, createdAt: "2026-11-16T00:00:00Z", updatedAt: "2026-11-16T00:00:00Z" });
 const message = (id: string, text: string): ChatMessage => ({ id: `msg-${text}`, sessionId: id, role: "orchestrator", statements: [{ tag: "报告", text }], createdAt: "2026-11-16T00:00:00Z" });
 const makeSearchHit = (sessionId: string, title: string, messageId: string, text: string): SessionSearchHit => ({
@@ -52,33 +94,146 @@ const schema = { configVersion: 1, groups: [{ key: "runtime", label: "运行时"
 
 type Fulfill = (body: unknown, status?: number) => Promise<void>;
 type Handler = (route: Route, fulfill: Fulfill) => Promise<void> | void;
-async function fixture(desktop = false, viewport = { width: 1440, height: 900 }, virtualClock = false) {
-  const context = await browser.newContext({ viewport });
+let closedFixtureDiagnostic: unknown = null;
+let fixturePhase = "idle";
+const testContexts = new Set<BrowserContext>();
+const contextClosures = new WeakMap<BrowserContext, Promise<void>>();
+let acceptingFixtures = false;
+let runnerUnavailable: string | null = null;
+async function closeFixtureContext(context: BrowserContext): Promise<void> {
+  let closing = contextClosures.get(context);
+  if (!closing) {
+    closing = context.close();
+    contextClosures.set(context, closing);
+  }
+  await within(closing, 5_000, () => "Fixture context did not close within 5 seconds");
+}
+async function failureDom(page: Page) {
+  return page.evaluate(async (url) => {
+    const { useExm } = await import(url) as typeof import("../webui/src/store"); const state = useExm.getState();
+    return { url: location.href,
+    store: { sessionId: state.sessionId, selectionRevision: state.sessionSelectionRevision, loading: state.sessionLoading,
+      connected: state.wsConnected, running: state.running, liveOrch: state.liveOrch, liveThinking: state.liveThinking,
+      liveParts: state.liveParts, history: state.sessionHistory },
+    trace: (window as Window & { __EXM_REGRESSION_TRACE__?: unknown[] }).__EXM_REGRESSION_TRACE__ ?? [],
+    flowText: document.querySelector<HTMLElement>(".flows-messages")?.innerText.slice(0, 2500) ?? null,
+    dialogs: Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"]')).map((element) => ({ html: element.outerHTML.slice(0, 10000) })),
+    inputs: Array.from(document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input,textarea')).filter((element) => element.getClientRects().length)
+      .map((element) => ({ type: element.type, label: element.getAttribute("aria-label"), hiddenBy: element.closest('[aria-hidden="true"]')?.outerHTML.slice(0, 300) ?? null, value: element.value, html: element.outerHTML.slice(0, 500) })),
+    alerts: Array.from(document.querySelectorAll<HTMLElement>('[role="alert"], [data-testid="instruction-memory-panel"]')).map((element) => element.innerText.slice(0, 1800)),
+    boards: Array.from(document.querySelectorAll<HTMLElement>('[data-testid="peer-board"], [data-testid="flow-peer-workspace"], [data-testid="flow-peer-observation"]'))
+      .map((element) => ({ testId: element.dataset.testid, html: element.outerHTML.slice(0, 5000) })),
+    buttons: Array.from(document.querySelectorAll<HTMLElement>('button')).filter((element) => element.getClientRects().length)
+      .map((element) => ({ text: element.innerText, label: element.getAttribute("aria-label"), disabled: element.hasAttribute("disabled"), html: element.outerHTML.slice(0, 500) })).slice(-30),
+  }; }, storeUrl(page)).catch((cause: unknown) => ({ diagnosticError: String(cause) }));
+}
+interface BootDiagnostic {
+  phase: string;
+  document: unknown;
+  routedSocketCount: number;
+  assets: { pending: { url: string; kind: string; startedMs: number }[]; completed: { url: string; status: number; atMs: number }[];
+    failed: { url: string; error: string; atMs: number }[]; untracked: number; consoles: string[] };
+  requests: { path: string; method: string }[];
+  errors: string[];
+}
+async function bootDocument(page: Page): Promise<unknown> {
+  // 启动失败时绝不能import store来诊断：入口依赖本身可能尚未返回/执行。
+  return within(page.evaluate(() => ({ url: location.href, ready: document.readyState,
+    root: document.getElementById("root")?.innerHTML.slice(0, 1800) ?? null,
+    body: document.body?.innerText.slice(0, 800) ?? null,
+    scripts: Array.from(document.scripts, (script) => script.src),
+  })), 1_000, () => "Boot document diagnostics did not finish within 1 second")
+    .catch((error: unknown) => ({ diagnosticError: String(error) }));
+}
+async function fixture(desktop = false, viewport = { width: 1440, height: 900 }, virtualClock = false, openInitialSession = true,
+  beforeNavigate?: (page: Page) => Promise<void>) {
+  assert.ok(acceptingFixtures, "A retired browser case cannot create another fixture");
+  const context = await browser.newContext({ viewport, serviceWorkers: "block" });
+  testContexts.add(context);
+  context.on("close", () => testContexts.delete(context));
+  if (!acceptingFixtures) { await closeFixtureContext(context); throw new Error("Browser case expired while creating its context"); }
+  let closing = false;
+  await context.route("**/*", async (route) => {
+    const origin = new URL(route.request().url()).origin;
+    if (origin !== (desktop ? desktopBase : base)) return route.abort("blockedbyclient");
+    return route.continue();
+  });
   const page = await context.newPage();
   page.setDefaultTimeout(10_000);
   page.setDefaultNavigationTimeout(30_000);
   const errors: string[] = [];
+  const bootStarted = performance.now();
+  const pendingAssets = new Map<Request, { url: string; kind: string; startedMs: number }>();
+  const completedAssets: BootDiagnostic["assets"]["completed"] = [];
+  const failedAssets: BootDiagnostic["assets"]["failed"] = [];
+  const bootConsoles: string[] = [];
+  let untrackedAssets = 0;
+  const assetUrl = (request: Request) => { const url = new URL(request.url()); return `${url.pathname}${url.search}`; };
+  const isAsset = (request: Request) => ["document", "script", "stylesheet"].includes(request.resourceType());
+  page.on("request", (request) => {
+    if (!isAsset(request)) return;
+    if (pendingAssets.size >= 128) { untrackedAssets += 1; return; }
+    pendingAssets.set(request, { url: assetUrl(request), kind: request.resourceType(), startedMs: Math.round(performance.now() - bootStarted) });
+  });
+  page.on("response", (response) => {
+    if (!isAsset(response.request())) return;
+    if (completedAssets.length >= 80) completedAssets.shift();
+    completedAssets.push({ url: assetUrl(response.request()), status: response.status(), atMs: Math.round(performance.now() - bootStarted) });
+  });
+  page.on("requestfinished", (request) => pendingAssets.delete(request));
+  page.on("requestfailed", (request) => {
+    pendingAssets.delete(request);
+    if (!isAsset(request)) return;
+    if (failedAssets.length >= 40) failedAssets.shift();
+    failedAssets.push({ url: assetUrl(request), error: request.failure()?.errorText ?? "unknown", atMs: Math.round(performance.now() - bootStarted) });
+  });
+  page.on("console", (entry) => {
+    if (!["error", "warning"].includes(entry.type())) return;
+    if (bootConsoles.length >= 20) bootConsoles.shift();
+    bootConsoles.push(`${entry.type()}: ${entry.text().slice(0, 800)}`);
+  });
   const state = {
     sessions: [makeSession("a"), makeSession("b")], archivedSessions: [] as Session[], messages: { a: [], b: [] } as Record<string, ChatMessage[]>,
     approvals: [] as { id: string; sessionId: string; agentId: string; command: string; status?: string }[],
     sockets: [] as WebSocketRoute[], requests: [] as { path: string; method: string; body: unknown; workspace?: string; query: Record<string, string> }[],
+    frames: [] as { url: string; text: string }[],
     chat: null as Handler | null, overrides: new Map<string, Handler>(),
     pong: true, pings: 0, fileContent: "fn main() {}\n", saved: "", workspace: "/fixture/project",
     config: structuredClone(config), target: { mode: "single", id: "machina", name: "Fixture Agent", primary: "machina" },
+    memoryGraphScopeRepair: false, // 专用用例逐次 opt-in；不改变既有健康/图夹具能力。
   };
-  page.on("pageerror", (error) => errors.push(error.stack ?? error.message));
+  const watchPage = (owned: Page) => {
+    owned.setDefaultTimeout(10_000); owned.setDefaultNavigationTimeout(30_000);
+    owned.on("request", (request) => {
+      let url: URL; try { url = new URL(request.url()); } catch { return; }
+      if (!/^\/api(?:\/|$)/.test(url.pathname)) return;
+      if (observedApiRequests.length >= 160) observedApiRequests.shift();
+      observedApiRequests.push({ test: activeTestName, phase: fixturePhase, client: owned.url().startsWith(desktopBase) ? "desktop" : "webui",
+        method: request.method(), path: `${url.pathname}${url.search}`, page: owned.url() });
+    });
+    owned.on("websocket", (socket) => socket.on("framereceived", ({ payload }) => {
+      if (state.frames.length >= 40) state.frames.shift(); state.frames.push({ url: socket.url(), text: String(payload).slice(0, 800) });
+    }));
+    owned.on("pageerror", (error) => errors.push(error.stack ?? error.message));
+  };
+  watchPage(page);
   if (virtualClock) await page.clock.install();
-  await page.addInitScript(() => {
+  await context.addInitScript((origin) => {
+    if (location.origin !== origin) return;
     localStorage.setItem("exm.key", "fixture");
     localStorage.setItem("exm.sfx", "0");
     window.__EXM_GATEWAY__ = { url: location.origin, key: "fixture", remote: true };
-  });
-  await page.route("**/api/**", async (route) => {
+  }, desktop ? desktopBase : base);
+  await context.route("**/api/**", async (route) => {
+    if (closing) return route.abort("aborted");
     const url = new URL(route.request().url());
     if (!url.pathname.startsWith("/api/")) return route.continue();
     const p = url.pathname.slice(4);
     state.requests.push({ path: p, method: route.request().method(), body: route.request().postData() ? route.request().postDataJSON() as unknown : null, workspace: route.request().headers()["x-exm-workspace"], query: Object.fromEntries(url.searchParams.entries()) });
-    const fulfill = async (body: unknown, status = 200) => { await route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) }); };
+    const fulfill = async (body: unknown, status = 200) => {
+      if (closing) { await route.abort("aborted").catch(() => undefined); return; }
+      await route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+    };
     const override = state.overrides.get(p);
     if (override) return override(route, fulfill);
     if (/\/sessions\/[^/]+\/chat$/.test(p)) return state.chat ? state.chat(route, fulfill) : fulfill({ accepted: true }, 202);
@@ -99,7 +254,7 @@ async function fixture(desktop = false, viewport = { width: 1440, height: 900 },
     if (p === "/target" && route.request().method() === "PUT") { Object.assign(state.target, route.request().postDataJSON() as object); return fulfill({ ok: true }); }
     if (p === "/config" && route.request().method() === "PUT") { Object.assign(state.config, route.request().postDataJSON() as object); return fulfill({ ok: true }); }
     const approval = p.match(/^\/approvals\/([^/]+)\/(approve|deny)$/);
-    if (approval) { state.approvals = state.approvals.filter((item) => item.id !== approval[1]); return fulfill({ id: approval[1], status: approval[2] === "approve" ? "executed" : "denied" }); }
+    if (approval) { const original = state.approvals.find((item) => item.id === approval[1]); state.approvals = state.approvals.filter((item) => item.id !== approval[1]); return fulfill({ ...original, id: approval[1], status: approval[2] === "approve" ? "executed" : "denied" }); }
     if (p === "/fs/list") return fulfill({ path: "", entries: [
       { name: "src", path: "src", dir: true, size: 0 }, { name: "main.rs", path: "src/main.rs", dir: false, size: state.fileContent.length },
     ] });
@@ -136,17 +291,26 @@ async function fixture(desktop = false, viewport = { width: 1440, height: 900 },
       "/workspace": (() => {
         const header = route.request().headers()["x-exm-workspace"];
         return { workspace: header ? decodeURIComponent(header) : state.workspace, explicit: null, scoped: Boolean(header) };
-      })(), "/health": { ok: true, mock: true, agents: 1, features: ["session-workspace-v1", "session-target-v1", "operation-scope-v1"] },
+      })(), "/health": { ok: true, mock: true, agents: 1, features: ["session-workspace-v1", "session-target-v1", "operation-scope-v1", "approval-target-v1",
+        "memory-graph-query-v1", "memory-graph-edit-v1", "memory-graph-reopen-v1", "memory-graph-export-v1", "memory-graph-status-v1", "memory-graph-source-v1", "memory-graph-migration-v1",
+        ...(state.memoryGraphScopeRepair ? [MEMORY_GRAPH_SCOPE_REPAIR_FEATURE] : [])] },
       "/version": { version: "0.7.0", gitHash: "fixture" }, "/audit": { items: [] },
       "/approvals": (() => {
         const workspace = url.searchParams.get("workspace");
-        return workspace ? state.approvals.filter((approval) => state.sessions.find((session) => session.id === approval.sessionId)?.workspace === workspace) : state.approvals;
+        const target = url.searchParams.get("target");
+        const status = url.searchParams.get("status");
+        return state.approvals.filter((approval) => (!workspace || state.sessions.find((session) => session.id === approval.sessionId)?.workspace === workspace)
+          && (!target || state.sessions.find((session) => session.id === approval.sessionId)?.groupId === target)
+          && (!status || (approval.status ?? "pending") === status));
       })(),
       "/workbench/tree": { root: "/fixture", count: 0, nodes: [] },
       "/selfcheck": { ok: true, overall: "ok", items: [], errors: 0, warns: 0 },
       "/plugins": { plugins: [] }, "/skills": [], "/cron": [], "/cron/runs": [], "/memory/stats": { memory: { total: 0, pinned: 0, byKind: {} }, agentStats: [] }, "/memory": [], "/knowledge": { items: [], total: 0 }, "/channels": [], "/channels/flows": [],
       // These APIs return named envelopes (not bare arrays); keep empty-state fixtures on contract.
-      "/skills/deleted": { skills: [] }, "/memory/forgotten": { entries: [] },
+      "/skills/deleted": { skills: [] }, "/memory/forgotten": { entries: [] }, "/memory/md": { content: "", path: "/fixture/MEMORY.md" },
+      "/memory/graph": { state: "source_only", managementOnly: true, readOnly: true, managementCapabilities: { edit: false, migration: false }, graph: null },
+      "/memory/graph/status": { target: url.searchParams.get("target"), managementOnly: true, readOnly: true,
+        counts: { pending: 0, running: 0, complete: 0, failed: 0 }, extractionTriggered: false, migrationTriggered: false },
       "/plugins/index": { entries: [], indexUrl: "" },
       "/nexus/links": { links: [] }, "/nexus/edges": { edges: [] }, "/nexus/status": { links: [], edges: [] },
       "/templates": { templates: [] },
@@ -155,30 +319,72 @@ async function fixture(desktop = false, viewport = { width: 1440, height: 900 },
     };
     return fulfill(responses[p] ?? []);
   });
-  await page.routeWebSocket(/\/ws\?/, (socket) => {
+  // 每个用例独享一个 context；和 REST 一样覆盖 newTab() 及其重载后的应用连接。
+  await context.routeWebSocket(/\/ws(?:\?|$)/, (socket) => {
     state.sockets.push(socket);
     socket.onMessage((text) => { if (text === "ping") { state.pings += 1; if (state.pong) socket.send("pong"); } });
   });
+  const bootstrap = async (): Promise<BootDiagnostic> => ({ phase: fixturePhase, document: await bootDocument(page),
+    routedSocketCount: state.sockets.length,
+    assets: { pending: Array.from(pendingAssets.values()), completed: completedAssets.slice(), failed: failedAssets.slice(), untracked: untrackedAssets, consoles: bootConsoles.slice() },
+    requests: state.requests.map(({ path, method }) => ({ path, method })).slice(-30), errors: errors.slice(),
+  });
   try {
+    await beforeNavigate?.(page);
+    fixturePhase = "boot: initial navigation";
     await page.goto(desktop ? desktopBase : base, { waitUntil: "domcontentloaded" });
     if (desktop) {
+      fixturePhase = "boot: desktop composer";
       await page.waitForSelector("#btn-send", { state: "visible", timeout: 30_000 });
-      await page.waitForFunction(async (url) => { const { useExm } = await import(url) as typeof import("../webui/src/store"); return useExm.getState().sessionId === "a"; }, `${desktopBase}/src/testing.ts`);
+      await waitForSession(page, "a");
     } else {
+      fixturePhase = "boot: explicit open action";
+      if (openInitialSession) await page.getByRole("button", { name: "打开所选对象会话", exact: true }).click();
+      fixturePhase = "boot: chat composer";
       await page.waitForSelector(".chat-composer textarea", { state: "attached", timeout: 30_000 });
-      if (viewport.width <= 860) await page.locator(".session-row").filter({ hasText: "Conversation a" }).click();
-      await page.waitForSelector(".chat-composer textarea", { state: "visible" });
+      if (openInitialSession) await page.waitForSelector(".chat-composer textarea", { state: "visible" });
     }
+    if (desktop || openInitialSession) {
+      fixturePhase = "boot: bound session and websocket";
+      await waitForSession(page, "a", { connected: true });
+      await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    }
+    if (process.env.UI_BOOT_TRACE === "1") console.log(`UI fixture boot: ${JSON.stringify(await bootstrap())}`);
+    fixturePhase = "active test";
   } catch (error) {
-    const main = (await page.locator("body").innerText({ timeout: 1_000 }).catch(() => "")).slice(0, 600);
-    await context.close();
-    throw new Error(`${desktop ? "Desktop" : "WebUI"} fixture did not boot. Page: ${main}\nErrors: ${errors.join("\n")}`, { cause: error });
+    const diagnostic = await bootstrap();
+    closedFixtureDiagnostic = { bootstrap: diagnostic };
+    const original = new Error(`${desktop ? "Desktop" : "WebUI"} fixture did not boot: ${JSON.stringify(diagnostic)}`, { cause: error });
+    try { await closeFixtureContext(context); }
+    catch (cleanup) { throw new AggregateError([original, cleanup], "Fixture boot and cleanup failed"); }
+    throw original;
   }
   return {
     page, state, errors,
+    newTab: async () => {
+      assert.ok(acceptingFixtures, "A retired browser case cannot create another tab");
+      const tab = await context.newPage(); watchPage(tab);
+      if (!acceptingFixtures) { await closeFixtureContext(context); throw new Error("Browser case expired while creating its tab"); }
+      return tab;
+    },
     emit: (type: string, payload: Record<string, unknown> = {}, sessionId = "a") => state.sockets.at(-1)!.send(JSON.stringify({ type, payload, sessionId })),
-    close: async () => { await context.close(); assert.deepEqual(errors, [], "No uncaught browser errors"); },
-    screenshot: async (name: string) => { if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, `${name}.png`), animations: "disabled" }); },
+    close: async () => {
+      fixturePhase = "teardown: capture DOM";
+      closedFixtureDiagnostic = { dom: await failureDom(page), requests: state.requests.slice(-12), sockets: state.sockets.map((socket) => socket.url()), frames: state.frames, errors };
+      closing = true;
+      const teardownErrors: unknown[] = [];
+      for (const owned of context.pages()) try {
+        // 拦截仍有效时退休页面与定时器，并等新空白文档加载完成后才关闭target。
+        owned.on("dialog", (dialog) => void dialog.accept());
+        await retireFixturePage(owned, (phase) => { fixturePhase = phase; });
+      } catch (error) { teardownErrors.push(error); }
+      fixturePhase = "teardown: close context";
+      try { await closeFixtureContext(context); } catch (error) { teardownErrors.push(error); }
+      try { assert.deepEqual(errors, [], "No uncaught browser errors"); } catch (error) { teardownErrors.push(error); }
+      if (teardownErrors.length) throw new AggregateError(teardownErrors, "Fixture teardown failed");
+      fixturePhase = "teardown: complete";
+    },
+    screenshot: async (name: string) => { if (screenshotDir) { fixturePhase = `screenshot: ${name}`; await page.screenshot({ path: path.join(screenshotDir, `${name}.png`), animations: "disabled", timeout: 10_000 }); fixturePhase = "active test"; } },
   };
 }
 
@@ -188,13 +394,60 @@ try { browser = await chromium.launch({ executablePath: chromiumPath, args: ["--
 catch (error) { await stopServers(); throw error; }
 
 let passed = 0;
+const failures: { name: string; error: unknown }[] = [];
+let notRun = 0;
 async function test(name: string, run: () => Promise<void>): Promise<void> {
-  if (process.env.UI_TEST_FILTER && !name.includes(process.env.UI_TEST_FILTER)) return;
-  const timeout = setTimeout(() => { console.error(`Timed out: ${name}`); void browser.close(); }, 90_000);
-  try { await run(); passed += 1; console.log(`✓ ${name}`); }
-  finally { clearTimeout(timeout); }
+  if (process.env.UI_TEST_FILTER && !process.env.UI_TEST_FILTER.split("|").some((part) => part && name.includes(part))) return;
+  if (runnerUnavailable || !browser.isConnected()) { notRun += 1; console.error(`NOT RUN (${runnerUnavailable ?? "browser unavailable"}): ${name}`); return; }
+  closedFixtureDiagnostic = null;
+  activeTestName = name;
+  fixturePhase = "active test";
+  acceptingFixtures = true;
+  const result = await runIsolatedUiCase({
+    run,
+    timeoutMessage: () => `Test exceeded its 90-second deadline: ${name} (${fixturePhase})`,
+    onTimeout: () => { acceptingFixtures = false; console.error(`Timed out: ${name} (${fixturePhase})`); },
+    diagnose: async () => {
+      if (closedFixtureDiagnostic) console.error(`UI failure DOM before fixture close (${name}): ${JSON.stringify(closedFixtureDiagnostic)}`);
+      for (const context of testContexts) for (const page of context.pages()) {
+        const diagnostic = await failureDom(page);
+        console.error(`UI failure DOM (${name}): ${JSON.stringify(diagnostic)}`);
+      }
+    },
+    cleanup: async () => {
+      acceptingFixtures = false;
+      const results = await Promise.allSettled(Array.from(testContexts, closeFixtureContext));
+      const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason as unknown] : []);
+      assert.equal(testContexts.size, 0, "Every owned fixture context must actually close before another case starts");
+      if (errors.length) throw new AggregateError(errors, "Fixture context cleanup failed");
+    },
+  });
+  acceptingFixtures = false;
+  if (!result.reusable) runnerUnavailable = "previous browser case or its cleanup did not stop";
+  if (result.errors.length) {
+    const error = result.errors.length === 1 ? result.errors[0] : new AggregateError(result.errors, `Browser case failed: ${name}`);
+    failures.push({ name, error }); console.error(`✗ ${name}`); console.error(error);
+  } else {
+    passed += 1; console.log(`✓ ${name}`);
+  }
 }
 const storeUrl = (page: Page) => `${new URL(page.url()).origin}/src/${page.url().startsWith(desktopBase) ? "testing" : "store"}.ts`;
+// waitForFunction先检查谓词返回值的真值；async谓词返回的Promise即使解析为false也会让等待提前结束。
+// 先解析模块，随后在原页面同步检查实时store，禁止把一次异步读的false当作会话已切换。
+async function waitForSession(page: Page, id: string, { connected = false, liveOrch }: { connected?: boolean; liveOrch?: string } = {}) {
+  const store = await page.evaluateHandle(async (url) => {
+    const { useExm } = await import(url) as typeof import("../webui/src/store");
+    return useExm;
+  }, storeUrl(page));
+  try {
+    const ready = await page.waitForFunction(({ store, id, connected, liveOrch }) => {
+      const state = store.getState();
+      return state.sessionId === id && (!connected || (state.selectedSession?.id === id && !state.sessionLoading && state.wsConnected))
+        && (liveOrch === undefined || state.liveOrch === liveOrch);
+    }, { store, id, connected, liveOrch });
+    await ready.dispose();
+  } finally { await store.dispose(); }
+}
 const webState = (page: Page) => page.evaluate(async (url) => {
   const { useExm } = await import(url) as typeof import("../webui/src/store"); const state = useExm.getState();
   return { messages: state.messages, running: state.running, drafts: state.drafts, approvals: state.approvals, sessionId: state.sessionId, liveOrch: state.liveOrch };
@@ -215,7 +468,9 @@ async function screenshot(page: Page, name: string): Promise<void> {
   if (name.includes("settings") || name.includes("allocation")) await page.waitForFunction(() =>
     !Array.from(document.querySelectorAll(".settings-dialog .ant-btn-loading, .settings-page .ant-btn-loading, .settings-page .ant-spin-spinning"))
       .some((element) => element.getClientRects().length));
-  await page.screenshot({ path: path.join(screenshotDir, `${name}.png`), animations: "disabled" });
+  fixturePhase = `screenshot: ${name}`;
+  await page.screenshot({ path: path.join(screenshotDir, `${name}.png`), animations: "disabled", timeout: 10_000 });
+  fixturePhase = "active test";
 }
 async function openSettings(page: Page, desktop: boolean, section: "模型" | "智能体" | "高级") {
   if (desktop) {
@@ -236,6 +491,15 @@ async function chooseOperationScope(page: Page, key: string): Promise<void> {
   await page.getByRole("dialog", { name: "当前操作对象", exact: true }).locator(`[data-target-key="${key}"]:enabled`).click();
 }
 
+async function chooseConsoleReadFilter(page: Page, label: string | RegExp): Promise<void> {
+  await page.locator(".operation-filter .ant-select").click();
+  await page.locator(".ant-select-dropdown:visible").getByText(label, { exact: true }).click();
+}
+
+const settleConsoleRead = (page: Page) => page.evaluate(() => new Promise<void>((resolve) => {
+  requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+}));
+
 async function configureBrowsingScopes(f: Awaited<ReturnType<typeof fixture>>): Promise<void> {
   const groups = ["a", "b", "empty"].map((id) => ({ id: `scope-${id}`, name: `Scope ${id.toUpperCase()}`, primary: "chief", builtin: false, createdAt: "" }));
   f.state.sessions = ["a", "b"].flatMap((id) => [
@@ -253,13 +517,13 @@ async function configureBrowsingScopes(f: Awaited<ReturnType<typeof fixture>>): 
   });
   f.state.overrides.set("/channels/flows", (route, fulfill) => {
     const target = new URL(route.request().url()).searchParams.get("target");
-    return fulfill(["a", "b"].filter((id) => target === `scope-${id}`).map((id) => ({
+    return fulfill(["a", "b"].filter((id) => !target || target === `scope-${id}`).map((id) => ({
       id: `fixture:${id}`, channelId: "fixture", chatKey: id, displayName: `Flow ${id.toUpperCase()}`, activeSession: `flow-${id}`, createdAt: "", lastActiveAt: "",
     })));
   });
   f.state.overrides.set("/cron", (route, fulfill) => {
     const target = new URL(route.request().url()).searchParams.get("target");
-    return fulfill(["a", "b"].filter((id) => target === `scope-${id}`).map((id) => ({ id: `cron-${id}`, name: `Automation ${id.toUpperCase()}`, group: `scope-${id}`, prompt: "fixture", kind: "cron", cron: "0 9 * * *", enabled: true, createdAt: "" })));
+    return fulfill(["a", "b"].filter((id) => !target || target === `scope-${id}`).map((id) => ({ id: `cron-${id}`, name: `Automation ${id.toUpperCase()}`, group: `scope-${id}`, prompt: "fixture", kind: "cron", cron: "0 9 * * *", enabled: true, createdAt: "" })));
   });
   f.state.overrides.set("/memory/md", (route, fulfill) => {
     const target = new URL(route.request().url()).searchParams.get("target");
@@ -273,6 +537,7 @@ async function configureBrowsingScopes(f: Awaited<ReturnType<typeof fixture>>): 
   }));
   await f.page.evaluate(() => { sessionStorage.clear(); history.replaceState(null, "", "#/chat"); });
   await f.page.reload({ waitUntil: "domcontentloaded" });
+  await f.page.getByRole("button", { name: "打开所选对象会话", exact: true }).click();
   await f.page.locator(".chat-session-binding-name").getByText("Scope A", { exact: true }).waitFor();
 }
 
@@ -282,7 +547,2018 @@ const refreshFixtureApprovals = (page: Page) => page.evaluate(async (url) => {
 }, storeUrl(page));
 const makeApproval = (id: string, sessionId = "a", command = `echo ${id}`) => ({ id, sessionId, agentId: "fixture-agent", command, status: "pending" });
 
+// 与 console-operation-context-ux 的 16 页矩阵逐项对应；缺页不能静默跳过。
+const consoleRoutes = ["chat", "flows", "tasks", "agent", "nexus", "graph", "automations", "memory", "knowledge", "skills", "plugins", "models", "approvals", "ledger", "activity", "settings"] as const;
+const consoleRouteChecks: Record<typeof consoleRoutes[number], { scope: string; content: string; action: string }> = {
+  chat: { scope: ".chat-wrap [data-scope='session-binding']", content: ".chat-composer", action: ".composer-attach" },
+  flows: { scope: ".flows-thread [data-scope='bound']", content: ".flows-messages", action: ".flows-history-refresh-trigger" },
+  tasks: { scope: ".tasks-shell [data-scope], .subbar-rail .flows-rail [data-scope]", content: ".flow-item", action: ".flows-rail button[aria-label='刷新']" },
+  agent: { scope: ".agents-settings-page [data-scope='instance']", content: ".agent-directory-card", action: ".agents-settings-page .page-actions button" },
+  nexus: { scope: ".channels-pane .page-head [data-scope='instance']", content: ".channels-pane .ant-table-row", action: ".channels-pane .page-actions button" },
+  graph: { scope: ".graph-pane [data-scope='bound']", content: ".graph-pane .graph-node", action: ".graph-pane .graph-zoom .ant-btn, .graph-pane .page-actions button" },
+  automations: { scope: ".automations-pane .page-head [data-scope]", content: ".automations-pane .ant-table-row", action: ".automations-pane button[aria-label='新建任务']" },
+  memory: { scope: ".memory-wrap [data-scope='bound']", content: ".memory-wrap textarea", action: ".memory-wrap .ant-card-extra button" },
+  knowledge: { scope: ".knowledge-pane [data-scope='instance']", content: ".knowledge-pane .memory-hits details", action: ".knowledge-pane .ant-card-extra button" },
+  skills: { scope: ".skills-pane [data-scope='instance']", content: ".skill-card", action: ".skills-pane .page-actions button" },
+  plugins: { scope: ".plugins-pane [data-scope='instance']", content: ".plugins-pane .card-grid .ant-card", action: ".plugins-pane .card-grid .ant-card button" },
+  models: { scope: ".models-settings-page [data-scope='instance']", content: ".provider-model-entry", action: ".provider-workspace .settings-detail-actions button[aria-label='编辑']" },
+  approvals: { scope: ".approvals-pane .page-head [data-scope='instance']", content: ".approval-entry", action: ".approval-entry button[aria-label='批准']" },
+  ledger: { scope: ".ledger-pane [data-scope='bound']", content: ".ledger-wrap .ant-card", action: ".ledger-pane .page-actions button" },
+  activity: { scope: ".activity-pane [data-scope='bound']", content: ".event-entry", action: ".activity-pane button[aria-label='刷新']" },
+  settings: { scope: ".general-settings-page [data-scope='instance']", content: ".cfg-panel", action: ".cfg-nav-item" },
+};
+function seedLongConsoleData(f: Awaited<ReturnType<typeof fixture>>) {
+  const long = `fixture-${"unbroken-name-path-".repeat(35)}`;
+  const at = "2026-11-16T00:00:00Z";
+  f.state.sessions = f.state.sessions.map((session) => ({ ...session, title: session.id === "b" ? `job-${long}` : session.id === "c" ? `channel:fixture:${long}` : long }));
+  f.state.messages.a = [{ ...message("a", long), createdAt: at }];
+  f.state.overrides.set("/singles", (_, fulfill) => fulfill({ singles: [{ identifier: "machina", name: long, description: long, domain: "fixture" }] }));
+  f.state.overrides.set("/skills", (_, fulfill) => fulfill(Array.from({ length: 24 }, (_, index) => ({ id: `skill-${index}`, name: long, description: long, agents: [], triggers: [long], instructions: long, dependencies: [long], requiredTools: ["terminal"] }))));
+  f.state.overrides.set("/plugins", (_, fulfill) => fulfill({ plugins: Array.from({ length: 24 }, (_, index) => ({ id: `plugin-${index}`, name: long, description: long, version: "1.0.0", form: "process", enabled: false, error: long, capabilities: { tools: 0, watch: false, resources: 0, process: true } })) }));
+  f.state.overrides.set("/cron", (_, fulfill) => fulfill(Array.from({ length: 24 }, (_, index) => ({ id: `job-${index}`, name: long, prompt: long, kind: "cron", group: "default", cron: "0 9 * * *", enabled: true, createdAt: at }))));
+  f.state.overrides.set("/channels", (_, fulfill) => fulfill([{ id: "long-channel", account: long, type: "webhook", enabled: false, group: "default", config: {} }]));
+  f.state.overrides.set("/channels/flows", (_, fulfill) => fulfill([{ id: "long-flow", channelId: "long-channel", channelType: "webhook", group: "single:machina", chatKey: long, chatType: "private", displayName: long, activeSession: "c", messageCount: 1, unread: 0, lastMessageAt: at, lastMessagePreview: long }]));
+  f.state.overrides.set("/sessions/a/graph", (_, fulfill) => fulfill({ id: "long-graph", sessionId: "a", status: "blocked", createdAt: at, nodes: [{ id: long, graphId: "long-graph", sessionId: "a", agentIdentifier: "machina", title: long, objective: long, acceptance: [long], priority: "normal", dependsOn: [], retryCount: 0, status: "blocked", createdAt: at }] }));
+  f.state.overrides.set("/llm/profiles", (_, fulfill) => fulfill({ profiles: [{ id: "long-profile", name: long, baseUrl: `https://fixture.invalid/${long}`, apiFormat: "openai", apiKey: "******", apiKeys: [], models: [{ model: long, vision: false, audio: false }], model: long }], defaultId: "long-profile", active: "long-profile" }));
+  f.state.overrides.set("/knowledge", (_, fulfill) => fulfill({ items: [{ id: "knowledge-long", title: long, body: long, tags: [long], createdAt: at }], total: 1 }));
+  f.state.overrides.set("/memory/md", (_, fulfill) => fulfill({ content: long, path: `/fixture/${long}/MEMORY.md` }));
+  f.state.overrides.set("/sessions/a/events", (_, fulfill) => fulfill([{ id: "long-event", sessionId: "a", kind: "event", createdAt: at, payload: { type: "run.error", payload: { message: long } } }]));
+  f.state.approvals = Array.from({ length: 24 }, (_, index) => ({ ...makeApproval(`approval-${index}`, "a", `echo ${long}`), createdAt: at }));
+}
+
+async function openMemoryGraph(f: Awaited<ReturnType<typeof fixture>>, handler?: Handler): Promise<void> {
+  f.state.config.memory.enabled = true;
+  f.state.overrides.set("/memory/graph", handler ?? ((route, fulfill) => {
+    const params = new URL(route.request().url()).searchParams;
+    assert.ok(params.get("target"), "Every private graph read must carry the frozen explicit target");
+    return fulfill(params.has("q") || params.has("seed") ? memoryGraphFixture() : emptyMemoryGraphFixture());
+  }));
+  await f.page.evaluate(async (url) => {
+    const { useExm } = await import(url) as typeof import("../webui/src/store");
+    const current = useExm.getState().config;
+    if (current) useExm.setState({ config: { ...current, memory: { ...current.memory, enabled: true } } });
+    location.hash = "#/memory";
+  }, storeUrl(f.page));
+  await f.page.locator(".memory-graph-panel").waitFor();
+}
+
+async function searchMemoryGraph(page: Page, query = "项目A"): Promise<void> {
+  await page.getByRole("searchbox", { name: "搜索实体名称或来源标题", exact: true }).fill(query);
+  await page.getByRole("searchbox", { name: "搜索实体名称或来源标题", exact: true }).press("Enter");
+}
+
+const repairLabels = {
+  title: "旧项目归属修复", open: "手工计划 Legacy 归属修复", project: "明确批准的项目根", targets: "完整目标与版本 JSON",
+  approveProject: "我明确批准将下列完整目标映射到此项目；不会按图连通性推断其他来源同属此项目。",
+  plan: "生成新的只读计划", fullPlan: "完整计划（原样核对/复制）", confirm: "明确确认归属修复",
+  confirmAll: "我已核对全部目标、全部来源及其版本，并明确确认它们都属于上述同一项目。",
+  retype: "再次输入完全相同的项目根以确认", rebind: "已恢复原对象；仅解除范围锁以重新计划（不重放旧确认）",
+  scopeChanged: "管理范围、能力或来源状态已变化：草稿保留，旧计划禁止提交。恢复原范围后仍须显式生成并重新核对新计划。",
+  missingCapability: "当前未声明独立归属修复能力；普通可编辑权限不能代替 repair owner。",
+  draftKept: "草稿和完整计划已保留；禁止自动重放。提交失败后即使重新取得相同计划也不能再次提交。",
+  completed: "归属修复已确认提交；以下回执仅属于冻结的原对象/项目，不可重放。",
+  deliveryUnknown: "确认期间原范围、能力或来源版本已变化：动作可能已提交，但迟到回执未附入当前视图。保留原草稿，先核验，不重放。",
+};
+type RepairFixture = ReturnType<typeof memoryGraphScopeRepairFixture>;
+const repairDialog = (page: Page) => page.getByRole("dialog", { name: repairLabels.title, exact: true });
+const repairCalls = (f: Awaited<ReturnType<typeof fixture>>, action?: "plan" | "confirm") => f.state.requests.filter((request) =>
+  request.path === `/memory/graph/scope-repair/${action ?? "plan"}` || (!action && request.path === "/memory/graph/scope-repair/confirm"));
+const repairSourceCheckbox = (dialog: Locator, repair: RepairFixture, source: RepairFixture["prepared"]["plan"]["sourceVersions"][number]) =>
+  dialog.getByRole("checkbox", { name: `${source.id} · v${source.expectedVersion} → ${repair.prepared.projectId}`, exact: true });
+
+async function configureMemoryGraphScopeRepair(f: Awaited<ReturnType<typeof fixture>>, options: {
+  feature?: boolean; capability?: boolean | "missing"; workspace?: string; revision?: number;
+} = {}): Promise<RepairFixture> {
+  f.state.memoryGraphScopeRepair = options.feature ?? true;
+  await configureBrowsingScopes(f);
+  const repair = memoryGraphScopeRepairFixture("scope-a", options.workspace, options.revision);
+  f.state.overrides.set("/memory/graph/scope-repair/plan", (route, fulfill) => {
+    assert.equal(route.request().method(), "POST");
+    assert.equal(new URL(route.request().url()).searchParams.get("target"), repair.prepared.target);
+    assert.equal(route.request().headers()["x-exm-workspace"], encodeURIComponent(repair.workspace));
+    assert.deepEqual(route.request().postDataJSON(), repair.input, "Plan approves exact manual record/CAS targets, not a client-selected projectId");
+    return fulfill(repair.prepared);
+  });
+  f.state.overrides.set("/memory/graph/scope-repair/confirm", (route, fulfill) => {
+    assert.equal(route.request().method(), "POST");
+    assert.equal(new URL(route.request().url()).searchParams.get("target"), repair.prepared.target);
+    assert.equal(route.request().headers()["x-exm-workspace"], encodeURIComponent(repair.workspace));
+    assert.deepEqual(route.request().postDataJSON(), { plan: repair.prepared.plan, confirmed: true });
+    return fulfill(repair.committed);
+  });
+  await openMemoryGraph(f, (route, fulfill) => {
+    assert.equal(new URL(route.request().url()).searchParams.get("target"), repair.prepared.target);
+    const value = emptyMemoryGraphFixture(repair.input.expectedRevision, { scopeRepair: options.capability === undefined || options.capability === true });
+    if (options.capability === false) value.managementCapabilities!.scopeRepair = false;
+    return fulfill(value);
+  });
+  const open = f.page.getByRole("button", { name: repairLabels.open, exact: true }); await open.waitFor();
+  await eventually(async () => !(await f.page.locator(".memory-graph-panel .ant-btn-loading").count()), "Graph read settles before checking its explicit capability");
+  if (options.capability === undefined || options.capability === true) await eventually(async () => !(await open.isDisabled()), "Dedicated graph capability is ready");
+  return repair;
+}
+
+async function openMemoryGraphRepairDialog(page: Page, keyboard = false): Promise<Locator> {
+  const open = page.getByRole("button", { name: repairLabels.open, exact: true });
+  if (keyboard) { await open.focus(); await open.press("Enter"); } else await open.click();
+  const dialog = repairDialog(page); await dialog.waitFor(); return dialog;
+}
+
+async function fillMemoryGraphRepairDraft(dialog: Locator, repair: RepairFixture): Promise<void> {
+  await dialog.getByRole("textbox", { name: repairLabels.project, exact: true }).fill(repair.workspace);
+  await dialog.getByRole("textbox", { name: repairLabels.targets, exact: true }).fill(JSON.stringify(repair.input, null, 2));
+  await dialog.getByRole("checkbox", { name: repairLabels.approveProject, exact: true }).check();
+}
+
+async function prepareMemoryGraphRepair(page: Page, repair: RepairFixture): Promise<Locator> {
+  const dialog = await openMemoryGraphRepairDialog(page); await fillMemoryGraphRepairDraft(dialog, repair);
+  await dialog.getByRole("button", { name: repairLabels.plan, exact: true }).click();
+  await dialog.getByRole("textbox", { name: repairLabels.fullPlan, exact: true }).waitFor();
+  assert.deepEqual(JSON.parse(await dialog.getByRole("textbox", { name: repairLabels.fullPlan, exact: true }).inputValue()), repair.prepared);
+  return dialog;
+}
+
+async function approveAllMemoryGraphRepairSources(dialog: Locator, repair: RepairFixture): Promise<void> {
+  for (const source of repair.prepared.plan.sourceVersions) await repairSourceCheckbox(dialog, repair, source).check();
+  await dialog.getByRole("checkbox", { name: repairLabels.confirmAll, exact: true }).check();
+  await dialog.getByRole("textbox", { name: repairLabels.retype, exact: true }).fill(repair.workspace);
+  await eventually(async () => !(await dialog.getByRole("button", { name: repairLabels.confirm, exact: true }).isDisabled()), "All explicit source approvals and retyped root enable one confirmation");
+}
+
+async function chooseMemoryGraphRepairSidebar(page: Page, key: string): Promise<void> {
+  // 模拟确认期间收到并发选择事件；只触发真实处理器，不冒充遮罩后的物理点击或键盘可达性。
+  await page.locator(".operation-target-trigger").dispatchEvent("click");
+  const picker = page.getByRole("dialog", { name: "当前操作对象", exact: true });
+  await picker.locator(`[data-target-key="${key}"]:enabled`).dispatchEvent("click");
+  await picker.waitFor({ state: "hidden" });
+  await settleConsoleRead(page);
+}
+
+async function assertMemoryGraphRepairDraft(dialog: Locator, repair: RepairFixture, fullPlan: string): Promise<void> {
+  assert.equal(await dialog.getByRole("textbox", { name: repairLabels.project, exact: true }).inputValue(), repair.workspace);
+  assert.deepEqual(JSON.parse(await dialog.getByRole("textbox", { name: repairLabels.targets, exact: true }).inputValue()), repair.input);
+  assert.equal(await dialog.getByRole("textbox", { name: repairLabels.fullPlan, exact: true }).inputValue(), fullPlan, "Invalidation never replaces the frozen plan");
+  assert.equal(await dialog.getByRole("button", { name: repairLabels.confirm, exact: true }).isDisabled(), true);
+}
+
+async function assertMemoryGraphRepairAttemptLocked(dialog: Locator, repair: RepairFixture, fullPlan: string): Promise<void> {
+  await assertMemoryGraphRepairDraft(dialog, repair, fullPlan);
+  for (const name of [repairLabels.project, repairLabels.targets, repairLabels.retype]) {
+    assert.equal(await dialog.getByRole("textbox", { name, exact: true }).isDisabled(), true, "An attempted operation retains its original read-only draft");
+  }
+  for (const name of [repairLabels.approveProject, repairLabels.confirmAll]) assert.equal(await dialog.getByRole("checkbox", { name, exact: true }).isDisabled(), true);
+  for (const source of repair.prepared.plan.sourceVersions) assert.equal(await repairSourceCheckbox(dialog, repair, source).isDisabled(), true);
+  assert.equal(await dialog.getByRole("button", { name: repairLabels.plan, exact: true }).isDisabled(), true, "No plan, fingerprint or source ordering can reset this workspace's one-shot attempt");
+  const rebind = dialog.getByRole("button", { name: repairLabels.rebind, exact: true });
+  if (await rebind.count()) assert.equal(await rebind.isDisabled(), true, "Rebinding cannot authorize a second attempt in this workspace");
+}
+
+function assertOnlyDedicatedMemoryGraphRepairActions(f: Awaited<ReturnType<typeof fixture>>): void {
+  assert.equal(f.state.requests.some(({ path, method }) => method !== "GET" && path.startsWith("/memory")
+    && !["/memory/graph/scope-repair/plan", "/memory/graph/scope-repair/confirm"].includes(path)), false,
+    "No ordinary edit, migration, reopen, extraction or clear-pending action");
+  assert.equal(f.state.requests.some(({ path, method }) => ["/target", "/workspace"].includes(path) && method === "PUT"), false,
+    "Browsing or manual repair never changes the gateway target or cwd");
+}
+
+function assertMemoryGraphRepairRequests(f: Awaited<ReturnType<typeof fixture>>, repair: RepairFixture): void {
+  for (const request of repairCalls(f)) {
+    assert.equal(request.method, "POST"); assert.deepEqual(request.query, { target: repair.prepared.target });
+    assert.equal(request.workspace, encodeURIComponent(repair.workspace), "Only the manually approved root supplies the workspace header");
+    assert.deepEqual(request.body, request.path.endsWith("/plan") ? repair.input : { plan: repair.prepared.plan, confirmed: true });
+  }
+  assertOnlyDedicatedMemoryGraphRepairActions(f);
+}
+
+export type UiFixture = Awaited<ReturnType<typeof fixture>>;
+async function openPeerBoard(f: UiFixture) {
+  const run = peerFixture();
+  const agents = ["reviewer", "tester"].map((identifier) => ({ id: identifier, identifier, name: identifier, description: "peer fixture", domain: "fixture", tier: "unit" as const, capabilities: [], tools: [], whenToCall: "bounded fixture" }));
+  const bound = { ...makeSession("a"), groupId: "peer-fixture", groupType: "peer" as const };
+  f.state.sessions = [bound, ...run.instances.map((member) => ({ ...bound, id: member.evidenceSession, title: member.name, parentSession: "a" }))];
+  f.state.overrides.set("/health", (_, fulfill) => fulfill({ ok: true, features: ["peer-agent-groups-v1", "session-workspace-v1", "session-target-v1", "operation-scope-v1", "approval-target-v1"] }));
+  f.state.overrides.set("/agents", (_, fulfill) => fulfill(agents));
+  f.state.overrides.set("/groups", (_, fulfill) => fulfill({ groups: [{ id: "peer-fixture", name: "Peer fixture", groupType: "peer", createdAt: "" }] }));
+  f.state.overrides.set("/sessions/a/peer-runs", (_, fulfill) => fulfill([run]));
+  f.state.overrides.set("/sessions/a/peer-runs/peer-a", (_, fulfill) => fulfill(run));
+  await f.page.evaluate(async ({ url }) => {
+    const { useExm } = await import(url) as typeof import("../webui/src/store");
+    await useExm.getState().selectSession("a");
+  }, { url: storeUrl(f.page) });
+  const board = f.page.getByTestId("peer-board"); await board.getByText("平级实例与任务板", { exact: true }).click();
+  await board.getByText("原根的待验收事项", { exact: true }).waitFor();
+  return { run, board };
+}
+
 try {
+  await registerFlowPeerRegressions({ fixture, test, eventually, storeUrl });
+  await registerPeerManagementRegressions({ fixture, test, eventually, storeUrl, selectSession, waitForSession });
+  await registerMaintenanceScopeRegressions({ fixture, test, eventually, storeUrl });
+  await registerChannelPerformanceRegressions({ fixture, test, eventually, waitForSession });
+  await registerConsoleDetailRegressions({ fixture, test, eventually, storeUrl,
+    configureBrowsingScopes: (f) => configureBrowsingScopes(f as Awaited<ReturnType<typeof fixture>>), chooseOperationScope });
+  await registerConsoleScopeRegressions({ fixture, test, eventually, storeUrl,
+    configureBrowsingScopes: (f) => configureBrowsingScopes(f as Awaited<ReturnType<typeof fixture>>), chooseOperationScope });
+  await registerConsoleFinalRegressions({ fixture, test, eventually, storeUrl,
+    configureBrowsingScopes: (f) => configureBrowsingScopes(f as Awaited<ReturnType<typeof fixture>>), chooseOperationScope });
+  await registerMemoryManagementRegressions({ fixture, test, eventually, storeUrl,
+    configureBrowsingScopes: (f) => configureBrowsingScopes(f as Awaited<ReturnType<typeof fixture>>), chooseOperationScope,
+    openMemoryGraph: (f, handler) => openMemoryGraph(f as Awaited<ReturnType<typeof fixture>>, handler) });
+  for (const status of [200, 503]) await test(`WebUI fixture boot diagnostics retain an unmounted entry response ${status} without importing the store or retrying`, async () => {
+    let entries = 0;
+    await assert.rejects(fixture(false, { width: 1440, height: 900 }, false, true, async (page) => {
+      await page.route("**/src/main.tsx", (route) => {
+        entries += 1;
+        return route.fulfill({ status, contentType: "application/javascript", body: status === 200 ? "export {};" : "fixture entry unavailable" });
+      });
+    }), (error: unknown) => error instanceof Error && error.message.includes("fixture did not boot")
+      && error.cause instanceof Error && error.cause.message.includes("打开所选对象会话"));
+    const diagnostic = (closedFixtureDiagnostic as { bootstrap?: BootDiagnostic } | null)?.bootstrap;
+    assert.ok(diagnostic, "The boot diagnostic is captured before its context closes");
+    assert.equal(diagnostic.phase, "boot: explicit open action");
+    assert.equal((diagnostic.document as { root?: string }).root, "");
+    assert.ok(diagnostic.assets.completed.some((asset) => asset.url === "/src/main.tsx" && asset.status === status));
+    assert.deepEqual(diagnostic.requests, [], "Diagnostic collection cannot import the store or start application API reads");
+    assert.equal(entries, 1, "A failed boot is not navigated or reloaded again to obtain a green result");
+    assert.equal(testContexts.size, 0, "The failed boot's context actually closes before the next case");
+    closedFixtureDiagnostic = null;
+  });
+  await registerDeviceManagementRegressions({ fixture, test, eventually, selectSession, waitForSession, storeUrl });
+  await test("WebUI physical devices require confirmation, freeze original scope and retain unknown drafts 390px", async () => {
+    const f = await fixture(false, {width:390,height:844});
+    try {
+      let directory = deviceFixture(false); let writes = 0; let captures = 0;
+      f.state.overrides.set("/health",(_,fulfill)=>fulfill({ok:true,features:["device-connectivity-v1","session-workspace-v1","session-target-v1","operation-scope-v1","approval-target-v1"]}));
+      f.state.overrides.set("/nexus/devices",(_,fulfill)=>fulfill(directory));
+      f.state.overrides.set("/nexus/devices/fixture-speaker/pair",(route,fulfill)=>{
+        writes++; const input=route.request().postDataJSON();
+        assert.equal(input.confirmed,true); assert.equal(input.sessionId,"a"); assert.equal(input.agentId,"machina");
+        assert.equal(decodeURIComponent(route.request().headers()["x-exm-workspace"]),"/fixture/project");
+        return fulfill({experimental:true,requestId:"pair-unknown",status:"failed",code:"device_commit_unconfirmed",commitUnconfirmed:true,retryAutomatically:false,error:"device_commit_unconfirmed"},503);
+      });
+      f.state.overrides.set("/nexus/devices/fixture-camera/camera-confirmation",(_,fulfill)=>{
+        writes++; return fulfill({experimental:true,requestId:"confirmation",status:"succeeded",result:{confirmationPending:true,expiresInSecs:60,oneUse:true}});
+      });
+      f.state.overrides.set("/nexus/devices/fixture-camera/actions/camera-capture",(route,fulfill)=>{
+        writes++;captures++; assert.deepEqual(route.request().postDataJSON(),{agentId:"machina",sessionId:"a"});
+        return fulfill({experimental:true,requestId:"capture",status:"succeeded",imageCount:1,stagedForSession:"a",summary:"单帧已验证可交付当前会话视觉链，requestId=capture"});
+      });
+      await f.page.evaluate(()=>{location.hash="#/nexus";});
+      await f.page.locator(".pane-wrap .page-head .ant-segmented-item").nth(1).click();
+      const panel=f.page.getByTestId("device-panel"); await panel.waitFor();
+      assert.equal(writes,0,"Mounting a panel never scans or captures");
+      await panel.getByRole("button",{name:"使用当前原会话读取设备",exact:true}).click();
+      await panel.getByText(/设备实验未启用/).waitFor();
+      assert.equal(await panel.getByRole("button",{name:"主动发现",exact:true}).isDisabled(),true);
+      directory=deviceFixture(); await panel.getByRole("button",{name:"刷新",exact:true}).click();
+      await panel.getByRole("textbox",{name:"明确授权的 Agent 标识"}).fill("machina");
+      await panel.getByRole("button",{name:"确认配对",exact:true}).click();
+      const dialog=f.page.getByRole("dialog"); await dialog.waitFor();
+      assert.equal(writes,0,"Opening a confirmation dialog does not pair");
+      await selectSession(f.page,"b");
+      await eventually(()=>dialog.getByRole("button",{name:"确认上述范围并执行一次",exact:true}).isDisabled(),"A real session subscription switch invalidates the old device confirmation before any send");
+      assert.equal(writes,0,"A disconnect is not permission to send a frozen old decision");
+      assert.match(await dialog.innerText(),/a · \/fixture\/project · machina · fixture-speaker/);
+      await settledModal(dialog).getByRole("button", { name: /取.*消/ }).click();
+      const changed = dialog.locator(".device-discard-prompt"); await changed.waitFor();
+      await changed.getByRole("button", { name: "明确放弃草稿", exact: true }).click(); await dialog.waitFor({ state: "hidden" });
+      await panel.getByRole("button",{name:"刷新",exact:true}).click();
+      await panel.getByRole("button",{name:"确认配对",exact:true}).click();
+      await settledModal(dialog).getByRole("button",{name:"确认上述范围并执行一次",exact:true}).click();
+      await dialog.getByText(/请显式重读/).waitFor();
+      assert.equal(writes,1); assert.equal(await dialog.getByRole("button",{name:"确认上述范围并执行一次",exact:true}).isDisabled(),true);
+      const version = () => f.page.evaluate(async (url) => {
+        const { useExm } = await import(url) as typeof import("../webui/src/store"); return useExm.getState().deviceVersion;
+      }, storeUrl(f.page));
+      const beforePair = await version(); f.emit("device.pair", {}, "b");
+      await eventually(async () => (await version()) > beforePair, "The device event reached the active subscription");
+      assert.equal(writes, 1, "WS invalidation never replays an unknown pair");
+      await dialog.getByRole("button", {name:/取.*消/}).click();
+      const discard = dialog.locator(".device-discard-prompt"); await discard.waitFor();
+      await discard.getByRole("button", { name: "保留草稿", exact: true }).click(); await discard.waitFor({ state: "detached" });
+      await dialog.getByRole("button", { name: /取.*消/ }).click();
+      await discard.getByRole("button", { name: "明确放弃草稿", exact: true }).click(); await dialog.waitFor({state:"hidden"});
+      await panel.getByRole("button",{name:"刷新",exact:true}).click();
+      await panel.getByRole("button",{name:"确认采集一帧",exact:true}).click();
+      assert.equal(captures,0); await f.page.getByRole("dialog").getByText(/仅确认此设备/).waitFor();
+      await settledModal(dialog).getByRole("button",{name:"确认上述范围并执行一次",exact:true}).click();
+      await eventually(()=>captures===1,"Explicit confirmation followed by exactly one capture");
+      await panel.getByText("succeeded：收到真实完成回执。",{exact:true}).waitFor();
+      assert.equal(writes,3); assert.equal(captures,1);
+      assert.ok(await panel.evaluate(element=>element.scrollWidth<=element.clientWidth+1),"Device panel fits 390px");
+      await f.screenshot("devices-390");
+    } finally {await f.close();}
+  });
+  for (const desktop of [false, true]) {
+    await test(`${desktop ? "Desktop" : "WebUI"} media confirmation freezes source and retains unknown drafts without generic assets 390px`, async () => {
+      const f = await fixture(desktop, { width: 390, height: 844 });
+      try {
+        const inventory = mediaFixture(); let writes = 0;
+        inventory.artifacts.forEach((item) => { if (item.status === "registered_not_revalidated") { item.artifact.sourceSession = "a"; item.artifact.projectRoot = "/fixture/project"; } });
+        inventory.deliveries.forEach((record) => { record.sourceSession = "a"; record.projectRoot = "/fixture/project"; record.artifact.sourceSession = "a"; record.artifact.projectRoot = "/fixture/project"; });
+        inventory.connectors.forEach((connector) => { connector.projectRoot = "/fixture/project"; connector.sessions = ["a"]; });
+        f.state.overrides.set("/health", (_, fulfill) => fulfill({ ok: true, features: ["media-delivery-v1", "session-workspace-v1", "session-target-v1", "operation-scope-v1", "approval-target-v1"] }));
+        f.state.overrides.set("/sessions/a/media", (route, fulfill) => {
+          assert.equal(route.request().headers()["x-exm-workspace"], encodeURIComponent("/fixture/project"));
+          if (route.request().method() === "GET") return fulfill(inventory);
+          writes += 1; const body = route.request().postDataJSON();
+          assert.equal(body.schemaVersion, 1); assert.deepEqual(body.command, { op: "decide", id: "delivery-fixture", revision: 1, fingerprint: "d".repeat(64), decision: "approve" });
+          return fulfill({ code: "media_commit_unconfirmed", requestId: "media-explicit-request", commitUnconfirmed: true, retryAutomatically: false, error: "media_commit_unconfirmed" }, 503);
+        });
+        f.emit("run.progress", { stage: "working", message: "isolated tool-registration fixture" });
+        f.emit("tool.call", { callId: "media-event-shot", agentId: "machina", tool: "browser", args: { op: "screenshot" } });
+        f.emit("tool.result", { callId: "media-event-shot", ok: true, summary: "isolated screenshot registration", images: ["private/never-auto-read-tool.png"] });
+        await f.page.locator(".usage-bar").filter({ hasText: /工具/ }).first().getByRole("button").click();
+        const tool = f.page.locator(".tool-card.tool-ok").filter({ hasText: "browser" }).last();
+        await tool.click(); await tool.locator(".tool-media-registration").waitFor();
+        assert.equal(await tool.locator("img, video, audio, a[href*='/asset']").count(), 0, "Expanding a tool event never reads its image paths or builds asset URLs");
+        f.emit("run.finished", { statements: [{ tag: "报告", text: "isolated artifact registration" }], artifacts: [{ path: "private/never-auto-read.png", kind: "image", caption: "unverified event" }] });
+        const panel = f.page.getByTestId("media-delivery-panel"); await panel.getByRole("button", { name: "查看原会话媒体", exact: true }).click();
+        const drawer = f.page.locator(".ant-drawer:visible"); await drawer.getByText("仅供夹具核对的正文", { exact: true }).waitFor();
+        assert.equal(writes, 0, "Opening and reading never approves or dispatches");
+        assert.equal(f.state.requests.some((item) => item.path.startsWith("/asset")), false, "An event path never triggers generic asset requests");
+        const draft = drawer.getByRole("textbox", { name: "拟发布正文", exact: true }); await draft.fill("保留这份原会话草稿，不自动重发。");
+        await drawer.getByRole("button", { name: "批准此提案", exact: true }).click();
+        const confirmation = f.page.locator(".ant-modal-confirm"); await confirmation.waitFor();
+        assert.match(await confirmation.innerText(), /explicit-account/); assert.match(await confirmation.innerText(), /revision/);
+        await selectSession(f.page, "b");
+        await eventually(async () => await confirmation.count() === 0, "The subscription change dismisses the old media confirmation instead of sending it");
+        assert.equal(writes, 0, "A disconnected or invalidated original decision cannot send");
+        assert.equal(await draft.inputValue(), "保留这份原会话草稿，不自动重发。");
+        await drawer.getByRole("button", { name: "显式重读", exact: true }).click();
+        await eventually(() => drawer.getByRole("button", { name: "批准此提案", exact: true }).isEnabled(), "A new explicit read keeps original A even while current chat is B");
+        await drawer.getByRole("button", { name: "批准此提案", exact: true }).click();
+        await confirmButton(confirmation).click();
+        await drawer.getByText(/media_commit_unconfirmed/).waitFor();
+        await eventually(async () => await confirmation.count() === 0, "An uncertain media decision retains its error and draft outside the closed one-shot confirmation");
+        assert.equal(writes, 1); assert.equal(await draft.inputValue(), "保留这份原会话草稿，不自动重发。");
+        assert.ok(await drawer.getByRole("button", { name: "批准此提案", exact: true }).isDisabled());
+        f.emit("media.delivery.changed", { id: "delivery-fixture", revision: 2 }, "a");
+        await settleConsoleRead(f.page);
+        await drawer.getByRole("button", { name: "显式重读", exact: true }).click();
+        await eventually(async () => !(await drawer.getByRole("button", { name: "批准此提案", exact: true }).isDisabled()), "Explicit reread refreshes the frozen original session");
+        assert.equal(writes, 1, "Reread and WS events never replay an uncertain decision");
+        assert.equal(f.state.requests.some((item) => item.path === "/sessions/b/media"), false);
+        assert.ok(await drawer.locator(".ant-drawer-body").evaluate((element) => element.scrollWidth <= element.clientWidth + 1));
+        await f.screenshot(`media-${desktop ? "desktop" : "webui"}-390`);
+      } finally { await f.close(); }
+    });
+    await test(`${desktop ? "Desktop" : "WebUI"} media version changes discard late inventory and disconnect does not resubmit`, async () => {
+      const f = await fixture(desktop, { width: 390, height: 844 });
+      let release: () => void = () => undefined;
+      try {
+        const inventory = mediaFixture(); let hold = false; let entered = false; let writes = 0;
+        inventory.artifacts.forEach((item) => { if (item.status === "registered_not_revalidated") { item.artifact.sourceSession = "a"; item.artifact.projectRoot = "/fixture/project"; } });
+        inventory.deliveries.forEach((record) => { record.sourceSession = "a"; record.projectRoot = "/fixture/project"; record.artifact.sourceSession = "a"; record.artifact.projectRoot = "/fixture/project"; });
+        inventory.connectors.forEach((connector) => { connector.projectRoot = "/fixture/project"; connector.sessions = ["a"]; });
+        const pending = new Promise<void>((resolve) => { release = resolve; });
+        f.state.overrides.set("/health", (_, fulfill) => fulfill({ ok: true, features: ["media-delivery-v1", "session-workspace-v1", "session-target-v1"] }));
+        f.state.overrides.set("/sessions/a/media", async (route, fulfill) => {
+          if (route.request().method() === "POST") { writes += 1; return fulfill({}); }
+          if (hold) { entered = true; await pending; }
+          await fulfill(inventory).catch(() => undefined);
+        });
+        await f.page.getByTestId("media-delivery-panel").getByRole("button", { name: "查看原会话媒体", exact: true }).click();
+        const drawer = f.page.locator(".ant-drawer:visible"); const approve = drawer.getByRole("button", { name: "批准此提案", exact: true });
+        await eventually(async () => !(await approve.isDisabled()), "Initial frozen inventory read");
+        hold = true; await drawer.getByRole("button", { name: "显式重读", exact: true }).click();
+        await eventually(() => entered, "Delayed inventory request entered");
+        f.emit("media.delivery.changed", { id: "delivery-fixture", revision: 2 }, "a");
+        release(); await f.page.waitForTimeout(80); assert.ok(await approve.isDisabled(), "Late inventory must not clear the explicit-reread requirement");
+        await f.page.evaluate(async (url) => { const { useExm } = await import(url) as typeof import("../webui/src/store"); useExm.setState({ wsConnected: false }); }, storeUrl(f.page));
+        await drawer.getByText(/连接中断或连接实例已变化/).waitFor();
+        await f.page.evaluate(async (url) => { const { useExm } = await import(url) as typeof import("../webui/src/store"); useExm.setState({ wsConnected: true }); }, storeUrl(f.page));
+        assert.ok(await approve.isDisabled()); hold = false;
+        await drawer.getByRole("button", { name: "显式重读", exact: true }).click();
+        await eventually(async () => !(await approve.isDisabled()), "Only an explicit current reread restores controls");
+        assert.equal(writes, 0, "Late reads, disconnects and reconnects never submit commands");
+      } finally { release(); await f.close(); }
+    });
+    await test(`${desktop ? "Desktop" : "WebUI"} deep delegation displays three observational halts without authorizing work 390px`, async () => {
+      const f = await fixture(desktop, { width: 390, height: 844 });
+      try {
+        const labels = { delivered: "交付输出", needs_decision: "需要决策", blocked: "无法继续" };
+        for (const kind of ["delivered", "needs_decision", "blocked"] as const) {
+          f.emit("run.progress", { stage: "working", message: "fixture" });
+          f.emit("super.halt", { haltKind: kind, preview: `isolated ${kind}`, observational: true });
+          f.emit("run.finished", { haltKind: kind, statements: [] });
+          const status = f.page.locator(".super-agent-status");
+          await status.getByText(`深度委托 · ${labels[kind]}`, { exact: true }).waitFor();
+          assert.match(await status.innerText(), /不表示用户已验收/);
+          assert.equal(await status.getByRole("button").count(), 0, "A halt is not a retry, acceptance or approval action");
+        }
+        f.emit("super.halt", { haltKind: "delivered", preview: "other session must not replace the current halt" }, "b");
+        assert.match(await f.page.locator(".super-agent-status").innerText(), /无法继续/);
+        f.emit("run.progress", { stage: "preparing", message: "next explicit run" });
+        await f.page.locator(".super-agent-status").waitFor({ state: "detached" });
+        assert.deepEqual(nonAuthenticationWrites(f.state.requests), [], "Rendering events never starts work or accepts a task");
+      } finally { await f.close(); }
+    });
+    await test(`${desktop ? "Desktop" : "WebUI"} conversation parity keeps persisted thinking tool diff and scoped root warnings 390px`, async () => {
+      const f = await fixture(desktop, { width: 390, height: 844 });
+      try {
+        f.state.messages.a = [{ id: "persisted-edit", sessionId: "a", role: "orchestrator", createdAt: "2026-11-16T00:00:00Z",
+          statements: [{ tag: "报告", text: "isolated diff fixture" }], thinking: "bounded persistent reasoning",
+          steps: [{ kind: "thinking", text: "bounded persistent reasoning" }, { kind: "tool", callId: "edit-a" }],
+          toolCalls: [{ callId: "edit-a", agentId: "machina", tool: "edit", args: { path: "src/main.rs", old_string: "old behavior", new_string: "new behavior" }, status: "ok", summary: "fixture write receipt" }] }];
+        f.state.approvals = [makeApproval("root-a", "a", "[root] id -u"), makeApproval("other-b", "b", "echo other")];
+        await f.page.evaluate(async (url) => { const { useExm } = await import(url) as typeof import("../webui/src/store"); await useExm.getState().selectSession("a"); await useExm.getState().refreshPendingApprovals(); }, storeUrl(f.page));
+        const process = f.page.locator(".msg-process").first();
+        await process.locator(".usage-bar-head").first().click();
+        assert.match(await process.locator(".usage-think").innerText(), /persistent reasoning/);
+        await process.locator(".usage-bar-head").nth(1).click();
+        await process.locator(".tool-card").click();
+        assert.match(await process.locator(".diff-del").innerText(), /old behavior/);
+        assert.match(await process.locator(".diff-add").innerText(), /new behavior/);
+        assert.equal(await f.page.locator(".approval-card").count(), 1, "Other sessions never appear as current-session approvals");
+        const approval = f.page.locator(".approval-card");
+        assert.match(await approval.innerText(), /提权|root/);
+        assert.equal(await approval.getByRole("button", { name: "本会话允许", exact: true }).count(), 0);
+        assert.equal(await approval.getByRole("button", { name: "加入白名单", exact: true }).count(), 0);
+        await f.screenshot(`conversation-parity-${desktop ? "desktop" : "webui"}-390`);
+        assert.deepEqual(nonAuthenticationWrites(f.state.requests), [], "Inspecting diffs and approval warnings never writes or decides");
+      } finally { await f.close(); }
+    });
+  }
+  await test("Desktop tray approvals navigates to the original same-project session without deciding", async () => {
+    const f = await fixture(true);
+    try {
+      f.state.approvals = [makeApproval("tray-b", "b", "echo pending")];
+      await f.page.evaluate(() => window.dispatchEvent(new Event("exm:tray-approvals", { cancelable: true })));
+      await eventually(async () => (await webState(f.page)).sessionId === "b", "Tray navigation opens the approval source rather than the current conversation");
+      const card = f.page.locator('[data-approval-id="tray-b"]'); await card.waitFor();
+      assert.equal(await card.evaluate((item) => document.activeElement === item), true);
+      assert.deepEqual(nonAuthenticationWrites(f.state.requests), []);
+    } finally { await f.close(); }
+  });
+  for (const desktop of [false, true]) {
+    await test(`${desktop ? "Desktop" : "WebUI"} instruction sources, failed draft, frozen CAS and no replay 390px`, async () => {
+      const f = await fixture(desktop, { width: 390, height: 844 });
+      try {
+        let snapshot = instructionFixture(); let reads = 0; let writes = 0;
+        f.state.overrides.set("/health", (_, fulfill) => fulfill({ ok: true, features: ["instruction-memory-v1", "session-workspace-v1", "session-target-v1"] }));
+        f.state.overrides.set("/sessions/a/instructions/history", (route, fulfill) => {
+          reads += 1; assert.equal(route.request().headers()["x-exm-workspace"], encodeURIComponent("/fixture/project")); return fulfill(snapshot);
+        });
+        f.state.overrides.set("/sessions/a/instructions/control", (route, fulfill) => {
+          writes += 1; assert.equal(route.request().headers()["x-exm-workspace"], encodeURIComponent("/fixture/project"));
+          const body = route.request().postDataJSON(); assert.equal(body.expectedRevision, snapshot.revision);
+          if (body.command.action === "revise") {
+            assert.equal(body.command.id, "i-rule"); assert.equal(body.command.text, "不提交代码，先保留这份修订草稿。");
+            return fulfill({ code: "instruction_commit_unconfirmed", committed: true, retryAutomatically: false, error: "instruction_commit_unconfirmed" }, 503);
+          }
+          assert.ok(["pin", "revoke"].includes(body.command.action));
+          snapshot = { ...snapshot, revision: snapshot.revision + 1, entries: snapshot.entries.map((entry) => ({ ...entry, revision: snapshot.revision + 1,
+            pinned: body.command.action === "pin" ? true : entry.pinned, status: body.command.action === "revoke" ? "revoked" : entry.status })),
+            history: [...snapshot.history, { id: `event-${snapshot.revision + 1}`, revision: snapshot.revision + 1, action: body.command.action, actor: "fixture-owner", ids: ["i-rule"], at: "2026-12-12T00:00:00Z" }] };
+          return fulfill(snapshot);
+        });
+        const panel = f.page.getByTestId("instruction-memory-panel"); await panel.getByText("会话临时指令（实验性）", { exact: true }).click();
+        await panel.getByRole("paragraph").filter({ hasText: /^不要改动生产配置。$/ }).waitFor();
+        assert.equal(await f.page.getByText(/SOURCE-ONLY-ON-EXPAND/).count(), 0);
+        await panel.getByRole("button", { name: /原始来源/ }).first().click();
+        const source = f.page.locator(".ant-drawer").filter({ has: f.page.getByRole("dialog", { name: "原始来源", exact: true, includeHidden: true }) });
+        await source.getByText(/SOURCE-ONLY-ON-EXPAND/).waitFor();
+        await source.getByRole("button", { name: /Close|关.*闭/ }).click();
+        await source.locator(".ant-drawer-content-wrapper").waitFor({ state: "hidden" });
+        await source.locator(".ant-drawer-mask").waitFor({ state: "hidden" });
+        // 记录实际点击发生时的弹窗状态，不改样式或推进时钟。失败时保留在 DOM 诊断中。
+        await f.page.evaluate(() => {
+          const trace: unknown[] = [];
+          (window as Window & { __EXM_REGRESSION_TRACE__?: unknown[] }).__EXM_REGRESSION_TRACE__ = trace;
+          for (const type of ["pointerdown", "pointerup", "click"]) document.addEventListener(type, (event) => {
+            if (!(event.target instanceof Element) || trace.length >= 48) return;
+            const modal = event.target.closest(".ant-modal-confirm");
+            trace.push({ type, trusted: event.isTrusted, dialog: modal?.className, button: event.target.closest("button")?.innerText });
+          }, true);
+        });
+        const confirmInstruction = async (action: string, status: number) => {
+          const dialog = f.page.getByRole("dialog", { name: "确认修改原会话临时指令", exact: true });
+          const visible = settledModal(dialog);
+          const expectedRevision = snapshot.revision;
+          await visible.getByText(`a · revision ${expectedRevision}`, { exact: true }).waitFor();
+          const payload = JSON.parse(await dialog.locator("pre").innerText());
+          assert.equal(payload.action, action); assert.equal(payload.id, "i-rule");
+          await eventually(() => visible.evaluate((node) => getComputedStyle(node).opacity === "1" && getComputedStyle(node).transform === "none"
+            && node.getAnimations().every((animation) => animation.playState === "finished")), "Original instruction confirmation has finished opening");
+          const before = writes;
+          const [response] = await Promise.all([
+            f.page.waitForResponse((r) => new URL(r.url()).pathname === "/api/sessions/a/instructions/control" && r.request().method() === "POST"),
+            confirmButton(dialog).click(),
+          ]);
+          assert.deepEqual(response.request().postDataJSON(), { expectedRevision, command: payload });
+          assert.equal(response.status(), status);
+          const clicks = await f.page.evaluate(() => {
+            const trace = (window as Window & { __EXM_REGRESSION_TRACE__?: { type: string; trusted: boolean; dialog?: string; button?: string }[] }).__EXM_REGRESSION_TRACE__;
+            return trace?.filter((event) => event.type === "click" && event.trusted && event.dialog && /确\s*定|OK/.test(event.button ?? ""));
+          });
+          assert.equal(clicks?.length, before + 1, "Each command has one physical confirmation click");
+          assert.ok(clicks?.every((event) => !event.dialog?.includes("ant-zoom")), "No confirmation click during modal motion");
+          // 静态确认框退场时会先移除 motion 选择器；必须核验原对话框本身已退出。
+          await dialog.waitFor({ state: "hidden" });
+          assert.equal(writes, before + 1);
+        };
+        const draft = panel.getByRole("textbox", { name: "修订草稿 i-rule", exact: true }); await draft.fill("不提交代码，先保留这份修订草稿。");
+        await panel.getByRole("button", { name: "修订为新版本", exact: true }).click(); await confirmInstruction("revise", 503);
+        await panel.getByText(/instruction_commit_unconfirmed/).waitFor(); await eventually(async () => await f.page.getByRole("dialog").count() === 0, "The failed instruction confirmation closes, retaining the original draft and error");
+        assert.equal(await draft.inputValue(), "不提交代码，先保留这份修订草稿。");
+        assert.ok(await panel.getByRole("button", { name: "固定", exact: true }).isDisabled());
+        const previousReads = reads; f.emit("instructions.updated", { revision: 8 }, "a");
+        await panel.getByRole("button", { name: "显式重读", exact: true }).click(); await eventually(() => reads > previousReads, "Explicit read after an unknown instruction commit");
+        assert.equal(writes, 1, "Events or rereads never replay an uncertain revision");
+        for (const label of ["固定", "撤销"]) {
+          await eventually(async () => !(await panel.getByRole("button", { name: label, exact: true }).isDisabled()), "Current CAS snapshot is ready");
+          await panel.getByRole("button", { name: label, exact: true }).click(); await confirmInstruction(label === "固定" ? "pin" : "revoke", 200);
+          await panel.getByText(label === "固定" ? "已固定" : "已撤销", { exact: true }).waitFor();
+        }
+        assert.equal(writes, 3); assert.ok(await panel.evaluate((element) => element.scrollWidth <= element.clientWidth + 1));
+        await f.screenshot(`instruction-memory-${desktop ? "desktop" : "webui"}-390`);
+      } finally { await f.close(); }
+    });
+  }
+  for (const desktop of [false, true]) {
+    await test(`${desktop ? "Desktop" : "WebUI"} pruning legacy summary and missing wire source remain distinct after disabling 390px`, async () => {
+      const f = await fixture(desktop, { width: 390, height: 844 });
+      try {
+        const { snapshot, legacy, missing, kept, detail } = contextRecoveryFixture();
+        const path = "/sessions/a/context-pruning"; const detailPath = `${path}/fragments/${legacy.source.fragmentId}`;
+        f.state.overrides.set("/health", (_, fulfill) => fulfill({ ok: true, features: ["context-pruning-v1", "session-workspace-v1", "session-target-v1"] }));
+        let enabled = false;
+        f.state.overrides.set(path, (route, fulfill) => {
+          assert.equal(route.request().headers()["x-exm-workspace"], encodeURIComponent("/fixture/project"));
+          return fulfill({ ...snapshot, enabled });
+        });
+        f.state.overrides.set(detailPath, (route, fulfill) => {
+          assert.equal(route.request().headers()["x-exm-workspace"], encodeURIComponent("/fixture/project"));
+          return fulfill(detail);
+        });
+        const panel = f.page.getByTestId("context-pruning-panel"); await panel.getByText("上下文片段投影", { exact: true }).click();
+        await panel.getByText("实验关闭 · 投影仅供审计", { exact: true }).waitFor();
+        const old = panel.locator(`[data-prune-fragment="${legacy.source.fragmentId}"]`);
+        const lost = panel.locator(`[data-prune-fragment="${missing.source.fragmentId}"]`);
+        const intact = panel.locator(`[data-prune-fragment="${kept.source.fragmentId}"]`);
+        await old.getByText("旧摘要 · 原文覆盖未核验，缺失原文不可恢复", { exact: true }).waitFor();
+        await lost.getByText("原文缺失或校验失败，无法恢复。治理记录仍可查看。", { exact: true }).waitFor();
+        await intact.getByText("保留完整原文", { exact: true }).waitFor();
+        assert.ok(await intact.getByRole("button", { name: "固定原文", exact: true }).isDisabled());
+        assert.ok(await intact.getByRole("button", { name: "展开来源", exact: true }).isEnabled());
+        for (const card of [old, lost]) {
+          assert.equal(await card.getByText("保留完整原文", { exact: true }).count(), 0);
+          for (const name of ["固定原文", "恢复并保护"]) assert.ok(await card.getByRole("button", { name, exact: true }).isDisabled());
+        }
+        assert.ok(await lost.getByRole("button", { name: "展开来源", exact: true }).isDisabled());
+        await lost.getByText(`治理理由: ${missing.state.decision!.reason}`, { exact: true }).waitFor();
+        await panel.getByText("治理批次与前后量级", { exact: true }).click();
+        await panel.getByText(/40000 → 20500 字符（估算口径）/).waitFor();
+        assert.ok(await panel.getByRole("button", { name: "撤销此批治理", exact: true }).isDisabled());
+        assert.equal(await f.page.getByText(/EARLY-SUMMARY-ONLY/).count(), 0);
+        await old.getByRole("button", { name: "查看旧摘要", exact: true }).click();
+        const drawer = f.page.locator(".ant-drawer-content-wrapper:visible");
+        await drawer.getByText(/EARLY-SUMMARY-ONLY/).waitFor();
+        assert.equal(await drawer.getByText("原片段 · 完整来源", { exact: true }).count(), 0);
+        assert.deepEqual(JSON.parse(await drawer.locator("pre").innerText()), detail.messages[0]);
+        assert.deepEqual(f.state.requests.filter(({ path: url }) => url.startsWith(`${path}/fragments/`)).map((entry) => entry.path), [detailPath]);
+        assert.deepEqual(nonAuthenticationWrites(f.state.requests), []);
+        await f.page.keyboard.press("Escape"); await drawer.waitFor({ state: "hidden" });
+        await old.scrollIntoViewIfNeeded();
+        assert.ok(await panel.evaluate((element) => element.scrollWidth <= element.clientWidth + 1));
+        await f.screenshot(`context-recovery-${desktop ? "desktop" : "webui"}-390`);
+        enabled = true;
+        await panel.getByRole("button", { name: "显式重读", exact: true }).click();
+        await panel.getByText("实验开启", { exact: true }).waitFor();
+        assert.ok(await intact.getByRole("button", { name: "固定原文", exact: true }).isEnabled());
+        for (const card of [old, lost]) {
+          for (const name of ["固定原文", "恢复并保护"]) assert.ok(await card.getByRole("button", { name, exact: true }).isDisabled());
+        }
+        assert.ok(await panel.getByRole("button", { name: "撤销此批治理", exact: true }).isDisabled());
+        assert.deepEqual(nonAuthenticationWrites(f.state.requests), []);
+      } finally { await f.close(); }
+    });
+  }
+  for (const desktop of [false, true]) {
+    await test(`${desktop ? "Desktop" : "WebUI"} pruning original labels, frozen CAS and no replay 390px`, async () => {
+      const f = await fixture(desktop, { width: 390, height: 844 });
+      try {
+        const snapshot = contextPruningFixture(); let writes = 0; let reads = 0;
+        f.state.overrides.set("/health", (_, fulfill) => fulfill({ ok: true, features: ["context-pruning-v1", "session-workspace-v1", "session-target-v1"] }));
+        f.state.overrides.set("/sessions/a/context-pruning", (route, fulfill) => {
+          reads += 1; assert.equal(route.request().headers()["x-exm-workspace"], encodeURIComponent("/fixture/project")); return fulfill(snapshot);
+        });
+        f.state.overrides.set(`/sessions/a/context-pruning/fragments/${snapshot.fragments[0].source.fragmentId}`, (_, fulfill) => fulfill(contextPruningOriginal(snapshot)));
+        f.state.overrides.set("/sessions/a/context-pruning/control", (route, fulfill) => {
+          writes += 1; assert.equal(route.request().headers()["x-exm-workspace"], encodeURIComponent("/fixture/project"));
+          assert.deepEqual(route.request().postDataJSON(), { expectedRevision: 7, command: { action: "restore", fragmentId: snapshot.fragments[0].source.fragmentId } });
+          return fulfill({ code: "context_prune_commit_unconfirmed", committed: true, retryAutomatically: false, error: "context_prune_commit_unconfirmed" }, 503);
+        });
+        const panel = f.page.getByTestId("context-pruning-panel"); await panel.getByText("上下文片段投影", { exact: true }).click();
+        await panel.getByText("局部摘要 · 非原始观察", { exact: true }).waitFor();
+        assert.equal(await f.page.getByText(/ORIGINAL-ONLY-AFTER-EXPAND/).count(), 0);
+        await panel.getByRole("button", { name: "展开来源", exact: true }).first().click();
+        await f.page.locator(".ant-drawer:visible").getByText(/ORIGINAL-ONLY-AFTER-EXPAND/).waitFor();
+        await f.page.locator(".ant-drawer:visible").getByRole("button", { name: /Close|关.*闭/ }).click();
+        await panel.getByRole("button", { name: "恢复并保护", exact: true }).first().click();
+        await confirmButton(f.page.getByRole("dialog")).click();
+        await panel.getByText(/context_prune_commit_unconfirmed/).waitFor();
+        await eventually(async () => await f.page.getByRole("dialog").count() === 0, "The failed pruning confirmation closes without an unhandled promise or a replay action");
+        await eventually(() => panel.getByRole("button", { name: "恢复并保护", exact: true }).first().isDisabled(), "Uncertain control keeps the old snapshot and locks new controls");
+        const readsAtUnknown = reads; f.emit("context.prune.updated", { revision: 8 }, "a");
+        await panel.getByRole("button", { name: "显式重读", exact: true }).click();
+        await eventually(() => reads > readsAtUnknown, "Explicit read only after uncertain control");
+        assert.equal(writes, 1, "Events, rereads and a failed confirmation never replay writes");
+        assert.ok(await panel.evaluate((element) => element.scrollWidth <= element.clientWidth + 1), "Pruning controls fit within 390px");
+        await f.screenshot(`context-pruning-${desktop ? "desktop" : "webui"}-390`);
+      } finally { await f.close(); }
+    });
+  }
+  for (const desktop of [false, true]) {
+    await test(`${desktop ? "Desktop" : "WebUI"} pruning governance facts and explicit pin retain both pin and restore failures 390px`, async () => {
+      const f = await fixture(desktop, { width: 390, height: 844 });
+      try {
+        let snapshot = contextPruningFixture(); let writes = 0; let reads = 0;
+        const original = snapshot.fragments[0].source.fragmentId; const replacement = snapshot.fragments[1].source.fragmentId;
+        f.state.overrides.set("/health", (_, fulfill) => fulfill({ ok: true, features: ["context-pruning-v1", "session-workspace-v1", "session-target-v1"] }));
+        f.state.overrides.set("/sessions/a/context-pruning", (route, fulfill) => {
+          reads += 1; assert.equal(route.request().headers()["x-exm-workspace"], encodeURIComponent("/fixture/project")); return fulfill(snapshot);
+        });
+        f.state.overrides.set(`/sessions/a/context-pruning/fragments/${original}`, (_, fulfill) => fulfill(contextPruningOriginal(snapshot)));
+        f.state.overrides.set("/sessions/a/context-pruning/control", (route, fulfill) => {
+          writes += 1; assert.equal(route.request().headers()["x-exm-workspace"], encodeURIComponent("/fixture/project"));
+          const body = route.request().postDataJSON();
+          if (writes === 1) {
+            assert.deepEqual(body, { expectedRevision: 7, command: { action: "pin", fragmentId: replacement } });
+            snapshot = { ...snapshot, revision: 8, fragments: snapshot.fragments.map((fragment) => fragment.source.fragmentId === replacement
+              ? { ...fragment, state: { ...fragment.state, pinned: true } } : fragment) };
+            return fulfill(snapshot);
+          }
+          assert.deepEqual(body, { expectedRevision: 8, command: { action: writes === 2 ? "pin" : "restore", fragmentId: original } });
+          return fulfill({ error: writes === 2 ? "fixture pin conflict" : "fixture restore unconfirmed", retryAutomatically: false }, writes === 2 ? 409 : 503);
+        });
+        const panel = f.page.getByTestId("context-pruning-panel"); await panel.getByText("上下文片段投影", { exact: true }).click();
+        const first = panel.locator(`[data-prune-fragment="${original}"]`); const second = panel.locator(`[data-prune-fragment="${replacement}"]`);
+        await first.getByText("局部摘要 · 非原始观察", { exact: true }).waitFor();
+        await second.getByText("保留完整原文", { exact: true }).waitFor();
+        const reason = `治理理由: ${snapshot.fragments[0].state.decision!.reason}`;
+        await first.getByText(reason, { exact: true }).waitFor();
+        await panel.getByText("治理批次与前后量级", { exact: true }).click();
+        await panel.getByText(/40000 → 20500 字符（估算口径）/).waitFor();
+        await panel.getByText("治理用量与未知预留", { exact: true }).click();
+        await panel.getByText(/实际 token：未知（继续占用） · 调用预留：12000/).waitFor();
+        assert.deepEqual(nonAuthenticationWrites(f.state.requests), [], "Opening reasons, size changes and unknown reservations is read-only");
+        const pin = second.getByRole("button", { name: "固定原文", exact: true }); await pin.focus(); await pin.press("Enter");
+        const pinnedConfirmation = f.page.getByRole("dialog");
+        await confirmButton(pinnedConfirmation).click();
+        await second.getByText("人工固定", { exact: true }).waitFor();
+        await pinnedConfirmation.waitFor({ state: "hidden" });
+        assert.equal(await f.page.getByRole("dialog").count(), 0, "The completed pin confirmation must actually retire before a new decision opens");
+        await eventually(() => first.getByRole("button", { name: "固定原文", exact: true }).isEnabled(), "The new revision actually settles before the next explicit action");
+        for (const [action, failure] of [["固定原文", "fixture pin conflict"], ["恢复并保护", "fixture restore unconfirmed"]]) {
+          const before = writes;
+          await first.getByRole("button", { name: action, exact: true }).focus(); await f.page.keyboard.press("Enter");
+          const dialog = f.page.getByRole("dialog"); await dialog.getByText(/a · revision 8/).waitFor();
+          await confirmButton(dialog).click();
+          await panel.getByText(new RegExp(failure)).waitFor(); await dialog.waitFor({ state: "hidden" });
+          assert.equal(writes, before + 1); await first.getByText(reason, { exact: true }).waitFor(); await second.getByText("人工固定", { exact: true }).waitFor();
+          assert.equal(await first.getByRole("button", { name: "固定原文", exact: true }).isDisabled(), true);
+          assert.equal(await first.getByRole("button", { name: "恢复并保护", exact: true }).isDisabled(), true);
+          const priorReads = reads; f.emit("context.prune.updated", { revision: 9 }, "a");
+          await panel.getByRole("button", { name: "显式重读", exact: true }).click();
+          await eventually(() => reads > priorReads, "A failed control requires a new explicit read, never a replay");
+          await eventually(() => first.getByRole("button", { name: "展开来源", exact: true }).isEnabled(), "The original snapshot is verified again before inspecting it");
+          assert.equal(writes, before + 1);
+        }
+        await first.getByRole("button", { name: "展开来源", exact: true }).focus(); await f.page.keyboard.press("Enter");
+        const drawer = f.page.locator(".ant-drawer-content-wrapper:visible");
+        const expected = contextPruningOriginal(snapshot); await drawer.getByText(/原片段 · 完整来源/).waitFor();
+        assert.deepEqual(JSON.parse(await drawer.locator("pre").innerText()), expected.messages[0], "The complete source is not replaced by its displayed local summary");
+        await f.page.keyboard.press("Escape"); await drawer.waitFor({ state: "hidden" });
+        assert.equal(writes, 3); assert.deepEqual(nonAuthenticationWrites(f.state.requests).map(({ path }) => path), Array(3).fill("/sessions/a/context-pruning/control"));
+        assert.ok(await panel.evaluate((element) => element.scrollWidth <= element.clientWidth + 1));
+        await f.screenshot(`context-pruning-facts-pin-failures-${desktop ? "desktop" : "webui"}-390`);
+      } finally { await f.close(); }
+    });
+  }
+  for (const desktop of [false, true]) {
+    await test(`${desktop ? "Desktop" : "WebUI"} peer board frozen CAS, instance identity and uncertain control without replay 390px`, async () => {
+      const f = await fixture(desktop, { width: 390, height: 844 });
+      try {
+        const { run, board } = await openPeerBoard(f); let writes = 0;
+        f.state.overrides.set("/sessions/a/peer-runs/peer-a/control", (route, fulfill) => {
+          writes += 1;
+          assert.equal(route.request().headers()["x-exm-workspace"], encodeURIComponent("/fixture/project"));
+          assert.deepEqual(route.request().postDataJSON(), { expectedRevision: run.revision, command: { action: "stop_instance", instanceId: "instance-0" } });
+          return fulfill({ error: "peer_commit_unconfirmed", retryAutomatically: false }, 503);
+        });
+        assert.equal(await board.getByText("同档案实例 1", { exact: true }).count(), 1);
+        assert.equal(await board.getByText("同档案实例 2", { exact: true }).count(), 1);
+        await board.getByRole("button", { name: "仅停止此实例", exact: true }).first().click();
+        await confirmButton(f.page.getByRole("dialog")).click();
+        await eventually(() => writes === 1, "One explicit original-instance control");
+        await eventually(() => board.getByRole("button", { name: "停止全根", exact: true }).isDisabled(), "Uncertain control requires explicit read");
+        f.emit("peer.updated", { runId: "other-root", revision: 900 }, "unrelated-session");
+        await board.getByRole("button", { name: "重新读取快照", exact: true }).click();
+        await eventually(() => board.getByRole("button", { name: "停止全根", exact: true }).isEnabled(), "Explicit read permits a new user decision only");
+        assert.equal(writes, 1, "Reread and unrelated events do not replay the control");
+        assert.ok(await board.evaluate((element) => element.scrollWidth <= element.clientWidth + 1), "Task board stays inside the 390px viewport");
+        await f.screenshot(`peer-board-${desktop ? "desktop" : "webui"}-390`);
+      } finally { await f.close(); }
+    });
+  }
+
+  await test("WebUI peer late confirmation cannot control a newly selected root", async () => {
+    const f = await fixture();
+    try {
+      const { run, board } = await openPeerBoard(f); let writes = 0;
+      const next = { ...structuredClone(run), id: "peer-second", objective: "另一根任务" };
+      f.state.overrides.set("/sessions/a/peer-runs", (_, fulfill) => fulfill([run, next]));
+      f.state.overrides.set("/sessions/a/peer-runs/peer-second", (_, fulfill) => fulfill(next));
+      f.state.overrides.set("/sessions/a/peer-runs/peer-a/control", (_, fulfill) => { writes += 1; return fulfill(run); });
+      await board.getByRole("button", { name: "重新读取快照", exact: true }).click();
+      await board.getByRole("button", { name: "停止全根", exact: true }).click();
+      // 并发根选择事件触发组件真实处理器；不修改遮罩或声称可物理点击模态框后的控件。
+      await board.getByRole("combobox", { name: "根任务", exact: true }).dispatchEvent("mousedown");
+      await f.page.locator(".ant-select-dropdown:visible").getByText(/另一根任务/).dispatchEvent("click");
+      await eventually(async () => (await board.getByRole("combobox", { name: "根任务", exact: true }).locator("..").innerText()).includes("另一根任务"), "The original root selection has really changed before the old confirmation resolves");
+      await confirmButton(f.page.getByRole("dialog")).click();
+      await board.getByText("当前根任务已切换；旧确认框未执行，请重新选择原根并核验。", { exact: true }).waitFor();
+      assert.equal(writes, 0, "An old modal cannot retarget or execute against another root");
+    } finally { await f.close(); }
+  });
+
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }, { width: 420, height: 480 }]) {
+    await test(`WebUI memory graph real facts and equivalent keyboard list ${viewport.width}x${viewport.height}`, async () => {
+      const f = await fixture(false, viewport);
+      try {
+        await openMemoryGraph(f);
+        await f.page.getByText("先搜索或选择已有来源邻域；不会首屏加载全图。", { exact: true }).waitFor();
+        await searchMemoryGraph(f.page);
+        const panel = f.page.locator(".memory-graph-panel");
+        await panel.getByRole("button", { name: "项目A · 使用 · 数据库B", exact: true }).waitFor();
+        assert.equal(await panel.locator("[data-entity-id]").count(), 3);
+        assert.equal(await panel.locator("[data-assertion-id]").count(), 2);
+        await panel.getByRole("button", { name: "uses-b · contradicts → uses-c", exact: true }).waitFor();
+        const accessible = viewport.width > 600 ? panel.locator('[data-entity-id="project-a"]')
+          : panel.getByRole("region", { name: "实体清单", exact: true }).getByRole("button", { name: "项目A", exact: true });
+        await accessible.focus(); await accessible.press("Enter");
+        const drawer = f.page.locator(".memory-graph-drawer:visible");
+        await drawer.getByText("项目A经批准的来源材料 · v2", { exact: true }).waitFor();
+        await drawer.getByText("项目A使用数据库B。", { exact: true }).waitFor();
+        await drawer.getByRole("button", { name: "修订图记录", exact: true }).click();
+        const modal = f.page.getByRole("dialog", { name: "修订图记录", exact: true });
+        await modal.getByRole("textbox", { name: "名称或谓词", exact: true }).fill("人工修订草稿");
+        await modal.getByRole("textbox", { name: "实体别名（每行一个，最多16个）", exact: true }).fill("别名一\n别名二");
+        const overflow = await f.page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+        assert.ok(overflow <= 1, `Graph lists and editor must not overflow viewport: ${overflow}`);
+        await f.screenshot(`memory-graph-edit-${viewport.width}x${viewport.height}`);
+        assert.equal(f.state.requests.some((request) => request.path === "/memory/graph/edits"), false, "Reading and drafting never mutate or call a model");
+      } finally { await f.close(); }
+    });
+  }
+
+  await test("WebUI memory graph frozen target and exact CAS survive sidebar changes", async () => {
+    const f = await fixture();
+    try {
+      await configureBrowsingScopes(f); await openMemoryGraph(f); await searchMemoryGraph(f.page);
+      await f.page.locator('.memory-graph-panel [data-entity-id="project-a"]').click();
+      await f.page.locator(".memory-graph-drawer:visible").getByRole("button", { name: "修订图记录", exact: true }).click();
+      const modal = f.page.getByRole("dialog", { name: "修订图记录", exact: true });
+      await modal.getByRole("textbox", { name: "名称或谓词", exact: true }).fill("仍属于A的修订");
+      await f.page.locator(".operation-target-trigger").dispatchEvent("click");
+      const targetB = f.page.getByRole("dialog", { name: "当前操作对象", exact: true }).locator('[data-target-key="group:scope-b"]:enabled');
+      await targetB.waitFor({ state: "visible" });
+      await targetB.click();
+      await modal.getByText("冻结对象 scope-a · 图 revision 7", { exact: true }).waitFor();
+      f.state.overrides.set("/memory/graph/edits", (route, fulfill) => {
+        assert.equal(new URL(route.request().url()).searchParams.get("target"), "scope-a");
+        const body = route.request().postDataJSON();
+        assert.deepEqual(body, { expectedRevision: 7, command: { action: "revise_entity", target: { id: "project-a", expectedRevision: 3 }, label: "仍属于A的修订", aliases: [] } });
+        return fulfill({ committed: true, target: "scope-a", receipt: { changeId: "frozen-edit", revision: 8, recordsChanged: 1 } });
+      });
+      f.state.overrides.set("/memory/graph", (_, fulfill) => fulfill(memoryGraphFixture("仍属于A的修订", 8)));
+      await modal.getByRole("checkbox").check(); await modal.getByRole("button", { name: "保存", exact: true }).click();
+      await modal.waitFor({ state: "hidden" });
+      await f.page.locator('.memory-graph-panel [data-entity-id="project-a"] text').filter({ hasText: /^仍属于A的修订$/ }).waitFor();
+      assert.equal(f.state.requests.filter((request) => request.path === "/memory/graph/edits").length, 1);
+      assert.ok(f.state.requests.filter((request) => request.path === "/memory/graph").every((request) => request.query.target === "scope-a"));
+      assert.equal(f.state.requests.some((request) => request.path === "/target" && request.method === "PUT"), false);
+    } finally { await f.close(); }
+  });
+
+  for (const failure of ["conflict", "committed-audit-unknown", "invalid-receipt", "disconnect"] as const) {
+    await test(`WebUI memory graph ${failure} preserves draft and forbids replay or implicit rebase`, async () => {
+      const f = await fixture();
+      try {
+        await openMemoryGraph(f); await searchMemoryGraph(f.page);
+        await f.page.locator('.memory-graph-panel [data-entity-id="project-a"]').click();
+        await f.page.locator(".memory-graph-drawer:visible").getByRole("button", { name: "修订图记录", exact: true }).click();
+        const modal = f.page.getByRole("dialog", { name: "修订图记录", exact: true });
+        await modal.getByRole("textbox", { name: "名称或谓词", exact: true }).fill("必须保留的草稿");
+        f.state.overrides.set("/memory/graph/edits", (route, fulfill) => {
+          if (failure === "disconnect") return route.abort("connectionreset");
+          if (failure === "invalid-receipt") return fulfill({ committed: true, target: "other-scope", receipt: { changeId: "invalid", revision: 8, recordsChanged: 1 } });
+          return fulfill({ error: failure, code: failure === "conflict" ? "conflict" : "audit_unconfirmed", committed: failure !== "conflict", replayAllowed: false }, failure === "conflict" ? 409 : 503);
+        });
+        await modal.getByRole("checkbox").check(); await modal.getByRole("button", { name: "保存", exact: true }).click();
+        await modal.getByText(/草稿已保留，保存已锁定/).waitFor();
+        assert.equal(await modal.getByRole("button", { name: "保存", exact: true }).isDisabled(), true);
+        assert.equal(await modal.getByRole("textbox", { name: "名称或谓词", exact: true }).inputValue(), "必须保留的草稿");
+        f.state.overrides.set("/memory/graph", (_, fulfill) => fulfill(memoryGraphFixture("服务端已变更", 9)));
+        await modal.getByRole("button", { name: "重读图状态（不重基草稿）", exact: true }).click();
+        await eventually(() => f.page.locator('.memory-graph-panel [data-entity-id="project-a"] text').filter({ hasText: /^服务端已变更$/ }).count().then((count) => count === 1), "Explicit reread updates the underlying view only");
+        await modal.getByText("冻结对象 single:machina · 图 revision 7", { exact: true }).waitFor();
+        assert.equal(await modal.getByRole("textbox", { name: "名称或谓词", exact: true }).inputValue(), "必须保留的草稿");
+        assert.equal(await modal.getByRole("button", { name: "保存", exact: true }).isDisabled(), true);
+        assert.equal(f.state.requests.filter((request) => request.path === "/memory/graph/edits").length, 1);
+      } finally { await f.close(); }
+    });
+  }
+
+  await test("WebUI memory graph ignores late queries and rejects broken reference closures", async () => {
+    const f = await fixture(); let release: (() => Promise<void>) | undefined;
+    try {
+      await openMemoryGraph(f, async (route, fulfill) => {
+        const q = new URL(route.request().url()).searchParams.get("q");
+        if (q === "old-query") return new Promise<void>((resolve) => { release = async () => { await fulfill(memoryGraphFixture("迟到旧图")); resolve(); }; });
+        if (q === "broken") { const value = memoryGraphFixture("损坏闭包"); value.graph!.neighborhood.sources = []; return fulfill(value); }
+        return fulfill(q ? memoryGraphFixture("当前新图") : emptyMemoryGraphFixture());
+      });
+      await searchMemoryGraph(f.page, "old-query"); await eventually(() => Boolean(release), "First graph query is held");
+      await searchMemoryGraph(f.page, "new-query");
+      await f.page.locator('.memory-graph-panel [data-entity-id="project-a"] text').filter({ hasText: /^当前新图$/ }).waitFor();
+      await release!(); release = undefined;
+      assert.equal(await f.page.getByText("迟到旧图", { exact: true }).count(), 0);
+      await searchMemoryGraph(f.page, "broken");
+      await f.page.getByText(/图响应结构、引用或版本无效/).waitFor();
+      assert.equal(await f.page.locator(".memory-graph-panel [data-entity-id]").count(), 0, "Malformed graph must not become interactive or look valid");
+      assert.equal(await f.page.getByRole("button", { name: "导出完整图备份", exact: true }).isDisabled(), true);
+    } finally { if (release) await release().catch(() => undefined); await f.close(); }
+  });
+
+  await test("WebUI memory graph source detail reads only the frozen original version and rejects wrong-target bodies", async () => {
+    const f = await fixture();
+    try {
+      await openMemoryGraph(f); await searchMemoryGraph(f.page);
+      f.state.overrides.set("/memory/graph/source/source-a", (route, fulfill) => {
+        const query = new URL(route.request().url()).searchParams;
+        assert.equal(query.get("target"), "single:machina"); assert.equal(query.get("version"), "2");
+        return fulfill({ target: "single:machina", managementOnly: true, readOnly: true,
+          source: { sourceId: "source-a", sourceVersion: 2, currentVersion: 3, forgotten: false, title: "批准原文", body: "项目A使用数据库B。", kind: "fact" } });
+      });
+      await f.page.locator('.memory-graph-panel [data-entity-id="project-a"]').click();
+      await f.page.locator(".memory-graph-drawer:visible").getByRole("button", { name: "查看来源原版本", exact: true }).first().click();
+      const source = f.page.locator(".memory-graph-source:visible");
+      await source.getByRole("heading", { name: "批准原文", exact: true }).waitFor();
+      await source.getByText("当前来源版本 3", { exact: false }).waitFor();
+      assert.equal(await source.locator("pre").innerText(), "项目A使用数据库B。");
+      await source.locator(".ant-drawer-close").click();
+      f.state.overrides.set("/memory/graph/source/source-a", (_, fulfill) => fulfill({ target: "another-private-target", managementOnly: true, readOnly: true,
+        source: { sourceId: "source-a", sourceVersion: 2, currentVersion: 3, forgotten: false, title: "private-source-canary", body: "private-source-canary", kind: "fact" } }));
+      await f.page.locator(".memory-graph-drawer:visible").getByRole("button", { name: "查看来源原版本", exact: true }).first().click();
+      await source.getByText(/图响应结构、引用或版本无效/).waitFor();
+      assert.equal(await source.getByText("private-source-canary", { exact: true }).count(), 0);
+      assert.equal(f.state.requests.filter(({ path }) => path === "/memory/graph/edits").length, 0);
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI memory graph explicit reopen sends one confirmation without replaying edits or extraction", async () => {
+    const f = await fixture(); let reopened = false;
+    try {
+      await openMemoryGraph(f, (_, fulfill) => reopened ? fulfill(emptyMemoryGraphFixture(8)) : fulfill({ error: "fixture-closed-graph", code: "graph_unavailable" }, 503));
+      await f.page.getByText(/fixture-closed-graph/).waitFor();
+      assert.equal(f.state.requests.some(({ path }) => path === "/memory/graph/reopen"), false);
+      f.state.overrides.set("/memory/graph/reopen", (route, fulfill) => {
+        assert.equal(new URL(route.request().url()).searchParams.get("target"), "single:machina");
+        assert.deepEqual(route.request().postDataJSON(), { confirm: true }); reopened = true;
+        return fulfill({ target: "single:machina", replayed: false, availability: { state: "ready", revision: 8 } });
+      });
+      await f.page.getByRole("button", { name: "显式重开核验", exact: true }).click();
+      await settledModal(f.page.locator(".ant-modal-confirm:visible")).locator(".ant-modal-confirm-btns .ant-btn-primary").click();
+      await f.page.getByText("先搜索或选择已有来源邻域；不会首屏加载全图。", { exact: true }).waitFor();
+      assert.equal(f.state.requests.filter(({ path }) => path === "/memory/graph/reopen").length, 1);
+      assert.equal(f.state.requests.some(({ path, method }) => method === "POST" && (path === "/memory/graph/edits" || path.includes("extract"))), false);
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI memory graph backup keeps raw u64 bytes and rejects an HTTP-200 error envelope", async () => {
+    const f = await fixture();
+    try {
+      await openMemoryGraph(f);
+      const raw = `{"payload":{"format":"exmachina-memory-graph","backupVersion":1,"id":"fixture-backup","exportedAtMs":1796200000000,"originRevision":18446744073709551615,"records":[],"sourceHistory":{}},"sha256":"${"0".repeat(64)}"}`;
+      f.state.overrides.set("/memory/graph/export", (route) => route.fulfill({ status: 200, contentType: "application/json", body: raw }));
+      const downloading = f.page.waitForEvent("download");
+      await f.page.getByRole("button", { name: "导出完整图备份", exact: true }).click();
+      await settledModal(f.page.locator(".ant-modal-confirm:visible")).locator(".ant-modal-confirm-btns .ant-btn-primary").click();
+      const download = await downloading; const file = await download.path(); assert.ok(file);
+      assert.equal(await fs.readFile(file, "utf8"), raw, "Download must not JSON-reserialize u64 values or digest input");
+      f.state.overrides.set("/memory/graph/export", (_, fulfill) => fulfill({ error: "not-a-backup" }));
+      const result = await f.page.evaluate(async (url) => {
+        const { memoryForTarget } = await import(url) as typeof import("../webui/src/api/memory");
+        try { await memoryForTarget("single:machina").exportMemoryGraph(); return "unexpected-success"; } catch { return "rejected"; }
+      }, `${base}/src/api/memory.ts`);
+      assert.equal(result, "rejected");
+      assert.ok(f.state.requests.filter(({ path }) => path === "/memory/graph/export").every(({ query }) => query.target === "single:machina"));
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI memory graph status rejects wrong targets, unknown fields and unsafe counters without extraction", async () => {
+    const f = await fixture();
+    try {
+      await openMemoryGraph(f);
+      for (const invalid of [
+        { target: "hidden-target", counts: { pending: 1, running: 0, complete: 0, failed: 0 } },
+        { target: "single:machina", counts: { pending: -1, running: 0, complete: 0, failed: 0 } },
+        { target: "single:machina", counts: { pending: 16_384, running: 1, complete: 0, failed: 0 } },
+        { target: "single:machina", counts: { pending: 0, running: 0, complete: 0, failed: 0, hidden: 1 } },
+        { target: "single:machina", counts: { pending: 0.5, running: 0, complete: 0, failed: 0 } },
+      ]) {
+        f.state.overrides.set("/memory/graph/status", (_, fulfill) => fulfill({ managementOnly: true, readOnly: true,
+          extractionTriggered: false, migrationTriggered: false, ...invalid }));
+        const outcome = await f.page.evaluate(async (url) => {
+          const { memoryForTarget } = await import(url) as typeof import("../webui/src/api/memory");
+          try { await memoryForTarget("single:machina").memoryGraphStatus(); return "unexpected-success"; } catch { return "rejected"; }
+        }, `${base}/src/api/memory.ts`);
+        assert.equal(outcome, "rejected", JSON.stringify(invalid));
+      }
+      assert.equal(f.state.requests.some(({ path, method }) => path.startsWith("/memory/graph") && method === "POST"), false);
+    } finally { await f.close(); }
+  });
+
+  for (const action of ["aliases", "assertion", "merge", "split", "status", "forget"] as const) {
+    await test(`WebUI memory graph ${action} sends complete frozen record fields and undo uses committed CAS`, async () => {
+      const f = await fixture(); let revision = 7; let command: Record<string, unknown> | undefined;
+      try {
+        await openMemoryGraph(f, (route, fulfill) => {
+          const params = new URL(route.request().url()).searchParams;
+          return fulfill(params.has("q") ? memoryGraphFixture("项目A", revision) : emptyMemoryGraphFixture(revision));
+        });
+        await searchMemoryGraph(f.page);
+        f.state.overrides.set("/memory/graph/edits", (route, fulfill) => {
+          assert.equal(new URL(route.request().url()).searchParams.get("target"), "single:machina");
+          const body = route.request().postDataJSON(); assert.equal(body.expectedRevision, revision);
+          command = body.command; revision += 1;
+          return fulfill({ committed: true, target: "single:machina", receipt: { changeId: `fixture-edit-${revision}`, revision, recordsChanged: 1 } });
+        });
+        if (action === "assertion") {
+          await f.page.getByRole("region", { name: "事实断言", exact: true }).getByRole("button", { name: "项目A · 使用 · 数据库B", exact: true }).click();
+        } else await f.page.locator('.memory-graph-panel [data-entity-id="project-a"]').click();
+        const drawer = f.page.locator(".memory-graph-drawer:visible");
+        const entry = { aliases: "修订图记录", assertion: "修订图记录", merge: "合并实体", split: "拆分实体", status: "裁决记录状态", forget: "遗忘此记录" }[action];
+        await drawer.getByRole("button", { name: entry, exact: true }).click();
+        const dialog = f.page.getByRole("dialog", { name: "修订图记录", exact: true });
+        const choose = async (name: string, label: string) => {
+          const input = dialog.getByRole("combobox", { name, exact: true }); await input.click();
+          await f.page.locator(".ant-select-dropdown:visible").getByText(label, { exact: true }).click();
+          await input.press("Escape"); await f.page.locator(".ant-select-dropdown:visible").waitFor({ state: "hidden" });
+        };
+        if (action === "aliases") await dialog.getByRole("textbox", { name: "实体别名（每行一个，最多16个）", exact: true }).fill("项目别名一\n项目别名二");
+        if (action === "assertion") {
+          await dialog.getByRole("spinbutton", { name: "适用起点（Unix毫秒，可空）", exact: true }).fill("100");
+          await dialog.getByRole("spinbutton", { name: "适用终点（Unix毫秒，可空）", exact: true }).fill("200");
+          await choose("断言对象类型", "对象文本");
+          await dialog.getByRole("textbox", { name: "对象文本", exact: true }).fill("已核对的数据库描述");
+        }
+        if (action === "merge" || action === "forget") {
+          const confirm = dialog.getByRole("checkbox", { name: "我已核对明确目标、来源版本与影响，提交此变更", exact: true });
+          const save = dialog.getByRole("button", { name: "保存", exact: true });
+          await dialog.getByText("冻结对象 single:machina · 图 revision 7", { exact: true }).waitFor();
+          await dialog.getByText("项目A · project-a · v3", { exact: true }).waitFor();
+          await dialog.getByText(/合并会重接引用；遗忘会让记录退出普通召回/).waitFor();
+          if (action === "merge") {
+            assert.equal(await confirm.isDisabled(), true, "An unselected destination cannot be approved");
+            await choose("明确的合并目标", "数据库C · database-c");
+            await dialog.getByText("明确的合并目标: 数据库C · database-c · v1", { exact: true }).waitFor();
+            await confirm.check(); assert.equal(await save.isEnabled(), true);
+            await choose("明确的合并目标", "数据库B · database-b");
+            await dialog.getByText("明确的合并目标: 数据库B · database-b · v1", { exact: true }).waitFor();
+          } else await dialog.getByText("遗忘此记录: project-a · v3", { exact: true }).waitFor();
+          assert.equal(await confirm.isChecked(), false);
+          assert.equal(await save.isDisabled(), true, "The current target needs its own explicit confirmation");
+          assert.equal(f.state.requests.filter(({ path }) => path === "/memory/graph/edits").length, 0);
+        }
+        if (action === "split") {
+          await dialog.getByRole("textbox", { name: "名称或谓词", exact: true }).fill("拆分项目");
+          await choose("明确搬移的断言", "使用 · uses-b · v2");
+        }
+        if (action === "status") await choose("裁决记录状态", "存在冲突");
+        await dialog.getByRole("checkbox").last().check();
+        await dialog.getByRole("button", { name: "保存", exact: true }).click();
+        await dialog.waitFor({ state: "hidden" });
+        assert.ok(command);
+        switch (action) {
+          case "aliases":
+            assert.deepEqual(command, { action: "revise_entity", target: { id: "project-a", expectedRevision: 3 }, label: "项目A", aliases: ["项目别名一", "项目别名二"] }); break;
+          case "assertion":
+            assert.equal(command.action, "revise_assertion"); assert.deepEqual(command.target, { id: "uses-b", expectedRevision: 2 });
+            assert.deepEqual(command.object, { kind: "literal", value: "已核对的数据库描述" }); assert.deepEqual(command.validTime, { fromMs: 100, untilMs: 200 });
+            assert.deepEqual(command.evidence, memoryGraphFixture().graph!.neighborhood.assertions[0].evidence); break;
+          case "merge":
+            assert.deepEqual(command, { action: "merge", from: { id: "project-a", expectedRevision: 3 }, into: { id: "database-b", expectedRevision: 1 } }); break;
+          case "split":
+            assert.equal(command.action, "split"); assert.deepEqual(command.from, { id: "project-a", expectedRevision: 3 });
+            assert.deepEqual(command.assertions, [{ id: "uses-b", expectedRevision: 2 }]); assert.equal(command.label, "拆分项目"); assert.match(String(command.newId), /^[a-f0-9-]{36}$/); break;
+          case "status": case "forget":
+            assert.deepEqual(command, { action: "set_status", target: { id: "project-a", expectedRevision: 3 }, status: action === "forget" ? "forgotten" : "disputed" }); break;
+        }
+        // 保存会同时关闭编辑框与详情抽屉。等原遮罩退场，再核对这次提交的撤销确认框。
+        await drawer.locator(".ant-drawer-content-wrapper").waitFor({ state: "hidden" });
+        await drawer.locator(".ant-drawer-mask").waitFor({ state: "hidden" });
+        const undo = f.page.getByRole("button", { name: "撤销本次图纠错", exact: true });
+        await eventually(() => undo.isEnabled(), "Undo requires the committed revision to be read back");
+        await undo.click();
+        const confirmation = f.page.getByRole("dialog", { name: "撤销本次图纠错", exact: true });
+        await settledModal(confirmation).getByText(/fixture-edit-8$/).waitFor();
+        await eventually(() => confirmation.evaluate((node) => getComputedStyle(node).transform === "none"
+          && node.getAnimations().every((animation) => animation.playState === "finished")), "Undo dialog has finished opening");
+        const [undone] = await Promise.all([
+          f.page.waitForResponse((response) => response.url().includes("/memory/graph/edits") && response.request().method() === "POST"),
+          confirmButton(confirmation).click(),
+        ]);
+        assert.equal(undone.status(), 200);
+        await confirmation.waitFor({ state: "hidden" });
+        assert.deepEqual(command, { action: "undo", changeId: "fixture-edit-8" });
+        assert.equal(f.state.requests.filter(({ path, method }) => path === "/memory/graph/edits" && method === "POST").length, 2);
+      } finally { await f.close(); }
+    });
+  }
+
+  await test("WebUI memory graph isolated migration freezes target and copy CAS, one batch per explicit action", async () => {
+    const f = await fixture();
+    try {
+      await configureBrowsingScopes(f);
+      const fingerprint = "a".repeat(64);
+      const workspace = { copyId: "copy-fixture-a", revision: 0, preflight: { fingerprint, sourceCount: 2, forgottenCount: 0, unresolvedCount: 0,
+        historyVersions: 2, materialLinks: 0, orphanLinks: 0, unsupportedLinks: 0 }, checkpoint: null as null | {
+        id: string; fingerprint: string; state: "running" | "paused" | "complete"; acceptedSources: number; totalSources: number; acceptedLinks: number; totalLinks: number; lastSourceId: string } };
+      await openMemoryGraph(f, (_, fulfill) => { const value = emptyMemoryGraphFixture(); value.managementCapabilities!.migration = true; return fulfill(value); });
+      f.state.overrides.set("/memory/graph/migration", (route, fulfill) => {
+        assert.equal(new URL(route.request().url()).searchParams.get("target"), "scope-a");
+        if (route.request().method() === "GET") return fulfill({ target: "scope-a", managementOnly: true, readOnly: true, migrationTriggered: false, extractionTriggered: false, workspace });
+        const body = route.request().postDataJSON(); assert.equal(body.copyId, "copy-fixture-a"); assert.equal(body.confirm, true);
+        assert.equal(body.command.expectedRevision, workspace.revision);
+        assert.equal("path" in body || "isolatedCopy" in body || "path" in body.command, false);
+        if (body.command.action === "accept") {
+          assert.equal(body.command.fingerprint, fingerprint); assert.equal(body.command.batchSize, 1);
+          assert.equal(body.command.resume, workspace.checkpoint?.state === "paused");
+          workspace.checkpoint = { id: "migration-fixture", fingerprint, state: workspace.revision === 0 ? "running" : "complete",
+            acceptedSources: workspace.revision === 0 ? 1 : 2, totalSources: 2, acceptedLinks: 0, totalLinks: 0, lastSourceId: "source-last" };
+        } else { assert.equal(body.command.action, "pause"); assert.ok(workspace.checkpoint); workspace.checkpoint.state = "paused"; }
+        workspace.revision += 1;
+        return fulfill({ target: "scope-a", copyId: workspace.copyId, applied: true, replayed: false, extractionTriggered: false, workspace });
+      });
+      assert.equal(f.state.requests.some(({ path }) => path === "/memory/graph/migration"), false, "Opening the graph does not even preflight an optional copy");
+      await f.page.getByRole("button", { name: "隔离副本预检与迁移", exact: true }).click();
+      const migration = f.page.locator(".memory-graph-migration");
+      await migration.getByText(/copy-fixture-a · revision 0/).waitFor();
+      await migration.getByRole("spinbutton", { name: "本批最多接纳数（1–128）", exact: true }).fill("1");
+      await chooseOperationScope(f.page, "group:scope-b");
+      for (const [label, revision] of [["接纳一批来源与材料边", 1], ["暂停隔离迁移", 2], ["明确继续一批", 3]] as const) {
+        await migration.getByRole("button", { name: label, exact: true }).click();
+        await settledModal(f.page.locator(".ant-modal-confirm:visible")).locator(".ant-modal-confirm-btns .ant-btn-primary").click();
+        await migration.getByText(new RegExp(`copy-fixture-a · revision ${revision}`)).waitFor();
+        assert.equal(f.state.requests.filter(({ path, method }) => path === "/memory/graph/migration" && method === "POST").length, revision, "No automatic next batch");
+      }
+      assert.equal(await migration.getByRole("button", { name: "接纳一批来源与材料边", exact: true }).isDisabled(), true);
+      assert.equal(f.state.requests.some(({ path, method }) => path === "/target" && !["GET", "HEAD"].includes(method)), false, "Sidebar defaults cannot register or switch a migration copy");
+    } finally { await f.close(); }
+  });
+
+  // 仅编写未运行：专用 repair 用例直接接入现有 runner、操作实际面板，逐次 opt-in 隔离 REST/WS 能力。
+  await test("WebUI memory graph scope repair opens read-only with zero API actions and no inferred project", async () => {
+    const f = await fixture();
+    try {
+      assert.equal(f.state.memoryGraphScopeRepair, false, "Old fixtures do not advertise repair by default");
+      assert.equal(memoryGraphFixture().managementCapabilities?.scopeRepair, undefined);
+      f.state.workspace = "/fixture/implicit-cwd-must-not-authorize-repair";
+      const repair = await configureMemoryGraphScopeRepair(f);
+      const before = f.state.requests.length; const dialog = await openMemoryGraphRepairDialog(f.page);
+      const project = dialog.getByRole("textbox", { name: repairLabels.project, exact: true });
+      const targets = dialog.getByRole("textbox", { name: repairLabels.targets, exact: true });
+      const approval = dialog.getByRole("checkbox", { name: repairLabels.approveProject, exact: true });
+      assert.equal(await project.inputValue(), "", "Neither sidebar, session project nor gateway cwd grants a repair project");
+      assert.equal(await targets.inputValue(), "", "Ordinary graph connectivity never selects isolated Legacy targets");
+      assert.equal(await approval.isDisabled(), true);
+      assert.equal(await dialog.getByRole("button", { name: repairLabels.plan, exact: true }).isDisabled(), true);
+      assert.equal(await dialog.getByRole("button", { name: repairLabels.confirm, exact: true }).isDisabled(), true);
+      await project.fill(repair.workspace); await targets.fill(JSON.stringify(repair.input, null, 2));
+      assert.equal(await approval.isChecked(), false);
+      assert.equal(await dialog.getByRole("button", { name: repairLabels.plan, exact: true }).isDisabled(), true, "Typing a root and complete CAS is not explicit approval");
+      await settleConsoleRead(f.page);
+      assert.deepEqual(f.state.requests.slice(before).filter(({ method }) => method !== "GET"), []);
+      assert.equal(repairCalls(f).length, 0, "Opening and drafting do not even call the read-only plan action");
+      assert.equal(f.state.requests.some(({ path }) => path.startsWith("/memory/graph/source/legacy-")), false);
+      assertMemoryGraphRepairRequests(f, repair);
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI memory graph scope repair posts exact manual CAS and requires every source version plus retyped root", async () => {
+    const f = await fixture();
+    try {
+      const repair = await configureMemoryGraphScopeRepair(f); const dialog = await prepareMemoryGraphRepair(f.page, repair);
+      assert.equal(repairCalls(f, "plan").length, 1); assert.equal(repairCalls(f, "confirm").length, 0);
+      for (const target of repair.input.targets) await dialog.getByText(`${target.id} · v${target.expectedRevision}`, { exact: true }).waitFor();
+      const sourceCheckboxes = repair.prepared.plan.sourceVersions.map((source) => repairSourceCheckbox(dialog, repair, source));
+      for (const checkbox of sourceCheckboxes) { await checkbox.waitFor(); assert.equal(await checkbox.isChecked(), false); }
+      const all = dialog.getByRole("checkbox", { name: repairLabels.confirmAll, exact: true });
+      const retype = dialog.getByRole("textbox", { name: repairLabels.retype, exact: true });
+      const confirm = dialog.getByRole("button", { name: repairLabels.confirm, exact: true });
+      assert.equal(await all.isDisabled(), true); assert.equal(await confirm.isDisabled(), true);
+      await sourceCheckboxes[0].check(); assert.equal(await all.isDisabled(), true, "One source never approves the other source or its different version");
+      await sourceCheckboxes[1].check(); await eventually(async () => !(await all.isDisabled()), "Every listed source has its own approval");
+      await all.check(); assert.equal(await confirm.isDisabled(), true, "Summary approval cannot replace retyping the root");
+      await retype.fill(`${repair.workspace}/`); assert.equal(await confirm.isDisabled(), true, "Root re-entry must be exact, not normalized by the client");
+      await retype.fill(repair.workspace); await eventually(async () => !(await confirm.isDisabled()), "Exact root and all source versions enable confirmation");
+      await sourceCheckboxes[0].uncheck(); assert.equal(await all.isChecked(), false); assert.equal(await confirm.isDisabled(), true);
+      await sourceCheckboxes[0].check(); assert.equal(await confirm.isDisabled(), true, "Rechecking a source does not silently restore summary approval");
+      await all.check(); await eventually(async () => !(await confirm.isDisabled()), "Explicit summary approval is required again");
+      assert.equal(repairCalls(f, "confirm").length, 0, "Even a fully approved form never commits before its dedicated confirm action");
+      assertMemoryGraphRepairRequests(f, repair);
+    } finally { await f.close(); }
+  });
+
+  for (const change of ["sidebar A-B-A", "same-group new generation"] as const) {
+    await test(`WebUI memory graph scope repair ${change} keeps drafts and locks the old plan until explicit replanning`, async () => {
+      const f = await fixture();
+      try {
+        const repair = await configureMemoryGraphScopeRepair(f); const dialog = await prepareMemoryGraphRepair(f.page, repair);
+        await approveAllMemoryGraphRepairSources(dialog, repair);
+        const fullPlan = await dialog.getByRole("textbox", { name: repairLabels.fullPlan, exact: true }).inputValue();
+        const beforeRevision = await f.page.evaluate(async (url) => {
+          const { operationContext } = await import(url) as typeof import("../webui/src/operationContext"); return operationContext.getState().revision;
+        }, `${base}/src/operationContext.ts`);
+        if (change === "sidebar A-B-A") {
+          await chooseMemoryGraphRepairSidebar(f.page, "group:scope-b");
+          await dialog.getByText(repairLabels.scopeChanged, { exact: true }).waitFor();
+          await assertMemoryGraphRepairDraft(dialog, repair, fullPlan);
+          assert.equal(await dialog.getByRole("button", { name: repairLabels.plan, exact: true }).isDisabled(), true);
+        }
+        await chooseMemoryGraphRepairSidebar(f.page, "group:scope-a");
+        await dialog.getByText(repairLabels.scopeChanged, { exact: true }).waitFor();
+        const afterRevision = await f.page.evaluate(async (url) => {
+          const { operationContext } = await import(url) as typeof import("../webui/src/operationContext"); return operationContext.getState().revision;
+        }, `${base}/src/operationContext.ts`);
+        assert.ok(afterRevision > beforeRevision, "Returning to the same group ID is a new browsing generation, not the old approval");
+        await assertMemoryGraphRepairDraft(dialog, repair, fullPlan);
+        assert.equal(await dialog.getByRole("textbox", { name: repairLabels.retype, exact: true }).inputValue(), "");
+        for (const source of repair.prepared.plan.sourceVersions) {
+          const checkbox = repairSourceCheckbox(dialog, repair, source); assert.equal(await checkbox.isChecked(), false); assert.equal(await checkbox.isDisabled(), true);
+        }
+        assert.equal(repairCalls(f, "plan").length, 1); assert.equal(repairCalls(f, "confirm").length, 0);
+        const rebind = dialog.getByRole("button", { name: repairLabels.rebind, exact: true });
+        await eventually(async () => !(await rebind.isDisabled()), "Restored original scope offers an explicit replan-only unlock");
+        await dialog.locator(".ant-modal-close").focus(); await f.page.keyboard.press("Tab");
+        assert.equal(await rebind.evaluate((element) => element === document.activeElement), true, "Rebind is inside the actual Modal's normal keyboard order");
+        // 覆盖正常点击及键盘激活；不 force/dispatch、不移除遮罩来掩盖不可达问题。
+        if (change === "sidebar A-B-A") await rebind.click(); else await rebind.press("Enter");
+        await settleConsoleRead(f.page);
+        await assertMemoryGraphRepairDraft(dialog, repair, fullPlan);
+        assert.equal(repairCalls(f, "plan").length, 1, "Restoring the original scope never fetches a replacement plan automatically");
+        const plan = dialog.getByRole("button", { name: repairLabels.plan, exact: true });
+        await eventually(async () => !(await plan.isDisabled()), "Only an explicit plan action may refresh the restored scope"); await plan.click();
+        await eventually(async () => repairCalls(f, "plan").length === 2 && !(await repairSourceCheckbox(dialog, repair, repair.prepared.plan.sourceVersions[0]).isDisabled()), "Explicit replan completes without restoring old approvals");
+        assert.equal(await dialog.getByRole("button", { name: repairLabels.confirm, exact: true }).isDisabled(), true);
+        for (const source of repair.prepared.plan.sourceVersions) assert.equal(await repairSourceCheckbox(dialog, repair, source).isChecked(), false);
+        await approveAllMemoryGraphRepairSources(dialog, repair);
+        assert.equal(repairCalls(f, "confirm").length, 0, "Neither returning to A nor explicit replanning confirms on the user's behalf");
+        assertMemoryGraphRepairRequests(f, repair);
+      } finally { await f.close(); }
+    });
+  }
+
+  await test("WebUI memory graph scope repair source-version invalidation preserves the complete old plan without refreshing approvals", async () => {
+    const f = await fixture();
+    try {
+      const repair = await configureMemoryGraphScopeRepair(f); const dialog = await prepareMemoryGraphRepair(f.page, repair);
+      await approveAllMemoryGraphRepairSources(dialog, repair);
+      const frozen = structuredClone(repair); const fullPlan = await dialog.getByRole("textbox", { name: repairLabels.fullPlan, exact: true }).inputValue();
+      const graphReads = f.state.requests.filter(({ path }) => path === "/memory/graph").length;
+      repair.prepared.plan.sourceVersions[0].expectedVersion += 1; repair.prepared.plan.fingerprint = "e".repeat(64);
+      f.emit("memory.written", { entries: [{ id: "legacy-source-a", version: repair.prepared.plan.sourceVersions[0].expectedVersion }] }, "chat-a");
+      await dialog.getByText(repairLabels.scopeChanged, { exact: true }).waitFor();
+      await eventually(() => f.state.requests.filter(({ path }) => path === "/memory/graph").length > graphReads, "A source event invalidates the actual parent memory version");
+      await assertMemoryGraphRepairDraft(dialog, frozen, fullPlan);
+      for (const source of frozen.prepared.plan.sourceVersions) {
+        const checkbox = repairSourceCheckbox(dialog, frozen, source); assert.equal(await checkbox.isChecked(), false); assert.equal(await checkbox.isDisabled(), true);
+      }
+      assert.equal(await dialog.getByRole("textbox", { name: repairLabels.retype, exact: true }).inputValue(), "");
+      await settleConsoleRead(f.page);
+      assert.equal(repairCalls(f, "plan").length, 1); assert.equal(repairCalls(f, "confirm").length, 0, "A changed source version is not a ticket to refetch and replay the plan");
+      assertMemoryGraphRepairRequests(f, frozen);
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI memory graph scope repair 503 commit unknown sends once and identical replanning cannot replay", async () => {
+    const f = await fixture();
+    try {
+      const repair = await configureMemoryGraphScopeRepair(f); const dialog = await prepareMemoryGraphRepair(f.page, repair);
+      await approveAllMemoryGraphRepairSources(dialog, repair);
+      const fullPlan = await dialog.getByRole("textbox", { name: repairLabels.fullPlan, exact: true }).inputValue();
+      f.state.overrides.set("/memory/graph/scope-repair/confirm", (_, fulfill) => fulfill({ error: "fixture-scope-repair-commit-unknown",
+        code: "scope_repair_unconfirmed", replayAllowed: false, retryAutomatically: false }, 503));
+      const confirm = dialog.getByRole("button", { name: repairLabels.confirm, exact: true }); await confirm.click();
+      await dialog.getByText(/fixture-scope-repair-commit-unknown/).waitFor();
+      await assertMemoryGraphRepairAttemptLocked(dialog, repair, fullPlan); await confirm.dispatchEvent("click");
+      const reads = f.state.requests.filter(({ path }) => path === "/memory/graph").length;
+      f.emit("memory.written", { entries: [] }, "chat-a");
+      await eventually(() => f.state.requests.filter(({ path }) => path === "/memory/graph").length > reads, "Rereading after an event does not replay an uncertain repair");
+      await settleConsoleRead(f.page); assert.equal(repairCalls(f, "plan").length, 1); assert.equal(repairCalls(f, "confirm").length, 1);
+      const plan = dialog.getByRole("button", { name: repairLabels.plan, exact: true });
+      assert.equal(await plan.isDisabled(), true); await plan.dispatchEvent("click"); await settleConsoleRead(f.page);
+      assert.equal(repairCalls(f, "plan").length, 1, "Commit unknown locks replanning as well as confirmation for this workspace");
+      await dialog.getByText(/fixture-scope-repair-commit-unknown/).waitFor();
+      await dialog.getByText(repairLabels.draftKept, { exact: true }).first().waitFor();
+      await assertMemoryGraphRepairAttemptLocked(dialog, repair, fullPlan);
+      await confirm.dispatchEvent("click"); await settleConsoleRead(f.page);
+      assert.equal(repairCalls(f, "confirm").length, 1, "Neither double activation, source events nor identical replanning retries commit unknown");
+      assertMemoryGraphRepairRequests(f, repair);
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI memory graph scope repair commit unknown cannot be unlocked by reordered equivalent CAS and a new fingerprint", async () => {
+    const f = await fixture();
+    try {
+      const repair = await configureMemoryGraphScopeRepair(f); const dialog = await prepareMemoryGraphRepair(f.page, repair);
+      await approveAllMemoryGraphRepairSources(dialog, repair);
+      const fullPlan = await dialog.getByRole("textbox", { name: repairLabels.fullPlan, exact: true }).inputValue();
+      f.state.overrides.set("/memory/graph/scope-repair/confirm", (_, fulfill) => fulfill({ error: "fixture-scope-repair-commit-unknown",
+        code: "scope_repair_unconfirmed", replayAllowed: false, retryAutomatically: false }, 503));
+      const confirm = dialog.getByRole("button", { name: repairLabels.confirm, exact: true }); await confirm.click();
+      await dialog.getByText(/fixture-scope-repair-commit-unknown/).waitFor();
+      const equivalent = structuredClone(repair.prepared);
+      equivalent.plan.targets.reverse(); equivalent.plan.sourceVersions.reverse(); equivalent.plan.fingerprint = "f".repeat(64);
+      f.state.overrides.set("/memory/graph/scope-repair/plan", (_, fulfill) => fulfill(equivalent));
+      await assertMemoryGraphRepairAttemptLocked(dialog, repair, fullPlan);
+      const plan = dialog.getByRole("button", { name: repairLabels.plan, exact: true }); await plan.dispatchEvent("click");
+      await chooseMemoryGraphRepairSidebar(f.page, "group:scope-b"); await chooseMemoryGraphRepairSidebar(f.page, "group:scope-a");
+      await assertMemoryGraphRepairAttemptLocked(dialog, repair, fullPlan);
+      await dialog.getByText(/fixture-scope-repair-commit-unknown/).waitFor();
+      const rebind = dialog.getByRole("button", { name: repairLabels.rebind, exact: true }); await rebind.waitFor();
+      assert.equal(await rebind.isDisabled(), true, "Even explicit return to the original group cannot reset an attempted operation");
+      assert.equal(await confirm.isDisabled(), true, "A new opaque fingerprint or array order cannot wash away an uncertain attempt for the same complete CAS");
+      await confirm.dispatchEvent("click"); await settleConsoleRead(f.page);
+      assert.equal(repairCalls(f, "plan").length, 1); assert.equal(repairCalls(f, "confirm").length, 1);
+      assertMemoryGraphRepairRequests(f, repair);
+    } finally { await f.close(); }
+  });
+
+  for (const change of ["sidebar A-B", "sidebar A-B-A", "source-version"] as const) {
+    await test(`WebUI memory graph scope repair delayed success after ${change} stays delivery-unknown without attaching a receipt or replaying`, async () => {
+      const f = await fixture(); let release: (() => Promise<void>) | undefined;
+      try {
+        const repair = await configureMemoryGraphScopeRepair(f); const dialog = await prepareMemoryGraphRepair(f.page, repair);
+        await approveAllMemoryGraphRepairSources(dialog, repair);
+        const fullPlan = await dialog.getByRole("textbox", { name: repairLabels.fullPlan, exact: true }).inputValue();
+        const deliver = f.state.overrides.get("/memory/graph/scope-repair/confirm")!;
+        f.state.overrides.set("/memory/graph/scope-repair/confirm", (route, fulfill) => new Promise<void>((resolve) => {
+          release = async () => { await deliver(route, fulfill); resolve(); };
+        }));
+        const confirm = dialog.getByRole("button", { name: repairLabels.confirm, exact: true }); await confirm.click();
+        await eventually(() => Boolean(release), "The original confirmation is in flight"); await confirm.dispatchEvent("click");
+        assert.equal(repairCalls(f, "confirm").length, 1, "A pending click cannot issue a duplicate confirmation");
+        if (change === "source-version") {
+          const reads = f.state.requests.filter(({ path }) => path === "/memory/graph").length;
+          f.emit("memory.written", { entries: [{ id: "legacy-source-a", version: repair.prepared.plan.sourceVersions[0].expectedVersion + 1 }] }, "chat-a");
+          await eventually(() => f.state.requests.filter(({ path }) => path === "/memory/graph").length > reads, "The actual parent sourceVersion changes while confirmation is in flight");
+          await eventually(async () => !(await f.page.locator(".memory-graph-panel .ant-btn-loading").count()), "The new source-version reads settle before delivery, isolating version mismatch from a loading lock");
+        } else {
+          await chooseMemoryGraphRepairSidebar(f.page, "group:scope-b");
+          if (change === "sidebar A-B-A") {
+            await chooseMemoryGraphRepairSidebar(f.page, "group:scope-a");
+            const rebind = dialog.getByRole("button", { name: repairLabels.rebind, exact: true }); await rebind.waitFor();
+            assert.equal(await rebind.isDisabled(), true, "Returning A during pending confirmation must not restore the old authorization epoch");
+          }
+        }
+        f.state.workspace = "/fixture/new-cwd-after-original-confirmation";
+        await dialog.getByText(repairLabels.scopeChanged, { exact: true }).waitFor();
+        const reads = f.state.requests.filter(({ path }) => path === "/memory/graph" || path === "/memory/graph/status").length;
+        await release!(); release = undefined;
+        await dialog.getByText(repairLabels.deliveryUnknown, { exact: true }).waitFor();
+        assert.equal(await dialog.locator(".ant-alert-success").count(), 0, "A valid late HTTP-200 receipt is not proof for the current view");
+        assert.equal(await dialog.getByText(repairLabels.completed, { exact: true }).count(), 0);
+        assert.equal(await dialog.getByText(repair.committed.receipt.changeId, { exact: false }).count(), 0, "The late receipt is not rendered in the retained draft");
+        await dialog.getByText(`冻结对象 ${repair.prepared.target} · 图 revision ${repair.input.expectedRevision}`, { exact: true }).waitFor();
+        await dialog.getByText(`${repair.prepared.target} · ${repair.workspace} · ${repair.prepared.projectId}`, { exact: true }).waitFor();
+        assert.equal(await f.page.locator(".operation-target-trigger strong").innerText(), change === "sidebar A-B" ? "Scope B" : "Scope A");
+        await assertMemoryGraphRepairAttemptLocked(dialog, repair, fullPlan);
+        for (const source of repair.prepared.plan.sourceVersions) {
+          const checkbox = repairSourceCheckbox(dialog, repair, source); assert.equal(await checkbox.isChecked(), false); assert.equal(await checkbox.isDisabled(), true);
+        }
+        assert.equal(await dialog.getByRole("textbox", { name: repairLabels.retype, exact: true }).inputValue(), "");
+        await confirm.dispatchEvent("click"); await settleConsoleRead(f.page);
+        assert.equal(f.state.requests.filter(({ path }) => path === "/memory/graph" || path === "/memory/graph/status").length, reads,
+          "Delivery-unknown never invokes onCommitted to refresh either graph or status in the new view");
+        assert.equal(repairCalls(f, "plan").length, 1); assert.equal(repairCalls(f, "confirm").length, 1);
+        assertMemoryGraphRepairRequests(f, repair);
+      } finally { if (release) await release().catch(() => undefined); await f.close(); }
+    });
+  }
+
+  await test("WebUI memory graph scope repair timely success keeps its original receipt through later query and source-version refreshes", async () => {
+    const f = await fixture(); let committed = false;
+    try {
+      const repair = await configureMemoryGraphScopeRepair(f); const dialog = await prepareMemoryGraphRepair(f.page, repair);
+      await approveAllMemoryGraphRepairSources(dialog, repair);
+      const fullPlan = await dialog.getByRole("textbox", { name: repairLabels.fullPlan, exact: true }).inputValue();
+      const deliver = f.state.overrides.get("/memory/graph/scope-repair/confirm")!;
+      f.state.overrides.set("/memory/graph/scope-repair/confirm", async (route, fulfill) => { committed = true; await deliver(route, fulfill); });
+      f.state.overrides.set("/memory/graph", (route, fulfill) => {
+        assert.equal(new URL(route.request().url()).searchParams.get("target"), repair.prepared.target);
+        return fulfill(emptyMemoryGraphFixture(committed ? repair.committed.receipt.revision : repair.input.expectedRevision, { scopeRepair: true }));
+      });
+      const graphReads = () => f.state.requests.filter(({ path }) => path === "/memory/graph").length;
+      const statusReads = () => f.state.requests.filter(({ path }) => path === "/memory/graph/status").length;
+      const beforeGraph = graphReads(); const beforeStatus = statusReads();
+      await dialog.getByRole("button", { name: repairLabels.confirm, exact: true }).click();
+      const success = dialog.locator(".ant-alert-success"); await success.getByText(repairLabels.completed, { exact: true }).waitFor();
+      await eventually(async () => graphReads() > beforeGraph && statusReads() > beforeStatus
+        && !(await f.page.locator(".memory-graph-panel .ant-btn-loading").count()), "A timely validated receipt invokes the normal original-scope query reload");
+      assert.deepEqual(JSON.parse(await success.locator("pre").innerText()), repair.committed);
+      const refreshed = graphReads();
+      f.emit("memory.written", { entries: [{ id: "legacy-source-a", version: repair.prepared.plan.sourceVersions[0].expectedVersion + 1 }] }, "chat-a");
+      await eventually(async () => graphReads() > refreshed && !(await f.page.locator(".memory-graph-panel .ant-btn-loading").count()), "A later source generation is a refresh, not retroactive delivery failure");
+      await chooseMemoryGraphRepairSidebar(f.page, "group:scope-b");
+      f.state.workspace = "/fixture/another-cwd-after-timely-confirmation";
+      await assertMemoryGraphRepairAttemptLocked(dialog, repair, fullPlan);
+      await success.getByText(repairLabels.completed, { exact: true }).waitFor();
+      assert.deepEqual(JSON.parse(await success.locator("pre").innerText()), repair.committed);
+      assert.equal(await dialog.getByText(repairLabels.deliveryUnknown, { exact: true }).count(), 0, "A genuinely delivered receipt is never relabelled uncommitted by a later refresh");
+      await dialog.getByText(`冻结对象 ${repair.prepared.target} · 图 revision ${repair.input.expectedRevision}`, { exact: true }).waitFor();
+      await dialog.getByText(`${repair.prepared.target} · ${repair.workspace} · ${repair.prepared.projectId}`, { exact: true }).waitFor();
+      assert.equal(repairCalls(f, "plan").length, 1); assert.equal(repairCalls(f, "confirm").length, 1);
+      assertMemoryGraphRepairRequests(f, repair);
+    } finally { await f.close(); }
+  });
+
+  for (const invalid of ["graph-over-safe", "record-over-safe", "reserved-max-current"] as const) {
+    await test(`WebUI memory graph scope repair ${invalid} revision cannot send a plan or enable confirmation`, async () => {
+      const f = await fixture();
+      try {
+        const repair = await configureMemoryGraphScopeRepair(f); const dialog = await openMemoryGraphRepairDialog(f.page);
+        await fillMemoryGraphRepairDraft(dialog, repair); const input = structuredClone(repair.input);
+        if (invalid === "record-over-safe") input.targets[0].expectedRevision = Number.MAX_SAFE_INTEGER + 1;
+        else input.expectedRevision = invalid === "graph-over-safe" ? Number.MAX_SAFE_INTEGER + 1 : Number.MAX_SAFE_INTEGER;
+        const draft = JSON.stringify(input, null, 2); await dialog.getByRole("textbox", { name: repairLabels.targets, exact: true }).fill(draft);
+        await dialog.getByRole("button", { name: repairLabels.plan, exact: true }).click();
+        await dialog.getByText(/图响应结构、引用或版本无效/).waitFor();
+        assert.equal(await dialog.getByRole("textbox", { name: repairLabels.targets, exact: true }).inputValue(), draft);
+        assert.equal(await dialog.getByRole("textbox", { name: repairLabels.project, exact: true }).inputValue(), repair.workspace);
+        assert.equal(await dialog.getByRole("button", { name: repairLabels.confirm, exact: true }).isDisabled(), true);
+        assert.equal(await dialog.getByRole("textbox", { name: repairLabels.fullPlan, exact: true }).count(), 0);
+        assert.equal(repairCalls(f).length, 0, "Unsafe revisions fail before HTTP instead of being rounded into a different CAS");
+        assertMemoryGraphRepairRequests(f, repair);
+      } finally { await f.close(); }
+    });
+  }
+
+  await test("WebUI memory graph scope repair largest current revision produces an exact safe-integer success receipt", async () => {
+    const f = await fixture();
+    try {
+      const repair = await configureMemoryGraphScopeRepair(f, { revision: Number.MAX_SAFE_INTEGER - 1 });
+      repair.input.targets[0].expectedRevision = Number.MAX_SAFE_INTEGER - 1;
+      repair.prepared.plan.targets[0].expectedRevision = Number.MAX_SAFE_INTEGER - 1;
+      repair.prepared.plan.sourceVersions[0].expectedVersion = Number.MAX_SAFE_INTEGER - 1;
+      const dialog = await prepareMemoryGraphRepair(f.page, repair); await approveAllMemoryGraphRepairSources(dialog, repair);
+      await dialog.getByRole("button", { name: repairLabels.confirm, exact: true }).click();
+      const success = dialog.locator(".ant-alert-success"); await success.getByText(repairLabels.completed, { exact: true }).waitFor();
+      const result = JSON.parse(await success.locator("pre").innerText()); assert.deepEqual(result, repair.committed);
+      assert.equal(result.receipt.revision, Number.MAX_SAFE_INTEGER, "Only the next-version receipt may equal the maximum safe integer");
+      assert.equal(repairCalls(f, "plan").length, 1); assert.equal(repairCalls(f, "confirm").length, 1);
+      assertMemoryGraphRepairRequests(f, repair);
+    } finally { await f.close(); }
+  });
+
+  for (const capability of ["missing", false] as const) {
+    await test(`WebUI memory graph scope repair independent capability ${capability} cannot inherit ordinary edit authority`, async () => {
+      const f = await fixture();
+      try {
+        const repair = await configureMemoryGraphScopeRepair(f, { capability });
+        await f.page.getByText(repairLabels.missingCapability, { exact: true }).waitFor();
+        const open = f.page.getByRole("button", { name: repairLabels.open, exact: true }); assert.equal(await open.isDisabled(), true);
+        await open.dispatchEvent("click"); await settleConsoleRead(f.page);
+        assert.equal(await repairDialog(f.page).count(), 0); assert.equal(repairCalls(f).length, 0);
+        assertMemoryGraphRepairRequests(f, repair);
+      } finally { await f.close(); }
+    });
+  }
+
+  await test("WebUI memory graph scope repair missing health feature fails closed before its plan request", async () => {
+    const f = await fixture();
+    try {
+      const repair = await configureMemoryGraphScopeRepair(f, { feature: false });
+      const dialog = await openMemoryGraphRepairDialog(f.page); await fillMemoryGraphRepairDraft(dialog, repair);
+      await dialog.getByRole("button", { name: repairLabels.plan, exact: true }).click();
+      await dialog.getByText(/此网关不支持显式对象范围/).waitFor();
+      assert.equal(await dialog.getByRole("button", { name: repairLabels.confirm, exact: true }).isDisabled(), true);
+      assert.equal(await dialog.getByRole("textbox", { name: repairLabels.fullPlan, exact: true }).count(), 0);
+      assert.equal(repairCalls(f).length, 0, "Ordinary graph and edit features do not substitute for the dedicated repair feature");
+      assertMemoryGraphRepairRequests(f, repair);
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI memory graph scope repair unsafe graph response revision disables the entry despite its advertised capability", async () => {
+    // 本例只验证图能力入口对无效revision fail-closed，不依赖已打开的会话；避免无关会话导航延迟占满启动预算。
+    const f = await fixture(false, { width: 1440, height: 900 }, false, false);
+    try {
+      const repair = await configureMemoryGraphScopeRepair(f);
+      f.state.overrides.set("/memory/graph", (_, fulfill) => fulfill(emptyMemoryGraphFixture(Number.MAX_SAFE_INTEGER + 1, { scopeRepair: true })));
+      await f.page.locator(".memory-graph-panel .ant-card-head").getByRole("button", { name: "刷新", exact: true }).click();
+      await f.page.locator(".memory-graph-panel").getByText(/图响应结构、引用或版本无效/).waitFor();
+      const open = f.page.getByRole("button", { name: repairLabels.open, exact: true }); assert.equal(await open.isDisabled(), true);
+      await open.dispatchEvent("click"); await settleConsoleRead(f.page);
+      assert.equal(await repairDialog(f.page).count(), 0); assert.equal(repairCalls(f).length, 0);
+      assertMemoryGraphRepairRequests(f, repair);
+    } finally { await f.close(); }
+  });
+
+  for (const invalid of ["wrong-target", "project-mismatch", "unsafe-source-version", "unknown-field"] as const) {
+    await test(`WebUI memory graph scope repair bad plan response ${invalid} never becomes interactive`, async () => {
+      const f = await fixture();
+      try {
+        const repair = await configureMemoryGraphScopeRepair(f); const bad = structuredClone(repair.prepared);
+        if (invalid === "wrong-target") bad.target = "scope-b";
+        if (invalid === "project-mismatch") bad.projectId = `workspace-${"b".repeat(64)}`;
+        if (invalid === "unsafe-source-version") bad.plan.sourceVersions[0].expectedVersion = Number.MAX_SAFE_INTEGER + 1;
+        f.state.overrides.set("/memory/graph/scope-repair/plan", (_, fulfill) => fulfill(invalid === "unknown-field" ? { ...bad, approvedSources: [] } : bad));
+        const dialog = await openMemoryGraphRepairDialog(f.page); await fillMemoryGraphRepairDraft(dialog, repair);
+        await dialog.getByRole("button", { name: repairLabels.plan, exact: true }).click();
+        await dialog.getByText(/图响应结构、引用或版本无效/).waitFor();
+        assert.equal(await dialog.getByRole("textbox", { name: repairLabels.project, exact: true }).inputValue(), repair.workspace);
+        assert.deepEqual(JSON.parse(await dialog.getByRole("textbox", { name: repairLabels.targets, exact: true }).inputValue()), repair.input);
+        assert.equal(await dialog.getByRole("textbox", { name: repairLabels.fullPlan, exact: true }).count(), 0);
+        for (const source of repair.prepared.plan.sourceVersions) assert.equal(await repairSourceCheckbox(dialog, repair, source).count(), 0);
+        assert.equal(await dialog.getByRole("button", { name: repairLabels.confirm, exact: true }).isDisabled(), true);
+        assert.equal(repairCalls(f, "plan").length, 1); assert.equal(repairCalls(f, "confirm").length, 0);
+        assertMemoryGraphRepairRequests(f, repair);
+      } finally { await f.close(); }
+    });
+  }
+
+  for (const invalid of ["wrong-target", "wrong-project", "unsafe-receipt-revision"] as const) {
+    await test(`WebUI memory graph scope repair bad confirmation response ${invalid} preserves the original draft without success or replay`, async () => {
+      const f = await fixture();
+      try {
+        const repair = await configureMemoryGraphScopeRepair(f); const dialog = await prepareMemoryGraphRepair(f.page, repair);
+        await approveAllMemoryGraphRepairSources(dialog, repair);
+        const fullPlan = await dialog.getByRole("textbox", { name: repairLabels.fullPlan, exact: true }).inputValue();
+        const bad = structuredClone(repair.committed);
+        if (invalid === "wrong-target") bad.target = "scope-b";
+        if (invalid === "wrong-project") bad.projectId = `workspace-${"b".repeat(64)}`;
+        if (invalid === "unsafe-receipt-revision") bad.receipt.revision = Number.MAX_SAFE_INTEGER + 1;
+        f.state.overrides.set("/memory/graph/scope-repair/confirm", (_, fulfill) => fulfill(bad));
+        const confirm = dialog.getByRole("button", { name: repairLabels.confirm, exact: true }); await confirm.click();
+        await dialog.getByText(/保存回执的对象或版本不匹配/).waitFor();
+        await assertMemoryGraphRepairAttemptLocked(dialog, repair, fullPlan); assert.equal(await dialog.locator(".ant-alert-success").count(), 0);
+        await confirm.dispatchEvent("click"); await settleConsoleRead(f.page);
+        assert.equal(repairCalls(f, "plan").length, 1); assert.equal(repairCalls(f, "confirm").length, 1);
+        assertMemoryGraphRepairRequests(f, repair);
+      } finally { await f.close(); }
+    });
+  }
+
+  await test("WebUI memory graph scope repair 390px keyboard-only approvals and confirmation have no horizontal overflow", async () => {
+    const f = await fixture(false, { width: 390, height: 844 });
+    try {
+      const repair = await configureMemoryGraphScopeRepair(f, { workspace: `/fixture/明确批准-${"long-project-root-".repeat(12)}` });
+      const dialog = await openMemoryGraphRepairDialog(f.page, true);
+      const focused = async (control: Locator, note: string) => assert.equal(await control.evaluate((element) => element === document.activeElement), true, note);
+      const project = dialog.getByRole("textbox", { name: repairLabels.project, exact: true });
+      const approval = dialog.getByRole("checkbox", { name: repairLabels.approveProject, exact: true });
+      const targets = dialog.getByRole("textbox", { name: repairLabels.targets, exact: true });
+      const plan = dialog.getByRole("button", { name: repairLabels.plan, exact: true });
+      await project.focus(); await f.page.keyboard.insertText(repair.workspace); await project.press("Tab");
+      await focused(approval, "The explicit project approval is reachable by Tab"); await approval.press("Space"); await approval.press("Tab");
+      await focused(targets, "The complete targets JSON has a labelled keyboard input"); await f.page.keyboard.insertText(JSON.stringify(repair.input, null, 2));
+      await targets.press("Tab"); await focused(plan, "The dedicated plan action is in keyboard order"); await plan.press("Enter");
+      const fullPlan = dialog.getByRole("textbox", { name: repairLabels.fullPlan, exact: true }); await fullPlan.waitFor();
+      assert.deepEqual(JSON.parse(await fullPlan.inputValue()), repair.prepared);
+      await plan.press("Tab"); await focused(fullPlan, "The complete frozen plan is keyboard-readable, not canvas-only");
+      assert.equal(await fullPlan.evaluate((element) => (element as HTMLTextAreaElement).readOnly), true);
+      let previous = fullPlan; const sourceControls: Locator[] = [];
+      for (const source of repair.prepared.plan.sourceVersions) {
+        const checkbox = repairSourceCheckbox(dialog, repair, source); sourceControls.push(checkbox);
+        await previous.press("Tab"); await focused(checkbox, `Source ${source.id} v${source.expectedVersion} can be approved by keyboard`);
+        await checkbox.press("Space"); previous = checkbox;
+      }
+      const all = dialog.getByRole("checkbox", { name: repairLabels.confirmAll, exact: true });
+      await eventually(async () => !(await all.isDisabled()), "All source versions were checked with Space");
+      await previous.press("Tab"); await focused(all, "The full-source confirmation is in keyboard order"); await all.press("Space");
+      const retype = dialog.getByRole("textbox", { name: repairLabels.retype, exact: true });
+      await all.press("Tab"); await focused(retype, "The root re-entry control is keyboard-accessible"); await f.page.keyboard.insertText(repair.workspace);
+      const confirm = dialog.getByRole("button", { name: repairLabels.confirm, exact: true });
+      await eventually(async () => !(await confirm.isDisabled()), "Only all explicit keyboard approvals enable confirmation");
+      const close = dialog.locator(".ant-modal-footer").getByRole("button", { name: "关闭", exact: true });
+      await retype.press("Tab"); await focused(close, "The footer remains in the keyboard tab order");
+      await close.press("Tab"); await focused(confirm, "The final confirm action is reachable without a pointer");
+      for (const control of [project, approval, targets, plan, fullPlan, ...sourceControls, all, retype, close, confirm]) {
+        await control.scrollIntoViewIfNeeded(); const bounds = await control.boundingBox();
+        assert.ok(bounds && bounds.x >= -1 && bounds.x + bounds.width <= 391, "Every repair control fits the 390px viewport without horizontal scrolling");
+      }
+      const fits = async () => {
+        assert.ok(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth + 1), "Repair modal has no horizontal overflow");
+        assert.ok(await dialog.locator(".ant-modal-body").evaluate((element) => element.scrollWidth <= element.clientWidth + 1), "Repair body does not hide horizontally overflowing controls or source approvals");
+        assert.ok(await f.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "Repair does not widen the page");
+      };
+      await fits(); assert.equal(repairCalls(f, "confirm").length, 0);
+      await confirm.press("Enter"); await dialog.getByText(repairLabels.completed, { exact: true }).waitFor(); await fits();
+      assert.equal(repairCalls(f, "plan").length, 1); assert.equal(repairCalls(f, "confirm").length, 1);
+      assertMemoryGraphRepairRequests(f, repair);
+    } finally { await f.close(); }
+  });
+
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }, { width: 420, height: 480 }]) {
+    await test(`WebUI console page matrix long data ${viewport.width}x${viewport.height}`, async () => {
+      const f = await fixture(false, viewport);
+      try {
+        seedLongConsoleData(f);
+        await selectSession(f.page, "a");
+        const visited = new Set<string>();
+        for (const route of consoleRoutes) {
+          await f.page.evaluate((route) => { location.hash = `#/${route}`; }, route);
+          await f.page.locator(`.app-shell[data-view="${route}"]`).waitFor();
+          if (["graph", "ledger", "activity"].includes(route)) await selectSession(f.page, "a");
+          await eventually(async () => (await f.page.locator(".page-title:visible, .flows-title:visible, .console-title:visible").count()) > 0, `${route} must expose a visible title`);
+          const check = consoleRouteChecks[route];
+          await f.page.locator(check.scope).filter({ visible: true }).first().waitFor();
+          await f.page.locator(check.content).filter({ visible: true }).first().waitFor();
+          const overflow = await f.page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1);
+          assert.equal(overflow, false, `${route} must not create page-level horizontal overflow`);
+          const action = f.page.locator(check.action).filter({ visible: true }).first();
+          await action.waitFor();
+          await action.scrollIntoViewIfNeeded();
+          const bounds = await action.boundingBox();
+          assert.ok(bounds && bounds.x >= -1 && bounds.x + bounds.width <= viewport.width + 1, `${route}'s first action must remain reachable`);
+          await screenshot(f.page, `console-matrix-${route}-${viewport.width}x${viewport.height}`);
+          visited.add(route);
+        }
+        assert.deepEqual([...visited], [...consoleRoutes], "All 16 pages are required; no missing-route skip is allowed");
+        assert.deepEqual(nonAuthenticationWrites(f.state.requests), [], "Inspecting pages cannot execute or mutate configuration");
+      } finally { await f.close(); }
+    });
+  }
+
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }, { width: 420, height: 480 }]) {
+    const failures: Record<typeof consoleRoutes[number], string> = {
+      chat: "/sessions/a", flows: "/channels/flows", tasks: "/sessions", agent: "/singles", nexus: "/channels",
+      graph: "/sessions", automations: "/cron", memory: "/memory/md", knowledge: "/knowledge", skills: "/skills",
+      plugins: "/plugins", models: "/llm/profiles", approvals: "/approvals", ledger: "/sessions/a",
+      activity: "/sessions/a/events", settings: "/config/schema",
+    };
+    const emptyResponses: Partial<Record<typeof consoleRoutes[number], unknown>> = {
+      flows: [], tasks: [], agent: { singles: [] }, nexus: [], graph: [],
+      automations: [], memory: { content: "", path: "/fixture/MEMORY.md" }, knowledge: { items: [], total: 0 },
+      skills: [], plugins: { plugins: [] }, models: { profiles: [], defaultId: "", active: "" }, approvals: [],
+      activity: [], settings: { groups: [] },
+    };
+    const emptySelectors: Record<typeof consoleRoutes[number], string> = {
+      chat: ".chat-composer", flows: ".flows-list .ant-empty", tasks: ".flows-list .ant-empty", agent: ".agents-settings-page .brand-empty",
+      nexus: ".channels-pane .brand-empty", graph: ".graph-empty", automations: ".automations-pane .brand-empty", memory: ".memory-wrap textarea",
+      knowledge: ".knowledge-pane .brand-empty", skills: ".skills-pane .brand-empty", plugins: ".plugins-pane .brand-empty", models: ".models-settings-page .brand-empty",
+      approvals: ".approvals-pane .ant-empty", ledger: ".ledger-wrap", activity: ".event-stream .brand-empty", settings: ".cfg-panel",
+    };
+    for (const route of consoleRoutes) await test(`WebUI console page matrix empty and failed ${route} ${viewport.width}x${viewport.height}`, async () => {
+      const f = await fixture(false, viewport);
+      try {
+        // 先读空集合/空正文，再在同页刷新失败。每个页面必须有可见错误，不能伪装成空成功。
+        const endpoint = failures[route];
+        if (route in emptyResponses) f.state.overrides.set(endpoint, (_, fulfill) => fulfill(emptyResponses[route]));
+        if (route === "agent") f.state.overrides.set("/groups", (_, fulfill) => fulfill({ active: "default", groups: [] }));
+        if (route === "ledger") f.state.sessions.find(({ id }) => id === "a")!.ledger = structuredClone(emptyLedger);
+        f.state.messages.a = [];
+        const beforeRead = f.state.requests.length;
+        await f.page.evaluate(() => { location.hash = "#/chat"; });
+        await selectSession(f.page, "a");
+        await f.page.evaluate((route) => { location.hash = `#/${route}`; }, route);
+        await f.page.locator(`.app-shell[data-view="${route}"]`).waitFor();
+        await eventually(() => f.state.requests.slice(beforeRead).some(({ path }) => path === endpoint), `${route} must read its empty resource`);
+        await f.page.locator(emptySelectors[route]).filter({ visible: true }).first().waitFor();
+        if (route === "memory") assert.equal(await f.page.locator(".memory-wrap textarea").inputValue(), "");
+        if (route === "chat") assert.equal((await webState(f.page)).messages.length, 0);
+        if (route === "ledger") {
+          const pane = f.page.locator(".ledger-pane");
+          await pane.getByText("（未设定）", { exact: true }).waitFor();
+          await pane.getByText("（尚无确认证据）", { exact: true }).waitFor();
+          assert.equal(await pane.getByText("（无）", { exact: true }).count(), 6);
+          assert.deepEqual((await webState(f.page)).messages, []);
+          assert.deepEqual(await f.page.evaluate(async (url) => {
+            const { useExm } = await import(url) as typeof import("../webui/src/store"); return useExm.getState().ledger;
+          }, storeUrl(f.page)), emptyLedger, "Empty ledger fixture must not reuse the default task goal");
+        }
+        assert.equal(await f.page.locator(".view-stage .ant-alert-error:visible").count(), 0, `${route} must not report a successful empty fixture as a failure`);
+        await screenshot(f.page, `console-matrix-${route}-empty-${viewport.width}x${viewport.height}`);
+        f.state.overrides.set(endpoint, (_, fulfill) => fulfill({ error: `fixture-failure-${route}` }, 503));
+        if (["chat", "ledger"].includes(route)) {
+          await f.page.evaluate(async (url) => {
+            const { useExm } = await import(url) as typeof import("../webui/src/store");
+            await useExm.getState().selectSession("a").catch(() => undefined);
+          }, storeUrl(f.page));
+        } else {
+          await f.page.evaluate(() => { location.hash = "#/chat"; });
+          await f.page.locator('.app-shell[data-view="chat"] .chat-shell').waitFor({ state: "attached" });
+          await f.page.evaluate((route) => { location.hash = `#/${route}`; }, route);
+        }
+        await f.page.getByRole("alert").getByText(`fixture-failure-${route}`, { exact: false }).first().waitFor();
+        if (route === "ledger") {
+          await f.page.locator('.ledger-pane [data-read-state="stale"]').waitFor();
+          assert.equal(await f.page.locator(".ledger-pane").getByText("（无）", { exact: true }).count(), 6);
+          await f.page.locator(".ledger-pane").getByText("（未设定）", { exact: true }).waitFor();
+        }
+        assert.equal(await f.page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false, `${route} failure must remain within its viewport`);
+        assert.deepEqual(nonAuthenticationWrites(f.state.requests), [], `${route} empty reads, navigation and failures cannot write`);
+        await screenshot(f.page, `console-matrix-${route}-read-failure-${viewport.width}x${viewport.height}`);
+      } finally { await f.close(); }
+    });
+  }
+
+  await test("WebUI console explicit session creation preserves drafts and never runs a model", async () => {
+    const f = await fixture();
+    try {
+      await configureBrowsingScopes(f);
+      await f.page.locator(".composer-textarea").fill("Draft bound to A");
+      const baseline = f.state.requests.length;
+      const sockets = f.state.sockets.length;
+      await chooseOperationScope(f.page, "group:scope-empty");
+      assert.equal((await webState(f.page)).sessionId, "chat-a");
+      assert.equal(await f.page.locator(".composer-textarea").inputValue(), "Draft bound to A");
+      assert.equal(f.state.sockets.length, sockets);
+      assert.equal(f.state.requests.slice(baseline).some(({ method }) => method !== "GET"), false);
+      await f.page.getByRole("button", { name: "为所选对象新建会话", exact: true }).click();
+      await eventually(async () => (await webState(f.page)).sessionId?.startsWith("new-") === true, "Only the explicit create action selects a new resource");
+      const writes = f.state.requests.slice(baseline).filter(({ method }) => method !== "GET");
+      assert.deepEqual(writes.map(({ path }) => path), ["/sessions"]);
+      assert.equal((writes[0].body as { target: string }).target, "scope-empty");
+      assert.equal(await f.page.locator(".composer-textarea").inputValue(), "");
+      await selectSession(f.page, "chat-a");
+      assert.equal(await f.page.locator(".composer-textarea").inputValue(), "Draft bound to A", "Opening another resource preserves A's draft");
+    } finally { await f.close(); }
+  });
+
+  for (const route of ["graph", "automations", "skills"] as const) {
+    await test(`WebUI console read scope preserves ${route} snapshots through directory loading and failure`, async () => {
+      const f = await fixture();
+      let release = () => {};
+      const delayed = new Promise<void>((resolve) => { release = resolve; });
+      try {
+        await configureBrowsingScopes(f);
+        f.state.overrides.set("/skills", (_, fulfill) => fulfill([{ id: "chief-skill", name: "Scope A skill", agents: ["chief"], triggers: [], description: "fixture", instructions: "Keep the scoped result" }]));
+        await f.page.evaluate((route) => { location.hash = `#/${route}`; }, route);
+        const pane = f.page.locator(`.${route === "graph" ? "graph" : route === "automations" ? "automations" : "skills"}-pane`);
+        await pane.waitFor();
+        if (route === "skills") await chooseConsoleReadFilter(f.page, /^侧栏默认 ·/);
+        const assertSnapshot = async () => {
+          if (route === "graph") {
+            await pane.locator(".graph-node").filter({ hasText: "Graph A" }).waitFor();
+            await pane.locator(".resource-picker").click();
+            await f.page.locator(".ant-select-dropdown:visible").getByText("job-A", { exact: true }).waitFor();
+            await f.page.keyboard.press("Escape");
+          } else if (route === "automations") {
+            await pane.locator(".ant-table-row").filter({ hasText: "Automation A" }).waitFor();
+          } else {
+            await pane.locator(".skill-card").filter({ hasText: "Scope A skill" }).waitFor();
+          }
+        };
+        await assertSnapshot();
+        const endpoint = route === "graph" ? "/sessions" : route === "automations" ? "/cron" : "/agents";
+        const readCount = () => f.state.requests.filter((item) => item.path === endpoint).length;
+        const before = readCount();
+        const baseline = f.state.requests.length;
+        const sockets = f.state.sockets.length;
+        const originalDirectory = f.state.overrides.get("/singles")!;
+        let held = false;
+        f.state.overrides.set("/singles", async (_, fulfill) => {
+          held = true; await delayed; return fulfill({ error: "fixture directory refresh failed" }, 503);
+        });
+        await f.page.locator(".operation-target-trigger").click();
+        await eventually(() => held, "Directory refresh must remain pending while page data is inspected");
+        await pane.locator('.operation-filter [data-read-state="refreshing"]').waitFor();
+        await assertSnapshot();
+        release();
+        await pane.locator('.operation-filter [data-read-state="blocked"]').getByText(/fixture directory refresh failed/).waitFor();
+        await f.page.keyboard.press("Escape");
+        await assertSnapshot();
+        assert.equal(readCount(), before, "A disabled filter cannot fetch a fallback or turn the snapshot into a successful empty result");
+        assert.equal((await webState(f.page)).sessionId, "chat-a");
+        assert.equal(f.state.sockets.length, sockets, "A directory failure must not replace the fixed session subscription");
+        f.state.overrides.set("/singles", originalDirectory);
+        await pane.locator(".operation-filter").getByRole("button", { name: "刷新目录", exact: true }).click();
+        await pane.locator('.operation-filter [data-read-state="blocked"]').waitFor({ state: "hidden" });
+        await eventually(() => readCount() > before, "Re-enabling the same scope must perform a real read");
+        await assertSnapshot();
+        if (route === "skills") {
+          f.state.overrides.set("/agents", (_, fulfill) => fulfill({ error: "fixture member refresh failed" }, 503));
+          await pane.locator(".page-actions").getByRole("button", { name: "刷新", exact: true }).click();
+          await pane.locator('[data-read-state="stale"]').getByText("Error: fixture member refresh failed", { exact: true }).waitFor();
+          await assertSnapshot();
+          await chooseConsoleReadFilter(f.page, "Scope B · 智能体组 · scope-b");
+          await pane.locator('[data-read-state="failed"]').getByText("Error: fixture member refresh failed", { exact: true }).waitFor();
+          assert.equal(await pane.locator(".skill-card").count(), 0, "A first failed read for B cannot reuse A's applicability");
+          assert.equal(await pane.getByText("没有匹配结果，试试其他关键词。", { exact: true }).count(), 0, "A failed applicability read is not a no-results response");
+          const failedReads = readCount();
+          await chooseConsoleReadFilter(f.page, "全部对象");
+          await assertSnapshot();
+          assert.equal(readCount(), failedReads, "The instance-wide view must not issue a member query with an empty/default target");
+        }
+        assert.equal(f.state.requests.slice(baseline).some(({ method }) => method !== "GET"), false, "Directory faults and read retries never execute or save anything");
+      } finally { release(); await f.close(); }
+    });
+  }
+
+  await test("WebUI console read scope skips absent-session and closed-draft requests", async () => {
+    const f = await fixture(false, { width: 1440, height: 900 }, true, false);
+    try {
+      assert.equal((await webState(f.page)).sessionId, null);
+      await eventually(() => f.page.evaluate(async (url) => {
+        const { useOperationScope } = await import(url) as typeof import("../webui/src/operationContext");
+        const state = useOperationScope.getState();
+        return state.key === "single:machina" && state.hasData && !state.loading && !state.error;
+      }, `${base}/src/operationContext.ts`), "The original candidate request completes before measuring absent-session reads");
+      const baseline = f.state.requests.length;
+      await f.page.evaluate(() => { location.hash = "#/tasks"; });
+      await f.page.locator(".tasks-shell .flows-thread > .ant-empty").waitFor();
+      await f.page.locator(".subbar-rail .flows-list .ant-empty").waitFor();
+      await f.page.evaluate(() => {
+        window.dispatchEvent(new CustomEvent("exm:bound-refresh"));
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await f.page.clock.runFor(6_000);
+      assert.equal(f.state.requests.slice(baseline).some(({ path }) => path.endsWith("/messages")), false, "An absent task session has neither an initial read nor an event/poll fallback");
+      const candidateReads = () => f.state.requests.filter(({ path }) => path === "/sessions").length;
+      const before = candidateReads();
+      await f.page.clock.resume();
+      await f.page.evaluate(() => { location.hash = "#/automations"; });
+      const pane = f.page.locator(".automations-pane"); await pane.waitFor();
+      await eventually(() => f.state.requests.slice(baseline).some(({ path }) => path === "/cron"), "The automation list must load independently of its closed draft");
+      await pane.locator(".ant-table-empty .brand-empty").waitFor();
+      await settleConsoleRead(f.page);
+      assert.equal(candidateReads(), before, "Mounting with a closed creation form cannot query draft candidates");
+      const refreshed = f.page.waitForResponse((response) => new URL(response.url()).pathname === "/api/cron");
+      await pane.locator(".page-actions").getByRole("button", { name: "刷新", exact: true }).click();
+      await (await refreshed).finished();
+      await settleConsoleRead(f.page);
+      assert.equal(candidateReads(), before, "Refreshing the list/catalog cannot query candidates for a closed creation form");
+      assert.equal(f.state.requests.slice(baseline).some(({ path }) => path.endsWith("/messages")), false);
+      assert.equal(f.state.requests.slice(baseline).some(({ method }) => method !== "GET"), false);
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI console read scope keeps automation channels independent and freezes the complete draft", async () => {
+    const f = await fixture();
+    try {
+      await configureBrowsingScopes(f);
+      const listJobs = f.state.overrides.get("/cron")!;
+      f.state.overrides.set("/cron", (route, fulfill) => route.request().method() === "POST"
+        ? fulfill({ id: "created-frozen", ...route.request().postDataJSON(), enabled: true, createdAt: "2026-11-16T00:00:00Z" }) : listJobs(route, fulfill));
+      f.state.overrides.set("/channels", (_, fulfill) => fulfill([{ id: "notice-a", account: "Notice A", type: "webhook", enabled: true, config: {} }]));
+      const baseline = f.state.requests.length;
+      await f.page.evaluate(() => { location.hash = "#/automations"; });
+      const pane = f.page.locator(".automations-pane");
+      await pane.locator(".ant-table-row").filter({ hasText: "Automation A" }).waitFor();
+      await pane.getByRole("button", { name: "新建任务", exact: true }).click();
+      const modal = f.page.locator(".ant-modal:visible");
+      await modal.getByLabel("任务名", { exact: true }).fill("Frozen notification draft");
+      await modal.getByLabel("提示词（到期注入指挥体）", { exact: true }).fill("Keep A's prompt and routing");
+      await modal.getByText("一次性时间", { exact: true }).click();
+      await modal.getByLabel("执行时间（ISO8601）", { exact: true }).fill("2030-01-01T09:00:00Z");
+      await modal.getByLabel("投递到已有会话（可选）", { exact: true }).click();
+      await f.page.locator(".ant-select-dropdown:visible").getByText("Direct A（chat-a…）", { exact: true }).click();
+      await modal.getByText("高级设置（会话标题 / 结果推送）", { exact: true }).click();
+      await modal.getByLabel("结果推送通道", { exact: true }).click();
+      await f.page.locator(".ant-select-dropdown:visible").getByText("Notice A（notice-a）", { exact: true }).click();
+      await modal.getByLabel("任务名", { exact: true }).click();
+      const channelReads = () => f.state.requests.filter(({ path }) => path === "/channels").length;
+      const before = channelReads();
+      await f.page.evaluate(async (url) => {
+        const { operationContext } = await import(url) as typeof import("../webui/src/operationContext");
+        const next = operationContext.getState().directory.find((target) => target.kind === "group" && target.id === "scope-b");
+        if (!next || !operationContext.getState().select(next)) throw new Error("Missing scope B fixture");
+      }, `${base}/src/operationContext.ts`);
+      await pane.locator(".ant-table-row").filter({ hasText: "Automation B" }).waitFor();
+      await modal.getByText(/侧栏默认已变化；此草稿保持原目标/).waitFor();
+      assert.equal(channelReads(), before, "A target change cannot reload the instance channel catalog");
+      assert.equal(await modal.getByLabel("任务名", { exact: true }).inputValue(), "Frozen notification draft");
+      assert.equal(await modal.getByLabel("提示词（到期注入指挥体）", { exact: true }).inputValue(), "Keep A's prompt and routing");
+      assert.equal(await modal.getByLabel("执行时间（ISO8601）", { exact: true }).inputValue(), "2030-01-01T09:00:00Z");
+      assert.match(await modal.locator('.ant-form-item:has(label[for="group"])').innerText(), /Scope A/);
+      assert.match(await modal.locator('.ant-form-item:has(label[for="targetSession"])').innerText(), /Direct A/);
+      assert.match(await modal.locator('.ant-form-item:has(label[for="notifyChannels"])').innerText(), /Notice A/);
+      f.state.overrides.set("/channels", (_, fulfill) => fulfill({ error: "fixture channel catalog failed" }, 503));
+      await pane.locator(".page-actions").getByRole("button", { name: "刷新", exact: true }).dispatchEvent("click");
+      await modal.locator('[data-read-state="stale"]').getByText("Error: fixture channel catalog failed", { exact: true }).waitFor();
+      assert.match(await modal.locator('.ant-form-item:has(label[for="notifyChannels"])').innerText(), /Notice A/, "A catalog refresh failure must retain the notification selection");
+      await pane.locator(".ant-table-row").filter({ hasText: "Automation B" }).waitFor();
+      await modal.locator(".ant-modal-footer .ant-btn-primary").click();
+      await modal.waitFor({ state: "hidden" });
+      const writes = f.state.requests.slice(baseline).filter(({ method }) => method !== "GET");
+      assert.deepEqual(writes.map(({ path }) => path), ["/cron"]);
+      assert.deepEqual(writes[0].body, { name: "Frozen notification draft", prompt: "Keep A's prompt and routing", kind: "at", at: "2030-01-01T09:00:00Z", targetSession: "chat-a", group: "scope-a", notifyChannels: ["notice-a"] });
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI console read scope reports a failed refresh after successful empty task history as stale", async () => {
+    const f = await fixture();
+    try {
+      await configureBrowsingScopes(f);
+      f.state.messages["task-a"] = [];
+      await f.page.evaluate(() => { location.hash = "#/tasks"; });
+      await f.page.locator(".flow-item").filter({ hasText: "job-A" }).click();
+      const thread = f.page.locator(".tasks-shell .flows-thread");
+      await thread.locator(".flows-messages").getByText("暂无消息", { exact: true }).waitFor();
+      await eventually(async () => (await webState(f.page)).sessionId === "task-a", "The task's source session must finish opening before its history refresh fails");
+      const baseline = f.state.requests.length;
+      f.state.overrides.set("/sessions/task-a/messages", (_, fulfill) => fulfill({ error: "fixture empty history refresh failed" }, 503));
+      await f.page.evaluate(() => window.dispatchEvent(new CustomEvent("exm:bound-refresh", { detail: "task-a" })));
+      const stale = thread.locator('[data-read-state="stale"]').filter({ hasText: "fixture empty history refresh failed" });
+      await stale.waitFor();
+      assert.equal(await thread.locator('[data-read-state="failed"]').filter({ hasText: "fixture empty history refresh failed" }).count(), 0);
+      assert.equal(await thread.locator(".flows-messages .ant-skeleton, .flows-messages .ant-empty").count(), 0, "A refresh failure is neither initial loading nor a fresh empty success");
+      await thread.locator('[data-scope="bound"]').getByText(/task-a/).waitFor();
+      f.state.overrides.set("/sessions/task-a/messages", (_, fulfill) => fulfill([]));
+      await stale.getByRole("button", { name: "刷新", exact: true }).click();
+      await stale.waitFor({ state: "hidden" });
+      await thread.locator(".flows-messages").getByText("暂无消息", { exact: true }).waitFor();
+      assert.equal(f.state.requests.slice(baseline).some(({ method }) => method !== "GET"), false);
+    } finally { await f.close(); }
+  });
+
+  for (const late of ["success", "failure"] as const) {
+    await test(`WebUI console read scope ignores late A ${late} after A B A event queries`, async () => {
+      const f = await fixture();
+      let release = () => {};
+      const delayed = new Promise<void>((resolve) => { release = resolve; });
+      try {
+        let aReads = 0;
+        let holdNextA = false;
+        let held = false;
+        const event = (id: string, text: string) => [{ id: text, sessionId: id, createdAt: "2026-11-16T00:00:00Z", payload: { type: "fixture.read", payload: { message: text } } }];
+        f.state.overrides.set("/sessions/a/events", async (route, fulfill) => {
+          if (new URL(route.request().url()).searchParams.get("limit") !== "300") return fulfill([]);
+          aReads += 1;
+          if (holdNextA) {
+            holdNextA = false; held = true; await delayed;
+            return late === "failure" ? fulfill({ error: "fixture obsolete A failure" }, 503) : fulfill(event("a", "obsolete-A-result"));
+          }
+          return fulfill(event("a", "current-A-result"));
+        });
+        f.state.overrides.set("/sessions/b/events", (_, fulfill) => fulfill(event("b", "current-B-result")));
+        const baseline = f.state.requests.length;
+        await f.page.evaluate(() => { location.hash = "#/activity"; });
+        await f.page.locator(".event-text").getByText("current-A-result", { exact: true }).waitFor();
+        await settleConsoleRead(f.page);
+        const before = aReads;
+        // Hold an explicit refresh after mount, not a StrictMode initialization read.
+        holdNextA = true;
+        await f.page.locator(".activity-pane").getByRole("button", { name: "刷新", exact: true }).click();
+        await eventually(() => held, "An A refresh must remain in flight before changing the explicit query");
+        const chooseSession = async (id: string) => {
+          await f.page.locator(".activity-pane .ant-select").last().click();
+          await f.page.locator(".ant-select-dropdown:visible").getByText(`Conversation ${id} · single:machina · ${id}`, { exact: true }).click();
+        };
+        await chooseSession("b");
+        await f.page.locator(".event-text").getByText("current-B-result", { exact: true }).waitFor();
+        await chooseSession("a");
+        await f.page.locator(".event-text").getByText("current-A-result", { exact: true }).waitFor();
+        assert.equal(aReads, before + 2, "Returning to A starts a new generation, not the old pending request");
+        const returned = f.page.waitForResponse((response) => {
+          const url = new URL(response.url()); return url.pathname === "/api/sessions/a/events" && url.searchParams.get("limit") === "300";
+        });
+        release(); await (await returned).finished(); await settleConsoleRead(f.page);
+        assert.deepEqual(await f.page.locator(".event-text").allTextContents(), ["current-A-result"]);
+        assert.equal(await f.page.locator(".activity-pane").getByText(/fixture obsolete A failure/).count(), 0);
+        assert.equal(f.state.requests.slice(baseline).some(({ method }) => method !== "GET"), false);
+        assert.equal((await webState(f.page)).sessionId, "a", "Explicit event queries do not change the shared session");
+      } finally { release(); await f.close(); }
+    });
+  }
+
+  await test("WebUI console read scope paginates approvals and clamps a shrinking filtered result", async () => {
+    const f = await fixture(false, { width: 390, height: 844 });
+    try {
+      const approvals = Array.from({ length: 27 }, (_, index) => ({ ...makeApproval(`paged-${String(index).padStart(2, "0")}`), createdAt: "2026-11-16T00:00:00Z" }));
+      f.state.approvals = approvals;
+      await f.page.evaluate(() => { location.hash = "#/approvals"; });
+      const pane = f.page.locator(".approvals-pane");
+      await pane.locator('[data-approval-id="paged-24"]').waitFor();
+      assert.equal(await pane.locator(".approval-entry").count(), 25);
+      assert.equal(await pane.locator('[data-approval-id="paged-26"]').count(), 0);
+      await pane.locator(".approvals-pagination .ant-pagination-next").click();
+      await pane.locator('[data-approval-id="paged-26"]').waitFor();
+      assert.equal(await pane.locator(".approval-entry").count(), 2);
+      await pane.getByRole("textbox", { name: "搜索", exact: true }).fill("paged-00");
+      await pane.locator('[data-approval-id="paged-00"]').waitFor();
+      assert.equal(await pane.locator(".approval-entry").count(), 1, "A narrower query must not remain on an empty second page");
+      await pane.getByRole("textbox", { name: "搜索", exact: true }).fill("");
+      const pageInput = pane.locator(".approvals-pagination .ant-pagination-simple-pager input");
+      await pageInput.fill("2"); await pageInput.press("Enter");
+      await pane.locator('[data-approval-id="paged-26"]').waitFor();
+      await pane.locator('[data-approval-id="paged-26"]').getByRole("button", { name: "批准", exact: true }).click();
+      const modal = f.page.locator(".ant-modal:visible");
+      await modal.locator('[data-scope="bound"]').getByText(/paged-26 · a · fixture-agent/).waitFor();
+      await modal.locator(".ant-modal-footer .ant-btn-primary").click();
+      await modal.waitFor({ state: "hidden" });
+      await pane.locator('[data-approval-id="paged-26"]').waitFor({ state: "hidden" });
+      assert.deepEqual(f.state.requests.filter(({ method, path }) => method === "POST" && path.startsWith("/approvals/")).map(({ path, body }) => ({ path, body })), [{ path: "/approvals/paged-26/approve", body: { scope: "once" } }]);
+      f.state.approvals = approvals.slice(0, 3);
+      await pane.locator(".page-actions").getByRole("button", { name: "刷新", exact: true }).click();
+      await pane.getByText("共 3 条", { exact: true }).waitFor();
+      assert.equal(await pane.locator(".approval-entry").count(), 3, "Shrinking the current result clamps its page without a false empty state");
+      assert.equal(await pane.locator('[data-approval-id="paged-00"]').count(), 1);
+      assert.equal(await f.page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
+    } finally { await f.close(); }
+  });
+
+  for (const field of ["nodeId", "originUser", "originRole", "createdAt"] as const) {
+    await test(`WebUI console read scope revalidates approval ${field} and preserves its failed confirmation`, async () => {
+      const f = await fixture();
+      try {
+        const original = { ...makeApproval(`source-${field}`), nodeId: "original-node", originUser: "original-user", originRole: "user", createdAt: "2026-11-16T00:00:00Z" };
+        f.state.approvals = [original];
+        await f.page.evaluate(() => { location.hash = "#/approvals"; });
+        await f.page.locator(`[data-approval-id="${original.id}"]`).getByRole("button", { name: "批准", exact: true }).click();
+        const modal = f.page.locator(".ant-modal:visible");
+        await modal.locator('[data-scope="bound"]').getByText(`${original.id} · a · fixture-agent`, { exact: true }).waitFor();
+        const baseline = f.state.requests.length;
+        f.state.approvals = [{ ...original, [field]: field === "createdAt" ? "2026-11-17T00:00:00Z" : "changed-source" }];
+        await modal.locator(".ant-modal-footer .ant-btn-primary").click();
+        await modal.getByRole("alert").getByText("Error: 原审批单已失效、已处理或内容已变化，请刷新后重新确认。", { exact: true }).waitFor();
+        assert.equal(f.state.requests.slice(baseline).some(({ method }) => method !== "GET"), false, `${field} drift must be rejected before any decision is posted`);
+        assert.ok(f.state.requests.slice(baseline).some(({ path, query }) => path === "/approvals" && query.status === "pending" && query.limit === "1000" && !query.target), "The confirmed request is checked against global pending sources, not a sidebar target");
+        assert.equal(await modal.locator("pre").innerText(), original.command, "The failed confirmation retains its original command and target");
+        f.state.approvals = [original];
+        await modal.locator(".ant-modal-footer .ant-btn-primary").click();
+        await modal.waitFor({ state: "hidden" });
+        assert.deepEqual(f.state.requests.slice(baseline).filter(({ method }) => method === "POST").map(({ path, body }) => ({ path, body })), [{ path: `/approvals/${original.id}/approve`, body: { scope: "once" } }]);
+      } finally { await f.close(); }
+    });
+  }
+
+  await test("WebUI console events isolate late responses and retain stale data on refresh failure", async () => {
+    const f = await fixture();
+    let release = () => {};
+    const delayed = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      let held = false;
+      const event = (id: string) => [{ id, sessionId: id, createdAt: "2026-11-16T00:00:00Z", payload: { type: `fixture-${id}`, payload: { message: `${id}-only` } } }];
+      f.state.overrides.set("/sessions/a/events", async (_, fulfill) => { held = true; await delayed; return fulfill(event("a")); });
+      f.state.overrides.set("/sessions/b/events", (_, fulfill) => fulfill(event("b")));
+      await f.page.evaluate(() => { location.hash = "#/activity"; });
+      await eventually(() => held, "A events are held before switching the explicit session");
+      await f.page.locator(".activity-pane .ant-select").last().click();
+      await f.page.locator(".ant-select-dropdown:visible").getByText("Conversation b · single:machina · b", { exact: true }).click();
+      await f.page.locator(".event-text").getByText("b-only", { exact: true }).waitFor();
+      release();
+      await f.page.evaluate(() => new Promise(requestAnimationFrame));
+      assert.equal(await f.page.locator(".event-text").getByText("a-only", { exact: true }).count(), 0);
+      f.state.overrides.set("/sessions/b/events", (_, fulfill) => fulfill({ error: "fixture refresh failure" }, 503));
+      await f.page.locator(".activity-pane").getByRole("button", { name: "刷新", exact: true }).click();
+      await f.page.getByRole("alert").getByText(/刷新失败：下方是上次成功数据/).waitFor();
+      await f.page.locator(".event-text").getByText("b-only", { exact: true }).waitFor();
+      await f.page.locator(".event-entry summary").focus();
+      await f.page.keyboard.press("Enter");
+      await f.page.locator(".event-entry[open] pre").getByText(/b-only/).waitFor();
+    } finally { release(); await f.close(); }
+  });
+
+  await test("WebUI connection approval is once-only and approval never implies execution", async () => {
+    const f = await fixture();
+    try {
+      const original = makeApproval("connection-a", "a", "[connection] documents.write · account-a · connection-a");
+      f.state.approvals = [original];
+      f.state.overrides.set("/approvals/connection-a/approve", (_, fulfill) => {
+        f.state.approvals = [];
+        return fulfill({ ...original, status: "approved", result: "Approved intent only; no send performed" });
+      });
+      await f.page.evaluate(() => { location.hash = "#/approvals"; });
+      await f.page.locator('[data-approval-id="connection-a"]').getByRole("button", { name: "批准", exact: true }).click();
+      const modal = f.page.locator(".ant-modal:visible");
+      assert.equal(await modal.locator(".ant-select-disabled").count(), 1, "A connection intent cannot create a session/prefix grant");
+      await modal.getByRole("button", { name: /确/ }).click();
+      await f.page.getByText("已批准，尚未执行（审批单 connection-a）", { exact: true }).waitFor();
+      assert.equal(await f.page.getByText("已批准并代执行（审批单 connection-a）", { exact: true }).count(), 0);
+      assert.deepEqual(f.state.requests.find(({ path }) => path === "/approvals/connection-a/approve")?.body, { scope: "once" });
+    } finally { await f.close(); }
+  });
+
+  await test("WebUI console approvals stay instance-wide and decisions keep the confirmed source", async () => {
+    const f = await fixture();
+    try {
+      await configureBrowsingScopes(f);
+      f.state.approvals = [makeApproval("source-a", "chat-a"), makeApproval("source-b", "chat-b")];
+      await f.page.evaluate(() => { location.hash = "#/approvals"; });
+      await f.page.locator('[data-approval-id="source-a"]').waitFor();
+      await chooseOperationScope(f.page, "group:scope-b");
+      assert.equal(await f.page.locator(".approval-entry").count(), 2, "Sidebar changes never hide other pending requests");
+      await f.page.locator('[data-approval-id="source-a"]').getByRole("button", { name: "批准", exact: true }).click();
+      const modal = f.page.locator(".ant-modal:visible");
+      await modal.getByText(/source-a · chat-a/).waitFor();
+      await f.page.evaluate(async (url) => {
+        const { operationContext } = await import(url) as typeof import("../webui/src/operationContext");
+        const target = operationContext.getState().directory.find((item) => item.id === "scope-empty")!;
+        operationContext.getState().select(target);
+      }, `${base}/src/operationContext.ts`);
+      await modal.locator(".ant-modal-footer .ant-btn-primary").click();
+      await eventually(() => f.state.requests.some(({ path, method }) => path === "/approvals/source-a/approve" && method === "POST"), "Only the confirmed original request is decided");
+      assert.equal(f.state.requests.some(({ path, method }) => path === "/approvals/source-b/approve" && method === "POST"), false);
+      assert.deepEqual(f.state.requests.find(({ path }) => path === "/approvals/source-a/approve")?.body, { scope: "once" });
+    } finally { await f.close(); }
+  });
+
   for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }, { width: 420, height: 480 }]) {
     await test(`WebUI session approvals places both tools at the right and fits ${viewport.width}x${viewport.height}`, async () => {
       const f = await fixture(false, viewport);
@@ -296,7 +2572,7 @@ try {
         await f.page.locator(".console-actions .ant-badge-count").getByText("2", { exact: true }).waitFor();
         assert.equal(await f.page.locator(".approval-card").count(), 2, "Only requests owned by the open conversation appear inline");
         assert.equal(await f.page.locator(".chat-acquire").count(), 0, "Pending approvals must not overlap an empty-conversation placeholder");
-        assert.equal((await f.page.locator(".nav-menu").innerText()).includes("APPROVALS"), false, "Approvals no longer has a separate navigation page");
+        assert.equal(await f.page.locator(".nav-menu").getByRole("menuitem", { name: /审批/, includeHidden: true }).count(), 1, "The instance-wide approval page remains reachable alongside source-session approvals");
         assert.equal(await f.page.locator(".console-bar > .agent-work-trigger").count(), 0);
         const geometry = await f.page.locator(".console-bar").evaluate((bar) => {
           const work = bar.querySelector(".agent-work-trigger")!.getBoundingClientRect();
@@ -330,8 +2606,8 @@ try {
         assert.equal(f.state.requests.some(({ path, method }) => path.startsWith("/approvals/") && method === "POST"), false, "Opening and canceling a batch never decides a request");
         await drawer.locator(".ant-drawer-close").click();
         await f.page.evaluate(() => { location.hash = "#/approvals"; });
-        await f.page.locator('.app-shell[data-view="chat"] .chat-shell').waitFor({ state: "attached" });
-        assert.equal(await f.page.locator('.app-shell[data-view="approvals"]').count(), 0, "Old page links safely fall back to chat");
+        await f.page.locator(".approvals-pane").waitFor();
+        assert.equal(await f.page.locator('.app-shell[data-view="approvals"]').count(), 1, "The explicit instance-wide page complements source-session approvals");
       } finally { await f.close(); }
     });
   }
@@ -460,21 +2736,36 @@ try {
     } finally { release(); await f.close(); }
   });
 
-  await test("WebUI operation scope rejects old gateways instead of showing global data", async () => {
+  await test("WebUI operation scope rejects unsupported explicit filters without hiding all-object observations", async () => {
     const f = await fixture();
     try {
       f.state.overrides.set("/health", (_, fulfill) => fulfill({ ok: true, mock: true, agents: 1, features: ["session-target-v1"] }));
       const baseline = f.state.requests.length;
       await f.page.reload({ waitUntil: "domcontentloaded" });
+      await f.page.locator('.operation-selector[data-availability="available"]').waitFor();
+      const scopedPaths = ["/sessions", "/agents", "/channels/flows", "/cron", "/memory", "/memory/stats", "/memory/md"];
       for (const route of ["chat", "flows", "tasks", "graph", "automations", "memory"]) {
         await f.page.evaluate((route) => { location.hash = `#/${route}`; }, route);
+        if (route === "flows") {
+          await f.page.locator(".flows-rail .flows-list .ant-empty").waitFor();
+          await chooseConsoleReadFilter(f.page, /^侧栏默认 ·/);
+        }
         await f.page.getByRole("alert").getByText(/此网关不支持显式对象范围，请升级网关；未切换全局对象。/).waitFor();
       }
       await f.page.keyboard.press("Control+k");
-      assert.equal(await f.page.locator(".cmd-palette").count(), 0, "The palette must not bypass the gateway capability gate");
-      const scopedPaths = ["/sessions", "/agents", "/channels/flows", "/cron", "/memory", "/memory/stats", "/memory/md"];
-      assert.equal(f.state.requests.slice(baseline).some(({ path }) => scopedPaths.includes(path)), false, "Unsupported gateways must not receive scoped reads they could silently treat as global");
-      assert.equal(f.state.requests.slice(baseline).some(({ method, path }) => method !== "GET" && !path.startsWith("/auth/")), false);
+      const palette = f.page.locator(".cmd-palette");
+      await palette.getByRole("tab", { name: "页面导航", exact: true }).waitFor();
+      const sessions = palette.getByRole("tab", { name: "会话检索", exact: true });
+      await sessions.click();
+      assert.equal(await palette.getByRole("textbox", { name: "会话速查", exact: true }).isDisabled(), true,
+        "Explicit session search remains disabled without the gateway scope capability");
+      await palette.getByText(/此网关不支持显式对象范围/).waitFor();
+      await palette.getByRole("tab", { name: "页面导航", exact: true }).click();
+      assert.equal(await palette.locator(".cmd-page-item").count(), 16, "Read-only page navigation is independent from session search capability");
+      assert.equal(f.state.requests.slice(baseline).some(({ path }) => path === "/sessions/search"), false,
+        "Page navigation cannot issue session search requests");
+      assert.equal(f.state.requests.slice(baseline).some(({ path, query }) => scopedPaths.includes(path) && query.target !== undefined), false, "Unsupported gateways must not receive explicit scoped reads they could silently treat as global");
+      assert.deepEqual(nonAuthenticationWrites(f.state.requests.slice(baseline)), []);
     } finally { await f.close(); }
   });
 
@@ -495,7 +2786,8 @@ try {
       await f.page.keyboard.press("Control+k");
       await f.page.locator(".cmd-palette").waitFor({ state: "hidden" });
       await chooseOperationScope(f.page, "group:scope-b");
-      await f.page.locator(".chat-session-binding-name").getByText("Scope B", { exact: true }).waitFor();
+      await f.page.locator(".operation-target-trigger strong").getByText("Scope B", { exact: true }).waitFor();
+      assert.equal((await webState(f.page)).sessionId, "chat-a", "Changing search defaults does not open a result");
       await f.page.keyboard.press("Control+k");
       const input = f.page.locator(".cmd-palette input");
       await input.waitFor();
@@ -517,45 +2809,48 @@ try {
       const returned = f.page.waitForResponse((response) => new URL(response.url()).pathname === "/api/sessions/chat-b");
       release();
       await returned;
-      await f.page.evaluate(() => new Promise(requestAnimationFrame));
-      await f.page.locator(".composer-send:disabled").waitFor();
+      await eventually(async () => f.page.evaluate(async (url) => {
+        const { useExm } = await import(url) as typeof import("../webui/src/store");
+        const state = useExm.getState(); return state.sessionId === "chat-b" && !state.sessionLoading;
+      }, storeUrl(f.page)), "The explicit result selection settles after its metadata, roster and history reads, not just response headers");
       assert.equal(await f.page.locator(".operation-target-trigger strong").innerText(), "Scope EMPTY");
-      assert.equal((await webState(f.page)).sessionId, null, "A late palette navigation must not undo an explicit object choice");
+      assert.equal((await webState(f.page)).sessionId, "chat-b", "An explicitly opened resource remains independent from the newer default");
     } finally { release(); await f.close(); }
   });
 
-  await test("WebUI operation scope follows selection across all six scoped pages without writes", async () => {
+  await test("WebUI operation scope preserves bound resources across all six pages without writes", async () => {
     const f = await fixture();
     try {
       await configureBrowsingScopes(f);
       const bindings = f.state.sessions.map(({ id, groupId }) => ({ id, groupId }));
       const baseline = f.state.requests.length;
       for (const route of ["chat", "flows", "tasks", "graph", "automations", "memory"]) {
+        await chooseOperationScope(f.page, "group:scope-a");
+        await selectSession(f.page, "chat-a");
         await f.page.evaluate((route) => { location.hash = `#/${route}`; }, route);
+        if (route === "tasks") await f.page.locator(".flow-item").filter({ hasText: "job-A" }).click();
+        if (route === "flows") await f.page.locator(".flow-item").filter({ hasText: "Flow A" }).click();
+        if (route === "memory") await eventually(async () => await f.page.locator(".memory-wrap textarea").inputValue() === "File scope-a", "Initial memory scope is A");
         for (const id of ["b", "a"]) {
           await chooseOperationScope(f.page, `group:scope-${id}`);
           const label = id.toUpperCase();
           if (route === "chat") {
             await f.page.locator(".session-row").filter({ hasText: `Direct ${label}` }).waitFor();
-            await f.page.locator(".msg-bubble").filter({ hasText: `History chat-${id}` }).waitFor();
-            assert.equal(await f.page.locator(".session-row").count(), 1);
+            await f.page.locator(".msg-bubble").filter({ hasText: "History chat-a" }).waitFor();
+            assert.equal((await webState(f.page)).sessionId, "chat-a");
           } else if (route === "flows") {
             await f.page.locator(".flow-name").getByText(`Flow ${label}`, { exact: true }).waitFor();
-            await f.page.locator(".flows-messages").getByText(`History flow-${id}`, { exact: true }).waitFor();
-            assert.equal(await f.page.locator(".flow-item").count(), 1);
+            await f.page.locator(".flows-messages").getByText("History flow-a", { exact: true }).waitFor();
           } else if (route === "tasks") {
-            const task = f.page.locator(".flow-item").filter({ hasText: `job-${label}` });
-            await task.click();
-            await f.page.locator(".flows-messages").getByText(`History task-${id}`, { exact: true }).waitFor();
-            assert.equal(await f.page.locator(".flow-item").count(), 1);
+            await f.page.locator(".flows-messages").getByText("History task-a", { exact: true }).waitFor();
           } else if (route === "graph") {
-            await f.page.locator(".graph-node").filter({ hasText: `Graph ${label}` }).waitFor();
+            await f.page.locator(".graph-node").filter({ hasText: "Graph A" }).waitFor();
             assert.equal(await f.page.locator(".graph-node").count(), 1);
           } else if (route === "automations") {
             await f.page.locator("tr").filter({ hasText: `Automation ${label}` }).waitFor();
             assert.equal(await f.page.locator(".ant-table-row").count(), 1);
           } else {
-            await eventually(async () => await f.page.locator(".memory-wrap textarea").inputValue() === `File scope-${id}`, "Memory file must follow the object");
+            assert.equal(await f.page.locator(".memory-wrap textarea").inputValue(), "File scope-a", "An opened memory workspace is fixed until explicitly reset");
           }
           assert.equal(new URL(f.page.url()).hash, `#/${route}`, "Object changes must preserve the current page");
           if (id === "b") await f.screenshot(`scope-${route}-b`);
@@ -564,7 +2859,7 @@ try {
       assert.deepEqual(f.state.sessions.map(({ id, groupId }) => ({ id, groupId })), bindings);
       assert.equal(f.state.requests.slice(baseline).some(({ method }) => method !== "GET"), false, "Browsing must not create, execute, stop or rebind resources");
       const scopedPaths = ["/sessions", "/agents", "/channels/flows", "/cron", "/memory", "/memory/stats", "/memory/forgotten", "/memory/md"];
-      assert.ok(f.state.requests.filter(({ path }) => scopedPaths.includes(path)).every(({ query }) => Boolean(query.target)), "Scoped reads must never fall back to global data, even during boot");
+      assert.ok(f.state.requests.filter(({ path, query }) => scopedPaths.includes(path) && query.target).every(({ query }) => ["scope-a", "scope-b", "single:machina"].includes(query.target)), "Explicit filters carry their captured scope; all-object views stay unfiltered");
     } finally { await f.close(); }
   });
 
@@ -575,17 +2870,17 @@ try {
     try {
       await configureBrowsingScopes(f);
       let held = 0;
-      for (const endpoint of ["/sessions", "/agents"]) f.state.overrides.set(endpoint, async (route, fulfill) => {
+      for (const endpoint of ["/sessions"]) f.state.overrides.set(endpoint, async (route, fulfill) => {
         const target = new URL(route.request().url()).searchParams.get("target");
         if (target === "scope-b") { held += 1; await delayed; }
         return fulfill(endpoint === "/sessions" ? f.state.sessions.filter((session) => session.groupId === target)
           : [{ identifier: "chief", name: `Commander ${target}`, tier: "orchestrator", capabilities: [] }]);
       });
       await chooseOperationScope(f.page, "group:scope-b");
-      await eventually(() => held === 2, "Both B responses must be held");
+      await eventually(() => held === 1, "The B candidate response must be held without reloading A's roster");
       await chooseOperationScope(f.page, "group:scope-a");
       await f.page.locator(".chat-session-binding-name").getByText("Scope A", { exact: true }).waitFor();
-      const returned = ["/sessions", "/agents"].map((endpoint) => f.page.waitForResponse((response) => {
+      const returned = ["/sessions"].map((endpoint) => f.page.waitForResponse((response) => {
         const url = new URL(response.url());
         return url.pathname === `/api${endpoint}` && url.searchParams.get("target") === "scope-b";
       }));
@@ -603,7 +2898,7 @@ try {
     } finally { release(); await f.close(); }
   });
 
-  await test("WebUI operation scope ignores a late dispatch-triggered session refresh", async () => {
+  for (const aba of [false, true]) await test(`WebUI operation scope ignores a late dispatch-triggered session refresh${aba ? " A-B-A" : ""}`, async () => {
     const f = await fixture();
     let release = () => {};
     const delayed = new Promise<void>((resolve) => { release = resolve; });
@@ -612,13 +2907,21 @@ try {
       let held = false;
       f.state.overrides.set("/sessions", async (route, fulfill) => {
         const target = new URL(route.request().url()).searchParams.get("target");
-        if (target === "scope-a") { held = true; await delayed; }
+        if (target === "scope-a" && !held) {
+          held = true; await delayed;
+          return fulfill(f.state.sessions.filter((session) => session.groupId === target).map((session) => ({ ...session, title: "STALE-DISPATCH-LIST" })));
+        }
         return fulfill(f.state.sessions.filter((session) => session.groupId === target));
       });
       f.emit("dispatch.sent", { agentIdentifier: "chief", nodeId: "node-a", childSessionId: "new-child-a" }, "chat-a");
       await eventually(() => held, "Dispatch must trigger a held A list refresh");
       await chooseOperationScope(f.page, "group:scope-b");
-      await f.page.locator(".chat-session-binding-name").getByText("Scope B", { exact: true }).waitFor();
+      await f.page.locator(".operation-target-trigger strong").getByText("Scope B", { exact: true }).waitFor();
+      await f.page.locator(".session-row").filter({ hasText: "Direct B" }).waitFor();
+      if (aba) {
+        await chooseOperationScope(f.page, "group:scope-a");
+        await f.page.locator(".session-row").filter({ hasText: "Direct B" }).waitFor({ state: "hidden" });
+      }
       const returned = f.page.waitForResponse((response) => {
         const url = new URL(response.url());
         return url.pathname === "/api/sessions" && url.searchParams.get("target") === "scope-a";
@@ -626,13 +2929,14 @@ try {
       release();
       await returned;
       await f.page.evaluate(() => new Promise(requestAnimationFrame));
-      await f.page.locator(".session-row").filter({ hasText: "Direct B" }).waitFor();
-      assert.equal(await f.page.locator(".session-row").filter({ hasText: "Direct A" }).count(), 0);
-      assert.equal((await webState(f.page)).sessionId, "chat-b");
+      if (!aba) await f.page.locator(".session-row").filter({ hasText: "Direct B" }).waitFor();
+      assert.equal(await f.page.locator(".session-row").filter({ hasText: "STALE-DISPATCH-LIST" }).count(), 0, "Neither a new default nor returning to the same target revives a retired list request");
+      assert.equal(await f.page.locator(".session-row").filter({ hasText: "Direct A" }).count(), 1, "The current resource is kept outside the new candidate filter");
+      assert.equal((await webState(f.page)).sessionId, "chat-a");
     } finally { release(); await f.close(); }
   });
 
-  await test("WebUI operation scope detaches the old websocket and leaves empty targets empty", async () => {
+  await test("WebUI operation scope preserves the websocket and never creates for empty targets", async () => {
     const f = await fixture();
     try {
       await configureBrowsingScopes(f);
@@ -641,26 +2945,28 @@ try {
       oldSocket.onClose(() => { closed = true; });
       const baseline = f.state.requests.length;
       await chooseOperationScope(f.page, "single:unused");
-      await f.page.locator(".composer-send:disabled").waitFor();
-      await eventually(() => closed, "Leaving an object must close its WS subscription");
+      await f.page.locator(".operation-target-trigger strong").getByText("Unused Agent", { exact: true }).waitFor();
+      await f.page.waitForFunction(() => document.querySelectorAll(".ant-wave").length === 0);
       const sockets = f.state.sockets.length;
       await f.page.clock.install();
       await f.page.clock.runFor(60_000);
-      assert.equal(f.state.sockets.length, sockets, "The detached socket must not reconnect");
+      assert.equal(f.state.sockets.length, sockets, "Changing a default must not reconnect the bound resource");
+      assert.equal(closed, false, "The original resource subscription must remain open");
       const state = await webState(f.page);
-      assert.equal(state.sessionId, null);
-      assert.equal(state.running, false);
-      assert.deepEqual(state.messages, []);
+      assert.equal(state.sessionId, "chat-a");
+      assert.ok(state.messages.some((item) => item.sessionId === "chat-a"));
       assert.equal(f.state.sessions.find(({ id }) => id === "chat-a")?.running, true, "The original background run must remain active");
       await f.page.clock.resume();
       await f.page.evaluate(() => { location.hash = "#/automations"; });
       await f.page.getByRole("button", { name: /新建任务/ }).waitFor();
-      assert.ok(await f.page.getByRole("button", { name: /新建任务/ }).isDisabled());
+      await f.page.getByRole("button", { name: /新建任务/ }).click();
+      const modal = f.page.locator(".ant-modal:visible");
+      await modal.getByText("定时任务目前只支持智能体组；请选择组后创建。").waitFor();
       assert.equal(f.state.requests.slice(baseline).some(({ method }) => method !== "GET"), false);
     } finally { await f.close(); }
   });
 
-  await test("WebUI operation scope guards file memory drafts on canceled and accepted switches", async () => {
+  await test("WebUI operation scope freezes file memory and confirms only an explicit workspace reset", async () => {
     const f = await fixture();
     try {
       f.state.overrides.set("/config", (_, fulfill) => fulfill({ ...config, memory: { ...config.memory, mdMaxChars: 120 } }));
@@ -670,21 +2976,23 @@ try {
       await eventually(async () => await editor.inputValue() === "File scope-a", "A file must load");
       await f.page.getByText(/上限 120，超限请先精简内容/).waitFor();
       await editor.fill("Unsaved A draft");
-      f.page.once("dialog", (dialog) => dialog.dismiss());
       await chooseOperationScope(f.page, "group:scope-b");
       assert.equal(await editor.inputValue(), "Unsaved A draft");
-      assert.equal(await f.page.locator(".operation-target-trigger strong").innerText(), "Scope A");
-      await f.page.getByRole("dialog", { name: "当前操作对象", exact: true }).getByRole("combobox").press("Escape");
-      f.page.once("dialog", (dialog) => dialog.accept());
-      await chooseOperationScope(f.page, "group:scope-b");
+      assert.equal(await f.page.locator(".operation-target-trigger strong").innerText(), "Scope B");
+      await f.page.getByRole("button", { name: "使用当前默认", exact: true }).click();
+      await f.page.getByRole("button", { name: "继续编辑", exact: true }).click();
+      assert.equal(await editor.inputValue(), "Unsaved A draft");
+      await f.page.getByRole("button", { name: "使用当前默认", exact: true }).click();
+      await f.page.getByRole("button", { name: "放弃修改", exact: true }).click();
       await eventually(async () => await editor.inputValue() === "File scope-b", "Accepted switch must discard only the old local draft");
       await chooseOperationScope(f.page, "group:scope-a");
+      await f.page.getByRole("button", { name: "使用当前默认", exact: true }).click();
       await eventually(async () => await editor.inputValue() === "File scope-a", "Discarding a draft must not save it to either object");
       assert.equal(f.state.requests.some(({ path, method }) => path === "/memory/md" && method === "PUT"), false);
     } finally { await f.close(); }
   });
 
-  await test("WebUI operation scope ignores a late deep link after an explicit object choice", async () => {
+  await test("WebUI operation scope does not retarget an explicit deep link when the default changes", async () => {
     const f = await fixture();
     let release = () => {};
     const delayed = new Promise<void>((resolve) => { release = resolve; });
@@ -703,9 +3011,9 @@ try {
       release();
       await returned;
       await f.page.evaluate(() => new Promise(requestAnimationFrame));
-      await f.page.locator(".composer-send:disabled").waitFor();
       assert.equal(await f.page.locator(".operation-target-trigger strong").innerText(), "Scope EMPTY");
-      assert.equal((await webState(f.page)).sessionId, null, "The old deep link must not override the newer choice");
+      await eventually(async () => (await webState(f.page)).sessionId === "chat-b", "The explicitly requested resource opens independently");
+      assert.equal((await webState(f.page)).sessionId, "chat-b", "Opening the link never overwrites the newer sidebar default");
     } finally { release(); await f.close(); }
   });
 
@@ -718,7 +3026,7 @@ try {
         await f.page.evaluate((route) => { location.hash = `#/${route}`; }, route);
         await f.page.locator(".page-title").filter({ hasText: title }).waitFor();
         assert.equal(new URL(f.page.url()).hash, `#/${route}`);
-        if (route === "memory") await f.page.getByRole("note").filter({ hasText: "实体与事实图谱尚未实现" }).waitFor();
+        if (route === "memory") await f.page.getByRole("note").filter({ hasText: "文件记忆模式未启用图查询" }).waitFor();
       }
       await f.page.locator(".operation-target-trigger").click();
       const picker = f.page.getByRole("dialog", { name: "当前操作对象", exact: true });
@@ -745,7 +3053,7 @@ try {
       const initialUrl = f.page.url();
       await popover.locator('[data-target-key="group:machina"]').click();
       await f.page.waitForSelector(".chat-composer textarea", { state: "attached" });
-      assert.equal((await webState(f.page)).sessionId, null, "an empty target must detach the previous object's session");
+      assert.equal((await webState(f.page)).sessionId, "a", "An empty candidate target must preserve the open conversation");
       assert.equal(f.page.url(), initialUrl, "Selection must preserve the route (including an empty initial hash)");
       assert.equal(f.state.requests.slice(baseline).some((request) => request.method !== "GET"), false, "Selection must never create/switch/write/stop");
       await f.page.locator(".operation-target-trigger").click();
@@ -780,28 +3088,29 @@ try {
 
       await f.page.reload({ waitUntil: "domcontentloaded" });
       await f.page.locator(".chat-session-binding").waitFor();
+      await f.page.getByRole("button", { name: "打开所选对象会话", exact: true }).click();
       await f.page.locator(".msg-bubble").filter({ hasText: "Session A history" }).getByText("Commander A", { exact: true }).waitFor();
       const picker = f.page.locator(".operation-target-trigger");
       await picker.click();
       const popover = f.page.getByRole("dialog", { name: "当前操作对象", exact: true });
       await popover.locator('[data-target-key="group:group-b"]').click();
-      await f.page.locator(".chat-session-binding-name").getByText("Group B 演算机", { exact: true }).waitFor();
+      await f.page.locator(".chat-session-binding-name").getByText("Group A 演算机", { exact: true }).waitFor();
       assert.equal(await picker.locator("strong").innerText(), "Group B 演算机");
-      assert.equal(await f.page.locator(".console-session-scope-id").innerText(), "group:group-b");
-      assert.equal(await f.page.locator(".readout").filter({ has: f.page.locator(".k", { hasText: /^TGT$/ }) }).locator(".v").innerText(), "Commander B");
-      assert.equal(await f.page.locator(".readout").filter({ has: f.page.locator(".k", { hasText: /^GROUP$/ }) }).locator(".v").innerText(), "Group B 演算机");
+      assert.equal(await f.page.locator(".console-session-scope-id").innerText(), "group:group-a");
+      assert.equal(await f.page.locator(".console-session-scope .v").innerText(), "Group A 演算机");
+      await f.page.locator(".msg-bubble").filter({ hasText: "Session A history" }).getByText("Commander A", { exact: true }).waitFor();
       const selected = await f.page.evaluate(async (url) => {
         const { useExm } = await import(url) as typeof import("../webui/src/store");
         return { sessionId: useExm.getState().sessionId, binding: useExm.getState().selectedSession?.groupId };
       }, `${new URL(f.page.url()).origin}/src/store.ts`);
-      assert.deepEqual(selected, { sessionId: "b", binding: "group-b" });
+      assert.deepEqual(selected, { sessionId: "a", binding: "group-a" });
 
-      await f.page.locator(".composer-textarea").fill("Send to session B");
+      await f.page.locator(".composer-textarea").fill("Send to session A");
       const baseline = f.state.requests.length;
       await f.page.locator(".composer-send").click();
-      await eventually(() => f.state.requests.some((request) => request.path === "/sessions/b/chat" && request.method === "POST"), "Chat send must use the selected object's bound session");
-      const sent = f.state.requests.slice(baseline).find((request) => request.path === "/sessions/b/chat");
-      assert.equal((sent?.body as { text?: string } | null)?.text, "Send to session B");
+      await eventually(() => f.state.requests.some((request) => request.path === "/sessions/a/chat" && request.method === "POST"), "Chat send must use A while B is only the default");
+      const sent = f.state.requests.slice(baseline).find((request) => request.path === "/sessions/a/chat");
+      assert.equal((sent?.body as { text?: string } | null)?.text, "Send to session A");
       assert.deepEqual(f.state.sessions.map((session) => session.groupId), ["group-a", "group-b"], "browsing must not rebind either session");
       assert.equal(f.state.requests.slice(baseline).some((request) => request.path === "/sessions" && request.method === "POST"), false, "changing the default must not create a session");
       assert.equal(f.state.requests.some((request) => request.path === "/target" && request.method === "PUT"), false, "changing the default must not switch the server target");
@@ -810,12 +3119,12 @@ try {
       await f.page.locator(".chat-session-binding-name").waitFor();
       assert.equal(new URL(f.page.url()).hash, "#/chat/a", "the legacy chat deep link must remain intact");
       await f.page.locator(".chat-session-binding-name").getByText("Group A 演算机", { exact: true }).waitFor();
-      assert.equal(await f.page.locator(".operation-target-trigger strong").innerText(), "Group A 演算机", "an explicit deep link selects its owner without rebinding the session");
+      assert.equal(await f.page.locator(".operation-target-trigger strong").innerText(), "Group B 演算机", "An explicit deep link does not rewrite the sidebar default");
       await f.screenshot("chat-commander-and-group-scoped");
     } finally { await f.close(); }
   });
 
-  await test("WebUI automation scope preserves canceled drafts and clears old confirmations on an accepted switch", async () => {
+  await test("WebUI automation scope freezes drafts across default changes and keeps destructive targets explicit", async () => {
     const f = await fixture();
     try {
       const targets: Array<{ kind: "group"; id: string; name: string }> = [
@@ -849,14 +3158,14 @@ try {
       await f.page.getByLabel(/提示词/).fill("Keep this draft after cancel");
       await f.page.getByPlaceholder("0 9 * * *").fill("0 9 * * *");
 
-      // The same guard used by the picker must leave both the scope and draft intact on cancel.
-      f.page.once("dialog", (dialog) => dialog.dismiss());
+      // Changing a default is not leaving this draft and must not discard or reset it.
       await f.page.locator(".operation-target-trigger").dispatchEvent("click");
       const picker = f.page.getByRole("dialog", { name: "当前操作对象", exact: true });
-      await picker.locator('[data-target-key="group:group-b"]').click({ force: true });
-      assert.equal(await f.page.locator(".operation-target-trigger strong").innerText(), "Group A");
-      await f.page.locator(".operation-target-trigger").dispatchEvent("click");
-      assert.match(await selectedGroup(), /Group A/, "canceling the target switch must preserve the A snapshot");
+      const nextTarget = picker.locator('[data-target-key="group:group-b"]:enabled');
+      await nextTarget.waitFor({ state: "visible" });
+      await nextTarget.click();
+      assert.equal(await f.page.locator(".operation-target-trigger strong").innerText(), "Group B");
+      assert.match(await selectedGroup(), /Group A/, "Selecting B preserves the A snapshot");
       await modal.locator(".ant-modal-footer button").first().click();
       await f.page.getByRole("button", { name: "继续编辑" }).click();
       assert.equal(await f.page.getByLabel("任务名").inputValue(), "Frozen target A");
@@ -875,6 +3184,7 @@ try {
       assert.match(await selectedGroup(), /Group C/);
       assert.match(await selectedGroup(), /Group C/, "the explicit manual override stays in the draft");
       await f.page.getByRole("button", { name: "重置为当前默认" }).click();
+      await f.page.getByRole("button", { name: "放弃修改", exact: true }).click();
       assert.match(await selectedGroup(), /Group B/, "reset uses the current scope");
 
       await groupField.click();
@@ -888,13 +3198,32 @@ try {
       assert.deepEqual(submittedGroups, ["group-a", "group-c"]);
 
       await selectOperationTarget(targets[0]);
-      await f.state.overrides.set("/cron", (_, fulfill) => fulfill([{ id: "job-a", name: "Frozen target A", prompt: "fixture", kind: "cron", cron: "0 9 * * *", group: "group-a", enabled: true, createdAt: "" }]));
+      f.state.overrides.set("/cron", (route, fulfill) => {
+        const target = new URL(route.request().url()).searchParams.get("target");
+        const job = target === "group-a" ? { id: "job-a", name: "Frozen target A" }
+          : target === "group-b" ? { id: "job-b", name: "Current target B" } : null;
+        return fulfill(job ? [{ ...job, prompt: "fixture", kind: "cron", cron: "0 9 * * *", group: target, enabled: true, createdAt: "" }] : []);
+      });
       await f.page.getByRole("button", { name: "刷新" }).click();
       const job = f.page.locator("tr").filter({ hasText: "Frozen target A" });
       await job.getByRole("button").last().click();
       await f.page.getByText("确认删除该任务？").waitFor();
+      const beforeSwitch = f.state.requests.length;
       await selectOperationTarget(targets[1]);
       await f.page.locator(".ant-popconfirm-buttons .ant-btn-primary").waitFor({ state: "hidden" });
+      // A 的确认框会先卸载；等 B 的列表和侧栏候选都真正落地，再退休页面。
+      await f.page.locator('.automations-pane tr[data-row-key="job-b"]').getByText("Current target B", { exact: true }).waitFor();
+      await eventually(() => f.page.evaluate(async (url) => {
+        const { useOperationScope } = await import(url) as typeof import("../webui/src/operationContext");
+        const scope = useOperationScope.getState();
+        return scope.key === "group:group-b" && scope.hasData && !scope.loading && !scope.error;
+      }, `${base}/src/operationContext.ts`), "Group B's session candidates have finished loading");
+      const switched = f.state.requests.slice(beforeSwitch);
+      for (const path of ["/cron", "/sessions"]) {
+        assert.ok(switched.some((r) => r.path === path && r.method === "GET" && r.query.target === "group-b"), `Missing B read: ${path}`);
+      }
+      assert.equal(await job.count(), 0);
+      assert.equal(switched.some((r) => r.method !== "GET"), false);
       assert.equal(f.state.requests.some((request) => request.path === "/cron/job-a" && request.method === "DELETE"), false, "the old object's confirmation must disappear without deleting anything");
     } finally { await f.close(); }
   });
@@ -1565,9 +3894,10 @@ try {
       const f = await fixture(desktop);
       let release!: () => void;
       try {
-        f.state.overrides.set("/sessions/b/messages", async (_, fulfill) => { await new Promise<void>((resolve) => { release = resolve; }); await fulfill([message("b", "stale B result")]); });
+        const held = new Promise<void>((resolve) => { release = resolve; }); let entered = 0;
+        f.state.overrides.set("/sessions/b/messages", async (_, fulfill) => { entered += 1; await held; await fulfill([message("b", "stale B result")]); });
         const pending = selectSession(f.page, "b");
-        await eventually(() => Boolean(release), "Delayed request did not start");
+        await eventually(() => entered > 0, "Delayed request did not start");
         f.state.messages.a = [message("a", "latest A result")]; await selectSession(f.page, "a"); release(); await pending;
         const current = await webState(f.page); assert.equal(current.sessionId, "a"); assert.equal(current.messages[0].statements[0].text, "latest A result");
       } finally { release?.(); await f.close(); }
@@ -1825,7 +4155,11 @@ try {
     try {
       f.state.approvals = [{ id: "cross", sessionId: "b", agentId: "agent", command: "echo cross" }];
       f.emit("approval.required", { approvalId: "cross", agentId: "agent", command: "echo cross" }, "b");
-      await f.page.locator(".approval-session").click(); await eventually(async () => (await webState(f.page)).sessionId === "b", "Source session not selected");
+      await eventually(async () => (await webState(f.page)).approvals.some((item) => item.approvalId === "cross"), "The server-filtered pending list contains B without rendering it in A");
+      assert.equal(await f.page.locator('[data-approval-id="cross"]').count(), 0, "No cross-session inline decision is exposed in A");
+      await f.page.evaluate(() => window.dispatchEvent(new Event("exm:tray-approvals", { cancelable: true })));
+      await eventually(async () => (await webState(f.page)).sessionId === "b", "Explicit pending navigation selects the source session first");
+      assert.deepEqual(nonAuthenticationWrites(f.state.requests), [], "Source navigation must not decide the pending approval");
       await f.page.getByRole("button", { name: "批准", exact: true }).click(); await f.page.waitForSelector(".approval-card", { state: "detached" });
     } finally { await f.close(); }
   });
@@ -1894,10 +4228,16 @@ try {
         const { text } = route.request().postDataJSON() as { text: string };
         f.state.messages.a = [{ ...message("a", text), role: "user", turn: 1 }]; return fulfill({ resent: true });
       });
-      await f.page.getByRole("button", { name: "编辑并重发", exact: true }).click(); await f.page.getByRole("textbox", { name: "编辑消息", exact: true }).fill("revised request");
+      await f.page.getByRole("button", { name: "编辑并重发", exact: true }).click();
+      const editor = f.page.getByRole("textbox", { name: "编辑消息", exact: true });
+      await editor.fill("revised request");
       await f.page.locator(".ant-modal-footer .ant-btn-primary").click();
-      await f.page.getByText("revised request", { exact: true }).waitFor();
-      assert.equal(f.state.requests.filter((request) => request.path === "/sessions/a/edit").length, 1);
+      await editor.waitFor({ state: "hidden" });
+      const stream = f.page.locator("#stream");
+      await stream.getByText("revised request", { exact: true }).waitFor();
+      assert.equal(await stream.getByText("old request", { exact: true }).count(), 0);
+      const edits = f.state.requests.filter((request) => request.path === "/sessions/a/edit");
+      assert.deepEqual(edits.map(({ method, body }) => ({ method, body })), [{ method: "POST", body: { turn: 1, text: "revised request" } }]);
     } finally { await f.close(); }
   });
   await test("Desktop settings keep project and instance controls inside the workspace dialog", async () => {
@@ -2095,7 +4435,7 @@ try {
         await f.page.locator(".ant-select-dropdown:visible").getByText("按来源分组", { exact: true }).click();
         await drawer.locator(".sessions-group").first().waitFor();
         assert.equal(await drawer.locator('[data-session-id="channel-view"]').getAttribute("data-session-kind"), "channel");
-        assert.equal(f.state.requests.filter((request) => ["POST", "PUT", "DELETE"].includes(request.method) && !request.path.startsWith("/auth/")).length, 0, "Browsing and filtering must not mutate sessions");
+        assert.deepEqual(nonAuthenticationWrites(f.state.requests), [], "Browsing and filtering must not mutate sessions");
         await screenshot(f.page, `webui-session-controls-${viewport.width}x${viewport.height}`);
       } finally { await f.close(); }
     });
@@ -2282,10 +4622,7 @@ try {
       assert.deepEqual(f.state.requests.findLast((request) => request.path === "/sessions/a/undo")?.body, { turn: 2, restoreFiles: true });
 
       await items.nth(2).getByRole("button", { name: "从此轮分叉", exact: true }).click();
-      await f.page.waitForFunction(async (url) => {
-        const { useExm } = await import(url) as typeof import("../webui/src/store");
-        return useExm.getState().sessionId === "forked-a";
-      }, storeUrl(f.page));
+      await waitForSession(f.page, "forked-a");
       assert.deepEqual(f.state.requests.findLast((request) => request.path === "/sessions/a/fork")?.body, { turn: 1 });
       await f.page.getByText("已创建分支会话", { exact: true }).waitFor();
     } finally { await f.close(); }
@@ -2398,10 +4735,7 @@ try {
       ];
       f.state.overrides.set("/sessions/flow-b", (_, fulfill) => fulfill({ ...flowB, running: true, activity: { events: activityEvents }, terminalJobs: [terminal] }));
       await f.page.evaluate(() => { location.hash = "#/flows"; });
-      await f.page.waitForFunction(async (url) => {
-        const { useExm } = await import(url) as typeof import("../webui/src/store");
-        return useExm.getState().sessionId === "flow-b";
-      }, storeUrl(f.page));
+      await waitForSession(f.page, "flow-b");
       await eventually(() => new URL(f.state.sockets.at(-1)!.url()).searchParams.get("sessionId") === flowB.id, "Initial, unclicked flow must own the shared websocket");
       assert.equal(new URL(f.state.sockets.at(-1)!.url()).searchParams.get("workspace"), flowB.workspace, "Flow websocket must use the selected session's persisted workspace");
       await f.page.locator(".flows-messages .run-progress-message").getByText("执行中", { exact: true }).waitFor();
@@ -2410,11 +4744,12 @@ try {
       const replayed = await f.page.evaluate(async (url) => {
         const { useExm } = await import(url) as typeof import("../webui/src/store");
         const state = useExm.getState();
-        return { liveThinking: state.liveThinking, liveOrch: state.liveOrch, running: state.running };
+        return { liveThinking: state.liveThinking, liveOrch: state.liveOrch, running: state.running, finishedChild: state.liveParts["child-agent"] };
       }, storeUrl(f.page));
       assert.equal(replayed.liveThinking, "Model-provided thought");
       assert.equal(replayed.liveOrch, "Snapshot body");
       assert.equal(replayed.running, true);
+      assert.equal(replayed.finishedChild, undefined, "Completed child snapshot segments are removed, not merely hidden behind a collapsed control");
       await f.page.locator(".flows-messages .live-card .usage-bar-head").filter({ hasText: "思考" }).click();
       await f.page.locator(".flows-messages").getByText("Model-provided thought", { exact: true }).waitFor();
       await f.page.locator(".terminal-job-command").getByText("cargo test", { exact: true }).waitFor();
@@ -2443,22 +4778,28 @@ try {
       await f.page.waitForTimeout(60);
       assert.ok(!(await f.page.locator(".flows-messages").innerText()).includes("Other-flow-only body"), "Events from a different flow must not leak into this view");
       await f.page.locator(".flow-item").filter({ hasText: "Flow A" }).click();
-      await f.page.waitForFunction(async (url) => {
-        const { useExm } = await import(url) as typeof import("../webui/src/store");
-        return useExm.getState().sessionId === "flow-a";
-      }, storeUrl(f.page));
+      await waitForSession(f.page, "flow-a");
       assert.ok(!(await f.page.locator(".flows-messages").innerText()).includes("Snapshot body"), "Switching flows must clear the previous live body");
       assert.equal(await f.page.locator(".terminal-job").count(), 0, "Terminal jobs must remain scoped to their owning session");
 
-      await f.page.locator(".flow-item").filter({ hasText: "Flow B" }).click();
-      await f.page.waitForFunction(async (url) => {
-        const { useExm } = await import(url) as typeof import("../webui/src/store");
-        return useExm.getState().sessionId === "flow-b";
+      await f.page.evaluate(async (url) => {
+        const { useExm } = await import(url) as typeof import("../webui/src/store"); const trace: unknown[] = [];
+        (window as Window & { __EXM_REGRESSION_TRACE__?: unknown[] }).__EXM_REGRESSION_TRACE__ = trace;
+        useExm.subscribe((state, previous) => {
+          if (state.liveOrch !== previous.liveOrch || state.sessionSelectionRevision !== previous.sessionSelectionRevision || state.wsConnected !== previous.wsConnected) {
+            if (trace.length >= 40) trace.shift(); trace.push({ at: performance.now(), id: state.sessionId, selection: state.sessionSelectionRevision, connected: state.wsConnected, body: state.liveOrch });
+          }
+        });
       }, storeUrl(f.page));
-      f.emit("orchestrator.token", { delta: "Live body before finish" }, flowB.id);
+      const returnSocketStart = f.state.sockets.length;
+      await f.page.locator(".flow-item").filter({ hasText: "Flow B" }).click();
+      await waitForSession(f.page, "flow-b", { connected: true, liveOrch: "Snapshot body" });
+      await eventually(() => f.state.sockets.slice(returnSocketStart).some((socket) => new URL(socket.url()).searchParams.get("sessionId") === flowB.id), "The returned B selection owns a new routed subscription, not an earlier route's arrival order");
+      const returnedSocket = f.state.sockets.slice(returnSocketStart).findLast((socket) => new URL(socket.url()).searchParams.get("sessionId") === flowB.id)!;
+      returnedSocket.send(JSON.stringify({ type: "orchestrator.token", payload: { delta: "Live body before finish" }, sessionId: flowB.id }));
       await f.page.locator(".flows-messages").getByText("Snapshot bodyLive body before finish", { exact: true }).waitFor();
       f.state.messages[flowB.id] = [message(flowB.id, "Final flow response")];
-      f.emit("run.finished", { statements: [{ tag: "报告", text: "Final flow response" }] }, flowB.id);
+      returnedSocket.send(JSON.stringify({ type: "run.finished", payload: { statements: [{ tag: "报告", text: "Final flow response" }] }, sessionId: flowB.id }));
       await f.page.locator(".flows-messages").getByText("Final flow response", { exact: true }).waitFor();
       await eventually(async () => (await f.page.locator(".flows-messages").getByText("Final flow response", { exact: true }).count()) === 1, "Final history should replace rather than duplicate live output");
       assert.ok(!(await f.page.locator(".flows-messages").innerText()).includes("Live body before finish"));
@@ -2480,10 +4821,7 @@ try {
         { type: "unit.finished", sessionId: session.id, payload: { agentId: "child", direct: false } }];
       f.state.overrides.set("/sessions/flow-reconnect", (_, fulfill) => fulfill({ ...session, running: true, activity: { events: snapshot }, terminalJobs: [job] }));
       await f.page.evaluate(() => { location.hash = "#/flows"; });
-      await f.page.waitForFunction(async (url) => {
-        const { useExm } = await import(url) as typeof import("../webui/src/store");
-        return useExm.getState().sessionId === "flow-reconnect";
-      }, storeUrl(f.page));
+      await waitForSession(f.page, "flow-reconnect");
       await f.page.locator(".terminal-job-command").getByText("npm test", { exact: true }).waitFor();
       assert.ok(!(await f.page.locator(".flows-messages").innerText()).includes("Child pre-finish state"), "Completed child output must not survive snapshot replay");
 
@@ -2526,6 +4864,7 @@ try {
         currentSession.terminalJobs = [{ taskId: "shared-bg", command: "Shared background command", status: "running", startedAtMs: 10, outputPreview: "Recovered terminal output", outputBytes: 25, outputTruncated: false }];
         const sessionListsBefore = f.state.requests.filter((request) => request.path === "/sessions" && request.method === "GET").length;
         await selectSession(f.page, "a");
+        assert.equal(await f.page.evaluate(async (url) => { const { useExm } = await import(url) as typeof import("../webui/src/store"); return useExm.getState().liveParts["finished-child"]; }, storeUrl(f.page)), undefined, "Both clients discard completed child snapshot segments without fetching history");
         await f.page.locator(".run-progress-message").getByText("执行中", { exact: true }).waitFor();
         assert.ok(!(await f.page.locator("body").innerText()).includes("Do not announce this short-chat preamble"), "Non-announced preparing message must not become a public preamble");
         assert.ok(!(await f.page.locator("body").innerText()).includes("Finished child should not stay live"), "unit.finished replay must clear a child's stream");
@@ -2594,10 +4933,7 @@ try {
       ]));
       await f.page.evaluate(() => { location.hash = "#/flows"; });
       await f.page.locator(".flows-back").waitFor();
-      await f.page.waitForFunction(async (url) => {
-        const { useExm } = await import(url) as typeof import("../webui/src/store");
-        return useExm.getState().sessionId === "narrow-flow";
-      }, storeUrl(f.page));
+      await waitForSession(f.page, "narrow-flow");
       await f.page.locator(".flows-back").click();
       const row = f.page.locator(".flow-item").filter({ hasText: "Narrow flow" });
       await row.waitFor({ state: "visible" });
@@ -2634,10 +4970,7 @@ try {
       await row.waitFor();
       await row.locator(".sessions-td-ops .ant-btn").last().click();
       await f.page.getByText("打开会话", { exact: true }).last().click();
-      await f.page.waitForFunction(async (url) => {
-        const { useExm } = await import(url) as typeof import("../webui/src/store");
-        return useExm.getState().sessionId === "archived-flow";
-      }, storeUrl(f.page));
+      await waitForSession(f.page, "archived-flow");
       await f.page.waitForFunction(() => document.querySelector(".app-shell")?.getAttribute("data-view") === "flows");
       await f.page.getByText("历史通道会话 · 只读", { exact: true }).waitFor();
       await f.page.locator(".flows-messages").getByText("Archived flow transcript", { exact: true }).waitFor();
@@ -2646,10 +4979,7 @@ try {
       assert.equal((await webState(f.page)).sessionId, archived.id, "Flow-list refresh must not replace an explicit archived-session selection");
       await f.page.locator(".flows-messages").getByText("Archived flow transcript", { exact: true }).waitFor();
       await f.page.locator(".flow-item").filter({ hasText: "Current room" }).click();
-      await f.page.waitForFunction(async (url) => {
-        const { useExm } = await import(url) as typeof import("../webui/src/store");
-        return useExm.getState().sessionId === "current-flow";
-      }, storeUrl(f.page));
+      await waitForSession(f.page, "current-flow");
       assert.ok(!(await f.page.locator(".flows-messages").innerText()).includes("Archived flow transcript"), "Opening the active flow should explicitly leave archived history");
       assert.deepEqual(f.errors, []);
     } finally { await f.close(); }
@@ -2667,10 +4997,7 @@ try {
       const manager = f.page.locator(".session-manager-drawer");
       await manager.locator(".sessions-search input").fill("needle");
       await manager.locator('.search-result[data-session-id="b"]').click();
-      await f.page.waitForFunction(async (url) => {
-        const { useExm } = await import(url) as typeof import("../webui/src/store");
-        return useExm.getState().sessionId === "b";
-      }, storeUrl(f.page));
+      await waitForSession(f.page, "b");
       const target = f.page.locator(`[data-message-id="${matching.id}"]`);
       await target.waitFor();
       await eventually(() => target.evaluate((element) => element.classList.contains("msg-flash")), "Search navigation must flash the matching message");
@@ -2695,10 +5022,7 @@ try {
       await input.fill("needle");
       await dialog.locator(".cmd-item").waitFor();
       await input.press("Enter");
-      await f.page.waitForFunction(async (url) => {
-        const { useExm } = await import(url) as typeof import("../webui/src/store");
-        return useExm.getState().sessionId === "palette-1";
-      }, storeUrl(f.page));
+      await waitForSession(f.page, "palette-1");
       const target = f.page.locator(`[data-message-id="${matching.id}"]`);
       await target.waitFor();
       await eventually(() => target.evaluate((element) => element.classList.contains("msg-flash")), "Palette navigation must flash the matching message");
@@ -2717,17 +5041,30 @@ try {
       const dialog = f.page.locator(".cmd-palette");
       await dialog.getByRole("textbox", { name: "会话速查", exact: true }).fill("needle");
       await dialog.locator(".cmd-item").click();
-      await f.page.waitForFunction(async (url) => {
-        const { useExm } = await import(url) as typeof import("../webui/src/store");
-        return useExm.getState().sessionId === "palette-click";
-      }, storeUrl(f.page));
+      await waitForSession(f.page, "palette-click");
       const target = f.page.locator(`[data-message-id="${matching.id}"]`);
       await target.waitFor();
       await eventually(() => target.evaluate((element) => element.classList.contains("msg-flash")), "Clicking a palette result must flash the matching message");
     } finally { await f.close(); }
   });
-  console.log(`${passed} browser regressions passed`);
+  assert.ok(passed + failures.length > 0, "A filter matching no browser regressions cannot pass");
+  console.log(`${passed} browser regressions passed; ${failures.length} failed; ${notRun} not run`);
+  if (failures.length || notRun) process.exitCode = 1;
 } finally {
-  await browser.close();
-  await stopServers();
+  let shutdownFailed = false;
+  try { await within(browser.close(), 5_000, () => "Browser shutdown did not finish within 5 seconds"); }
+  catch (error) { shutdownFailed = true; process.exitCode = 1; console.error(error); }
+  try { await within(stopServers(), 5_000, () => "Fixture server shutdown did not finish within 5 seconds"); }
+  catch (error) { shutdownFailed = true; process.exitCode = 1; console.error(error); }
+  if (unmockedApiRequests.length) {
+    console.error(`Unmocked backend requests (fail-closed): ${JSON.stringify({ requests: unmockedApiRequests,
+      observedBrowserRequests: observedApiRequests.filter((request) => unmockedApiRequests.some((entry) => entry.includes(request.path.split("?")[0]))) })}`);
+  }
+  try {
+    assert.deepEqual(unmockedApiRequests, [], "No request may bypass the isolated UI fixture and reach a real or configured API backend");
+    if (!shutdownFailed) console.log("UI fixture shutdown complete; HTTP/WS bypasses: 0");
+  }
+  catch (error) { process.exitCode = 1; console.error(error); }
+  // Playwright的进程exit钩子仅回收本runner启动的浏览器；不得留活跃任务或假报成功。
+  if (shutdownFailed) process.exit(1);
 }

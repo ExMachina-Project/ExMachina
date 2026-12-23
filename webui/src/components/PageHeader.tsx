@@ -13,11 +13,12 @@ interface PageHeaderProps {
   en?: string;
   desc?: React.ReactNode;
   actions?: React.ReactNode;
+  scope?: React.ReactNode;
 }
 
-export function PageHeader({ title, en, desc, actions }: PageHeaderProps): React.ReactElement {
+export function PageHeader({ title, en, desc, actions, scope }: PageHeaderProps): React.ReactElement {
   return (
-    <div className="page-head">
+    <div className={`page-head${scope ? " page-head-scoped" : ""}`}>
       <div className="page-head-row">
         <div className="page-head-main">
           <div className="page-title-row">
@@ -25,6 +26,7 @@ export function PageHeader({ title, en, desc, actions }: PageHeaderProps): React
             {en ? <span className="page-en">{en}</span> : null}
           </div>
           {desc ? <p className="page-desc">{desc}</p> : null}
+          {scope}
         </div>
         {actions ? <div className="page-actions">{actions}</div> : null}
       </div>

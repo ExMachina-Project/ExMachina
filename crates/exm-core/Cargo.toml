@@ -22,6 +22,7 @@ uuid.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 sha2 = "0.10"
+hmac = "0.12"
 parking_lot = "0.12"
 tokio-tungstenite.workspace = true
 # 仓库检索工具（grep/glob）：ignore 尊重 .gitignore，regex 提供正则匹配

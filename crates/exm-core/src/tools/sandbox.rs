@@ -436,7 +436,7 @@ pub async fn execute_shell_with(
     timeout_secs: u64,
     opts: &ShellOpts,
 ) -> ToolResult {
-    execute_shell_managed(workspace_root, cmd, timeout_secs, opts, None).await
+    execute_shell_managed(workspace_root, cmd, timeout_secs, opts, None, None).await
 }
 
 /// 终端直通及审批代执行绑定调用时的轮次取消，不依赖轮询全局会话表。
@@ -448,7 +448,13 @@ pub(crate) async fn execute_shell_for_session(
     session_id: &str,
 ) -> ToolResult {
     let cancellation = crate::round_trace::subscribe_cancel(session_id);
-    execute_shell_managed(workspace_root, cmd, timeout_secs, opts, cancellation).await
+    execute_shell_managed(workspace_root, cmd, timeout_secs, opts, cancellation, None).await
+}
+
+pub(super) async fn execute_shell_for_session_evidenced(workspace_root: &Path, cmd: &str, timeout_secs: u64,
+    opts: &ShellOpts, session_id: &str, evidence: Option<super::terminal_jobs::ForegroundTerminalEvidence>) -> ToolResult {
+    let cancellation = crate::round_trace::subscribe_cancel(session_id);
+    execute_shell_managed(workspace_root, cmd, timeout_secs, opts, cancellation, evidence).await
 }
 
 async fn execute_shell_managed(
@@ -457,6 +463,7 @@ async fn execute_shell_managed(
     timeout_secs: u64,
     opts: &ShellOpts,
     cancellation: Option<tokio::sync::watch::Receiver<bool>>,
+    evidence: Option<super::terminal_jobs::ForegroundTerminalEvidence>,
 ) -> ToolResult {
     if cancellation
         .as_ref()
@@ -486,6 +493,11 @@ async fn execute_shell_managed(
             },
         )
         .await;
+    if let Some(evidence) = evidence {
+        if evidence.finish(&outcome).is_err() {
+            return ToolResult::err("命令runner已经执行，但原终态/回执保存未确认；不是测试通过证明，禁止自动重跑补证");
+        }
+    }
     let out_buf = out_buf.into_inner();
     let err_buf = err_buf.into_inner();
     let raw_out = String::from_utf8_lossy(&out_buf);

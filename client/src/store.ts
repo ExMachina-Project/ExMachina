@@ -17,6 +17,9 @@ import type {
 import type { ApprovalRequest, ContextSource, ContextSourceGap, GatewayConfig, GroupMeta, PlanAppliedItem, PlanInfo, QueuedTaskItem, RecallHit, SpawnBgItem, TodoItem, WorkflowRelation } from "./api";
 import type { ExmClient } from "./api/client";
 import type { Translate } from "./translate";
+import type { PeerStartOptions } from "./api/peer";
+import { PENDING_APPROVAL_SNAPSHOT_LIMIT } from "./api/approvals";
+import { latestSuperHalt, superHaltFromPayload, type SuperHalt } from "./superAgent";
 
 export interface TimelineItem {
   kind: "dispatch" | "sync" | "arbitration" | "memory" | "error" | "cron" | "budget" | "model";
@@ -40,19 +43,42 @@ export interface WsEvent {
   payload: unknown;
 }
 
+/** 只描述已绑定会话的历史读取；实时消息不冒充成功的持久快照，空快照也有 hasData。 */
+export interface SessionHistoryState {
+  sessionId: string | null;
+  selectionRevision: number;
+  requestRevision: number;
+  loading: boolean;
+  hasData: boolean;
+  error: string | null;
+}
+
 export interface ExmState {
   sessions: Session[];
   /** 未读计数（会话 id → 条数；切走后该会话的新末条计入） */
   unreadCounts: Record<string, number>;
   sessionId: string | null;
   selectedSession: Session | null;
+  sessionLoading: boolean;
+  sessionError: string | null;
+  /** Explicit selection generation, including requests that have not completed. */
+  sessionSelectionRevision: number;
   messages: ChatMessage[];
+  sessionHistory: SessionHistoryState;
   graph: TaskGraph | null;
   agents: AgentDefinition[];
   ledger: SessionLedger | null;
   config: GatewayConfig | null;
   running: boolean;
   wsConnected: boolean;
+  /** WS仅使当前会话任务板失效，不广播实例私有轨迹。 */
+  peerVersion: number;
+  contextPruningVersion: number;
+  instructionMemoryVersion: number;
+  deviceVersion: number;
+  /** 仅用于核对本次确认的失效通知，不保存活动正文或赋予动作权限。 */
+  deviceConfirmation?: { session: string; device: string; request: string };
+  mediaVersion: number;
   liveOrch: string;
   /** 指挥体思维链（分轨流式，不与回答混流） */
   liveThinking: string;
@@ -62,6 +88,8 @@ export interface ExmState {
   runToolCalls: ToolCallItem[];
   /** Core-provided run status; never inferred from model output. */
   runProgress: RunProgress | null;
+  /** Output classification only; never task acceptance. */
+  superHalt: SuperHalt | null;
   /** Session/workspace-scoped background terminal processes. */
   terminalJobs: TerminalJobSnapshot[];
   /** Apply the session-detail activity and terminal-job snapshot without side effects. */
@@ -116,13 +144,13 @@ export interface ExmState {
   setTarget: (mode: "group" | "single", id?: string) => Promise<void>;
   createGroup: (body: { name: string; id?: string; description?: string }) => Promise<void>;
   refreshAgents: () => Promise<void>;
-  selectSession: (id: string) => Promise<void>;
+  selectSession: (id: string, peerScope?: { rootId: string; groupId: string; workspace: string }) => Promise<void>;
   /** Detach this client's selection and subscription, without stopping the server-side run. */
   clearSession: () => void;
   /** Refresh selected-session history only; stale responses cannot replace newer live events. */
   refreshSessionMessages: (id: string) => Promise<void>;
-  newSession: () => Promise<void>;
-  send: (text: string, images?: string[], mode?: string | null, agent?: string) => Promise<boolean>;
+  newSession: (target?: string) => Promise<void>;
+  send: (text: string, images?: string[], mode?: string | null, agent?: string, peer?: PeerStartOptions) => Promise<boolean>;
   /** 会话列表已完成首次加载（骨架屏判定） */
   sessionsLoaded: boolean;
   /** 会话输入草稿（内存态；sessionStorage 镜像持久化） */
@@ -219,6 +247,8 @@ interface Lifecycle {
   wsGen: number;
   selectSeq: number;
   stateRevision: number;
+  historyRequest: number;
+  finishedAgents: Set<string>;
   approvalRevision: number;
   approvalRequest: number;
   localMessageSeq: number;
@@ -228,14 +258,20 @@ interface Lifecycle {
   wsHeartbeat: ReturnType<typeof setInterval> | null;
   wsRetry: ReturnType<typeof setTimeout> | null;
   replayingActivity: boolean;
+  /** 仅当前轮尚未被终态消费的即时 halt；历史恢复只写展示态，不填此凭证。 */
+  pendingSuperHalt: SuperHalt | null;
 }
 
 function socketRuntime(life: Lifecycle, api: StoreApi, serverBase: () => string, accessKey: () => string,
-  state: () => ExmState, update: (patch: Partial<ExmState>) => void, disposed: () => boolean) {
+  state: () => ExmState, update: (patch: Partial<ExmState>) => void, disposed: () => boolean,
+  checkSession: (session: Session, id: string) => void) {
   const connect = () => {
     const sessionId = state().sessionId;
     if (!sessionId || disposed()) return;
     const gen = ++life.wsGen;
+    ++life.historyRequest;
+    if (state().sessionHistory.sessionId === sessionId) update({ sessionHistory: { ...state().sessionHistory,
+      selectionRevision: life.selectSeq, requestRevision: life.historyRequest, loading: false } });
     if (life.wsRetry !== null) { clearTimeout(life.wsRetry); life.wsRetry = null; }
     if (life.wsHeartbeat !== null) { clearInterval(life.wsHeartbeat); life.wsHeartbeat = null; }
     life.ws?.close();
@@ -256,13 +292,16 @@ function socketRuntime(life: Lifecycle, api: StoreApi, serverBase: () => string,
       void state().refreshPendingApprovals();
       const sequence = life.selectSeq;
       const revision = life.stateRevision;
-      void Promise.all([api.messages(sessionId), api.graph(sessionId), api.getSession(sessionId)]).then(([messages, graph, session]) => {
+      // 历史与元数据独立读取；图/会话详情失败不能屏蔽历史或伪装成历史失败。
+      void state().refreshSessionMessages(sessionId);
+      void Promise.all([api.graph(sessionId), api.getSession(sessionId)]).then(([graph, session]) => {
         if (gen !== life.wsGen || state().sessionId !== sessionId || life.selectSeq !== sequence || life.stateRevision !== revision) return;
+        checkSession(session, sessionId);
         const running = session.running ?? (graph.nodes ?? []).some((node) => ["running", "dispatched", "syncing", "arbitrating"].includes(String(node.status ?? "")));
         state().setWs(true);
-        update({ messages, graph: graph.nodes?.length ? graph : null, running, ledger: session.ledger });
+        update({ graph: graph.nodes?.length ? graph : null, running, ledger: session.ledger });
         state().applyActivitySnapshot(sessionId, session.activity?.events, session.terminalJobs, running);
-      }).catch(() => undefined);
+      }).catch(() => { /* 元数据失败不改历史读取状态，也不清现有消息/活动。 */ });
     };
     socket.onclose = () => {
       if (gen !== life.wsGen) return;
@@ -322,22 +361,82 @@ export function createExmStore(options: Pick<ExmClient, "serverBase" | "accessKe
   autoCreateSession?: boolean;
   initializeSessions?: boolean;
   sessionTarget?: () => string | null | undefined;
+  sessionTargetRevision?: () => number;
   onEvent?: (event: WsEvent, state: ExmState) => void;
 }) {
 const { api, serverBase, accessKey, tr, project } = options;
 const draftScope = project?.id ?? "default";
-const belongs = (session: Session) => (!project || session.workspace === project.workspace)
-  && (!options.sessionTarget || session.groupId === options.sessionTarget());
+// 资源访问由服务端权限和项目边界约束；新操作默认值不是已有会话的归属边界。
+const belongs = (session: Session) => !project || session.workspace === project.workspace;
 let disposed = false;
 
-const lifecycle: Lifecycle = { ws: null, wsGen: 0, selectSeq: 0, stateRevision: 0, approvalRevision: 0, approvalRequest: 0,
-  localMessageSeq: 0, wsBackoff: 0, wsLastFrame: 0, wsWatch: null, wsHeartbeat: null, wsRetry: null, replayingActivity: false };
+const lifecycle: Lifecycle = { ws: null, wsGen: 0, selectSeq: 0, stateRevision: 0, historyRequest: 0, finishedAgents: new Set(), approvalRevision: 0, approvalRequest: 0,
+  localMessageSeq: 0, wsBackoff: 0, wsLastFrame: 0, wsWatch: null, wsHeartbeat: null, wsRetry: null, replayingActivity: false, pendingSuperHalt: null };
+
+const consumeSuperHalt = (sessionId: string, payload: unknown, legacyFinish = false): SuperHalt | null => {
+  const previous = lifecycle.pendingSuperHalt;
+  lifecycle.pendingSuperHalt = null;
+  const value = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : null;
+  if (legacyFinish && value && !("haltKind" in value) && (value.sessionId === undefined || value.sessionId === sessionId)) {
+    return previous?.sessionId === sessionId ? previous : null;
+  }
+  return superHaltFromPayload(sessionId, payload, previous);
+};
+
+function checkSession(session: Session, id: string) {
+  if (!session || session.id !== id) throw new Error("网关返回的会话标识与请求不一致");
+  if (!belongs(session)) throw new Error("该会话不属于当前项目");
+}
+
+function emptyHistory(sessionId: string | null): SessionHistoryState {
+  return { sessionId, selectionRevision: lifecycle.selectSeq, requestRevision: lifecycle.historyRequest,
+    loading: false, hasData: false, error: null };
+}
+
+/** 所有历史回填共用同一守卫；只读，不重选/重连，不清草稿、运行或实时段。 */
+async function refreshHistory(id: string): Promise<void> {
+  if (disposed || useExm.getState().sessionId !== id) return;
+  const sequence = lifecycle.selectSeq;
+  const request = ++lifecycle.historyRequest;
+  const revision = lifecycle.stateRevision;
+  const base = serverBase();
+  const current = () => !disposed && serverBase() === base && useExm.getState().sessionId === id
+    && lifecycle.selectSeq === sequence && lifecycle.historyRequest === request;
+  const previous = useExm.getState().sessionHistory;
+  const history: SessionHistoryState = { ...(previous.sessionId === id ? previous : emptyHistory(id)),
+    selectionRevision: sequence, requestRevision: request, loading: true };
+  useExm.setState({ sessionHistory: history });
+  try {
+    const messages = await api.messages(id);
+    // 既有 wire 契约要求每行 sessionId；不猜测缺字段或继承材料的消息归属。
+    if (!Array.isArray(messages) || messages.some((item) => !item || item.sessionId !== id)) {
+      throw new Error("网关返回的历史消息不属于请求会话，未应用快照");
+    }
+    if (!current()) return;
+    if (revision !== lifecycle.stateRevision) {
+      // 成功但已过时的快照不能抹掉新 WS/本地消息，也不算已恢复历史读取。
+      useExm.setState({ sessionHistory: { ...history, loading: false } });
+      return;
+    }
+    useExm.setState((state) => {
+      const parts = { ...state.liveParts };
+      for (const agent of lifecycle.finishedAgents) delete parts[agent];
+      const completed = lifecycle.finishedAgents.size > 0;
+      lifecycle.finishedAgents.clear();
+      return { messages, ...(completed ? { liveParts: parts } : {}),
+        sessionHistory: { ...history, loading: false, hasData: true, error: null } };
+    });
+  } catch (error) {
+    if (current()) useExm.setState({ sessionHistory: { ...history, loading: false, error: String(error) } });
+  }
+}
 
 async function createSession(target?: string) {
   const selection = lifecycle.selectSeq;
   const session = await api.createSession(tr("session.new"), target ? { target } : undefined);
   if (disposed || selection !== lifecycle.selectSeq) return;
   if (!belongs(session)) throw new Error("网关没有将新会话绑定到当前项目");
+  if (target && session.groupId !== target) throw new Error("网关返回的新会话归属与请求对象不一致");
   useExm.setState((state) => ({ sessions: [session, ...state.sessions] }));
   if (selection === lifecycle.selectSeq) await useExm.getState().selectSession(session.id);
 }
@@ -348,18 +447,28 @@ const useExm = create<ExmState>((set, get) => ({
   sessionsLoaded: false,
   sessionId: null,
   selectedSession: null,
+  sessionLoading: false,
+  sessionError: null,
+  sessionSelectionRevision: 0,
   messages: [],
+  sessionHistory: emptyHistory(null),
   graph: null,
   agents: [],
   ledger: null,
   config: null,
   running: false,
   wsConnected: false,
+  peerVersion: 0,
+  contextPruningVersion: 0,
+  instructionMemoryVersion: 0,
+  deviceVersion: 0,
+  mediaVersion: 0,
   liveOrch: "",
   liveThinking: "",
   liveParts: {},
   runToolCalls: [],
   runProgress: null,
+  superHalt: null,
   terminalJobs: [],
   approvals: [],
   plan: null,
@@ -423,6 +532,8 @@ const useExm = create<ExmState>((set, get) => ({
     await api.setTarget(mode, id);
     const agents = await api.agents();
     const sessions = await api.listSessions();
+    ++lifecycle.historyRequest;
+    lifecycle.finishedAgents.clear();
     set({
       agents,
       sessions,
@@ -437,6 +548,7 @@ const useExm = create<ExmState>((set, get) => ({
       terminalJobs: [],
       approvals: [],
       messages: [],
+      sessionHistory: emptyHistory(get().sessionId),
     });
     const main = firstMainSession(sessions);
     if (main) {
@@ -451,6 +563,8 @@ const useExm = create<ExmState>((set, get) => ({
     const agents = await api.agents();
     // 组是交互对象：切组即切换会话上下文（会话归属组），自动选中该组最近会话
     const sessions = await api.listSessions();
+    ++lifecycle.historyRequest;
+    lifecycle.finishedAgents.clear();
     set({
       activeGroup: id,
       agents,
@@ -466,6 +580,7 @@ const useExm = create<ExmState>((set, get) => ({
       terminalJobs: [],
       approvals: [],
       messages: [],
+      sessionHistory: emptyHistory(get().sessionId),
     });
     await get().loadGroups();
     const main = firstMainSession(sessions);
@@ -483,44 +598,64 @@ const useExm = create<ExmState>((set, get) => ({
 
   refreshAgents: async () => {
     const sequence = lifecycle.selectSeq;
-    const agents = await api.agents();
+    const agents = await api.agents(get().selectedSession?.groupId);
     if (!disposed && sequence === lifecycle.selectSeq) set({ agents });
   },
 
   clearSession: () => {
+    lifecycle.pendingSuperHalt = null;
     ++lifecycle.selectSeq;
     ++lifecycle.stateRevision;
+    ++lifecycle.historyRequest;
+    lifecycle.finishedAgents.clear();
     connection.disconnect();
-    set({ sessionId: null, selectedSession: null, messages: [], graph: null, ledger: null, running: false,
-      liveOrch: "", liveThinking: "", liveParts: {}, runToolCalls: [], runProgress: null, terminalJobs: [], approvals: [],
+    set({ sessionId: null, selectedSession: null, sessionLoading: false, sessionError: null, sessionSelectionRevision: lifecycle.selectSeq, messages: [], sessionHistory: emptyHistory(null), graph: null, ledger: null, running: false,
+      liveOrch: "", liveThinking: "", liveParts: {}, runToolCalls: [], runProgress: null, superHalt: null, terminalJobs: [], approvals: [],
       plan: null, planSession: null, planApplied: null, planPending: false, workflow: null, contextSources: null,
       contextGaps: [], todo: null, spawns: [], taskQueue: null, timeline: [], timelineSession: null, lastRecall: [], focusMessage: null });
   },
 
-  selectSession: async (id) => {
+  selectSession: async (id, peerScope) => {
     // 代际守卫：快速切会话时旧请求的响应可能晚于新请求到达（网络乱序），
     // 旧快照整体覆盖会抹掉新状态（切页面后回复消失 bug 的一半根因）。
     // 每次选择递增序号，只有最新请求的响应才允许落盘。
     const seq = ++lifecycle.selectSeq;
+    lifecycle.pendingSuperHalt = null;
+    ++lifecycle.historyRequest;
+    set({ sessionLoading: true, sessionError: null, sessionSelectionRevision: seq,
+      sessionHistory: { ...get().sessionHistory, selectionRevision: seq, requestRevision: lifecycle.historyRequest, loading: false } });
+    try {
     const wasSelected = get().sessionId === id;
     const activityRevision = lifecycle.stateRevision;
-    const [messages, graph, session] = await Promise.all([
-      api.messages(id),
-      api.graph(id),
-      api.getSession(id),
-    ]);
+    // 同域重读不等待其他元数据。新范围先验证确切会话/项目，再启动独立历史读取。
+    const historyRefresh = wasSelected && !peerScope ? refreshHistory(id) : null;
+    // 原根和证据导航先核验本次实际选择的回执。外层预读不授权读取已换组/换项目的历史或图。
+    const [initialGraph, session] = await Promise.all([peerScope ? null : api.graph(id), api.getSession(id)]);
     if (seq !== lifecycle.selectSeq || disposed) return;
-    if (!belongs(session)) throw new Error("该会话不属于当前项目");
+    checkSession(session, id);
+    if (peerScope) {
+      const root = id === peerScope.rootId;
+      if (!peerScope.workspace.trim() || session.workspace !== peerScope.workspace || session.groupId !== peerScope.groupId
+        || session.groupType !== "peer" || session.collaborationId || (root ? session.parentSession && session.parentUpto == null
+          : session.parentSession !== peerScope.rootId || session.parentUpto != null)) {
+        throw new Error(tr(root ? "peer.rootChanged" : "peer.evidenceChanged"));
+      }
+    }
+    // 人工打开资源时才读取其成员目录，侧栏默认变化不替换正在执行的成员。
+    const [graph, agents] = await Promise.all([initialGraph ?? api.graph(id), api.agents(session.groupId)]);
+    if (seq !== lifecycle.selectSeq || disposed) return;
     const snapshotIsCurrent = !wasSelected || lifecycle.stateRevision === activityRevision;
     if (project) {
       try { sessionStorage.setItem(`exm.desktop.session.${project.id}`, session.id); } catch { /* storage unavailable */ }
     }
     get().clearUnread(id);
+    if (!wasSelected) lifecycle.finishedAgents.clear();
     set({
       sessionId: id,
       selectedSession: session,
+      agents,
+      ...(!wasSelected ? { messages: [], sessionHistory: emptyHistory(id) } : {}),
       ...(snapshotIsCurrent ? {
-        messages,
         graph: graph.nodes?.length ? graph : null,
         ledger: session.ledger,
         liveOrch: "",
@@ -532,6 +667,7 @@ const useExm = create<ExmState>((set, get) => ({
         approvals: [],
         plan: null,
         planSession: id,
+        superHalt: null,
         planApplied: null,
         planPending: false,
         workflow: null,
@@ -556,8 +692,10 @@ const useExm = create<ExmState>((set, get) => ({
     void get().refreshContextSources(id);
     // 任务清单回放（spec agent-todo）：todo 快照只由事件维护，切会话/刷新后
     // 从事件流尾部找回最近一次 todo.updated（含清空语义——找到空清单即无卡）
+    const replayRevision = lifecycle.stateRevision;
     void api.sessionEvents(id, 200).then((evts) => {
       if (get().sessionId !== id || seq !== lifecycle.selectSeq) return;
+      if (lifecycle.stateRevision === replayRevision && !get().running) set({ superHalt: latestSuperHalt(id, evts) });
       for (let i = evts.length - 1; i >= 0; i--) {
         const p = evts[i].payload as { type?: string; payload?: Record<string, unknown> } | undefined;
         if (p?.type === "todo.updated") {
@@ -594,26 +732,39 @@ const useExm = create<ExmState>((set, get) => ({
     // 自带 sessionId 归属，恢复【全部】pending 单（与 WS 直推口径一致——跨会话
     // 审批也恢复，卡上「跳转子会话」按钮承担归属导航）
     void get().refreshPendingApprovals();
-    connection.connect();
+    // 新范围先建立本代订阅，再开始历史；同域重读不重建原 WS 或刷新其活动归属。
+    if (!wasSelected) connection.connect();
+    const initialHistory = historyRefresh ?? refreshHistory(id);
+    await initialHistory;
+    } catch (error) {
+      if (seq === lifecycle.selectSeq && !disposed) set({ sessionError: String(error) });
+      throw error;
+    } finally {
+      if (seq === lifecycle.selectSeq && !disposed) set({ sessionLoading: false });
+    }
   },
 
-  refreshSessionMessages: async (id) => {
-    if (get().sessionId !== id) return;
-    const sequence = lifecycle.selectSeq;
-    const revision = lifecycle.stateRevision;
-    try {
-      const messages = await api.messages(id);
-      if (get().sessionId === id && sequence === lifecycle.selectSeq && revision === lifecycle.stateRevision && !disposed) set({ messages });
-    } catch { /* Preserve the last successful history when a refresh fails. */ }
-  },
+  refreshSessionMessages: (id) => refreshHistory(id),
 
-  newSession: () => createSession(project ? get().selectedSession?.groupId : undefined),
+  newSession: (target) => createSession(target ?? (project ? get().selectedSession?.groupId : options.sessionTarget?.() ?? undefined)),
 
-  send: async (text, images, sendMode, agent): Promise<boolean> => {
+  send: async (text, images, sendMode, agent, peer): Promise<boolean> => {
     const id = get().sessionId;
     if (!id || !text.trim()) return false;
+    const selected = get().selectedSession;
+    const isPeer = selected?.id === id && selected.groupType === "peer";
+    if ((isPeer && (get().running || (selected?.parentSession && selected.parentUpto == null) || agent || images?.length || sendMode)) || (!isPeer && peer)) {
+      message.error(tr(isPeer ? "peer.sendBlocked" : "peer.notPeer")); return false;
+    }
+    const peerOptions = isPeer ? { ...peer, instances: peer?.instances.length ? [...peer.instances] : get().agents.map((item) => item.identifier).sort() } : undefined;
+    if (peerOptions && (peerOptions.instances.length < 2 || peerOptions.instances.length > 8
+      || peerOptions.instances.some((id) => !get().agents.some((item) => item.identifier === id))
+      || (peerOptions.reporterIndex != null && (!Number.isInteger(peerOptions.reporterIndex) || peerOptions.reporterIndex < 0 || peerOptions.reporterIndex >= peerOptions.instances.length)))) {
+      message.error(tr("peer.rosterRequired")); return false;
+    }
     const seq = lifecycle.selectSeq;
     lifecycle.stateRevision += 1;
+    lifecycle.pendingSuperHalt = null;
     const label = images?.length ? tr("store.withImages", { text, n: images.length }) : text;
     const localMessageId = `local-${Date.now()}-${++lifecycle.localMessageSeq}`;
     const previousPreview = get().sessions.find((s) => s.id === id)?.lastMessagePreview;
@@ -621,6 +772,7 @@ const useExm = create<ExmState>((set, get) => ({
     set((s) => ({
       running: true,
       ...(wasRunning ? {} : {
+        superHalt: null,
         liveOrch: "",
         liveThinking: "",
         liveParts: {},
@@ -644,7 +796,7 @@ const useExm = create<ExmState>((set, get) => ({
     get().updateSessionPreview(id, label);
     let accepted = false;
     try {
-      const result = await api.chat(id, text, images, sendMode ?? undefined, agent);
+      const result = await api.chat(id, text, images, isPeer ? undefined : sendMode ?? undefined, agent, peerOptions);
       if (!result.accepted) throw new Error("网关未受理消息");
       accepted = true;
     } catch (e) {
@@ -777,6 +929,7 @@ const useExm = create<ExmState>((set, get) => ({
   clearSpawns: () => set({ spawns: [] }),
   applyActivitySnapshot: (sessionId, events, terminalJobs, running) => {
     if (get().sessionId !== sessionId) return;
+    if (running === false || (running === true && events !== undefined)) lifecycle.finishedAgents.clear();
     const parsedJobs = orderTerminalJobs((terminalJobs ?? []).map(terminalSnapshot).filter((job): job is TerminalJobSnapshot => job !== null));
     set({
       ...(terminalJobs !== undefined ? { terminalJobs: parsedJobs } : {}),
@@ -832,8 +985,8 @@ const useExm = create<ExmState>((set, get) => ({
     const request = ++lifecycle.approvalRequest;
     const revision = lifecycle.approvalRevision;
     try {
-      const items = await api.listApprovals("pending", 100);
-      if (request !== lifecycle.approvalRequest || revision !== lifecycle.approvalRevision) return;
+      const items = await api.listApprovals("pending", PENDING_APPROVAL_SNAPSHOT_LIMIT);
+      if (disposed || request !== lifecycle.approvalRequest || revision !== lifecycle.approvalRevision) return;
       set({
         pendingApprovals: items.length,
         approvals: items.map((item) => ({ approvalId: item.id, agentId: item.agentId, command: item.command, sessionId: item.sessionId })),
@@ -1027,12 +1180,47 @@ const useExm = create<ExmState>((set, get) => ({
       }
       return;
     }
+    if (evt.type.startsWith("device.")) {
+      const confirmed = evt.type === "device.audit" && p?.action === "camera.confirm" && !p.errorCategory
+        && typeof p.deviceId === "string" && typeof p.requestId === "string" && p.sessionId === evt.sessionId;
+      set({ deviceVersion: get().deviceVersion + 1, deviceConfirmation: confirmed
+        ? { session: evt.sessionId, device: p.deviceId as string, request: p.requestId as string } : undefined });
+      return;
+    }
+    // Open media forms keep their original session, even when another session
+    // becomes selected. Only invalidate metadata; never replay a command.
+    if (evt.type.startsWith("media.") || ["run.started", "run.finished", "run.error"].includes(evt.type)) {
+      set({ mediaVersion: get().mediaVersion + 1 });
+    }
     if (evt.sessionId !== get().sessionId) return;
+    if (!lifecycle.replayingActivity && (evt.type === "run.started" || evt.type === "run.progress" || evt.type === "user.message"
+      || evt.type === "orchestrator.token" || evt.type === "orchestrator.thinking"
+      || ((evt.type === "unit.token" || evt.type === "unit.thinking") && p.direct))) {
+      lifecycle.pendingSuperHalt = null;
+      set({ superHalt: null });
+    }
+    if (evt.type.startsWith("instructions.")) {
+      set({ instructionMemoryVersion: get().instructionMemoryVersion + 1 });
+    }
+    if (evt.type.startsWith("context.prune.")) {
+      set({ contextPruningVersion: get().contextPruningVersion + 1 });
+      return;
+    }
+    if (evt.type.startsWith("peer.")) {
+      set({ peerVersion: get().peerVersion + 1 });
+      return;
+    }
     switch (evt.type) {
+      case "super.halt": {
+        const halt = superHaltFromPayload(evt.sessionId, evt.payload);
+        if (!lifecycle.replayingActivity) lifecycle.pendingSuperHalt = halt;
+        set({ superHalt: halt });
+        break;
+      }
       case "run.progress": {
         const stage = p.stage;
         if (stage !== "preparing" && stage !== "planning" && stage !== "working" && stage !== "model") break;
-        set({ running: lifecycle.replayingActivity ? get().running : true, runProgress: {
+        set({ superHalt: null, running: lifecycle.replayingActivity ? get().running : true, runProgress: {
           stage,
           message: String(p.message ?? ""),
           ...(typeof p.agentId === "string" ? { agentId: p.agentId } : {}),
@@ -1059,10 +1247,13 @@ const useExm = create<ExmState>((set, get) => ({
       case "unit.thinking": {
         if (p.direct) set({ running: true });
         const agent = String(p.agentId ?? "");
+        lifecycle.finishedAgents.delete(agent);
         set({ liveParts: appendPart(get().liveParts, agent, { kind: "thinking", text: String(p.delta ?? "") }) });
         break;
       }
       case "tool.call": {
+        // 活动快照和 WS 增量可能包含同一调用。保留已经收到的结果，也不要再追加一个过程片段。
+        if (get().runToolCalls.some((item) => item.callId === String(p.callId))) break;
         const call: ToolCallItem = {
           callId: String(p.callId),
           agentId: String(p.agentId ?? ""),
@@ -1071,7 +1262,7 @@ const useExm = create<ExmState>((set, get) => ({
           status: "running",
         };
         set({
-          runToolCalls: [...get().runToolCalls.filter((c) => c.callId !== call.callId), call],
+          runToolCalls: [...get().runToolCalls, call],
           liveParts: appendPart(get().liveParts, String(p.agentId ?? ""), { kind: "tool", callId: call.callId }),
         });
         break;
@@ -1096,29 +1287,23 @@ const useExm = create<ExmState>((set, get) => ({
       case "unit.token": {
         if (p.direct) set({ running: true });
         const agent = String(p.agentId ?? "");
+        lifecycle.finishedAgents.delete(agent);
         set({ liveParts: appendPart(get().liveParts, agent, { kind: "text", text: String(p.delta ?? "") }) });
         break;
       }
       case "unit.finished": {
+        if (p.direct && !lifecycle.replayingActivity) set({ superHalt: consumeSuperHalt(evt.sessionId, evt.payload, true) });
         if (p.direct && !lifecycle.replayingActivity) set({ running: false });
-        // 子会话实时视图收尾：清实时段并回拉持久消息（含有序步骤）
+        // 先保留本轮实时段；只有同代、未被新活动覆盖的持久历史应用后才移除。
         const agent = String(p.agentId ?? "");
-        const parts = { ...get().liveParts };
-        delete parts[agent];
-        set({ liveParts: parts });
         const sid2 = evt.sessionId;
-        // 回填代际守卫（同 run.finished）：回拉期间的选择切换不得被旧快照覆盖
-        const refilSeq2 = lifecycle.selectSeq;
-        const revision2 = lifecycle.stateRevision;
-        if (lifecycle.replayingActivity) break;
-        void (async () => {
-          try {
-            const msgs = await api.messages(sid2);
-            if (useExm.getState().sessionId === sid2 && lifecycle.selectSeq === refilSeq2 && lifecycle.stateRevision === revision2) useExm.setState({ messages: msgs });
-          } catch {
-            /* 回拉失败静默：刷新/切会话时自然补齐 */
-          }
-        })();
+        if (lifecycle.replayingActivity) {
+          // 活跃快照的已结束子执行不再是实时段；回放本身不触发历史读取。
+          const parts = { ...get().liveParts }; delete parts[agent];
+          lifecycle.finishedAgents.delete(agent); set({ liveParts: parts }); break;
+        }
+        lifecycle.finishedAgents.add(agent);
+        void get().refreshSessionMessages(sid2);
         break;
       }
       case "graph.updated":
@@ -1143,10 +1328,15 @@ const useExm = create<ExmState>((set, get) => ({
         // 子会话是运行中新出现的会话：列表补拉一次（派发频率低，开销可忽略）
         if (!lifecycle.replayingActivity && childSessionId && !get().sessions.some((s) => s.id === childSessionId)) {
           const sequence = lifecycle.selectSeq;
+          const target = options.sessionTarget?.(); const targetRevision = options.sessionTargetRevision?.();
           void api
             .listSessions()
             .then((list) => {
-              if (!disposed && sequence === lifecycle.selectSeq && list.every(belongs)) set({ sessions: list });
+              if (!disposed && sequence === lifecycle.selectSeq && target === options.sessionTarget?.()
+                && targetRevision === options.sessionTargetRevision?.() && list.every(belongs)) {
+                set((state) => ({ sessions: state.selectedSession && !list.some((session) => session.id === state.selectedSession!.id)
+                  ? [state.selectedSession, ...list] : list }));
+              }
             })
             .catch(() => {
               /* 列表补拉失败静默 */
@@ -1216,16 +1406,12 @@ const useExm = create<ExmState>((set, get) => ({
         break;
       case "run.finished": {
         if (lifecycle.replayingActivity) break;
+        lifecycle.finishedAgents.clear();
         options.onEvent?.(evt, get());
         const statements = (p.statements ?? []) as Statement[];
-        // 产物附件（send-file 能力）：控制台会话的文件投递——IM 通道由适配器
-        // 直发（不进消息流），这里只渲染控制台侧
-        const artifacts = (p.artifacts ?? []) as ArtifactItem[];
+        // Registration metadata only; no byte read, generic asset URL or upload.
+        const artifacts = (Array.isArray(p.artifacts) ? p.artifacts : []) as ArtifactItem[];
         const id = get().sessionId!;
-        // 权威回填代际：回拉期间若用户切走（selectSession 落了新会话），不得覆盖。
-        // 比较选择代际：回拉发起时的序号仍是最新 → 没有更新的选择发生 → 安全落盘。
-        const refilSeq = lifecycle.selectSeq;
-        const revision = lifecycle.stateRevision;
         const toolCalls = get().runToolCalls;
         const thinking = get().liveThinking;
         set({
@@ -1235,6 +1421,9 @@ const useExm = create<ExmState>((set, get) => ({
           liveParts: {},
           runToolCalls: [],
           runProgress: null,
+          superHalt: consumeSuperHalt(evt.sessionId, evt.payload, true),
+          ...(p.artifactSourceStatus === "unavailable" ? { timelineSession: evt.sessionId,
+            timeline: [...get().timeline, { kind: "error" as const, text: tr("media.sourceUnavailable") }] } : {}),
           messages: [
             ...get().messages,
             {
@@ -1253,16 +1442,7 @@ const useExm = create<ExmState>((set, get) => ({
         const finText = statements.map((st) => st.text).join(" ");
         if (finText.trim()) get().updateSessionPreview(id, finText);
         // 权威回填：最终消息含服务端留存的有序步骤（本地乐观消息只带聚合过程）
-        void (async () => {
-          try {
-            const msgs = await api.messages(id);
-            // 双守卫：会话号一致 + 选择代际未变（回拉期间切走又切回的乱序覆盖）。
-            // 服务端快照含最终消息，覆盖是安全的；只在「已发生更新的选择」时让位。
-            if (useExm.getState().sessionId === id && lifecycle.selectSeq === refilSeq && lifecycle.stateRevision === revision) useExm.setState({ messages: msgs });
-          } catch {
-            /* 回拉失败静默：保留本地乐观消息 */
-          }
-        })();
+        void get().refreshSessionMessages(id);
         break;
       }
       case "cron.finished": {
@@ -1275,8 +1455,10 @@ const useExm = create<ExmState>((set, get) => ({
       }
       case "run.error":
         if (lifecycle.replayingActivity) break;
+        lifecycle.finishedAgents.clear();
         set({
           running: false,
+          superHalt: consumeSuperHalt(evt.sessionId, evt.payload),
           liveOrch: "",
           liveThinking: "",
           liveParts: {},
@@ -1302,12 +1484,13 @@ const useExm = create<ExmState>((set, get) => ({
     }
   },
 }));
-const connection = socketRuntime(lifecycle, api, serverBase, accessKey, useExm.getState, useExm.setState, () => disposed);
+const connection = socketRuntime(lifecycle, api, serverBase, accessKey, useExm.getState, useExm.setState, () => disposed, checkSession);
 return Object.assign(useExm, {
   reconnect: () => connection.reconnect(),
   dispose: () => {
     disposed = true;
     ++lifecycle.selectSeq;
+    ++lifecycle.historyRequest;
     ++lifecycle.approvalRequest;
     connection.dispose();
   },

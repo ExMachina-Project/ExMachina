@@ -3,10 +3,11 @@
  *  自绘 SVG 按拓扑深度分层；节点点击弹详情 Drawer。布局算法与状态色
  *  原样抽自 GraphView（graph-dag 视图），两处呈现同一渲染口径。
  */
-import React, { useMemo, useState } from "react";
-import { Drawer, Tag, Typography } from "antd";
+import React, { useId, useMemo, useState } from "react";
+import { Button, Drawer, Tag, Typography } from "antd";
 import { useT } from "../i18n/core";
 import type { TaskNode, TaskStatus, TaskGraph } from "../types";
+import { useIsNarrow } from "../useIsNarrow";
 
 /** 状态 → 纯色（扁平硬朗口径：白/灰阶 + 五个语义纯色，无渐变） */
 const STATUS_COLORS: Record<TaskStatus, string> = {
@@ -27,8 +28,10 @@ const NODE_H = 56;
 const GAP_X = 60;
 const GAP_Y = 24;
 
-function depthOf(n: TaskNode, byId: Map<string, TaskNode>, memo: Map<string, number>): number {
+function depthOf(n: TaskNode, byId: Map<string, TaskNode>, memo: Map<string, number>, visiting = new Set<string>()): number {
   if (memo.has(n.id)) return memo.get(n.id)!;
+  if (visiting.has(n.id)) return 0;
+  visiting.add(n.id);
   if (n.dependsOn.length === 0) {
     memo.set(n.id, 0);
     return 0;
@@ -36,16 +39,21 @@ function depthOf(n: TaskNode, byId: Map<string, TaskNode>, memo: Map<string, num
   const d = Math.max(
     ...n.dependsOn.map((dep) => {
       const parent = byId.get(dep);
-      return parent ? depthOf(parent, byId, memo) + 1 : 1;
+      return parent ? depthOf(parent, byId, memo, visiting) + 1 : 1;
     }),
   );
   memo.set(n.id, d);
+  visiting.delete(n.id);
   return d;
 }
 
 export function TaskGraphDag({ graph }: { graph: TaskGraph }): React.ReactElement {
   const t = useT();
-  const [selected, setSelected] = useState<TaskNode | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selected = graph.nodes.find((node) => node.id === selectedId) ?? null;
+  const [zoom, setZoom] = useState(1);
+  const narrow = useIsNarrow();
+  const arrowId = useId().replace(/:/g, "");
 
   const layout = useMemo(() => {
     if (!graph?.nodes?.length) return null;
@@ -78,12 +86,18 @@ export function TaskGraphDag({ graph }: { graph: TaskGraph }): React.ReactElemen
 
   return (
     <>
+      <div className="page-toolbar graph-toolbar" role="group" aria-label={t("graph.zoom")}>
+        <Button size="small" disabled={zoom <= 0.5} onClick={() => setZoom((value) => Math.max(0.5, value - 0.25))}>−</Button>
+        <Button size="small" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</Button>
+        <Button size="small" disabled={zoom >= 2} onClick={() => setZoom((value) => Math.min(2, value + 0.25))}>+</Button>
+      </div>
       <div className="graph-wrap hud">
         <svg
           viewBox={`0 0 ${layout.width} ${layout.height}`}
           preserveAspectRatio="xMinYMin meet"
           className="graph-svg"
-          style={{ width: "100%", maxWidth: layout.width, height: "auto" }}
+          role="group" aria-label={t("graph.nodes")}
+          style={{ width: layout.width * zoom, height: layout.height * zoom, maxWidth: "none" }}
         >
           {/* 顶部与左侧坐标刻度：工程图纸的量度参照 */}
           <g className="graph-rule" aria-hidden>
@@ -95,8 +109,9 @@ export function TaskGraphDag({ graph }: { graph: TaskGraph }): React.ReactElemen
             ))}
           </g>
           {layout.edges.map(([from, to]) => {
-            const a = layout.pos.get(from)!;
-            const b = layout.pos.get(to)!;
+            const a = layout.pos.get(from);
+            const b = layout.pos.get(to);
+            if (!a || !b) return null;
             const x1 = a.x + NODE_W;
             const y1 = a.y + NODE_H / 2;
             const x2 = b.x;
@@ -109,12 +124,12 @@ export function TaskGraphDag({ graph }: { graph: TaskGraph }): React.ReactElemen
                 fill="none"
                 stroke="var(--line-strong)"
                 strokeWidth={1.4}
-                markerEnd="url(#arrow)"
+                markerEnd={`url(#${arrowId})`}
               />
             );
           })}
           <defs>
-            <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+            <marker id={arrowId} markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
               <path d="M0,0 L8,4 L0,8 z" fill="var(--line-strong)" />
             </marker>
           </defs>
@@ -122,7 +137,10 @@ export function TaskGraphDag({ graph }: { graph: TaskGraph }): React.ReactElemen
             const p = layout.pos.get(n.id)!;
             const color = STATUS_COLORS[n.status];
             return (
-              <g key={n.id} transform={`translate(${p.x},${p.y})`} onClick={() => setSelected(n)} className="graph-node">
+              <g key={n.id} transform={`translate(${p.x},${p.y})`} onClick={() => setSelectedId(n.id)} className="graph-node"
+                role="button" tabIndex={0} aria-label={`${n.title} · ${n.status} · ${n.id}`}
+                onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setSelectedId(n.id); } }}>
+                <title>{n.id} · {n.title} · {n.status} · {n.agentIdentifier}</title>
                 {/* 面板：状态色顶轨 + 底部量度刻线 */}
                 <rect width={NODE_W} height={NODE_H} rx={0} fill="var(--bg-panel)" stroke="var(--line-strong)" strokeWidth={1} />
                 <rect x={0} y={0} width={NODE_W} height={2.5} fill={color} />
@@ -131,20 +149,24 @@ export function TaskGraphDag({ graph }: { graph: TaskGraph }): React.ReactElemen
                 <rect x={10} y={NODE_H - 6} width={NODE_W * 0.32} height={2} fill={color} opacity={0.5} />
                 <circle cx={16} cy={21} r={3.5} fill={color} />
                 <text x={27} y={25} fontSize={12.5} fontWeight={600} fill="var(--text-hi)">
-                  {n.id} {n.title.length > 10 ? n.title.slice(0, 10) + "…" : n.title}
+                  {`${n.id} ${n.title}`.slice(0, 16)}{`${n.id} ${n.title}`.length > 16 ? "…" : ""}
                 </text>
                 <text x={12} y={43} fontSize={10} fill="var(--muted)" fontFamily="var(--mono)" letterSpacing="0.6">
-                  {n.agentIdentifier} · {n.status}
+                  {n.agentIdentifier.slice(0, 12)} · {n.status}
                 </text>
               </g>
             );
           })}
         </svg>
       </div>
+      <details className="graph-node-list" open={narrow}>
+        <summary>{t("graph.nodes")} · {graph.nodes.length}</summary>
+        <ul>{graph.nodes.map((node) => <li key={node.id}><Button type="link" onClick={() => setSelectedId(node.id)}>{node.title} · {node.status} · {node.id}</Button></li>)}</ul>
+      </details>
 
-      <Drawer open={!!selected} onClose={() => setSelected(null)} title={selected ? `${selected.id} ${selected.title}` : ""} size={420}>
+      <Drawer open={!!selected} onClose={() => setSelectedId(null)} title={selected ? `${selected.id} ${selected.title}` : ""} size={narrow ? "100%" : 420}>
         {selected && (
-          <div>
+          <div className="graph-node-detail">
             <p><Tag>{selected.status}</Tag> <b>{selected.agentIdentifier}</b> <Tag>{selected.priority}</Tag></p>
             <Typography.Title level={5}>{t("graph.objective")}</Typography.Title>
             <p>{selected.objective}</p>

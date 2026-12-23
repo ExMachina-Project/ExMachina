@@ -1,16 +1,20 @@
 //! registry/skills.rs —— 技能域（codebase-refactor 6.1 拆分）：技能包 CRUD/
 //! SKILL.md 解析导入导出、使用统计、协议层（protocol/*.md frontmatter 驱动）。
-//! 纯搬移：方法签名与实现零改动。
+//! 技能存储共用目录；模型读取与注入另按冻结的学习来源范围裁剪。
 
 use super::*;
+
+pub(super) const MAX_SKILL_FILE_BYTES: usize = 512 * 1024;
+const MAX_SKILL_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SKILL_HISTORY_VERSIONS: usize = 1024;
 
 impl LocalRegistry {
     // ---------------- 技能包（激活组，docs/10） ----------------
 
-    /// 技能全局目录：`entities/skills/`，全体组共用（技能是动态加载的作业指令，不做组隔离）。
+    /// 技能版本目录：`entities/skills/`；存储共用，读取必须另核技能的冻结visibility。
     /// 历史路径是项目根 `skills/`（重组遗留）：存在旧目录且无新目录时自动迁移，
     /// 旧目录与新目录并存时新目录优先（旧目录只读兼容）。
-    pub(super) fn skills_dir(&self) -> Option<PathBuf> {
+    pub(super) fn skills_dir(&self) -> anyhow::Result<PathBuf> {
         let parent = self
             .dir
             .parent()
@@ -18,40 +22,34 @@ impl LocalRegistry {
             .to_path_buf();
         let new = parent.join("entities").join("skills");
         let old = parent.join("skills");
-        if new.is_dir() {
-            return Some(new);
+        // 只有确切不存在才能考虑旧目录；损坏、权限错误或符号链接不能触发回退。
+        if !matches!(std::fs::symlink_metadata(&new), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+            return Ok(new);
         }
-        if old.is_dir() {
-            // 旧目录存量迁移：entities/skills 建不出来或写失败时退回旧目录（只读兼容）
-            if std::fs::create_dir_all(&new).is_ok() {
-                let moved = std::fs::read_dir(&old)
-                    .map(|rd| {
-                        rd.filter_map(|e| e.ok())
-                            .filter(|e| e.path().extension().map(|x| x == "json").unwrap_or(false))
-                            .map(|e| e.path())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                let mut ok = true;
-                for p in moved {
-                    let dst = new.join(p.file_name().unwrap_or_default());
-                    if std::fs::rename(&p, &dst).is_err() {
-                        ok = false;
-                    }
-                }
-                if ok {
-                    return Some(new);
-                }
-            }
-            return Some(old);
+        if !matches!(std::fs::symlink_metadata(&old), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+            // 整个目录一并移动；同步失败不退回旧目录形成双源，也不把可能已移动伪报成功。
+            anyhow::ensure!(cfg!(unix), "当前平台缺少耐久技能目录迁移后端");
+            check_skill_file_target(&old)?; check_skill_file_target(&new)?;
+            anyhow::ensure!(std::fs::symlink_metadata(&old)?.is_dir(), "旧技能来源不是常规目录；不迁移");
+            std::fs::create_dir_all(parent.join("entities"))?;
+            let coordination = self.skill_write_lock()?;
+            coordination.commit(|| {
+                std::fs::rename(&old, &new)?;
+                #[cfg(test)] coordination.barrier(super::skill_commit::SkillCommitBarrier::AfterDirectoryMove)?;
+                coordination.sync_directory(&parent.join("entities"))
+            })?;
+            return Ok(new);
         }
-        Some(new)
+        Ok(new)
     }
 
-    /// 装载全局技能包（SKILL.md 优先 + 旧 `*.json` 兼容读，热装载，全体组共用）。
+    /// 装载治理面的技能包（SKILL.md 优先 + 旧 `*.json` 兼容读）；不是模型可见清单。
     /// 同 id 同时存在 SKILL.md 与 json 时 SKILL.md 优先（json 视为待迁移旧档）。
     pub fn load_skills(&self) -> anyhow::Result<Vec<crate::types::SkillDef>> {
-        self.load_skills_from(self.skills_dir())
+        let coordination = self.skill_write_lock()?;
+        let _write = coordination.lock();
+        coordination.ensure_available()?;
+        self.load_skills_from(Some(self.skills_dir()?))
     }
 
     /// 命令目录查询不得触发旧技能目录迁移，也不更新使用统计。
@@ -64,14 +62,25 @@ impl LocalRegistry {
     pub fn load_skills_readonly_diagnostics(
         &self,
     ) -> anyhow::Result<(Vec<crate::types::SkillDef>, Vec<String>)> {
+        let coordination = self.skill_write_lock()?;
+        let _read = coordination.lock();
+        coordination.ensure_available()?;
+        self.load_skills_from_report(Some(self.skills_dir_readonly()))
+    }
+
+    fn skills_dir_readonly(&self) -> PathBuf {
         let root = self.dir.parent().unwrap_or(&self.dir);
         let current = root.join("entities/skills");
         let legacy = root.join("skills");
-        self.load_skills_from_report(Some(if current.is_dir() || !legacy.is_dir() {
+        if !matches!(std::fs::symlink_metadata(&current),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
             current
         } else {
-            legacy
-        }))
+            match std::fs::symlink_metadata(&legacy) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => current,
+                _ => legacy,
+            }
+        }
     }
 
     fn load_skills_from(
@@ -88,43 +97,50 @@ impl LocalRegistry {
         let Some(dir) = dir else {
             return Ok((vec![], vec![]));
         };
-        if !dir.exists() {
-            return Ok((vec![], vec![]));
-        }
+        check_skill_file_target(&dir)?;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], vec![])),
+            Err(error) => return Err(error.into()),
+        };
         // 两类来源：skills/<id>/SKILL.md（新标准）与 skills/<id>.json（旧格式兼容）
-        let mut md: Vec<PathBuf> = Vec::new();
+        let mut slots: Vec<(String, PathBuf)> = Vec::new();
         let mut json: Vec<PathBuf> = Vec::new();
-        for p in std::fs::read_dir(&dir)?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-        {
+        let mut md_ids = std::collections::HashSet::<String>::new();
+        for entry in entries {
+            let entry = entry?;
+            let p = entry.path();
             if p.extension().map(|x| x == "json").unwrap_or(false) {
                 json.push(p);
-            } else if p.is_dir() && p.join("SKILL.md").exists() {
-                md.push(p.join("SKILL.md"));
+            } else {
+                let id = entry.file_name().to_string_lossy().into_owned();
+                if Self::validate_skill_id(&id).is_err() { continue; }
+                // 普通文件、坏目录、符号链接也占住标准槽，不能绕过写入口而复活旧JSON。
+                md_ids.insert(id.clone());
+                slots.push((id, p));
             }
         }
-        md.sort();
+        slots.sort();
         json.sort();
         let mut out: Vec<crate::types::SkillDef> = Vec::new();
         let mut diagnostics = Vec::new();
-        for f in md {
-            let raw = match std::fs::read_to_string(&f) {
-                Ok(raw) => raw,
-                Err(error) => {
-                    diagnostics.push(format!("{}：读取失败（{error}）", f.display()));
-                    continue;
-                }
-            };
-            match parse_skill_md(&raw) {
-                Ok(Some(s)) => out.push(s),
-                Ok(None) => diagnostics.push(format!("{}：缺少 frontmatter", f.display())),
-                Err(e) => diagnostics.push(format!("{}：校验失败（{e}）", f.display())),
+        for (id, path) in slots {
+            // 只读也核完整历史和删除证明；坏旧版不让当前正文通过另一读面继续生效。
+            let result = (|| -> anyhow::Result<Option<crate::types::SkillDef>> {
+                let current = read_current_skill(&dir, &id)?;
+                read_skill_history_at(&dir, &id, current.as_ref(), false)?;
+                Ok(current)
+            })();
+            match result {
+                Ok(Some(skill)) => out.push(skill),
+                Ok(None) => (),
+                Err(error) => diagnostics.push(format!("{}：状态或历史校验失败（{error}）", path.display())),
             }
         }
-        let md_ids: std::collections::HashSet<String> = out.iter().map(|s| s.id.clone()).collect();
         for f in json {
-            let raw = match std::fs::read_to_string(&f) {
+            let Some(id) = f.file_stem().and_then(|name| name.to_str()) else { continue; };
+            if md_ids.contains(id) { continue; }
+            let raw = match read_skill_file(&f) {
                 Ok(raw) => raw,
                 Err(error) => {
                     diagnostics.push(format!("{}：读取失败（{error}）", f.display()));
@@ -138,9 +154,15 @@ impl LocalRegistry {
                     continue;
                 }
             };
-            if !md_ids.contains(&s.id) {
-                out.push(s); // 同 id 的 SKILL.md 已收，旧 json 跳过
+            if s.id != id || Self::validate_skill_id(&s.id).is_err() {
+                diagnostics.push(format!("{}：技能存储身份不符", f.display()));
+                continue;
             }
+            if let Err(error) = read_skill_history_at(&dir, id, Some(&s), false) {
+                diagnostics.push(format!("{}：历史校验失败（{error}）", f.display()));
+                continue;
+            }
+            out.push(s);
         }
         // 运行期统计（侧车聚合；SKILL.md 保持纯内容，统计不污染可分享的技能文件）
         let usage = Self::skill_usage_map_at(&dir.join(".usage.jsonl"));
@@ -158,7 +180,7 @@ impl LocalRegistry {
     }
 
     fn skill_usage_path(&self) -> Option<PathBuf> {
-        self.skills_dir().map(|d| d.join(".usage.jsonl"))
+        Some(self.skills_dir_readonly().join(".usage.jsonl"))
     }
 
     /// 聚合使用统计：id → (使用次数, 成功次数, 最近使用时间)。
@@ -207,6 +229,9 @@ impl LocalRegistry {
     /// 记录一次技能使用（注入派发即计一次；节点完成/受阻回填成功标记）。
     /// 写失败静默（统计是增强面，不阻塞任务主链）。
     pub fn record_skill_use(&self, id: &str, ok: bool) {
+        let Ok(coordination) = self.skill_write_lock() else { return; };
+        let _write = coordination.lock();
+        if coordination.ensure_available().is_err() { return; }
         let Some(path) = self.skill_usage_path() else {
             return;
         };
@@ -307,39 +332,12 @@ impl LocalRegistry {
         if skill.created_at.trim().is_empty() {
             skill.created_at = crate::types::now_iso();
         }
-        self.write_skill(&skill)?;
-        Ok(skill)
+        self.write_skill_versioned(&skill)
     }
 
-    /// 写入技能包到全局目录（SKILL.md 格式：frontmatter + 正文=instructions）
+    /// 兼容旧调用者；同样经过唯一版本链，不允许原生入口降版本或抹除范围历史。
     pub fn write_skill(&self, skill: &crate::types::SkillDef) -> anyhow::Result<()> {
-        let Some(dir) = self.skills_dir() else {
-            anyhow::bail!("无激活组")
-        };
-        let id = skill.id.trim();
-        if id.is_empty()
-            || !id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            anyhow::bail!("非法技能 id: {id}（仅允许字母/数字/-/_）");
-        }
-        if skill.name.trim().is_empty() || skill.instructions.trim().is_empty() {
-            anyhow::bail!("name/instructions 不能为空");
-        }
-        std::fs::create_dir_all(dir.join(id))?;
-        let mut skill = skill.clone();
-        skill.id = id.to_string();
-        if skill.source.trim().is_empty() {
-            skill.source = "manual".into();
-        }
-        std::fs::write(dir.join(id).join("SKILL.md"), render_skill_md(&skill))?;
-        // 同 id 旧 json 一并清除（防双源分叉：load 已优先 SKILL.md，旧档留着徒增困惑）
-        let legacy = dir.join(format!("{id}.json"));
-        if legacy.exists() {
-            let _ = std::fs::remove_file(&legacy);
-        }
-        Ok(())
+        self.write_skill_versioned(skill).map(|_| ())
     }
 
     // ---------------- 版本化写入（capability-parity 6.5，spec: agent-learning-loop） ----------------
@@ -347,6 +345,7 @@ impl LocalRegistry {
     /// 校验新版本内容（格式/大小/敏感信息/范围）：拒绝时旧版本保持不变，
     /// 不留半成品。全部通过才可进入版本化写入。
     pub fn validate_skill_update(skill: &crate::types::SkillDef) -> Result<(), String> {
+        Self::validate_skill_id(skill.id.trim()).map_err(|error| error.to_string())?;
         let id = skill.id.trim();
         if id.is_empty()
             || !id
@@ -364,12 +363,58 @@ impl LocalRegistry {
         if skill.instructions.chars().count() > 30_000 {
             return Err("instructions 超过 30000 字符上限".into());
         }
+        // 自定义frontmatter解析器不允许字段通过换行伪造source/visibility等元数据。
+        if [&skill.name, &skill.description, &skill.source, &skill.created_at, &skill.updated_at].into_iter()
+            .chain(skill.triggers.iter()).chain(skill.agents.iter()).chain(skill.required_tools.iter()).chain(skill.dependencies.iter())
+            .any(|field| field.contains(['\r', '\n'])) {
+            return Err("技能元数据不得含换行".into());
+        }
+        if let Some(crate::types::SkillVisibility::Scoped(binding)) = &skill.visibility {
+            if binding.version != 1 || binding.source_session.is_empty() || binding.source_created_at.is_empty()
+                || binding.source_generation.as_ref().is_some_and(|generation| generation.len() != 64
+                    || !generation.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')))
+                || binding.domain.len() != 64 || !binding.domain.bytes().all(|ch| ch.is_ascii_hexdigit()) {
+                return Err("技能私域范围不完整或版本不支持".into());
+            }
+            if let Some(agent) = &binding.agent {
+                if agent.version != 1 || agent.identifier.trim().is_empty() || agent.definition.len() != 64
+                    || !agent.definition.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    || uuid::Uuid::parse_str(&agent.registration).is_err()
+                    || agent.group_created_at.as_deref().is_some_and(|at| at.trim().is_empty())
+                    || skill.agents.len() != 1 || skill.agents[0] != agent.identifier {
+                    return Err("技能适用个体与冻结登记范围不符".into());
+                }
+            } else if !skill.agents.is_empty() {
+                return Err("个体技能缺少提交时冻结的登记范围".into());
+            }
+        }
         if crate::learning_candidates::is_sensitive_content(&skill.instructions)
             || crate::learning_candidates::is_sensitive_content(&skill.name)
         {
             return Err("内容含敏感信息形态（密钥/令牌/密码）——默认拒绝".into());
         }
+        if render_skill_md(skill).len() > MAX_SKILL_FILE_BYTES {
+            return Err("技能元数据与正文合计超过完整读取上限".into());
+        }
         Ok(())
+    }
+
+    fn skill_write_lock(&self) -> anyhow::Result<std::sync::Arc<super::skill_commit::SkillCoordination>> {
+        super::skill_commit::coordination(self.dir.parent().unwrap_or(self.dir.as_path()))
+    }
+
+    /// 同id不得从另一个私域接管，也不能因删除后重建丢失范围；回滚同样经过此检查。
+    fn check_skill_visibility_at(&self, dir: &Path, id: &str, next: &crate::types::SkillDef)
+        -> anyhow::Result<Option<crate::types::SkillDef>> {
+        let current = read_current_skill(dir, id)?;
+        let mut history = read_skill_history_at(dir, id, current.as_ref(), true)?;
+        let previous = current.or_else(|| history.pop());
+        if let Some(previous) = previous.as_ref() {
+            anyhow::ensure!(same_skill_scope(previous, next), "目标技能范围冲突；不覆盖、探测或扩散另一范围的技能，请使用新的稳定id");
+        } else {
+            anyhow::ensure!(!dir.join(id).join(".deleted").try_exists()?, "已删除技能缺少范围历史；不猜测重建");
+        }
+        Ok(previous)
     }
 
     /// 版本化写入：校验通过后先归档当前版本到 `<id>/.history/v<N>.md`，再写
@@ -379,12 +424,52 @@ impl LocalRegistry {
         &self,
         skill: &crate::types::SkillDef,
     ) -> anyhow::Result<crate::types::SkillDef> {
+        self.write_skill_versioned_checked(skill, &|| Ok(()))
+    }
+
+    pub(crate) fn write_skill_versioned_checked(&self, skill: &crate::types::SkillDef,
+        check: &dyn Fn() -> anyhow::Result<()>) -> anyhow::Result<crate::types::SkillDef> {
         Self::validate_skill_update(skill).map_err(|e| anyhow::anyhow!("技能更新被拒：{e}"))?;
-        let Some(dir) = self.skills_dir() else {
-            anyhow::bail!("无激活组");
-        };
+        // 版本读取/归档/写入共享同一根锁；另一候选或直接治理不能同时写出同版本。
+        let coordination = self.skill_write_lock()?;
+        let _write = coordination.lock();
+        coordination.ensure_available()?;
+        self.commit_skill_versioned(skill, check, &coordination)
+    }
+
+    /// 编辑只修改内容字段；从同锁内的原定义续接，防止客户端丢失/重建私域与依赖元数据。
+    pub fn update_skill_content(&self, id: &str, update: &crate::types::SkillContentUpdate)
+        -> anyhow::Result<crate::types::SkillDef> {
+        Self::validate_skill_id(id)?;
+        let coordination = self.skill_write_lock()?;
+        let _write = coordination.lock();
+        coordination.ensure_available()?;
+        let dir = self.skills_dir()?;
+        let mut next = read_current_skill(&dir, id)?.ok_or(SkillVersionConflict)?;
+        if next.version != update.expected_version {
+            return Err(anyhow::Error::new(SkillVersionConflict));
+        }
+        next.name = update.name.trim().to_string();
+        next.instructions = update.instructions.trim().to_string();
+        if let Some(value) = &update.description { next.description = value.clone(); }
+        if let Some(value) = &update.triggers { next.triggers = value.clone(); }
+        if let Some(value) = &update.agents { next.agents = value.clone(); }
+        if let Some(value) = &update.required_tools { next.required_tools = value.clone(); }
+        if let Some(value) = &update.dependencies { next.dependencies = value.clone(); }
+        Self::validate_skill_update(&next).map_err(anyhow::Error::msg)?;
+        self.commit_skill_versioned(&next, &|| Ok(()), &coordination)
+    }
+
+    /// 调用者持skill_write_lock；不得嵌套进入公开写入入口。
+    fn commit_skill_versioned(&self, skill: &crate::types::SkillDef,
+        check: &dyn Fn() -> anyhow::Result<()>, coordination: &super::skill_commit::SkillCoordination) -> anyhow::Result<crate::types::SkillDef> {
+        coordination.ensure_available()?;
+        anyhow::ensure!(cfg!(unix), "当前平台缺少耐久技能版本提交后端");
+        check()?;
+        let dir = self.skills_dir()?;
         let id = skill.id.trim().to_string();
-        let current = self.load_skills()?.into_iter().find(|s| s.id == id);
+        let previous = self.check_skill_visibility_at(&dir, &id, skill)?;
+        let current = read_current_skill(&dir, &id)?;
         let mut next = skill.clone();
         next.id = id;
         if next.source.trim().is_empty() {
@@ -394,75 +479,82 @@ impl LocalRegistry {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "manual".into());
         }
-        next.created_at = current
+        next.created_at = previous
             .as_ref()
             .map(|s| s.created_at.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(crate::types::now_iso);
-        next.version = current.as_ref().map(|s| s.version).unwrap_or(0) + 1;
+        next.version = previous.as_ref().map(|s| s.version).unwrap_or(0).checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("技能版本已达上限"))?;
         next.updated_at = crate::types::now_iso();
-        // 恢复被删除的技能：清除删除标记（目录里只剩 .history/ 与标记，current 为 None → v1；
-        // 若历史上已有版本，版本号接着最大历史版本走，避免 v1.md 被覆盖）。
-        std::fs::create_dir_all(dir.join(&next.id).join(".history"))?;
-        let _ = std::fs::remove_file(dir.join(&next.id).join(".deleted"));
-        if next.version == 1 {
-            if let Some(max_hist) = max_history_version(&dir.join(&next.id).join(".history")) {
-                next.version = max_hist + 1;
+        Self::validate_skill_update(&next).map_err(anyhow::Error::msg)?;
+        // 清理目标的类型/路径问题是已知拒绝，不能先归档和发布新正文后才发现。
+        check_skill_removable(&dir.join(format!("{}.json", next.id)))?;
+        check_skill_removable(&dir.join(&next.id).join(".deleted"))?;
+        check()?;
+        // 先把有效旧JSON原样发布为标准基线；否则创建空.history就会遮住旧来源，
+        // 最终核权拒绝后连旧技能也不可读，后续写入更不能安全地回退旧JSON。
+        if let Some(old) = current.as_ref() {
+            if matches!(std::fs::symlink_metadata(dir.join(&next.id)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+                coordination.publish_legacy_baseline(&dir, old, check)?;
             }
         }
+        let mut empty_slot = super::skill_commit::EmptySlotGuard::new(dir.join(&next.id), coordination)?;
+        // 历史已完整核验；删除后重建续接最后版本，不按当前文件缺失重置到v1。
+        check_skill_file_target(&dir.join(&next.id).join(".history"))?;
+        std::fs::create_dir_all(dir.join(&next.id).join(".history"))?;
         if let Some(old) = current.as_ref() {
             let hist = dir.join(&next.id).join(".history");
             std::fs::create_dir_all(&hist)?;
-            std::fs::write(
-                hist.join(format!("v{}.md", old.version)),
-                render_skill_md(old),
-            )?;
+            coordination.archive(&hist.join(format!("v{}.md", old.version)), &render_skill_md(old))?;
         }
         std::fs::create_dir_all(dir.join(&next.id))?;
-        std::fs::write(dir.join(&next.id).join("SKILL.md"), render_skill_md(&next))?;
-        let legacy = dir.join(format!("{}.json", next.id));
-        if legacy.exists() {
-            let _ = std::fs::remove_file(&legacy);
-        }
+        check()?;
+        coordination.publish(&dir.join(&next.id).join("SKILL.md"), &render_skill_md(&next), check, || {
+            // 标记不是可见性证据；只在正文提交后清理，清理失败不能吞成成功。
+            remove_skill_file_if_present(&dir.join(&next.id).join(".deleted"))?;
+            remove_skill_file_if_present(&dir.join(format!("{}.json", next.id)))?;
+            coordination.sync_directory(&dir.join(&next.id))
+        })?;
+        empty_slot.keep();
         Ok(next)
     }
 
     /// 技能是否处于「已删除但历史保留」状态（有删除标记、无 SKILL.md）。
     pub fn skill_is_deleted(&self, id: &str) -> anyhow::Result<bool> {
-        let Some(dir) = self.skills_dir() else {
-            anyhow::bail!("无激活组");
-        };
-        Ok(dir.join(id).join(".deleted").exists() && !dir.join(id).join("SKILL.md").exists())
+        Ok(self.skill_history_snapshot(id)?.2)
     }
 
     /// 已删除（历史保留、可回滚恢复）的技能清单，最近删除的在前。
-    /// 删除标记内容 = 删除时间（ISO）；标记缺失/读不出时按空串处理并排在后面。
+    /// 删除标记内容 = 删除时间（ISO）；存在但无法完整读取时返回错误，不猜测空时间。
     /// 与 [`Self::skill_is_deleted`] 同一判据——治理面据此提供「回滚恢复」入口
     /// （否则技能从列表消失后用户无处可点）。
     pub fn list_deleted_skills(&self) -> anyhow::Result<Vec<DeletedSkill>> {
-        let Some(dir) = self.skills_dir() else {
-            anyhow::bail!("无激活组");
-        };
+        let coordination = self.skill_write_lock()?;
+        let _write = coordination.lock();
+        coordination.ensure_available()?;
+        let dir = self.skills_dir()?;
         let mut out: Vec<DeletedSkill> = Vec::new();
-        // 技能目录在写入第一个技能之前并不存在：此时「已删除清单」语义上就是空，
-        // 不是错误（全新工作区一打开治理面就 400 是不可接受的）。
-        if !dir.is_dir() {
-            return Ok(out);
-        }
-        for entry in std::fs::read_dir(&dir)? {
+        check_skill_file_target(&dir)?;
+        // 只有确切缺失才表示新工作区的空清单；目录损坏、权限错误不能伪报为空。
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
             let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if Self::validate_skill_id(&id).is_err() { continue; }
             let skill_dir = entry.path();
-            if !skill_dir.join(".deleted").exists() || skill_dir.join("SKILL.md").exists() {
-                continue;
-            }
-            let deleted_at = std::fs::read_to_string(skill_dir.join(".deleted"))
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
+            check_skill_file_target(&skill_dir)?;
+            anyhow::ensure!(entry.file_type()?.is_dir(), "标准技能槽不是常规目录；不猜测删除状态");
+            let Some(deleted_at) = read_skill_deleted_at(&skill_dir.join(".deleted"))? else { continue; };
+            anyhow::ensure!(read_current_skill(&dir, &id)?.is_none(), "技能删除状态不一致");
+            read_skill_history_at(&dir, &id, None, false)?;
             out.push(DeletedSkill {
-                id: entry.file_name().to_string_lossy().into_owned(),
+                id,
                 deleted_at,
             });
         }
@@ -492,45 +584,26 @@ impl LocalRegistry {
     /// 选回滚目标，所以这里把解析结果原样交出去（不增加 I/O）。
     /// 末行是当前生效版本（技能已删除时没有末行）。
     pub fn skill_history_detailed(&self, id: &str) -> anyhow::Result<Vec<SkillHistoryRow>> {
-        let Some(dir) = self.skills_dir() else {
-            anyhow::bail!("无激活组");
-        };
-        let mut out: Vec<SkillHistoryRow> = Vec::new();
-        let hist = dir.join(id).join(".history");
-        if hist.is_dir() {
-            let mut vers: Vec<u64> = std::fs::read_dir(&hist)?
-                .filter_map(|e| e.ok())
-                .filter_map(|e| history_version_of(&e.file_name().to_string_lossy()))
-                .collect();
-            vers.sort_unstable();
-            for v in vers {
-                let raw =
-                    std::fs::read_to_string(hist.join(format!("v{v}.md"))).unwrap_or_default();
-                let def = parse_skill_md(&raw).ok().flatten();
-                let name = def
-                    .as_ref()
-                    .map(|s| s.name.clone())
-                    .unwrap_or_else(|| format!("v{v}"));
-                out.push(SkillHistoryRow {
-                    version: v,
-                    name,
-                    description: def
-                        .as_ref()
-                        .map(|s| s.description.clone())
-                        .unwrap_or_default(),
-                    instructions: def.map(|s| s.instructions).unwrap_or_default(),
-                });
-            }
+        Ok(self.skill_history_snapshot(id)?.0)
+    }
+
+    /// 同锁读回版本、当前版本与删除状态，避免两次HTTP读之间的删除/重建拼出虚假生效态。
+    pub fn skill_history_snapshot(&self, id: &str) -> anyhow::Result<(Vec<SkillHistoryRow>, Option<u64>, bool)> {
+        Self::validate_skill_id(id)?;
+        let coordination = self.skill_write_lock()?;
+        let _write = coordination.lock();
+        coordination.ensure_available()?;
+        let dir = self.skills_dir()?;
+        let current = read_current_skill(&dir, id)?;
+        let mut out = read_skill_history_at(&dir, id, current.as_ref(), false)?.into_iter()
+            .filter(|definition| current.as_ref().is_none_or(|current| definition.version != current.version))
+            .map(SkillHistoryRow::from).collect::<Vec<_>>();
+        let version = current.as_ref().map(|skill| skill.version);
+        let deleted = current.is_none() && read_skill_deleted_at(&dir.join(id).join(".deleted"))?.is_some();
+        if let Some(cur) = current {
+            out.push(cur.into());
         }
-        if let Some(cur) = self.load_skills()?.into_iter().find(|s| s.id == id) {
-            out.push(SkillHistoryRow {
-                version: cur.version,
-                name: cur.name,
-                description: cur.description,
-                instructions: cur.instructions,
-            });
-        }
-        Ok(out)
+        Ok((out, version, deleted))
     }
 
     /// 回滚到历史版本：历史版本经同一校验后成为新版本行（version 继续
@@ -540,65 +613,69 @@ impl LocalRegistry {
         id: &str,
         to_version: u64,
     ) -> anyhow::Result<crate::types::SkillDef> {
-        let Some(dir) = self.skills_dir() else {
-            anyhow::bail!("无激活组");
-        };
+        Self::validate_skill_id(id)?;
+        let coordination = self.skill_write_lock()?;
+        let read = coordination.lock();
+        coordination.ensure_available()?;
+        let dir = self.skills_dir()?;
         let hist_path = dir
             .join(id)
             .join(".history")
             .join(format!("v{to_version}.md"));
-        let raw = std::fs::read_to_string(&hist_path)
+        let raw = read_skill_file(&hist_path)
             .map_err(|_| anyhow::anyhow!("历史版本不存在：{id} v{to_version}"))?;
         let old = parse_skill_md(&raw)
             .map_err(|e| anyhow::anyhow!("历史版本解析失败：{e}"))?
             .ok_or_else(|| anyhow::anyhow!("历史版本缺少 frontmatter"))?;
+        anyhow::ensure!(old.id == id && old.version == to_version, "历史技能身份或版本不符");
+        drop(read); // 后续进入同一版本写锁并重新核验完整当前链；不嵌套重入。
         self.write_skill_versioned(&old)
     }
 
     /// 删除技能——留痕可恢复（spec「删除状态在后续会话生效并可审计」）：
-    /// 当前版本先归档到 `<id>/.history/v<N>.md`，再移除 `SKILL.md` 与旧 json，
-    /// 留 `.deleted` 标记（内容 = 删除时间）。`load_skills` 只认带 `SKILL.md` 的目录，
+    /// 当前版本先归档到 `<id>/.history/v<N>.md`，耐久发布 `.deleted` 后再移除
+    /// `SKILL.md` 与旧 json。读取和删除同锁，中间态失败关闩并保留原文件证据。
     /// 所以删除后技能立即停止注入；`.history/` 保留，`rollback_skill` 可恢复任一版本。
     /// 不存在返回 Ok(false)；标记已存在（已删除）也返回 Ok(false)。
     pub fn remove_skill_versioned(&self, id: &str) -> anyhow::Result<bool> {
         let id = id.trim();
         Self::validate_skill_id(id)?;
-        let Some(dir) = self.skills_dir() else {
-            anyhow::bail!("无激活组");
-        };
+        let coordination = self.skill_write_lock()?;
+        let _write = coordination.lock();
+        coordination.ensure_available()?;
+        anyhow::ensure!(cfg!(unix), "当前平台缺少耐久技能删除后端");
+        let dir = self.skills_dir()?;
         let skill_dir = dir.join(id);
+        check_skill_file_target(&skill_dir.join(".deleted"))?;
+        let current = read_current_skill(&dir, id)?;
+        let _history = read_skill_history_at(&dir, id, current.as_ref(), true)?;
         let live = skill_dir.join("SKILL.md").exists();
         let legacy = dir.join(format!("{id}.json"));
+        let standard_slot_exists = match std::fs::symlink_metadata(&skill_dir) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(!standard_slot_exists || current.is_some() || !legacy.exists(),
+            "标准技能槽已存在但当前定义不可用；不回退或删除同id旧JSON");
         if !live && !legacy.exists() {
             return Ok(false);
         }
-        if live {
-            let current = self
-                .load_skills()?
-                .into_iter()
-                .find(|s| s.id == id)
-                .ok_or_else(|| anyhow::anyhow!("技能校验失败，拒绝删除：{id}"))?;
-            let hist = skill_dir.join(".history");
-            std::fs::create_dir_all(&hist)?;
-            // 已有同名归档（旧实现把 legacy v0 存成 v1.md 的遗留）不覆盖
-            let path = hist.join(format!("v{}.md", current.version));
-            if !path.exists() {
-                std::fs::write(&path, render_skill_md(&current))?;
-            }
+        let current = current.context("技能当前定义不可完整核验，拒绝删除")?;
+        check_skill_removable(&legacy)?;
+        if !live { coordination.publish_legacy_baseline(&dir, &current, &|| Ok(()))?; }
+        let hist = skill_dir.join(".history");
+        std::fs::create_dir_all(&hist)?;
+        coordination.archive(&hist.join(format!("v{}.md", current.version)), &render_skill_md(&current))?;
+        // 先耐久发布删除标记，再移除旧JSON及当前正文；读取持同一根锁，不观察中间态。
+        // 任一删除/同步失败保留部分状态并关闩，不把旧JSON重新暴露为可用技能。
+        coordination.publish(&skill_dir.join(".deleted"), &crate::types::now_iso(), &|| Ok(()), || {
+            #[cfg(test)] coordination.barrier(super::skill_commit::SkillCommitBarrier::AfterMarker)?;
+            remove_skill_file_if_present(&legacy)?;
             std::fs::remove_file(skill_dir.join("SKILL.md"))?;
-        } else {
-            // 旧格式单文件：原样搬进历史（按 v0 记——legacy 技能本就没有版本号）
-            let raw = std::fs::read_to_string(&legacy)?;
-            let hist = skill_dir.join(".history");
-            std::fs::create_dir_all(&hist)?;
-            let path = hist.join("v0.md");
-            if !path.exists() {
-                std::fs::write(&path, &raw)?;
-            }
-            std::fs::remove_file(&legacy)?;
-        }
-        std::fs::create_dir_all(&skill_dir)?;
-        std::fs::write(skill_dir.join(".deleted"), crate::types::now_iso())?;
+            #[cfg(test)] coordination.barrier(super::skill_commit::SkillCommitBarrier::AfterLiveRemoval)?;
+            coordination.sync_directory(&skill_dir)
+        })?;
         self.remove_skill_usage(id);
         Ok(true)
     }
@@ -652,60 +729,274 @@ impl LocalRegistry {
     }
 }
 
+/// 写入前读取确切目标；损坏的SKILL.md不是空目录，也不能回退同id旧JSON覆盖私域。
+fn read_current_skill(dir: &Path, id: &str) -> anyhow::Result<Option<crate::types::SkillDef>> {
+    let path = dir.join(id).join("SKILL.md");
+    check_skill_file_target(&path)?;
+    let skill = match read_skill_file(&path) {
+        Ok(raw) => {
+            anyhow::ensure!(read_skill_deleted_at(&dir.join(id).join(".deleted"))?.is_none(),
+                "技能正文与删除标记同时存在；状态待核验，不续写");
+            parse_skill_md(&raw).map_err(anyhow::Error::msg)?
+                .ok_or_else(|| anyhow::anyhow!("原技能范围无法完整读取；不覆盖"))?
+        }
+        Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {
+            if read_skill_deleted_at(&dir.join(id).join(".deleted"))?.is_some() { return Ok(None); }
+            anyhow::ensure!(matches!(std::fs::symlink_metadata(dir.join(id)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                "标准技能槽存在但当前定义/删除证明缺失；不回退旧JSON或猜测续写");
+            let path = dir.join(format!("{id}.json")); check_skill_file_target(&path)?;
+            match read_skill_file(&path) {
+                Ok(raw) => serde_json::from_str(&raw)?,
+                Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(skill.id == id, "原技能存储身份不符；不覆盖");
+    Ok(Some(skill))
+}
+
+/// 元数据和正文一起有界读取；半截、超限和路径错误都不能被当作空技能。
+pub(super) fn read_skill_file(path: &Path) -> anyhow::Result<String> {
+    use std::io::Read;
+    check_skill_file_target(path)?;
+    anyhow::ensure!(std::fs::symlink_metadata(path)?.is_file(), "技能来源不是常规文件");
+    let mut options = std::fs::OpenOptions::new(); options.read(true);
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    anyhow::ensure!(file.metadata()?.is_file(), "技能来源不是常规文件");
+    let mut raw = String::new();
+    file.take(MAX_SKILL_FILE_BYTES as u64 + 1).read_to_string(&mut raw)?;
+    anyhow::ensure!(raw.len() <= MAX_SKILL_FILE_BYTES, "技能文件超过完整读取上限");
+    Ok(raw)
+}
+
+fn check_skill_removable(path: &Path) -> anyhow::Result<()> {
+    check_skill_file_target(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => anyhow::ensure!(metadata.is_file(), "技能清理目标不是常规文件；不先发布新状态"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn remove_skill_file_if_present(path: &Path) -> anyhow::Result<()> {
+    check_skill_removable(path)?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// 删除标记必须完整、有界且非空；不强加新时间格式，兼容原有非空标记。
+fn read_skill_deleted_at(path: &Path) -> anyhow::Result<Option<String>> {
+    check_skill_file_target(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            let at = read_skill_file(path)?.trim().to_string();
+            anyhow::ensure!(!at.is_empty(), "技能删除标记为空，状态不可核验");
+            Ok(Some(at))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn same_skill_scope(previous: &crate::types::SkillDef, next: &crate::types::SkillDef) -> bool {
+    use crate::types::SkillVisibility::Scoped;
+    match (&previous.visibility, &next.visibility) {
+        (Some(Scoped(old)), Some(Scoped(new))) => old.version == new.version && old.domain == new.domain
+            && old.source_generation == new.source_generation
+            && old.agent == new.agent && old.session_only == new.session_only && (!old.session_only
+                || (old.source_session == new.source_session && old.source_created_at == new.source_created_at))
+            && previous.agents == next.agents,
+        (Some(Scoped(_)), _) | (_, Some(Scoped(_))) => false,
+        (None, _) if previous.source.trim().eq_ignore_ascii_case("learning") =>
+            next.visibility.is_none() && next.source.trim().eq_ignore_ascii_case("learning"),
+        _ => true,
+    }
+}
+
+/// 历史不可覆盖；发生部分写入时保留待核验证据，不能重新截断后冒充原归档。
+#[cfg(test)]
+fn archive_skill_file(path: &Path, content: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    check_skill_file_target(path)?;
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => { file.write_all(content.as_bytes())?; file.sync_all()?; }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::ensure!(read_skill_file(path)? == content, "技能归档已存在但内容不符；保留原证据");
+        }
+        Err(error) => return Err(error.into()),
+    }
+    std::fs::File::open(path.parent().ok_or_else(|| anyhow::anyhow!("技能目录不存在"))?)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn check_skill_file_target(path: &Path) -> anyhow::Result<()> {
+    for ancestor in path.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(metadata) => anyhow::ensure!(!metadata.file_type().is_symlink(), "技能路径不能经过符号链接"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+/// 新版本先完整写入同目录临时文件再替换，不让读取方观察半截visibility或正文。
+pub(super) fn replace_skill_file(path: &Path, content: &str) -> anyhow::Result<()> {
+    replace_skill_file_checked(path, content, &|| Ok(()))
+}
+
+fn replace_skill_file_checked(path: &Path, content: &str, check: &dyn Fn() -> anyhow::Result<()>) -> anyhow::Result<()> {
+    use std::io::Write;
+    check_skill_file_target(path)?;
+    let temporary = path.with_file_name(format!(".skill-{}.tmp", crate::types::new_id()));
+    let result = (|| -> anyhow::Result<()> {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        file.write_all(content.as_bytes())?; file.sync_all()?; drop(file);
+        check()?;
+        check_skill_file_target(path)?;
+        std::fs::rename(&temporary, path)?;
+        std::fs::File::open(path.parent().ok_or_else(|| anyhow::anyhow!("技能目录不存在"))?)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(temporary); }
+    result
+}
+
 /// 归档文件名 `v<N>.md` → N（其它文件名返回 None）。历史清单与版本号续算共用，
 /// 两处口径不会漂移。
 fn history_version_of(name: &str) -> Option<u64> {
     name.strip_prefix('v')?.strip_suffix(".md")?.parse().ok()
 }
 
-/// `.history/` 里最大的版本号（无历史返回 None）。
-fn max_history_version(hist: &Path) -> Option<u64> {
-    std::fs::read_dir(hist)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .filter_map(|e| history_version_of(&e.file_name().to_string_lossy()))
-        .max()
+/// 历史读取、版本续接与范围核验共用完整有界来源；坏旧版不能被最新一行掩盖。
+fn read_skill_history_at(dir: &Path, id: &str, current: Option<&crate::types::SkillDef>, reserve_archive: bool)
+    -> anyhow::Result<Vec<crate::types::SkillDef>> {
+    let hist = dir.join(id).join(".history");
+    check_skill_file_target(&hist)?;
+    let entries = match std::fs::read_dir(&hist) {
+        Ok(entries) => Some(entries),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let mut versions = std::collections::BTreeMap::new();
+    for entry in entries.into_iter().flatten() {
+        let entry = entry?;
+        let name = entry.file_name(); let name = name.to_string_lossy();
+        if name.starts_with('v') && name.ends_with(".md") {
+            let version = history_version_of(&name).ok_or_else(|| anyhow::anyhow!("技能历史版本文件名无效"))?;
+            anyhow::ensure!(name == format!("v{version}.md"), "技能历史版本文件名存在歧义");
+            anyhow::ensure!(versions.insert(version, entry.path()).is_none(), "技能历史版本重复");
+            anyhow::ensure!(versions.len() <= MAX_SKILL_HISTORY_VERSIONS, "技能历史超过完整版本数上限");
+        }
+    }
+    let mut total = 0usize;
+    let mut definitions: Vec<crate::types::SkillDef> = Vec::new();
+    for (version, path) in versions {
+        let raw = read_skill_file(&path)?;
+        total = total.saturating_add(raw.len());
+        anyhow::ensure!(total <= MAX_SKILL_HISTORY_BYTES, "技能历史超过完整读取上限");
+        let definition = parse_skill_md(&raw).map_err(anyhow::Error::msg)?
+            .ok_or_else(|| anyhow::anyhow!("技能历史缺少完整元数据"))?;
+        anyhow::ensure!(definition.id == id && definition.version == version, "技能历史身份或版本不符");
+        if let Some(previous) = definitions.last() {
+            anyhow::ensure!(previous.version.checked_add(1) == Some(version), "技能历史存在版本缺口；不跳过缺失证据");
+            anyhow::ensure!(same_skill_scope(previous, &definition), "技能历史冻结范围不连续；不接管旧范围");
+        } else { anyhow::ensure!(version <= 1, "技能历史缺少起始版本；不猜测旧链"); }
+        if let Some(current) = current {
+            anyhow::ensure!(version <= current.version, "技能当前版本落后于历史；不猜测版本链");
+            if version == current.version {
+                anyhow::ensure!(render_skill_md(&definition) == render_skill_md(current), "技能同版本归档与当前内容不符");
+            }
+        }
+        definitions.push(definition);
+    }
+    if let Some(current) = current {
+        if let Some(last) = definitions.last() {
+            anyhow::ensure!(last.version == current.version || last.version.checked_add(1) == Some(current.version),
+                "技能历史与当前版本之间存在缺口");
+            anyhow::ensure!(same_skill_scope(last, current), "技能当前冻结范围与历史不符");
+        } else { anyhow::ensure!(current.version <= 1, "技能当前版本缺少完整历史；不以局部正文续写"); }
+    } else {
+        let deleted = read_skill_deleted_at(&dir.join(id).join(".deleted"))?.is_some();
+        anyhow::ensure!(definitions.is_empty() || deleted, "技能历史缺少当前定义或删除证明");
+        anyhow::ensure!(!deleted || !definitions.is_empty(), "已删除技能缺少完整范围历史；不猜测恢复");
+    }
+    if let Some(current) = current.filter(|_| reserve_archive) {
+        if definitions.last().is_none_or(|last| last.version != current.version) {
+            let archive_bytes = render_skill_md(current).len();
+            anyhow::ensure!(archive_bytes <= MAX_SKILL_FILE_BYTES,
+                "技能归档渲染后超过完整读取上限；保留原文，不创建不可读历史");
+            anyhow::ensure!(definitions.len() < MAX_SKILL_HISTORY_VERSIONS
+                && total.saturating_add(archive_bytes) <= MAX_SKILL_HISTORY_BYTES,
+                "技能历史容量不足；不先追加一个下次无法完整读取的归档");
+        }
+    }
+    Ok(definitions)
 }
 
 /// SKILL.md 渲染：frontmatter（内联列表）+ 空行 + Markdown 正文
-fn render_skill_md(s: &crate::types::SkillDef) -> String {
+pub(crate) fn render_skill_md(s: &crate::types::SkillDef) -> String {
     let mut fm = String::from("---\n");
     fm.push_str(&format!("id: {}\n", s.id));
-    fm.push_str(&format!("name: {}\n", s.name));
+    fm.push_str(&format!("name: {}\n", serde_json::to_string(&s.name).expect("技能元数据可序列化")));
     if !s.description.trim().is_empty() {
-        fm.push_str(&format!("description: {}\n", s.description));
+        fm.push_str(&format!("description: {}\n", serde_json::to_string(&s.description).expect("技能元数据可序列化")));
     }
     if !s.triggers.is_empty() {
-        fm.push_str(&format!("triggers: [{}]\n", s.triggers.join(", ")));
+        fm.push_str(&format!("triggers: {}\n", serde_json::to_string(&s.triggers).expect("技能列表可序列化")));
     }
     if !s.agents.is_empty() {
-        fm.push_str(&format!("agents: [{}]\n", s.agents.join(", ")));
+        fm.push_str(&format!("agents: {}\n", serde_json::to_string(&s.agents).expect("技能列表可序列化")));
     }
     if !s.required_tools.is_empty() {
         fm.push_str(&format!(
-            "requiredTools: [{}]\n",
-            s.required_tools.join(", ")
+            "requiredTools: {}\n",
+            serde_json::to_string(&s.required_tools).expect("技能列表可序列化")
         ));
     }
     if !s.dependencies.is_empty() {
-        fm.push_str(&format!("dependencies: [{}]\n", s.dependencies.join(", ")));
+        fm.push_str(&format!("dependencies: {}\n", serde_json::to_string(&s.dependencies).expect("技能列表可序列化")));
     }
     if !s.created_at.trim().is_empty() {
-        fm.push_str(&format!("createdAt: {}\n", s.created_at));
+        fm.push_str(&format!("createdAt: {}\n", serde_json::to_string(&s.created_at).expect("技能元数据可序列化")));
     }
     if !s.source.trim().is_empty() {
-        fm.push_str(&format!("source: {}\n", s.source));
+        fm.push_str(&format!("source: {}\n", serde_json::to_string(&s.source).expect("技能元数据可序列化")));
     }
     if s.version > 0 {
         fm.push_str(&format!("version: {}\n", s.version));
     }
     if !s.updated_at.trim().is_empty() {
-        fm.push_str(&format!("updatedAt: {}\n", s.updated_at));
+        fm.push_str(&format!("updatedAt: {}\n", serde_json::to_string(&s.updated_at).expect("技能元数据可序列化")));
+    }
+    if let Some(visibility) = &s.visibility {
+        // 单行JSON是YAML子集；严格解析，损坏/未知范围不得降格为全局技能。
+        fm.push_str(&format!("visibility: {}\n", serde_json::to_string(visibility).expect("技能范围可序列化")));
     }
     fm.push_str("---\n\n");
     fm.push_str(s.instructions.trim());
     fm.push('\n');
     fm
+}
+
+/// 迁移前证明旧定义能完整往返标准载体；否则保留原JSON，不先发布不可读的标准槽。
+pub(super) fn legacy_skill_baseline(skill: &crate::types::SkillDef) -> anyhow::Result<String> {
+    let content = render_skill_md(skill);
+    let parsed = parse_skill_md(&content).map_err(anyhow::Error::msg)?
+        .ok_or_else(|| anyhow::anyhow!("旧技能缺少可完整迁移的定义"))?;
+    anyhow::ensure!(render_skill_md(&parsed) == content, "旧技能无法无损往返标准版本库；保留原JSON");
+    Ok(content)
 }
 
 // ---------------------------------------------------------------- 协议文档 frontmatter 解析
@@ -778,10 +1069,31 @@ fn parse_inline_list(v: &str) -> Vec<String> {
         .collect()
 }
 
+fn parse_skill_scalar(value: &str) -> Result<String, String> {
+    if value.starts_with('"') {
+        return serde_json::from_str(value).map_err(|_| "技能字符串引号或转义无效".into());
+    }
+    if let Some(value) = value.strip_prefix('\'') {
+        return value.strip_suffix('\'').map(|value| value.replace("''", "'"))
+            .ok_or_else(|| "技能字符串单引号未闭合".into());
+    }
+    Ok(value.to_string())
+}
+
+fn parse_skill_list(value: &str) -> Result<Vec<String>, String> {
+    if let Ok(items) = serde_json::from_str::<Vec<String>>(value) { return Ok(items); }
+    if value.starts_with('[') != value.ends_with(']') { return Err("技能列表方括号未闭合".into()); }
+    let inner = value.strip_prefix('[').and_then(|value| value.strip_suffix(']')).unwrap_or(value);
+    // 新格式使用JSON列表保留逗号/顿号与引号；坏JSON不能被宽松拆成新的适用个体。
+    if inner.trim_start().starts_with('"') { return Err("技能列表引号或转义无效".into()); }
+    parse_inline_list(value).into_iter().map(|item| parse_skill_scalar(&item)).collect()
+}
+
 /// SKILL.md frontmatter 解析：`---` 包裹的元数据头 + Markdown 正文 = instructions。
 /// 行级解析（与 protocol 文档同风格，零 YAML 依赖）；支持 triggers/agents 的
 /// 内联列表（`[a, b]`）与逐行 `- item` 两种写法。无 frontmatter 返回 None。
 fn parse_skill_md(raw: &str) -> Result<Option<crate::types::SkillDef>, String> {
+    if raw.len() > MAX_SKILL_FILE_BYTES { return Err("技能文件超过512 KiB完整读取上限".into()); }
     let raw = raw.trim_start_matches('\u{feff}');
     let mut lines = raw.lines();
     if lines.next().map(|l| l.trim()) != Some("---") {
@@ -798,7 +1110,9 @@ fn parse_skill_md(raw: &str) -> Result<Option<crate::types::SkillDef>, String> {
     let mut source = String::new();
     let mut version: u64 = 0;
     let mut updated_at = String::new();
+    let mut visibility = None;
     let mut closed = false;
+    let mut seen = std::collections::HashSet::new();
     // 逐行列表项的归属：跟随最近声明的列表字段。
     let mut list_field: u8 = 0; // 0=无 1=triggers 2=agents 3=requiredTools 4=dependencies
     for line in &mut lines {
@@ -807,7 +1121,7 @@ fn parse_skill_md(raw: &str) -> Result<Option<crate::types::SkillDef>, String> {
             break;
         }
         if let Some(item) = line.trim().strip_prefix("- ") {
-            let item = item.trim().to_string();
+            let item = parse_skill_scalar(item.trim())?;
             if item.is_empty() {
                 continue;
             }
@@ -824,30 +1138,46 @@ fn parse_skill_md(raw: &str) -> Result<Option<crate::types::SkillDef>, String> {
             continue;
         };
         let (k, v) = (k.trim(), v.trim());
+        let key = match k {
+            "requiredTools" | "required_tools" | "tools" => "requiredTools",
+            "dependencies" | "dependsOn" | "depends_on" => "dependencies",
+            "createdAt" | "created_at" => "createdAt",
+            "updatedAt" | "updated_at" => "updatedAt",
+            other => other,
+        };
+        if matches!(key, "id" | "name" | "description" | "triggers" | "agents" | "requiredTools" | "dependencies"
+            | "createdAt" | "source" | "version" | "updatedAt" | "visibility") && !seen.insert(key.to_string()) {
+            return Err("技能元数据字段重复".into());
+        }
+        if !matches!(key, "triggers" | "agents" | "requiredTools" | "dependencies") { list_field = 0; }
         match k {
-            "id" => id = v.to_string(),
-            "name" => name = v.to_string(),
-            "description" => description = v.to_string(),
+            "id" => id = parse_skill_scalar(v)?,
+            "name" => name = parse_skill_scalar(v)?,
+            "description" => description = parse_skill_scalar(v)?,
             "triggers" => {
-                triggers = parse_inline_list(v);
+                triggers = parse_skill_list(v)?;
                 list_field = 1;
             }
             "agents" => {
-                agents = parse_inline_list(v);
+                agents = parse_skill_list(v)?;
                 list_field = 2;
             }
             "requiredTools" | "required_tools" | "tools" => {
-                required_tools = parse_inline_list(v);
+                required_tools = parse_skill_list(v)?;
                 list_field = 3;
             }
             "dependencies" | "dependsOn" | "depends_on" => {
-                dependencies = parse_inline_list(v);
+                dependencies = parse_skill_list(v)?;
                 list_field = 4;
             }
-            "createdAt" | "created_at" => created_at = v.to_string(),
-            "source" => source = v.to_string(),
-            "version" => version = v.parse::<u64>().unwrap_or(0),
-            "updatedAt" | "updated_at" => updated_at = v.to_string(),
+            "createdAt" | "created_at" => created_at = parse_skill_scalar(v)?,
+            "source" => source = parse_skill_scalar(v)?,
+            "version" => version = v.parse::<u64>().map_err(|_| "技能版本号无效".to_string())?,
+            "updatedAt" | "updated_at" => updated_at = parse_skill_scalar(v)?,
+            "visibility" => {
+                if visibility.is_some() { return Err("技能范围字段重复".into()); }
+                visibility = Some(serde_json::from_str(v).map_err(|_| "技能范围格式或版本不可用".to_string())?);
+            }
             _ => {}
         }
     }
@@ -877,6 +1207,7 @@ fn parse_skill_md(raw: &str) -> Result<Option<crate::types::SkillDef>, String> {
         source,
         version,
         updated_at,
+        visibility,
     }))
 }
 
@@ -964,6 +1295,40 @@ mod skills_dir_tests {
             "迁移后可装载：{list:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn 旧目录迁移不能只搬JSON_私域定义历史删除标记一并保留() {
+        let (reg, root) = mk_registry("migrate-whole-directory");
+        let old = root.join("skills"); mk_skill(&old, "legacy");
+        std::fs::create_dir_all(old.join("private/.history")).unwrap();
+        let original = "---\nid: private\nname: private\nsource: learning\n---\n旧私域原件\n";
+        std::fs::write(old.join("private/SKILL.md"), original).unwrap();
+        std::fs::write(old.join("private/.history/v0.md"), original).unwrap();
+        std::fs::create_dir_all(old.join("removed/.history")).unwrap();
+        std::fs::write(old.join("removed/.deleted"), "retained-marker").unwrap();
+        assert_eq!(reg.load_skills_readonly().unwrap().len(), 2);
+        assert!(old.exists(), "只读清单不能抢先迁移");
+        let new = reg.skills_dir().unwrap(); assert!(!old.exists());
+        assert_eq!(std::fs::read_to_string(new.join("private/SKILL.md")).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(new.join("private/.history/v0.md")).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(new.join("removed/.deleted")).unwrap(), "retained-marker");
+        assert!(new.join("legacy.json").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 标准目录损坏或符号链接不能复活旧目录中的全局技能() {
+        let (reg, root) = mk_registry("directory-no-fallback");
+        let current = root.join("entities/skills"); mk_skill(&root.join("skills"), "stale");
+        std::fs::write(&current, "not-a-directory").unwrap();
+        assert!(reg.load_skills_readonly().is_err()); assert!(reg.load_skills().is_err());
+        std::fs::remove_file(&current).unwrap();
+        std::os::unix::fs::symlink(root.join("missing-target"), &current).unwrap();
+        assert!(reg.load_skills_readonly().is_err()); assert!(reg.load_skills().is_err());
+        assert!(root.join("skills/stale.json").is_file(), "拒绝新目录错误时不顺便迁移旧数据");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// 新旧并存：新目录优先，旧目录不再吞写
@@ -1214,6 +1579,7 @@ mod skills_dir_tests {
 #[cfg(test)]
 mod versioned_write_tests {
     use super::super::*;
+    use super::{archive_skill_file, parse_skill_list, parse_skill_md, read_current_skill, render_skill_md, MAX_SKILL_FILE_BYTES};
     use crate::types::SkillDef;
 
     fn mk_registry(tag: &str) -> (LocalRegistry, std::path::PathBuf) {
@@ -1239,7 +1605,254 @@ mod versioned_write_tests {
             source: String::new(),
             version: 0,
             updated_at: String::new(),
+            visibility: None,
         }
+    }
+
+    #[test]
+    fn 范围字段损坏重复和元数据换行均不能降格为全局_损坏原文不被覆盖() {
+        let (reg, _root) = mk_registry("scope-fields");
+        let mut private = skill("private-format", "完整技能正文。"); private.source = "learning".into();
+        private.visibility = Some(crate::types::SkillVisibility::Scoped(crate::types::LearningSourceScope {
+            version: 1, source_session: "original-source".into(), source_created_at: "original-time".into(), source_generation: None, domain: "a".repeat(64), session_only: true, agent: None,
+        }));
+        let written = reg.write_skill_versioned(&private).unwrap();
+        let raw = render_skill_md(&written);
+        assert_eq!(parse_skill_md(&raw).unwrap().unwrap().visibility, written.visibility);
+        let corrupt = raw.replace("visibility: ", "visibility: broken ");
+        assert!(parse_skill_md(&corrupt).is_err());
+        assert!(parse_skill_md(&raw.replace("---\n\n", "visibility: {\"kind\":\"global\"}\n---\n\n")).is_err());
+        let mut injected = private.clone(); injected.name = "name\nvisibility: {\"kind\":\"global\"}".into();
+        assert!(reg.write_skill_versioned(&injected).is_err());
+        let path = reg.skills_dir().unwrap().join(&written.id).join("SKILL.md");
+        std::fs::write(&path, &corrupt).unwrap();
+        assert!(reg.write_skill_versioned(&private).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), corrupt, "读取失败不是不存在，不能覆盖范围证据");
+    }
+
+    #[test]
+    fn 损坏或删除的标准技能不回退同id旧全局JSON_存储身份不允许冒充() {
+        let (reg, _root) = mk_registry("scope-no-fallback");
+        let old = skill("same-id", "旧的全局正文不得复活。");
+        let dir = reg.skills_dir().unwrap(); std::fs::create_dir_all(dir.join(&old.id)).unwrap();
+        std::fs::write(dir.join(format!("{}.json", old.id)), serde_json::to_vec(&old).unwrap()).unwrap();
+        let current = dir.join(&old.id).join("SKILL.md");
+        std::fs::write(&current, "---\nid: same-id\nname: private\nvisibility: broken\n---\nprivate body\n").unwrap();
+        let (visible, diagnostics) = reg.load_skills_readonly_diagnostics().unwrap();
+        assert!(visible.iter().all(|skill| skill.id != old.id)); assert!(!diagnostics.is_empty());
+        std::fs::remove_file(current).unwrap();
+        std::fs::write(dir.join(&old.id).join(".deleted"), "deleted").unwrap();
+        assert!(reg.load_skills_readonly().unwrap().iter().all(|skill| skill.id != old.id));
+        assert!(reg.write_skill_versioned(&old).is_err(), "缺少范围历史的删除标记不能被重建覆盖");
+        let disguised = skill("different-id", "不能借文件名冒充身份。");
+        std::fs::write(dir.join("wrong-name.json"), serde_json::to_vec(&disguised).unwrap()).unwrap();
+        assert!(reg.load_skills_readonly().unwrap().iter().all(|skill| skill.id != disguised.id));
+    }
+
+    #[test]
+    fn 元数据引号逗号往返不扩大个体列表_重复来源或版本失败关闭() {
+        let mut original = skill("metadata-roundtrip", "技能正文。");
+        original.name = "名称: \"quoted\"".into();
+        original.agents = vec!["one,two".into()];
+        original.triggers = vec!["核验、发布".into(), "quoted, phrase".into()];
+        original.source = "learning".into();
+        let raw = render_skill_md(&original);
+        let parsed = parse_skill_md(&raw).unwrap().unwrap();
+        assert_eq!(parsed.agents, original.agents); assert_eq!(parsed.triggers, original.triggers);
+        assert_eq!(parsed.name, original.name); assert_eq!(parsed.source, original.source);
+        assert!(!parsed.applies_to("one"), "逗号不能在往返后增加获准个体");
+        for extra in ["source: manual", "source: 'learning'", "version: broken", "agents: []"] {
+            assert!(parse_skill_md(&raw.replace("---\n\n", &format!("{extra}\n---\n\n"))).is_err(), "{extra}");
+        }
+        let quoted = "---\nid: quoted-source\nname: source\nsource: 'learning'\n---\nbody\n";
+        assert_eq!(parse_skill_md(quoted).unwrap().unwrap().source, "learning");
+    }
+
+    #[test]
+    fn 归档冲突不删除当前技能或改写证据() {
+        let (reg, _root) = mk_registry("archive-conflict");
+        let current = reg.write_skill_versioned(&skill("retain-live", "唯一有效正文。")).unwrap();
+        let dir = reg.skills_dir().unwrap().join(&current.id);
+        let history = dir.join(".history").join(format!("v{}.md", current.version));
+        std::fs::write(&history, "corrupt archive retained").unwrap();
+        assert!(reg.remove_skill_versioned(&current.id).is_err());
+        assert!(dir.join("SKILL.md").is_file());
+        assert_eq!(std::fs::read_to_string(history).unwrap(), "corrupt archive retained");
+        assert!(reg.load_skills_readonly().unwrap().iter().all(|skill| skill.id != current.id), "坏归档也须阻止当前正文继续注入");
+    }
+
+    #[test]
+    fn 新版本临时文件同步后仍须核权_拒绝时不替换当前正文() {
+        let (reg, _root) = mk_registry("pre-rename-authority");
+        let original = reg.write_skill_versioned(&skill("guarded-rename", "原技能正文。")).unwrap();
+        let mut next = original.clone(); next.instructions = "不得提交的迟到正文。".into();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let result = reg.write_skill_versioned_checked(&next, &|| {
+            let index = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            anyhow::ensure!(index < 3, "最终提交前原授权已撤回");
+            Ok(())
+        });
+        assert!(result.is_err()); assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        let current = reg.load_skills_readonly().unwrap().into_iter().find(|skill| skill.id == original.id).unwrap();
+        assert_eq!(current.version, original.version); assert_eq!(current.instructions, original.instructions);
+        let dir = reg.skills_dir().unwrap().join(&original.id);
+        assert!(std::fs::read_dir(dir).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+    }
+
+    #[test]
+    fn 元数据总量过大不能写成下次无法完整读取的技能_旧学习范围不隐式升格() {
+        let (reg, _root) = mk_registry("bounded-skill-metadata");
+        let original = reg.write_skill_versioned(&skill("bounded-metadata", "原正文。")).unwrap();
+        let mut oversized = original.clone(); oversized.description = "x".repeat(MAX_SKILL_FILE_BYTES);
+        assert!(reg.write_skill_versioned(&oversized).is_err());
+        let current = reg.load_skills_readonly().unwrap().into_iter().find(|item| item.id == original.id).unwrap();
+        assert_eq!(current.version, original.version); assert_eq!(current.instructions, original.instructions);
+        let mut legacy = skill("unknown-learning-scope", "旧学习范围不明确。"); legacy.source = "Learning".into();
+        reg.write_skill_versioned(&legacy).unwrap(); legacy.source = "manual".into();
+        assert!(reg.write_skill_versioned(&legacy).is_err(), "换来源标签不能自动把旧未知学习内容变成全局");
+        for malformed in ["[coding-agent", "coding-agent]", "[\"coding-agent\",]"] {
+            assert!(parse_skill_list(malformed).is_err(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn 历史坏行或存储身份不符不渲染为空正文_未提交归档与当前同版只列一次() {
+        let (reg, _root) = mk_registry("strict-skill-history");
+        let current = reg.write_skill_versioned(&skill("strict-history", "当前正文。")).unwrap();
+        let path = reg.skills_dir().unwrap().join("strict-history/.history/v1.md");
+        archive_skill_file(&path, &render_skill_md(&current)).unwrap();
+        assert_eq!(reg.skill_history("strict-history").unwrap().len(), 1);
+        for corrupt in ["not-frontmatter".to_string(), render_skill_md(&skill("different-id", "错误身份。"))] {
+            std::fs::write(&path, corrupt).unwrap();
+            assert!(reg.skill_history_detailed("strict-history").is_err());
+            assert!(reg.rollback_skill("strict-history", 1).is_err());
+            assert_eq!(read_current_skill(&reg.skills_dir().unwrap(), "strict-history").unwrap().unwrap().version, current.version);
+        }
+    }
+
+    #[test]
+    fn 旧历史损坏或当前落后不能续写删除回滚_完整链恢复后版本才继续() {
+        let (reg, _root) = mk_registry("history-chain-admission");
+        let first = reg.write_skill_versioned(&skill("history-chain", "第一版。")).unwrap();
+        let mut update = first.clone(); update.instructions = "第二版。".into();
+        let current = reg.write_skill_versioned(&update).unwrap();
+        let dir = reg.skills_dir().unwrap(); let live = dir.join("history-chain/SKILL.md");
+        let history = dir.join("history-chain/.history");
+        let original_live = std::fs::read(&live).unwrap();
+        let old = history.join("v1.md"); let original_old = std::fs::read(&old).unwrap();
+        std::fs::write(&old, "corrupt earlier version").unwrap();
+        assert!(reg.write_skill_versioned(&update).is_err());
+        assert!(reg.remove_skill_versioned("history-chain").is_err());
+        assert_eq!(std::fs::read(&live).unwrap(), original_live);
+        std::fs::write(&old, &original_old).unwrap();
+        let mut future = current.clone(); future.version += 1;
+        let future_path = history.join(format!("v{}.md", future.version));
+        archive_skill_file(&future_path, &render_skill_md(&future)).unwrap();
+        assert!(reg.write_skill_versioned(&update).is_err(), "当前文件落后于历史不能重用版本号");
+        assert!(reg.remove_skill_versioned("history-chain").is_err());
+        assert!(reg.rollback_skill("history-chain", first.version).is_err());
+        assert_eq!(std::fs::read(&live).unwrap(), original_live);
+        std::fs::remove_file(&future_path).unwrap();
+        std::fs::write(history.join("v01.md"), original_old).unwrap();
+        assert!(reg.skill_history_detailed("history-chain").is_err(), "同一数值版本的不同文件名不能猜测合并");
+        std::fs::remove_file(history.join("v01.md")).unwrap();
+        let next = reg.write_skill_versioned(&update).unwrap(); assert_eq!(next.version, current.version + 1);
+    }
+
+    #[test]
+    fn 旧原生写入导入删除入口仍共享版本链_删除后不接管原私域() {
+        let (reg, _root) = mk_registry("legacy-entry-version-chain");
+        let mut private = skill("native-private", "原私域正文。"); private.source = "learning".into();
+        private.visibility = Some(crate::types::SkillVisibility::Scoped(crate::types::LearningSourceScope {
+            version: 1, source_session: "source".into(), source_created_at: "source-time".into(), source_generation: None,
+            domain: "c".repeat(64), session_only: true, agent: None,
+        }));
+        reg.write_skill(&private).unwrap();
+        private.instructions = "第二版原私域正文。".into(); reg.write_skill(&private).unwrap();
+        let imported = reg.import_skill_md(&render_skill_md(&private)).unwrap();
+        assert_eq!(imported.version, 3, "兼容导入回执必须是实际写入版本");
+        assert!(reg.remove_skill(&private.id).unwrap());
+        assert_eq!(reg.skill_history(&private.id).unwrap().len(), 3, "旧删除入口不能抹掉范围历史");
+        let mut other = private.clone(); other.visibility = None; other.source = "manual".into();
+        assert!(reg.write_skill(&other).is_err());
+        let restored = reg.write_skill_versioned(&private).unwrap();
+        assert_eq!(restored.version, 4); assert_eq!(restored.visibility, imported.visibility);
+    }
+
+    #[test]
+    fn 显式内容编辑在同锁内保留范围依赖并拒绝过期版本或删除后重建() {
+        let (reg, _root) = mk_registry("content-update-cas");
+        let mut private = skill("content-edit-private", "原私域正文。");
+        private.source = "learning".into();
+        private.required_tools = vec!["read".into()]; private.dependencies = vec!["git".into()];
+        private.agents = vec!["worker".into()];
+        private.visibility = Some(crate::types::SkillVisibility::Scoped(crate::types::LearningSourceScope {
+            version: 1, source_session: "source-session".into(), source_created_at: "created".into(), source_generation: None,
+            domain: "d".repeat(64), session_only: true,
+            agent: Some(crate::types::LearningAgentScope { version: 1, identifier: "worker".into(),
+                definition: "e".repeat(64), registration: crate::types::new_id(), group_created_at: None }),
+        }));
+        let first = reg.write_skill_versioned(&private).unwrap();
+        let update = crate::types::SkillContentUpdate { expected_version: first.version, name: "编辑后名称".into(),
+            instructions: "编辑后正文".into(), description: None, triggers: None, agents: None,
+            required_tools: None, dependencies: None };
+        let second = reg.update_skill_content(&first.id, &update).unwrap();
+        assert_eq!(second.version, first.version + 1);
+        assert_eq!(second.visibility, first.visibility); assert_eq!(second.source, first.source);
+        assert_eq!(second.agents, first.agents); assert_eq!(second.required_tools, first.required_tools);
+        assert_eq!(second.dependencies, first.dependencies); assert_eq!(second.description, first.description);
+        assert!(reg.update_skill_content(&first.id, &update).unwrap_err().downcast_ref::<SkillVersionConflict>().is_some());
+        assert_eq!(reg.skill_history_snapshot(&first.id).unwrap().0.len(), 2);
+        reg.remove_skill_versioned(&first.id).unwrap();
+        assert!(reg.update_skill_content(&first.id, &crate::types::SkillContentUpdate { expected_version: second.version,
+            name: second.name.clone(), instructions: second.instructions.clone(), description: None, triggers: None,
+            agents: None, required_tools: None, dependencies: None }).is_err(), "删除后编辑不能隐式恢复/重建");
+        let mut global = second.clone(); global.visibility = Some(crate::types::SkillVisibility::Global);
+        assert!(reg.write_skill_versioned(&global).is_err(), "内容更新之外的原生写入也不能换范围");
+    }
+
+    #[test]
+    fn 个体冻结范围缺失无效登记代际不能写入_读出历史保留完整范围() {
+        let (reg, _root) = mk_registry("history-scope-complete");
+        let mut private = skill("history-scoped", "正文。"); private.source = "learning".into();
+        private.agents = vec!["worker".into()];
+        let binding = crate::types::LearningSourceScope { version: 1, source_session: "source".into(),
+            source_created_at: "created".into(), source_generation: None, domain: "f".repeat(64), session_only: false,
+            agent: Some(crate::types::LearningAgentScope { version: 1, identifier: "worker".into(),
+                definition: "a".repeat(64), registration: crate::types::new_id(), group_created_at: Some("group-created".into()) }) };
+        private.visibility = Some(crate::types::SkillVisibility::Scoped(binding.clone()));
+        let first = reg.write_skill_versioned(&private).unwrap();
+        let mut next = first.clone(); next.instructions = "第二版正文。".into();
+        reg.write_skill_versioned(&next).unwrap();
+        let rows = reg.skill_history_detailed(&first.id).unwrap();
+        assert_eq!(rows[0].visibility, Some(crate::types::SkillVisibility::Scoped(binding.clone())));
+        assert_eq!(rows[1].visibility, Some(crate::types::SkillVisibility::Scoped(binding.clone())));
+        assert_eq!(rows[1].agents, vec!["worker"]);
+        let mut malformed = skill("missing-registration", "拒绝正文。"); malformed.source = "learning".into();
+        malformed.agents = vec!["worker".into()];
+        let mut bad = binding; bad.agent.as_mut().unwrap().registration.clear();
+        malformed.visibility = Some(crate::types::SkillVisibility::Scoped(bad));
+        assert!(LocalRegistry::validate_skill_update(&malformed).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 删除标记或历史路径为符号链接不能回退或先写项目外目录() {
+        let (reg, root) = mk_registry("history-marker-symlinks");
+        let dir = reg.skills_dir().unwrap();
+        std::fs::create_dir_all(dir.join("dangling-marker")).unwrap();
+        std::fs::write(dir.join("dangling-marker.json"), serde_json::to_vec(&skill("dangling-marker", "旧全局内容。")).unwrap()).unwrap();
+        std::os::unix::fs::symlink(root.join("missing-marker"), dir.join("dangling-marker/.deleted")).unwrap();
+        assert!(read_current_skill(&dir, "dangling-marker").is_err());
+        assert!(reg.write_skill_versioned(&skill("dangling-marker", "不可回退旧JSON写入。")).is_err());
+        let original = reg.write_skill_versioned(&skill("history-link", "安全当前内容。")).unwrap();
+        let history = dir.join("history-link/.history"); std::fs::remove_dir(&history).unwrap();
+        let outside = root.join("outside-history");
+        std::os::unix::fs::symlink(&outside, &history).unwrap();
+        assert!(reg.write_skill_versioned(&original).is_err());
+        assert!(reg.remove_skill_versioned(&original.id).is_err());
+        assert!(!outside.exists(), "路径检查必须在create_dir_all之前，不能先创建链接目标");
+        assert!(dir.join("history-link/SKILL.md").is_file());
     }
 
     #[test]

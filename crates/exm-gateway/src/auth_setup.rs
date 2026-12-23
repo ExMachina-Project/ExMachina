@@ -67,17 +67,32 @@ pub(crate) async fn auth_snooze(State(st): State<AppState>) -> impl IntoResponse
 
 /// 「不再提醒」：持久化关闭首启设置引导（config.security.keySetupDismissed）。已配置密钥时拒绝。
 pub(crate) async fn auth_dismiss(State(st): State<AppState>) -> impl IntoResponse {
-    if !st.core.config().security.auth_key.is_empty() {
+    let expected = st.core.config();
+    if !expected.security.auth_key.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": "已配置密钥" })),
         )
             .into_response();
     }
-    let mut next = (*st.core.config()).clone();
+    let mut next = (*expected).clone();
     next.security.key_setup_dismissed = true;
-    match st.core.apply_config(next) {
+    match st.core.apply_config_if_current(&expected, next) {
         Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(error) if error.downcast_ref::<exm_core::device::DeviceError>().is_some_and(|error|
+            error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"code":"device_commit_unconfirmed",
+                "requestId":error.downcast_ref::<exm_core::device::DeviceError>().and_then(|error| error.request_id.as_deref()),
+                "commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
+                "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"})),
+        ).into_response(),
+        Err(error) if error.is::<exm_core::ConfigRevisionConflict>() => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+                "replayAllowed":false,"retryAutomatically":false,
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"})),
+        ).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e.to_string() })),

@@ -290,10 +290,11 @@ pub async fn learning_candidates_list(
     let status = q.get("status").map(|s| s.as_str());
     match st.core.learning_candidates(status) {
         Ok(list) => Json(json!({
-            "candidates": list,
+            "candidates": list.iter().map(learning_candidate_json).collect::<Vec<_>>(),
             "count": list.len(),
         }))
         .into_response(),
+        Err(e) if e.downcast_ref::<exm_core::learning_candidates::LearningCommitUnconfirmed>().is_some() => learning_commit_error(e),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
@@ -312,6 +313,45 @@ pub struct LearningDecideBody {
     pub reason: Option<String>,
 }
 
+fn learning_commit_error(error: anyhow::Error) -> axum::response::Response {
+    if error.downcast_ref::<exm_core::learning_candidates::LearningCommitUnconfirmed>().is_some() {
+        (StatusCode::CONFLICT, Json(json!({"error":exm_core::tools::redact_str(&error.to_string()), "code":"learning_commit_unconfirmed",
+            "category":"conflict", "commitUnconfirmed":true, "replayAllowed":false, "retryAutomatically":false}))).into_response()
+    } else {
+        (StatusCode::BAD_REQUEST, Json(json!({"error":error.to_string()}))).into_response()
+    }
+}
+
+fn learning_promotion_json(promotion: &exm_core::learning_candidates::Promotion) -> Value {
+    json!({"ok":promotion.ok, "refId":promotion.ref_id, "version":promotion.version, "error":promotion.error,
+        "at":promotion.at, "commitUnconfirmed":promotion.is_commit_unconfirmed(), "replayAllowed":false})
+}
+
+fn learning_candidate_json(candidate: &exm_core::learning_candidates::LearningCandidate) -> Value {
+    let mut projected = json!(candidate);
+    if let Some(promotion) = &candidate.promotion { projected["promotion"] = learning_promotion_json(promotion); }
+    projected
+}
+
+#[cfg(test)]
+mod learning_receipt_contract_tests {
+    use super::*;
+
+    #[test]
+    fn rest转正投影保留未知标记且不授予重放权_旧回执错误码同样保守() {
+        let mut receipt = exm_core::learning_candidates::Promotion { ok: false, commit_unconfirmed: true,
+            ref_id: String::new(), version: None, at: "fixture-time".into(), error: Some("需要核验".into()) };
+        for code in [None, Some("memory_commit_unconfirmed"), Some("skill_commit_unconfirmed"), Some("learning_commit_unconfirmed")] {
+            if let Some(code) = code { receipt.commit_unconfirmed = false; receipt.error = Some(format!("{code}：需要核验")); }
+            let projected = learning_promotion_json(&receipt);
+            assert_eq!(projected["commitUnconfirmed"], true); assert_eq!(projected["replayAllowed"], false);
+            assert_eq!(projected["ok"], false); assert!(projected["version"].is_null()); assert_eq!(projected["refId"], "");
+        }
+        receipt.error = Some("格式校验拒绝".into());
+        assert_eq!(learning_promotion_json(&receipt)["commitUnconfirmed"], false);
+    }
+}
+
 /// 学习候选人工裁决（POST /api/learning/candidates/:id）：
 /// {action: "approve"|"reject", decidedBy, reason}。一次定局（不可重复裁决）。
 pub async fn learning_candidates_decide(
@@ -326,16 +366,10 @@ pub async fn learning_candidates_decide(
                 "id": c.id, "status": c.status, "decidedBy": c.decided_by, "decidedAt": c.decided_at,
                 // 转正落点与版本号（capability-parity 6.6）：治理面据此展示「写进了哪条版本链」；
                 // ok=false 时带 error——批准 ≠ 生效，必须如实透出
-                "promotion": c.promotion.as_ref().map(|p| json!({
-                    "ok": p.ok, "refId": p.ref_id, "version": p.version, "error": p.error,
-                })),
+                "promotion": c.promotion.as_ref().map(learning_promotion_json),
             }))
             .into_response(),
-            Err(e) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response(),
+            Err(e) => learning_commit_error(e),
         },
         "reject" => match st.core.learning_decide(&id, false, &decided_by, b.reason.as_deref()) {
             Ok(c) => Json(json!({
@@ -343,11 +377,7 @@ pub async fn learning_candidates_decide(
                 "decidedAt": c.decided_at, "rejectReason": c.reject_reason,
             }))
             .into_response(),
-            Err(e) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response(),
+            Err(e) => learning_commit_error(e),
         },
         other => (
             StatusCode::BAD_REQUEST,
@@ -370,11 +400,7 @@ pub async fn skill_deleted_list(State(st): State<AppState>) -> impl IntoResponse
             })).collect::<Vec<_>>(),
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => super::skills::skill_error_response(e, StatusCode::BAD_REQUEST),
     }
 }
 
@@ -383,27 +409,18 @@ pub async fn skill_versions(
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let deleted = st.core.skill_is_deleted(&id).unwrap_or(false);
-    match st.core.skill_history_detailed(&id) {
-        Ok(history) => Json(json!({
+    match st.core.skill_history_snapshot(&id) {
+        Ok((history, current, deleted)) => Json(json!({
             "id": id,
             // 每行带该版本的完整定义：治理面要能看出「这一版写了什么」才谈得上选回滚目标
-            "versions": history.iter().map(|r| json!({
-                "version": r.version, "name": r.name,
-                "description": r.description, "instructions": r.instructions,
-            })).collect::<Vec<_>>(),
+            "versions": history,
             // 已删除：没有「当前生效版本」——current 置 null，不能报成最后一个归档版本，
             // 否则客户端会把「已删除」读成「vN 生效中」。
-            "current": if deleted { serde_json::Value::Null }
-                else { json!(history.last().map(|r| r.version).unwrap_or(0)) },
+            "current": current,
             "deleted": deleted,
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => super::skills::skill_error_response(e, StatusCode::BAD_REQUEST),
     }
 }
 
@@ -428,10 +445,6 @@ pub async fn skill_rollback(
             "rolledBackTo": b.to_version, "by": by,
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => super::skills::skill_error_response(e, StatusCode::BAD_REQUEST),
     }
 }

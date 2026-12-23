@@ -39,12 +39,144 @@ pub(crate) enum GateDecision {
 
 /// 入站统一闸门：① `/pair` 兑换拦截（未绑定也可用）→ ② 群聊唤醒门控 → ③ 身份管控裁决。
 /// 位置前置于一切执行（ChannelRun::begin 之前由各适配器调用）。
+#[cfg(test)]
 pub(crate) async fn admit(
     core: &exm_core::Core,
     ch: &Channel,
     ctx: &InboundCtx<'_>,
 ) -> GateDecision {
-    let identity_cfg = &core.config().identity;
+    admit_checked(core, ch, ctx, None).await
+}
+
+/// 真实平台输入在闸门之前就冻结；控制命令也不能在下载或调度等待后跟随新流。
+pub(crate) async fn admit_inbound(core: &exm_core::Core, ch: &Channel, ctx: &InboundCtx<'_>,
+    frozen: Option<&InboundMediaDestination>) -> GateDecision {
+    let Some(current_channel) = live_inbound_channel(core, ch, ctx.chat_key) else {
+        report_status(&ch.id, "error", "原通道已停用、配置读取失败或传输身份变化；不处理迟到输入");
+        return GateDecision::Ignore;
+    };
+    let ch = &current_channel;
+    let Some(frozen) = frozen.filter(|input| input.matches_input(core, &ch.id, ctx.chat_key, None)) else {
+        report_status(&ch.id, "error", "原输入绑定缺失或已变化；未处理控制命令、旁听或新轮次");
+        return GateDecision::Ignore;
+    };
+    let identity_was_allowed = identity_allowed(core, ch, ctx.external_id);
+    let guarded_control = ["/media", "/peer", "/instructions", "/context prune"].iter().any(|command|
+        ctx.text.trim().strip_prefix(*command).is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)));
+    let result = admit_checked(core, ch, ctx, Some(frozen)).await;
+    if live_inbound_channel(core, ch, ctx.chat_key).is_none()
+        || (identity_was_allowed && !inbound_identity_allowed(core, ch, ctx.external_id))
+        || (guarded_control && !control_admin_current(core, ch, ctx, Some(frozen))) {
+        report_status(&ch.id, "error", "等待后原通道或发送者身份已失效；不交付原命令正文");
+        return GateDecision::Ignore;
+    }
+    // /reset只能凭本次产生的确切控制回执跨过它自己的换绑，不能仅凭命令文本豁免。
+    let reply_current = match &result {
+        GateDecision::Deny(reply) => crate::channel_util::inbound_reply_current(core, &ch.id, ctx.chat_key, Some(frozen), ctx.text, reply),
+        _ => frozen.matches_input(core, &ch.id, ctx.chat_key, None),
+    };
+    if !reply_current {
+        report_status(&ch.id, "error", "入站闸门等待后原绑定失效；不跟随新流执行");
+        return GateDecision::Ignore;
+    }
+    result
+}
+
+/// 仅身份预检，不执行控制命令或旁听；下载/引用准备不得先于同一身份闸门。
+pub(crate) fn inbound_identity_allowed(core: &exm_core::Core, ch: &Channel, external_id: &str) -> bool {
+    live_channel(core, ch).is_some_and(|current| identity_allowed(core, &current, external_id))
+}
+
+fn identity_allowed(core: &exm_core::Core, ch: &Channel, external_id: &str) -> bool {
+    !core.config().identity.identity_required || (!external_id.trim().is_empty()
+        && (core.identity_of(&ch.id, external_id).is_some()
+            || ch.admins.iter().any(|admin| admin.trim() == external_id)
+            || load_channels(core).iter().any(|channel| channel.admins.iter().any(|admin| admin.trim() == external_id))))
+}
+
+/// 默认目标/管理员/白名单可变化，但旧输入不能接管相同id下的新账号或新传输。
+fn live_channel(core: &exm_core::Core, original: &Channel) -> Option<Channel> {
+    let mut matches = load_channels(core).into_iter().filter(|channel| channel.id == original.id);
+    let channel = matches.next()?;
+    if matches.next().is_some() || !channel.enabled || channel.kind != original.kind
+        || channel.created_at != original.created_at || channel.token != original.token
+        || channel.secret != original.secret || channel.config != original.config
+        || channel.reply_webhook != original.reply_webhook || channel.account != original.account { return None; }
+    Some(channel)
+}
+
+pub(crate) fn live_inbound_channel(core: &exm_core::Core, original: &Channel, chat: &str) -> Option<Channel> {
+    live_channel(core, original).filter(|channel| channel.allowed_chats.is_empty() || channel.allowed_chats.iter().any(|allowed| allowed == chat))
+}
+
+/// 在异步准备之前冻结原账号及当时使用的权限；后来的新授权不接管旧输入。
+/// 允许未配对者接收公开的配对提示，但不能借此领取材料/执行权限。
+pub(crate) fn inbound_actor_guard(core: &std::sync::Arc<exm_core::Core>, ch: &Channel, chat: &str,
+    external: &str) -> Option<ReplySendGuard> {
+    let original = live_inbound_channel(core, ch, chat)?;
+    let identity = identity_allowed(core, &original, external);
+    let admin = is_channel_admin(core, &original, external);
+    let core = core.clone(); let external = external.to_owned(); let chat = chat.to_owned();
+    Some(std::sync::Arc::new(move || live_inbound_channel(&core, &original, &chat).is_some_and(|current|
+        (!identity || identity_allowed(&core, &current, &external))
+            && (!admin || is_channel_admin(&core, &current, &external)))))
+}
+
+fn control_admin_current(core: &exm_core::Core, ch: &Channel, ctx: &InboundCtx<'_>, frozen: Option<&InboundMediaDestination>) -> bool {
+    // None只属于cfg(test)的兼容闸门；真实适配器必须提供冻结输入和当前登记。
+    if frozen.is_none() { return is_channel_admin(core, ch, ctx.external_id); }
+    live_inbound_channel(core, ch, ctx.chat_key).is_some_and(|current|
+        identity_allowed(core, &current, ctx.external_id) && is_channel_admin(core, &current, ctx.external_id))
+}
+
+async fn admit_checked(core: &exm_core::Core, ch: &Channel, ctx: &InboundCtx<'_>, frozen: Option<&InboundMediaDestination>) -> GateDecision {
+    let entered = tokio::time::Instant::now();
+    let pairing = ctx.text.trim().strip_prefix("/pair ").is_some_and(|code| !code.trim().is_empty());
+    // 命令直答与旁听也会读写真实会话。除配对兑换外，不能让它们绕过原本
+    // 普通输入才会执行的身份闸门；既有管理员清单兼容语义保持不变。
+    if !pairing && !identity_allowed(core, ch, ctx.external_id) {
+        return if ctx.is_group && !ctx.mentioned && ch.gate_enabled(core) { GateDecision::Ignore }
+        else { GateDecision::Deny("【报告】未绑定身份：请在控制台「通道身份」页签发配对码，然后在此发送 /pair <配对码> 完成绑定。".into()) };
+    }
+
+    // 只处理本流已绑定根；不接受用户提供会话/项目或侧栏回退。观察面也仅向
+    // 管理员公开，防止普通频道成员在身份闸门之前读取任务及定向协作材料。
+    let peer_input = ctx.text.trim().strip_prefix("/peer").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+    let prune_input = ctx.text.trim().strip_prefix("/context prune").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+    let instruction_input = ctx.text.trim().strip_prefix("/instructions").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+    let media_input = ctx.text.trim().strip_prefix("/media").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+    if let Some(input) = peer_input.or(prune_input).or(instruction_input).or(media_input) {
+        let command_name = if media_input.is_some() { "/media" } else if instruction_input.is_some() { "/instructions" } else if prune_input.is_some() { "/context prune" } else { "/peer" };
+        if !is_channel_admin(core, ch, ctx.external_id) {
+            return if ctx.mentioned { GateDecision::Deny(format!("{command_name} 观察与裁决需要本通道管理员权限。")) } else { GateDecision::Ignore };
+        }
+        let Some(session_id) = command_session(core, ch, ctx, frozen) else {
+            return GateDecision::Deny("本流尚未绑定会话；/peer 不会创建任务或唤醒其他目标。".into());
+        };
+        let response: anyhow::Result<String> = async {
+            let session = core.store.get_session(&session_id)?.ok_or_else(|| anyhow::anyhow!("原会话不存在"))?;
+            let workspace = session.workspace.as_deref().ok_or_else(|| anyhow::anyhow!("原会话没有冻结项目"))?;
+            let context = exm_core::command_service::CommandTransportContext { entry: exm_core::command::CommandEntry::Chat,
+                actor: exm_core::command::CommandActor { id: format!("channel:{}:{}", ch.id, ctx.external_id), kind: exm_core::command::CommandActorKind::User, roles: vec!["admin".into()] },
+                authenticated: true, session: Some(session_id.clone()), project: Some(workspace.into()), flow: Some(format!("{}:{}",ch.id,ctx.chat_key)), capabilities: Vec::new() };
+            let current = || {
+                anyhow::ensure!(control_admin_current(core, ch, ctx, frozen), "原管理者已失去本通道管理员权限");
+                core.store.check_channel_session(&session)?;
+                if let Some(frozen) = frozen {
+                    anyhow::ensure!(frozen.matches_input(core, &ch.id, ctx.chat_key, None), "原管理命令的冻结流已变化");
+                }
+                Ok(())
+            };
+            if media_input.is_some() { core.media_command_guarded_entered(&context, input, entered, &current).await }
+            else if instruction_input.is_some() { core.instruction_command_guarded(&context, input, &current).await }
+            else if prune_input.is_some() { core.context_pruning_command_guarded(&context, input, &current).await }
+            else { core.peer_command_guarded(&context, input, &current).await }
+        }.await;
+        return GateDecision::Deny(match response {
+            Ok(output) => output,
+            Err(error) => format!("{command_name} 未确认或未交付：{error}；不据此认定零副作用，不自动重放。"),
+        });
+    }
 
     // ⓪ /stop 停止指令（先于一切校验）：直接终止该通道会话运行中的轮次并回执
     // 权限：仅管理员（通道 admins 清单或绑定身份 role=admin）——与 /reset 同口径。
@@ -59,18 +191,14 @@ pub(crate) async fn admit(
             }
             return GateDecision::Ignore;
         }
-        let gid = ch.group.clone().unwrap_or_else(|| core.active_group());
-        let title = format!("channel:{}:{}", ch.id, ctx.chat_key);
-        let sid = core.flow_active_session(&ch.id, ctx.chat_key).or_else(|| {
-            // 流无绑定（含升级前的存量数据）：回落旧 title 寻址
-            core.list_sessions_in_group(&gid)
-                .ok()
-                .and_then(|list| list.into_iter().find(|s| s.title == title))
-                .map(|s| s.id)
-        });
-        let receipt = match sid.map(|id| core.stop_session(&id)) {
-            Some(Ok(n)) => format!("⏹ 已停止本轮（已执行 {n} 次工具调用）。"),
-            Some(Err(_)) | None => "当前没有运行中的任务。".to_string(),
+        let original = frozen.and_then(InboundMediaDestination::original_session).or_else(||
+            command_session(core, ch, ctx, frozen).and_then(|id| core.store.get_session(&id).ok().flatten()));
+        let receipt = match original.map(|original| core.stop_channel_flow_session_guarded(&ch.id, ctx.chat_key, &original, &|| {
+            anyhow::ensure!(control_admin_current(core, ch, ctx, frozen), "原停止请求的控制权已失效"); Ok(())
+        })) {
+            Some(Ok(n)) => format!("⏹ 已请求停止本轮（当时已执行 {n} 次工具调用；不代表在途动作已终止）。"),
+            Some(Err(error)) => format!("停止未确认完成：{}；未自动重试。", exm_core::tools::redact_str(&error.to_string())),
+            None => "当前没有运行中的任务。".to_string(),
         };
         return GateDecision::Deny(receipt);
     }
@@ -79,29 +207,37 @@ pub(crate) async fn admit(
     // 流会话的后续任务队列——与普通消息的 steering 语义严格分离（普通文本
     // 绝不隐式转成队列任务，session-steering spec）。回执如实：queued+pending，
     // 不冒充已执行（「通道回执不冒充完成」）。
-    // 会话定位与 /stop 同口径（流绑定优先，旧 title 回落）；流尚未建会话时
+    // 真实入口只用冻结绑定，不回落旧title；流尚未建会话时
     // 不代建——queue 归属真实会话，避免空流产生孤儿队列项。
-    // 权限：入队是普通操作（身份闸门在后续 ③ 统一裁决），此处只解析命令；
+    // 权限：入队是已过身份闸门的普通操作；run/stop另须管理员；
     // 空指令给用法提示。子命令 list 先于入队解析（否则 "list" 会被当任务文本）。
-    let queue_rest = ctx.text.trim().strip_prefix("/queue").map(str::trim);
+    let queue_rest = ctx.text.trim().strip_prefix("/queue")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)).map(str::trim);
     if matches!(queue_rest, Some("run" | "stop")) {
-        let gid = ch.group.clone().unwrap_or_else(|| core.active_group());
-        let title = format!("channel:{}:{}", ch.id, ctx.chat_key);
-        let sid = core.flow_active_session(&ch.id, ctx.chat_key).or_else(|| {
-            core.list_sessions_in_group(&gid)
-                .ok()
-                .and_then(|list| list.into_iter().find(|s| s.title == title))
-                .map(|s| s.id)
-        });
+        if !is_channel_admin(core, ch, ctx.external_id) {
+            return if ctx.mentioned { GateDecision::Deny("【报告】/queue run|stop 需要管理员权限：批次执行或停止影响共享会话。".into()) } else { GateDecision::Ignore };
+        }
+        let sid = command_session(core, ch, ctx, frozen);
         let Some(sid) = sid else {
             return GateDecision::Deny("【报告】当前聊天流还没有会话，队列自然为空。".into());
         };
         if queue_rest == Some("run") {
+            let store = core.store.clone(); let channel = ch.id.clone(); let chat = ctx.chat_key.to_string();
+            let original = frozen.and_then(|input| input.original_session());
+            let checked_session = sid.clone();
             return match core
-                .start_task_queue_batch(
+                .start_task_queue_batch_guarded(
                     &sid,
                     ch.tool_scope(),
                     &format!("chat:{}", ctx.external_id),
+                    std::sync::Arc::new(move || {
+                        if let Some(original) = &original {
+                            store.check_channel_session(original)?;
+                            let flow = store.get_channel_flow_for(&channel, &chat)?;
+                            anyhow::ensure!(flow.and_then(|flow| flow.active_session).as_deref() == Some(checked_session.as_str()), "原队列批次流已换绑；不在原授权失效后继续后续任务");
+                        }
+                        Ok(())
+                    }),
                 )
                 .await
             {
@@ -115,20 +251,13 @@ pub(crate) async fn admit(
         }
         return match core.stop_task_queue_batch(&sid, "用户显式停止队列批次") {
             Ok((_batch, tools)) => GateDecision::Deny(format!(
-                "⏹ 已停止队列批次（已执行 {tools} 次工具调用）；未执行的任务保持队列状态。"
+                "⏹ 已请求停止队列批次（当时已执行 {tools} 次工具调用；不代表在途动作已终止）；未执行的任务保持队列状态。"
             )),
             Err(error) => GateDecision::Deny(format!("【报告】队列批次未停止：{error}")),
         };
     }
     if queue_rest == Some("list") {
-        let gid = ch.group.clone().unwrap_or_else(|| core.active_group());
-        let title = format!("channel:{}:{}", ch.id, ctx.chat_key);
-        let sid = core.flow_active_session(&ch.id, ctx.chat_key).or_else(|| {
-            core.list_sessions_in_group(&gid)
-                .ok()
-                .and_then(|list| list.into_iter().find(|s| s.title == title))
-                .map(|s| s.id)
-        });
+        let sid = command_session(core, ch, ctx, frozen);
         let Some(sid) = sid else {
             return GateDecision::Deny("【报告】当前聊天流还没有会话，队列自然为空。".into());
         };
@@ -153,14 +282,7 @@ pub(crate) async fn admit(
         );
     }
     if let Some(task) = queue_rest.filter(|t| !t.is_empty()) {
-        let gid = ch.group.clone().unwrap_or_else(|| core.active_group());
-        let title = format!("channel:{}:{}", ch.id, ctx.chat_key);
-        let sid = core.flow_active_session(&ch.id, ctx.chat_key).or_else(|| {
-            core.list_sessions_in_group(&gid)
-                .ok()
-                .and_then(|list| list.into_iter().find(|s| s.title == title))
-                .map(|s| s.id)
-        });
+        let sid = command_session(core, ch, ctx, frozen);
         let Some(sid) = sid else {
             return GateDecision::Deny(
                 "【报告】当前聊天流还没有会话，先发送一条普通消息建立上下文后再用 /queue 排队后续任务。".into(),
@@ -224,24 +346,18 @@ pub(crate) async fn admit(
     // 逐项回放、reject 保留清单、execute 切回执行模式；裸 /plan 视同 status。
     // 事件面（plan.enabled/disabled/item/approved/rejected/applied）由 core
     // 统一发射（广播+落库），四入口一致。会话定位与 /queue 同口径。
-    if let Some(rest) = ctx.text.trim().strip_prefix("/plan").map(str::trim) {
-        let gid = ch.group.clone().unwrap_or_else(|| core.active_group());
-        let title = format!("channel:{}:{}", ch.id, ctx.chat_key);
-        let sid = core.flow_active_session(&ch.id, ctx.chat_key).or_else(|| {
-            core.list_sessions_in_group(&gid)
-                .ok()
-                .and_then(|list| list.into_iter().find(|s| s.title == title))
-                .map(|s| s.id)
-        });
+    if let Some(rest) = ctx.text.trim().strip_prefix("/plan")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)).map(str::trim) {
+        let sid = command_session(core, ch, ctx, frozen);
         let (sub, task) = match rest.split_once(char::is_whitespace) {
             Some((s, t)) => (s, t.trim()),
             None => (rest, ""),
         };
         // approve/reject 是裁决面：仅管理员（与 /stop 同口径——聊天流是共享上下文）
-        if matches!(sub, "approve" | "reject") && !is_channel_admin(core, ch, ctx.external_id) {
+        if matches!(sub, "start" | "approve" | "reject" | "execute" | "off") && !is_channel_admin(core, ch, ctx.external_id) {
             if ctx.mentioned {
                 return GateDecision::Deny(
-                    "【报告】/plan approve|reject 需要管理员权限：计划裁决影响共享会话的执行。"
+                    "【报告】/plan 写操作需要管理员权限：计划模式和裁决影响共享会话的执行。"
                         .into(),
                 );
             }
@@ -276,7 +392,12 @@ pub(crate) async fn admit(
             (Some(sid), "start", t) if !t.is_empty() => {
                 core.set_plan_mode(&sid, true);
                 // 只读规划轮走标准 chat 链路（写工具被转换为 plan.item）
-                match core.chat(&sid, t).await {
+                let current = || -> anyhow::Result<()> {
+                    anyhow::ensure!(frozen.is_none_or(|input| input.matches_input(core, &ch.id, ctx.chat_key, Some(&sid))),
+                        "原规划输入绑定已失效，不跟随其他流执行");
+                    Ok(())
+                };
+                match core.chat_scoped_origin_guarded(&sid, t, ch.tool_scope(), None, &current).await {
                     Ok(()) => "📋 已进入计划模式并完成一轮只读规划；用 /plan status 查看条目，/plan approve 回放执行或 /plan reject 保留待改。".to_string(),
                     Err(e) => format!("【报告】规划轮失败：{e}"),
                 }
@@ -286,8 +407,11 @@ pub(crate) async fn admit(
                 "📋 已进入计划模式；后续写操作会转换为计划条目，/plan approve 回放执行。"
                     .to_string()
             }
-            (Some(sid), "approve", _) => match core.plan_approve(&sid).await {
-                Ok(results) => format!("✅ 已批准并回放 {} 个计划条目。", results.len()),
+            (Some(sid), "approve", _) => match core.plan_approve_guarded(&sid, &|| {
+                anyhow::ensure!(frozen.is_none_or(|input| input.matches_input(core, &ch.id, ctx.chat_key, Some(&sid))), "原计划裁决输入绑定已失效");
+                Ok(())
+            }).await {
+                Ok(results) => format!("计划回放已收束：{} 条成功，{} 条失败。", results.iter().filter(|(_, result)| result.ok).count(), results.iter().filter(|(_, result)| !result.ok).count()),
                 Err(e) => format!("【报告】批准失败：{e}"),
             },
             (Some(sid), "reject", _) => {
@@ -316,14 +440,7 @@ pub(crate) async fn admit(
         // 未 trim 的剩余：空或以空白开头才属于 /goal（避免误吞 /goalx 之类命令）
         if raw.is_empty() || raw.starts_with(char::is_whitespace) {
             let rest = raw.trim();
-            let gid = ch.group.clone().unwrap_or_else(|| core.active_group());
-            let title = format!("channel:{}:{}", ch.id, ctx.chat_key);
-            let sid = core.flow_active_session(&ch.id, ctx.chat_key).or_else(|| {
-                core.list_sessions_in_group(&gid)
-                    .ok()
-                    .and_then(|list| list.into_iter().find(|s| s.title == title))
-                    .map(|s| s.id)
-            });
+            let sid = command_session(core, ch, ctx, frozen);
             let (sub, arg) = match rest.split_once(char::is_whitespace) {
                 Some((s, a)) => (s, a.trim()),
                 None => (rest, ""),
@@ -433,14 +550,7 @@ pub(crate) async fn admit(
         // 未 trim 的剩余：空或以空白开头才属于 /context（避免误吞 /contextx）
         if raw.is_empty() || raw.starts_with(char::is_whitespace) {
             let rest = raw.trim();
-            let gid = ch.group.clone().unwrap_or_else(|| core.active_group());
-            let title = format!("channel:{}:{}", ch.id, ctx.chat_key);
-            let sid = core.flow_active_session(&ch.id, ctx.chat_key).or_else(|| {
-                core.list_sessions_in_group(&gid)
-                    .ok()
-                    .and_then(|list| list.into_iter().find(|s| s.title == title))
-                    .map(|s| s.id)
-            });
+            let sid = command_session(core, ch, ctx, frozen);
             let (sub, arg) = match rest.split_once(char::is_whitespace) {
                 Some((s, a)) => (s, a.trim()),
                 None => (rest, ""),
@@ -504,10 +614,25 @@ pub(crate) async fn admit(
                 }
                 return GateDecision::Ignore;
             }
+            let original = frozen.and_then(|input| input.original_session());
+            let original = match original.or_else(|| {
+                if frozen.is_some() { return None; }
+                command_session(core, ch, ctx, frozen).and_then(|sid| core.store.get_session(&sid).ok().flatten())
+            }) {
+                Some(session) => session,
+                None => return GateDecision::Deny("【报告】原输入未绑定可核验会话；未查询或裁决其他会话的学习候选。".into()),
+            };
+            let current = || -> anyhow::Result<()> {
+                anyhow::ensure!(frozen.is_none_or(|input| input.matches_input(core, &ch.id, ctx.chat_key, Some(&original.id))), "原学习治理输入绑定已失效");
+                if matches!(sub, "approve" | "reject") {
+                    anyhow::ensure!(control_admin_current(core, ch, ctx, frozen), "原学习候选裁决者已失权");
+                }
+                Ok(())
+            };
             let reply = match sub {
-                "list" | "show" | "status" => render_learning_candidates(core, arg),
+                "list" | "show" | "status" => render_learning_candidates(core, &original, arg),
                 "approve" if !arg.is_empty() => {
-                    decide_learning(core, arg, true, ctx.external_id, None)
+                    decide_learning(core, &original, arg, true, ctx.external_id, None, &current)
                 }
                 "reject" if arg.is_empty() => {
                     return GateDecision::Deny(
@@ -524,7 +649,7 @@ pub(crate) async fn admit(
                     } else {
                         Some(reason)
                     };
-                    decide_learning(core, id, false, ctx.external_id, reason)
+                    decide_learning(core, &original, id, false, ctx.external_id, reason, &current)
                 }
                 _ => {
                     return GateDecision::Deny(
@@ -540,14 +665,7 @@ pub(crate) async fn admit(
         // 未 trim 的剩余：空或以空白开头才属于 /spec（避免误吞 /specx 之类命令）
         if raw.is_empty() || raw.starts_with(char::is_whitespace) {
             let rest = raw.trim();
-            let gid = ch.group.clone().unwrap_or_else(|| core.active_group());
-            let title = format!("channel:{}:{}", ch.id, ctx.chat_key);
-            let sid = core.flow_active_session(&ch.id, ctx.chat_key).or_else(|| {
-                core.list_sessions_in_group(&gid)
-                    .ok()
-                    .and_then(|list| list.into_iter().find(|s| s.title == title))
-                    .map(|s| s.id)
-            });
+            let sid = command_session(core, ch, ctx, frozen);
             let (sub, arg) = match rest.split_once(char::is_whitespace) {
                 Some((s, a)) => (s, a.trim()),
                 None => (rest, ""),
@@ -680,7 +798,7 @@ pub(crate) async fn admit(
 
     // ①' 聊天流（chat flow）会话管理：一个群 / 一个私聊各是一条流，流固定复用
     // 一个活跃会话；不切换就一直在同一会话里聊，跨轮上下文自然延续。
-    if let Some(reply) = flow_command(core, ch, ctx).await {
+    if let Some(reply) = flow_command(core, ch, ctx, frozen).await {
         return GateDecision::Deny(reply);
     }
 
@@ -699,25 +817,15 @@ pub(crate) async fn admit(
         // 不触发轮次）——「仅 @ 回复」模式下 Agent 被点名时仍能接住群聊话题。
         let proactive = ch.proactive_enabled()
             && super::proactive::should_proactively_reply(core, ch, ctx).await;
+        if frozen.is_some_and(|input| !input.matches_input(core, &ch.id, ctx.chat_key, None)) {
+            report_status(&ch.id, "error", "主动回复判断期间原绑定失效；未向新流落旁听或转移材料");
+            return GateDecision::Ignore;
+        }
         if !proactive {
-            record_ambient(core, ch, ctx).await;
+            record_ambient_checked(core, ch, ctx, frozen).await;
             return GateDecision::Ignore;
         }
         proactive_pass = true;
-    }
-
-    // ③ 身份管控：开启后未绑定用户拒绝执行并给配对指引。管理者账号清单命中豁免——
-    // 按外部用户 ID 跨通道匹配（人在任一通道的管理者清单即凭证；判权跟人走，
-    // 用户可能在此通道说话、经别的通道执行动作，故不限于本通道清单）
-    if identity_cfg.identity_required
-        && core.identity_of(&ch.id, ctx.external_id).is_none()
-        && !load_channels(core)
-            .iter()
-            .any(|c| c.admins.iter().any(|a| a.trim() == ctx.external_id))
-    {
-        return GateDecision::Deny(
-            "【报告】未绑定身份：请在控制台「通道身份」页签发配对码，然后在此发送 /pair <配对码> 完成绑定。".into(),
-        );
     }
 
     // ④ 用量治理：通道主体滑动窗口限流 + 周期请求数配额（仅外部入口；组内派发不经此处）
@@ -769,6 +877,23 @@ pub(crate) async fn admit(
     GateDecision::Allow(clean_text, proactive_pass)
 }
 
+fn command_session(core: &exm_core::Core, ch: &Channel, ctx: &InboundCtx<'_>, frozen: Option<&InboundMediaDestination>) -> Option<String> {
+    if let Some(input) = frozen {
+        return input.matches_input(core, &ch.id, ctx.chat_key, None)
+            .then(|| input.original_session()).flatten().map(|session| session.id);
+    }
+    // 仅供既有无异步下载的单元夹具保持升级前寻址语义；真实平台必须传冻结输入。
+    #[cfg(test)]
+    {
+        let group = ch.group.clone().unwrap_or_else(|| core.active_group());
+        let title = format!("channel:{}:{}", ch.id, ctx.chat_key);
+        core.flow_active_session(&ch.id, ctx.chat_key).or_else(|| core.list_sessions_in_group(&group).ok()?
+            .into_iter().find(|session| session.title == title).map(|session| session.id))
+    }
+    #[cfg(not(test))]
+    { None }
+}
+
 /// 群聊旁听落库（ambient context）：门控拦下的未 @ 群消息以 `imctx:` 标记
 /// 追加到流会话——不触发轮次，仅作为「仅 @ 回复」模式下被点名时的群聊上下文。
 ///
@@ -784,12 +909,22 @@ pub(crate) async fn admit(
 /// 落了库（「（用户发来附件：图片 x1）」），但附件元数据从未随消息存储，
 /// 聊天流里永远看不到图。只回填**本条消息自带**的媒体（`ctx.media`）；
 /// 窗口条目不 take（TTL 窗口仍供后续 @ 轮次取走注入模型）。
+#[cfg(test)]
 pub(crate) async fn record_ambient(core: &exm_core::Core, ch: &Channel, ctx: &InboundCtx<'_>) {
+    record_ambient_checked(core, ch, ctx, None).await;
+}
+
+async fn record_ambient_checked(core: &exm_core::Core, ch: &Channel, ctx: &InboundCtx<'_>, frozen: Option<&InboundMediaDestination>) {
     let text = ctx.text.trim();
     if text.is_empty() {
         return;
     }
-    let Some(sid) = ensure_flow_session(core, ch, ctx.chat_key, ctx.flow_name, ctx.is_group) else {
+    let sid = match frozen {
+        Some(input) if input.matches_input(core, &ch.id, ctx.chat_key, None) => input.original_session().map(|session| session.id),
+        Some(_) => None,
+        None => ensure_flow_session(core, ch, ctx.chat_key, ctx.flow_name, ctx.is_group),
+    };
+    let Some(sid) = sid else {
         return;
     };
     let (clean, findings) =
@@ -811,6 +946,7 @@ pub(crate) async fn record_ambient(core: &exm_core::Core, ch: &Channel, ctx: &In
             .map(|m| m.trim_start_matches("im:").to_string())
             .unwrap_or_default();
     let origin = format!("imctx:{sender}");
+    if frozen.is_some_and(|input| !input.matches_input(core, &ch.id, ctx.chat_key, Some(&sid))) { return; }
     let msg = core.store.add_message(
         &sid,
         exm_core::types::MessageRole::User,
@@ -826,33 +962,40 @@ pub(crate) async fn record_ambient(core: &exm_core::Core, ch: &Channel, ctx: &In
     // 曾用全窗快照回填：窗口内每条新旁听消息（含纯文本）都复读全部近期
     // 图片，聊天流里同图在每条消息上重复出现（部署实测缺陷）。
     if let Ok(m) = &msg {
+        let original_root = core.store.get_session(&sid).ok().flatten().and_then(|session| session.workspace);
         let rels: Vec<exm_core::types::InboundAttachment> = ctx
             .media
             .iter()
-            .map(|a| {
-                let rel = std::path::Path::new(&a.1)
-                    .strip_prefix(&core.config().workspace_root)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| a.1.clone());
-                exm_core::types::InboundAttachment {
+            .filter_map(|a| {
+                let rel = std::path::Path::new(&a.1).strip_prefix(original_root.as_deref()?).ok()?.to_str()?;
+                if !rel.starts_with(".exmachina/inbox/") { return None; }
+                Some(exm_core::types::InboundAttachment {
                     kind: a.0.clone(),
-                    path: rel,
+                    path: rel.into(),
                     name: a.2.clone(),
-                }
+                    source_session: Some(sid.clone()),
+                })
             })
             .collect();
         if !rels.is_empty() {
-            core.store.attach_inbound(&sid, &m.id, rels);
+            if core.store.attach_inbound_checked(&sid, &m.id, rels).is_err() {
+                core.emit_session_event(&sid, "media.inbound.unavailable", serde_json::json!({
+                    "sourceSession":sid,"messageId":m.id,"retryAutomatically":false,
+                    "reason":"original_user_source_not_durable","modelDispatched":false,
+                }));
+            }
         }
     }
     // 流预览跟随最新群消息（控制台流列表展示「群里刚说了什么」）
-    let _ = core.touch_flow_message(&ch.id, ctx.chat_key, &clean);
+    if frozen.is_none_or(|input| input.matches_input(core, &ch.id, ctx.chat_key, Some(&sid))) {
+        let _ = core.touch_flow_message(&ch.id, ctx.chat_key, &clean);
+    }
 }
 
 /// 流会话定位/建立（旁听用，与 `ChannelRun::begin` 同口径）：
 /// 有效绑定优先；未绑定则按 title 认领旧会话（升级迁移）或新建并回写绑定。
 /// 不切全局交互上下文——旁听只是记账，不应翻转打开中的工作目标。
-fn ensure_flow_session(
+pub(super) fn ensure_flow_session(
     core: &exm_core::Core,
     ch: &Channel,
     chat_key: &str,
@@ -870,12 +1013,7 @@ fn ensure_flow_session(
         .group
         .clone()
         .unwrap_or_else(|| format!("{SINGLE_PREFIX}{}", default_single_id(core)));
-    let (single, group) = parse_target(&target);
-    let scope = match (single, group) {
-        (Some(id), _) => format!("{SINGLE_PREFIX}{id}"),
-        (_, Some(g)) => g,
-        _ => core.active_group(),
-    };
+    let scope = expected_scope_of(core, &target)?;
     let title = format!("channel:{}:{chat_key}", ch.id);
     // 原子版（竞态 P1-3）：查绑定→建会话→回写绑定整体临界区——
     // 并发同流消息不再各建会话（孤儿+绑定互抹）
@@ -889,7 +1027,7 @@ fn ensure_flow_session(
 ///
 /// 旧指令仍拦截并回执说明（群里发了不能没反应），但不做任何状态变更。
 /// 返回 Some(reply) = 指令已处理（Deny 语义回帖）；None = 非流指令，放行后续闸门。
-async fn flow_command(core: &exm_core::Core, ch: &Channel, ctx: &InboundCtx<'_>) -> Option<String> {
+async fn flow_command(core: &exm_core::Core, ch: &Channel, ctx: &InboundCtx<'_>, frozen: Option<&InboundMediaDestination>) -> Option<String> {
     let text = ctx.text.trim();
     // /reset：重置聊天上下文——旧会话归档保留（控制台归档区可回看），流绑定
     // 切到新会话，后续消息从零开始。「聊天流固定单会话」退役了 /new /sessions
@@ -908,7 +1046,7 @@ async fn flow_command(core: &exm_core::Core, ch: &Channel, ctx: &InboundCtx<'_>)
             }
             return None; // 未 @ 的非管理员：静默忽略（不进后续闸门，也不落旁听噪音）
         }
-        return Some(reset_flow_session(core, ch, ctx).await);
+        return Some(reset_flow_session(core, ch, ctx, frozen).await);
     }
     let retired = [
         (
@@ -921,8 +1059,7 @@ async fn flow_command(core: &exm_core::Core, ch: &Channel, ctx: &InboundCtx<'_>)
     for (cmd, reply) in retired {
         if text == cmd || text.starts_with(&format!("{cmd} ")) {
             // 附当前绑定会话短码，管理者可在控制台按此定位
-            let cur = core
-                .flow_active_session(&ch.id, ctx.chat_key)
+            let cur = command_session(core, ch, ctx, frozen)
                 .map(|sid| sid.chars().take(8).collect::<String>())
                 .unwrap_or_else(|| "（尚未创建）".into());
             return Some(format!("{reply}当前会话：{cur}"));
@@ -933,12 +1070,12 @@ async fn flow_command(core: &exm_core::Core, ch: &Channel, ctx: &InboundCtx<'_>)
 
 /// 学习候选清单渲染（capability-parity 6.4 /learn list）：
 /// 按状态过滤（缺省 pending——待裁决的最相关）。
-fn render_learning_candidates(core: &exm_core::Core, status_arg: &str) -> String {
+fn render_learning_candidates(core: &exm_core::Core, original: &exm_core::types::Session, status_arg: &str) -> String {
     let status = match status_arg {
         "pending" | "approved" | "rejected" => Some(status_arg),
         _ => None,
     };
-    match core.learning_candidates(status) {
+    match core.learning_candidates_in_session(original, status) {
         Ok(list) if list.is_empty() => {
             "🎓 当前没有待处理的学习候选（智能体任务后凭真实证据自动提交）。".into()
         }
@@ -952,8 +1089,11 @@ fn render_learning_candidates(core: &exm_core::Core, status_arg: &str) -> String
                         .iter()
                         .map(|e| format!("{}·{}", e.kind.key(), e.verification))
                         .collect();
+                    let promotion = c.promotion.as_ref().map(learning_promotion_summary)
+                        .or_else(|| (c.status == "approved").then(|| "转正回执尚未记录；不推断生效，禁止重复批准或核验前重写".into()))
+                        .map(|summary| format!("\n  {summary}")).unwrap_or_default();
                     format!(
-                        "• [{}] {}（{}/{}，置信 {:.0}%，{} 条证据：{}）\n  {}",
+                        "• [{}] {}（{}/{}，置信 {:.0}%，{} 条证据：{}）\n  {}{}",
                         c.status,
                         c.title,
                         c.target,
@@ -961,12 +1101,13 @@ fn render_learning_candidates(core: &exm_core::Core, status_arg: &str) -> String
                         c.confidence * 100.0,
                         c.evidence.len(),
                         evidence.join("、"),
-                        c.id
+                        c.id,
+                        promotion
                     )
                 })
                 .collect();
             format!(
-                "🎓 学习候选（{} 项）：\n{}\n裁决：/learn approve <id> / /learn reject <id> <原因>",
+                "🎓 学习候选（{} 项）：\n{}\n裁决：/learn approve <id> / /learn reject <id> <原因>（仅待审候选，已裁决不重放）",
                 list.len(),
                 lines.join("\n")
             )
@@ -980,39 +1121,82 @@ fn render_learning_candidates(core: &exm_core::Core, status_arg: &str) -> String
 /// 版本事实源只有一条（技能/记忆版本链），这里只是把它如实转述。
 fn decide_learning(
     core: &exm_core::Core,
+    original: &exm_core::types::Session,
     id: &str,
     approve: bool,
     decided_by: &str,
     reason: Option<&str>,
+    check: &dyn Fn() -> anyhow::Result<()>,
 ) -> String {
     let verb = if approve { "批准" } else { "拒绝" };
-    match core.learning_decide(id, approve, decided_by, reason) {
+    match core.learning_decide_in_session(original, id, approve, decided_by, reason, check) {
         Ok(c) => {
             // 转正失败不吞：批准 ≠ 生效，用户必须看到真实落点
             if let Some(p) = &c.promotion {
-                if !p.ok {
-                    return format!(
-                        "🎓 已{verb}候选「{}」（{}），但转正失败：{}",
-                        c.title,
-                        c.id,
-                        p.error.as_deref().unwrap_or("未知原因")
-                    );
-                }
-                let v = p
-                    .version
-                    .map(|n| format!(" v{n}"))
-                    .unwrap_or_else(String::new);
-                return format!(
-                    "🎓 已{verb}候选「{}」（{}）：已写入 {}{v}，后续治理走对应版本链",
-                    c.title, c.id, p.ref_id
-                );
+                return render_learning_promotion(&c.title, &c.id, verb, p);
             }
             format!(
                 "🎓 已{verb}候选「{}」（{}）：转正与版本化由技能/记忆写入链承接",
                 c.title, c.id
             )
         }
-        Err(e) => format!("【报告】{verb}候选失败：{e}"),
+        Err(e) => render_learning_decision_error(verb, &e),
+    }
+}
+
+fn render_learning_decision_error(verb: &str, error: &anyhow::Error) -> String {
+    if error.downcast_ref::<exm_core::learning_candidates::LearningCommitUnconfirmed>().is_some() {
+        format!("【报告】候选裁决或转正回执待核验：{error}；可能已有写入，禁止重复提交")
+    } else if error.downcast_ref::<exm_core::learning_candidates::LearningDeliveryUnconfirmed>().is_some() {
+        format!("【报告】原会话回执交付待核验：{}；请使用仍获授权的原账本治理入口核验",
+            exm_core::learning_candidates::LearningDeliveryUnconfirmed)
+    } else { format!("【报告】{verb}候选失败：{error}") }
+}
+
+fn learning_promotion_summary(promotion: &exm_core::learning_candidates::Promotion) -> String {
+    if promotion.is_commit_unconfirmed() {
+        format!("转正提交待核验：{}；可能已有写入，禁止重复提交或核验前重写",
+            promotion.error.as_deref().unwrap_or("提交结果未知"))
+    } else if !promotion.ok {
+        format!("转正失败：{}", promotion.error.as_deref().unwrap_or("未知原因"))
+    } else {
+        let version = promotion.version.map(|version| format!(" v{version}")).unwrap_or_default();
+        format!("已写入 {}{version}，后续治理走对应版本链", promotion.ref_id)
+    }
+}
+
+fn render_learning_promotion(title: &str, id: &str, verb: &str, promotion: &exm_core::learning_candidates::Promotion) -> String {
+    format!("🎓 已{verb}候选「{title}」（{id}）{}{}", if promotion.ok { "：" } else { "，但" }, learning_promotion_summary(promotion))
+}
+
+#[cfg(test)]
+mod learning_receipt_render_tests {
+    use super::*;
+
+    #[test]
+    fn 提交未知和旧稳定错误码均提示核验_不能渲染为已写入() {
+        let mut promotion = exm_core::learning_candidates::Promotion { ok: false, commit_unconfirmed: true,
+            ref_id: String::new(), version: None, at: "fixture-time".into(), error: Some("需要核验".into()) };
+        for code in [None, Some("memory_commit_unconfirmed"), Some("skill_commit_unconfirmed"), Some("learning_commit_unconfirmed")] {
+            if let Some(code) = code { promotion.commit_unconfirmed = false; promotion.error = Some(format!("{code}：需要核验")); }
+            let line = render_learning_promotion("经验", "candidate-fixture", "批准", &promotion);
+            assert!(line.contains("已批准") && line.contains("待核验") && line.contains("禁止重复提交"));
+            assert!(!line.contains("已写入") && !line.contains("转正失败"));
+            let listed = learning_promotion_summary(&promotion);
+            assert!(listed.contains("待核验") && listed.contains("禁止重复提交"));
+            assert!(!listed.contains("已写入") && !listed.contains("转正失败"));
+        }
+        promotion.error = Some("格式校验拒绝".into());
+        assert!(render_learning_promotion("经验", "candidate-fixture", "批准", &promotion).contains("转正失败"));
+    }
+
+    #[test]
+    fn 已提交后交付边界失效不用普通失败文案_不回显外层上下文材料() {
+        let error = anyhow::Error::new(exm_core::learning_candidates::LearningDeliveryUnconfirmed).context("PRIVATE-DELIVERY-CONTEXT");
+        let line = render_learning_decision_error("批准", &error);
+        assert!(line.contains("回执交付待核验") && line.contains("禁止重复提交"));
+        assert!(!line.contains("候选失败") && !line.contains("PRIVATE-DELIVERY-CONTEXT") && !line.contains("账本提交待核验"));
+        assert!(render_learning_decision_error("批准", &anyhow::anyhow!("明确写前拒绝")).contains("批准候选失败"));
     }
 }
 
@@ -1268,75 +1452,48 @@ fn apply_context_source(core: &exm_core::Core, sid: &str, key: &str, disable: bo
 
 /// 通道管理员判权（/reset、/stop 等管理指令共用）：通道 admins 清单命中，
 /// 或绑定身份 role=admin（判权跟人走——人在本通道说话，身份登记在别的通道）。
-fn is_channel_admin(core: &exm_core::Core, ch: &Channel, external_id: &str) -> bool {
-    ch.admins.iter().any(|a| a.trim() == external_id)
+pub(super) fn is_channel_admin(core: &exm_core::Core, ch: &Channel, external_id: &str) -> bool {
+    !external_id.trim().is_empty() && (ch.admins.iter().any(|a| a.trim() == external_id)
         || core
             .identity_of(&ch.id, external_id)
             .map(|i| i.role == "admin")
-            .unwrap_or(false)
+            .unwrap_or(false))
 }
 
-/// /reset 落地：归档旧会话 → 新建会话 → 流绑定切换。
+/// /reset 落地：创建唯一未绑定候选 → 请求停止/归档旧会话 → 流绑定耐久切换。
 /// 会话内消息不动（归档 = archived_at 标记 + 移出默认列表，历史在归档区完整可回看）。
-async fn reset_flow_session(core: &exm_core::Core, ch: &Channel, ctx: &InboundCtx<'_>) -> String {
-    let old = core.flow_active_session(&ch.id, ctx.chat_key);
-    // 无会话可直接开新的（首次消息前 /reset 也成立）
-    let Some(old_sid) = old else {
-        return match ensure_flow_session(core, ch, ctx.chat_key, ctx.flow_name, ctx.is_group) {
-            Some(_) => "✅ 已重置：新建会话就绪，发消息即从零开始。".into(),
-            None => "❌ 重置失败：会话创建失败，请稍后重试。".into(),
-        };
+async fn reset_flow_session(core: &exm_core::Core, ch: &Channel, ctx: &InboundCtx<'_>, frozen: Option<&InboundMediaDestination>) -> String {
+    if frozen.is_some_and(|input| !input.matches_input(core, &ch.id, ctx.chat_key, None)) {
+        return "❌ 重置未执行：原输入绑定已变化。".into();
+    }
+    let original = match frozen {
+        Some(input) => input.original_session(),
+        None => match command_session(core, ch, ctx, None).map(|id| core.store.get_session(&id)).transpose() {
+            Ok(original) => original.flatten(),
+            Err(_) => return "❌ 重置未执行：原会话读取失败。".into(),
+        },
     };
-    // 运行中的轮次先停（旧会话可能在长任务里，不停会把回复落进归档会话）
-    let stop_note = match core.stop_session(&old_sid) {
-        Ok(n) => format!("（已停止运行中任务，{n} 次工具调用中止）"),
-        Err(_) => String::new(),
-    };
-    // 归档旧会话（幂等；失败不阻断——旧会话保持原样，新会话照常开）
-    let archived = core.store.set_session_archived(&old_sid, true).is_ok();
-    // 新建同 scope 会话并切换绑定（ensure_flow_session_atomic 会复用绑定，
-    // 这里需显式 create + bind：归档会话不再是活跃目标）
-    let scope = core
-        .store
-        .get_session(&old_sid)
-        .ok()
-        .flatten()
-        .map(|s| s.group_id)
-        .unwrap_or_else(|| {
-            ch.group
-                .clone()
-                .unwrap_or_else(|| format!("{SINGLE_PREFIX}{}", default_single_id(core)))
+    let initial_scope = if original.is_none() {
+        let target = ch.group.clone().unwrap_or_else(|| format!("{SINGLE_PREFIX}{}", default_single_id(core)));
+        expected_scope_of(core, &target)
+    } else { None };
+    let result = core.reset_channel_flow_session_guarded(&ch.id, ctx.chat_key, original.as_ref(), initial_scope.as_deref(),
+        ctx.flow_name, ctx.is_group, &|| {
+            anyhow::ensure!(control_admin_current(core, ch, ctx, frozen), "原输入管理员权限已失效"); Ok(())
         });
-    let title = format!("channel:{}:{}", ch.id, ctx.chat_key);
-    match core.store.create_session(&title, &scope) {
-        Ok(new_s) => {
-            let bind = core.bind_flow_session_named(
-                &ch.id,
-                ctx.chat_key,
-                &new_s.id,
-                ctx.flow_name,
-                Some(ctx.is_group),
-            );
-            let archive_note = if archived {
-                "旧对话已归档（控制台归档区可回看）"
-            } else {
-                "⚠️ 旧会话归档失败（保留原样），但已切换新会话"
-            };
-            match bind {
-                Ok(()) => format!(
-                    "✅ 已重置{stop_note}。{archive_note}，新会话从零开始。"
-                ),
-                Err(e) => format!("❌ 重置失败：新会话已建但绑定切换失败（{e}）。旧会话保持归档态，可到控制台恢复。"),
-            }
+    match result {
+        Ok((new_session, stopped_tools)) => {
+            let stop_note = stopped_tools.map(|count| format!("（已请求停止旧轮次，当时已执行 {count} 次工具调用；不代表在途动作已终止）")).unwrap_or_default();
+            let archive_note = if original.is_some() { "旧对话已归档（控制台归档区可回看），" } else { "" };
+            let reply = format!("✅ 已重置{stop_note}。{archive_note}新会话从零开始。");
+            if let Some(input) = frozen { input.retain_reset_reply(core, &new_session, &reply); }
+            reply
         }
-        Err(e) => format!(
-            "❌ 重置失败：新会话创建失败（{e}）。{}",
-            if archived {
-                "旧会话已归档，可到控制台恢复后重试。"
-            } else {
-                "旧会话未受影响。"
-            }
-        ),
+        Err(error) => {
+            let reply = format!("❌ 重置未确认完成：{}。未自动重试；旧会话及可能留下的未绑定候选请在控制台核验。", exm_core::tools::redact_str(&error.to_string()));
+            if let Some(input) = frozen { input.retain_failed_reset_reply(core, &reply); }
+            reply
+        }
     }
 }
 

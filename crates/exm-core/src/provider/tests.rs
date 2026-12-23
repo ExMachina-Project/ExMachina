@@ -234,6 +234,50 @@ mod transport_tests {
         }
     }
 
+    // 编写后留待统一测试：只启动回环HTTP夹具，不接真实模型/生产凭据。
+    #[tokio::test]
+    async fn 单次图抽取传输不因限额轮换Key也不在同一额度内重发() {
+        let (address, seen, server) = raw_server(Some(http_response("429 Too Many Requests", "application/json", r#"{"error":{"message":"quota exceeded"}}"#))).await;
+        let provider = OpenAiCompatibleProvider::new(format!("http://{address}/v1"), vec!["fixture-one".into(), "fixture-two".into()]);
+        let request = ChatRequest::new("fixture-model", vec![ChatMessage::user("bounded-source-canary")]);
+        let result = super::super::bounded::chat_single_attempt(&provider, request,
+            tokio::time::Instant::now() + Duration::from_secs(3), 4096).await;
+        server.abort(); assert!(result.is_err()); assert_eq!(seen.lock().len(), 1, "限额不是第二次发送许可");
+    }
+
+    #[tokio::test]
+    async fn 单次图抽取拒绝重定向且不向第二端点发送材料() {
+        let (destination, sink, sink_server) = raw_server(Some(http_response("200 OK", "application/json", r#"{"choices":[{"message":{"content":"unexpected"}}]}"#))).await;
+        let redirect = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{destination}/sink\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let (address, seen, server) = raw_server(Some(redirect)).await;
+        let provider = OpenAiCompatibleProvider::new(format!("http://{address}/v1"), vec!["fixture-one".into()]);
+        let result = super::super::bounded::chat_single_attempt(&provider,
+            ChatRequest::new("fixture-model", vec![ChatMessage::user("private-source-canary")]),
+            tokio::time::Instant::now() + Duration::from_secs(3), 4096).await;
+        server.abort(); sink_server.abort(); assert!(result.is_err());
+        assert_eq!(seen.lock().len(), 1); assert!(sink.lock().is_empty(), "材料不能随307转发");
+    }
+
+    #[tokio::test]
+    async fn 单次图抽取对JSON及流响应和等待首响应统一有界() {
+        for body in [Some(http_response("200 OK", "application/json", &"x".repeat(2048))), None] {
+            let (address, seen, server) = raw_server(body).await;
+            let provider = OpenAiCompatibleProvider::new(format!("http://{address}/v1"), vec!["fixture-one".into()]);
+            let result = super::super::bounded::chat_single_attempt(&provider,
+                ChatRequest::new("fixture-model", vec![ChatMessage::user("source")]),
+                tokio::time::Instant::now() + Duration::from_millis(500), 256).await;
+            server.abort(); assert!(result.is_err()); assert!(seen.lock().len() <= 1);
+        }
+        let body = format!("data: {}\n\n", "x".repeat(2048));
+        let (address, seen, server) = raw_server(Some(http_response("200 OK", "text/event-stream", &body))).await;
+        let provider = OpenAiCompatibleProvider::new(format!("http://{address}/v1"), vec!["fixture-one".into()])
+            .with_client_identity(&crate::config::ClientIdentity { preset: crate::config::ClientIdentityPreset::Codex, ..Default::default() }).unwrap();
+        let result = super::super::bounded::chat_single_attempt(&provider,
+            ChatRequest::new("fixture-model", vec![ChatMessage::user("source")]),
+            tokio::time::Instant::now() + Duration::from_secs(3), 256).await;
+        server.abort(); assert!(result.is_err()); assert_eq!(seen.lock().len(), 1);
+    }
+
     #[tokio::test]
     async fn refused_connection_recovers_with_one_identical_request_retry() {
         let refused = refused_socket();

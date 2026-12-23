@@ -1,7 +1,7 @@
 /** Group composition and configuration share the same agent settings surface. */
-import { useCallback, useEffect, useState } from "react";
-import { Alert, Button, Card, Form, Input, Modal, Popconfirm, Select, Spin, Tag, message } from "antd";
-import { ArrowLeftOutlined, DeleteOutlined, PlusOutlined, SearchOutlined, SettingOutlined, UserOutlined } from "@ant-design/icons";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Button, Card, Form, Input, Modal, Popconfirm, Select, Spin, Tag, message } from "antd";
+import { ArrowLeftOutlined, DeleteOutlined, PlusOutlined, ReloadOutlined, SearchOutlined, SettingOutlined, UserOutlined } from "@ant-design/icons";
 import { api, type GroupOverview, type LlmProfile, type TemplateInfo } from "../api";
 import type { AgentDefinition } from "../types";
 import { AgentSettingsDialog } from "../components/AgentSettingsDialog";
@@ -12,6 +12,8 @@ import { routingLabel } from "../modelRouting";
 import { useExm } from "../store";
 import { useT } from "../i18n/core";
 import { confirmDiscard, useUnsavedChanges } from "../settingsNavigation";
+import { ReadState, ScopeBadge } from "../components/PageState";
+import { refreshOperationDirectory } from "../operationContext";
 
 export function GroupDetailPanel({ groupId, onBack, onDeleted, active = true }: { groupId: string; onBack: () => void; onDeleted?: () => void; active?: boolean }) {
   const t = useT();
@@ -21,12 +23,14 @@ export function GroupDetailPanel({ groupId, onBack, onDeleted, active = true }: 
   const [profiles, setProfiles] = useState<LlmProfile[]>([]);
   const [templates, setTemplates] = useState<TemplateInfo[]>([]);
   const [loading, setLoading] = useState(true);
+  const [hasSnapshot, setHasSnapshot] = useState(false);
   const [error, setError] = useState("");
   const [settings, setSettings] = useState(false);
   const [target, setTarget] = useState<{ agent: AgentDefinition; section: string } | null>(null);
   const [create, setCreate] = useState(false);
   const [saving, setSaving] = useState(false);
   const [query, setQuery] = useState("");
+  const sequence = useRef(0);
   const [form] = Form.useForm();
   const values = Form.useWatch((all) => all, { form, preserve: true });
   const createDirty = create && Object.values(values || {}).some((value) => typeof value === "string" && !!value.trim());
@@ -36,14 +40,16 @@ export function GroupDetailPanel({ groupId, onBack, onDeleted, active = true }: 
   const graph = useExm((state) => state.graph);
   const busy = new Set((graph?.nodes || []).filter((node) => ["running", "dispatched", "syncing"].includes(node.status)).map((node) => node.agentIdentifier));
   const load = useCallback(async () => {
+    const request = ++sequence.current;
     setLoading(true);
     try {
       const [agents, stats] = await Promise.all([api.groupAgents(groupId), api.groupOverview(groupId)]);
-      setMembers(agents); setOverview(stats); setError("");
-    } catch (failure) { setError(String(failure)); }
-    finally { setLoading(false); }
+      if (request !== sequence.current) return;
+      setMembers(agents); setOverview(stats); setHasSnapshot(true); setError("");
+    } catch (failure) { if (request === sequence.current) setError(String(failure)); }
+    finally { if (request === sequence.current) setLoading(false); }
   }, [groupId]);
-  useEffect(() => { if (active) void load(); }, [load, active]);
+  useEffect(() => { if (active) void load(); return () => { ++sequence.current; }; }, [load, active]);
   useEffect(() => {
     void loadGroups().catch((failure) => setError(String(failure)));
     void api.llmProfiles().then((result) => setProfiles(result.profiles)).catch((failure) => setError(String(failure)));
@@ -65,20 +71,21 @@ export function GroupDetailPanel({ groupId, onBack, onDeleted, active = true }: 
     catch (failure) { message.error(t("groups.deleteFailed", { err: String(failure) })); }
   };
   const removeGroup = async () => {
-    try { await api.deleteGroup(groupId); await loadGroups(); message.success(t("groups.groupDeleted", { id: groupId })); onDeleted?.(); }
+    try { await api.deleteGroup(groupId); await loadGroups(); void refreshOperationDirectory(); message.success(t("groups.groupDeleted", { id: groupId })); onDeleted?.(); }
     catch (failure) { message.error(t("groups.deleteFailed", { err: String(failure) })); }
   };
   const filtered = members.filter((agent) => agent.identifier !== meta?.primary && `${agent.name} ${agent.identifier} ${agent.description}`.toLowerCase().includes(query.trim().toLowerCase()));
   if (!meta) return <div className="pane-wrap"><Button icon={<ArrowLeftOutlined />} onClick={onBack}>{t("groups.back")}</Button>{loading ? <Spin /> : <BrandEmpty description={error || t("groups.none")} />}</div>;
   return <div className="pane-wrap settings-page group-settings-page">
     <Button className="settings-back" type="text" icon={<ArrowLeftOutlined />} onClick={onBack}>{t("groups.back")}</Button>
-    <PageHeader title={meta.name} en="GROUP" desc={t("ux.groupDirectoryHint")} actions={<>
+    <PageHeader title={meta.name} en="GROUP" desc={t("ux.groupDirectoryHint")} scope={<ScopeBadge source="bound" value={`${meta.name} · group:${groupId}`}>{t("scope.memberRequired")}</ScopeBadge>} actions={<>
       <Button icon={<SettingOutlined />} onClick={() => setSettings(true)}>{t("groups.settings")}</Button>
+      <Button aria-label={t("common.refresh")} icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>{t("common.refresh")}</Button>
       {!meta.builtin && <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); setCreate(true); }}>{t("groups.newAgent")}</Button>}
       <Popconfirm title={t("groups.groupDeleteConfirm", { name: meta.name })} disabled={meta.builtin || meta.id === activeGroup} onConfirm={() => void removeGroup()}><Button danger type="text" icon={<DeleteOutlined />} aria-label={t("groups.del")} disabled={meta.builtin || meta.id === activeGroup} /></Popconfirm>
     </>} />
-    {error && <Alert type="error" showIcon title={t("common.loadFailed", { err: error })} />}
-    <div className="group-context-strip"><code>{meta.id}</code><Tag>{t(meta.builtin ? "groups.builtinProtected" : "groups.customGroup")}</Tag>{meta.id === activeGroup && <Tag>{t("groups.activeTag")}</Tag>}
+    <ReadState loading={loading} hasData={hasSnapshot} error={error} onRetry={() => void load()} />
+    <div className="group-context-strip"><code>{meta.id}</code><Tag>{t(meta.groupType === "peer" ? "peer.peer" : "peer.hierarchical")}</Tag><Tag>{t(meta.builtin ? "groups.builtinProtected" : "groups.customGroup")}</Tag>{meta.id === activeGroup && <Tag>{t("groups.activeTag")}</Tag>}
       <span>{t("routing.groupDefault")}: <strong>{routingLabel(meta.modelRouting, meta.model)}</strong></span>
     </div>
     <Spin spinning={loading}>
@@ -97,7 +104,7 @@ export function GroupDetailPanel({ groupId, onBack, onDeleted, active = true }: 
           {!meta.builtin && <Popconfirm title={t("groups.agentDeleteConfirm")} onConfirm={() => void removeAgent(agent.identifier)}><Button type="text" danger icon={<DeleteOutlined />} aria-label={t("common.delete")} /></Popconfirm>}
         </div>
       </article>)}</div>
-      {!filtered.length && <BrandEmpty description={query ? t("ux.noResults") : t("groups.emptyUnits")} />}
+      {!filtered.length && !loading && !error && <BrandEmpty description={query ? t("ux.noResults") : t("groups.emptyUnits")} />}
       {overview && <details className="group-stats-details"><summary>{t("ux.groupStats")}</summary><div className="overview-chips">
         <div className="chip"><span className="chip-num">{overview.agents}</span><span className="chip-label">{t("groups.chipAgents")}</span></div>
         <div className="chip"><span className="chip-num">{overview.sessions}</span><span className="chip-label">{t("groups.chipSessions")}</span></div>

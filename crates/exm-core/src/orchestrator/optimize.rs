@@ -207,7 +207,7 @@ impl Orchestrator {
             Some(identifier),
             20,
             Some(&gid),
-        )?;
+        )?.into_iter().filter(|entry| !entry.is_learning()).collect::<Vec<_>>();
 
         let stat_line = stats
             .as_ref()

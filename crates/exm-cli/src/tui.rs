@@ -742,7 +742,7 @@ async fn handle_chat_key(
                 let sid = tui.session_id.clone();
                 let tx = evt_tx.clone();
                 tokio::spawn(async move {
-                    let r = core.chat(&sid, &text).await;
+                    let r = core.chat_local_user(&sid, &text, exm_core::command::CommandEntry::Tui).await;
                     let _ = tx.send(TuiEvent::RoundDone(sid.clone())).await;
                     if let Err(e) = r {
                         let _ = tx

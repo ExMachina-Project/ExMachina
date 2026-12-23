@@ -108,6 +108,22 @@ pub async fn list_cron_runs(
 }
 
 pub async fn create_cron(State(st): State<AppState>, Json(b): Json<CronBody>) -> impl IntoResponse {
+    let mut b = b;
+    // 显式资源绑定优先于进程默认；UI 选择不能令预约任务投递到另一组。
+    if let Some(id) = b.target_session.as_deref() {
+        let session = match st.core.store.get_session(id) {
+            Ok(Some(session)) => session,
+            Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "目标会话不存在" }))).into_response(),
+            Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+        };
+        if session.archived_at.is_some() || b.group.as_deref().is_some_and(|group| group != session.group_id) {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "目标会话已归档或不属于指定组" }))).into_response();
+        }
+        b.group = Some(session.group_id);
+    }
+    if b.group.as_deref().is_some_and(|group| !st.core.registry().group_exists(group)) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "执行组不存在；定时任务需要明确的智能体组" }))).into_response();
+    }
     if b.name.trim().is_empty() || b.prompt.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,

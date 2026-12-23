@@ -1,16 +1,18 @@
-//! Authenticated, read-only management projection of the existing connection sources.
+//! Authenticated management projection and explicit, revision-bound display relations.
 //!
 //! This endpoint is not an Agent directory or an execution interface. It deliberately
 //! exposes only the sanitized projection emitted by Core, applies bounded filtering and
-//! paging after that projection, and never probes or refreshes a source.
+//! paging after that projection, and never probes or refreshes a source. Relation writes
+//! cannot edit source configuration, create grants, pair devices, or change Agent bindings.
 
 use crate::AppState;
-use axum::extract::{rejection::QueryRejection, Extension, Query, State};
+use axum::extract::{rejection::{JsonRejection, QueryRejection}, DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, put};
 use axum::{Json, Router};
 use exm_core::connections::identity::{ConnectionKind, SourceKind};
+use exm_core::connections::management::{AdminRelationMutation, ConnectionManagementError};
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -39,6 +41,7 @@ struct DirectoryQuery {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/connections", get(list_connections))
+        .route("/api/connections/:id/relations", put(mutate_relation).layer(DefaultBodyLimit::max(16 * 1024)))
         .layer(Extension(Arc::new(parking_lot::Mutex::new(
             DirectoryPager::new(),
         ))))
@@ -157,22 +160,17 @@ fn source_kind_name(kind: SourceKind) -> &'static str {
     }
 }
 
-async fn list_connections(
-    State(state): State<AppState>,
-    Extension(pager): Extension<Arc<parking_lot::Mutex<DirectoryPager>>>,
-    headers: HeaderMap,
-    query: Result<Query<DirectoryQuery>, QueryRejection>,
-) -> impl IntoResponse {
+fn require_instance_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     // A connection catalogue contains instance/account metadata and is an admin surface.
     // Unlike a read-only source projection, an unconfigured global admin credential is
     // not treated as implicit authorization for this new endpoint.
     let config = state.core.config();
     if config.security.auth_key.trim().is_empty() {
-        return (
+        return Err((
             StatusCode::FORBIDDEN,
             Json(json!({"error":"连接目录需要启用管理访问密钥"})),
         )
-            .into_response();
+            .into_response());
     }
     let provided = headers
         .get("x-auth-key")
@@ -184,11 +182,11 @@ async fn list_connections(
                 .and_then(|value| value.strip_prefix("Bearer "))
         });
     if provided != Some(config.security.auth_key.as_str()) {
-        return (
+        return Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({"error":"需要管理访问密钥"})),
         )
-            .into_response();
+            .into_response());
     }
     // This first interface is an installation-management surface, not a project or
     // session ACL endpoint. Never silently turn a project connection into instance read.
@@ -201,12 +199,60 @@ async fn list_connections(
     .iter()
     .any(|name| headers.contains_key(*name))
     {
-        return (
+        return Err((
             StatusCode::FORBIDDEN,
             Json(json!({"error":"请通过实例管理连接查询目录"})),
         )
-            .into_response();
+            .into_response());
     }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoScopeQuery {}
+
+async fn mutate_relation(
+    State(state): State<AppState>,
+    Path(connection_id): Path<String>,
+    headers: HeaderMap,
+    query: Result<Query<NoScopeQuery>, QueryRejection>,
+    body: Result<Json<AdminRelationMutation>, JsonRejection>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&state, &headers) { return response; }
+    if query.is_err() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"关系管理不接受客户端范围参数","code":"invalid_request"}))).into_response();
+    }
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(error) => {
+            let status = if error.status() == StatusCode::PAYLOAD_TOO_LARGE { StatusCode::PAYLOAD_TOO_LARGE } else { StatusCode::BAD_REQUEST };
+            return (status, Json(json!({"error":"关系请求无效或超限","code":"invalid_request"}))).into_response();
+        }
+    };
+    match state.core.admin_mutate_connection_relation(&connection_id, request) {
+        Ok(receipt) => Json(json!(receipt)).into_response(),
+        Err(error) => {
+            let (status, code, message) = match error {
+                ConnectionManagementError::NotFound => (StatusCode::NOT_FOUND, "not_found", "当前范围内没有该连接或关系"),
+                ConnectionManagementError::Conflict => (StatusCode::CONFLICT, "revision_conflict", "关系已变化或重复，请刷新后重新确认"),
+                ConnectionManagementError::Invalid => (StatusCode::BAD_REQUEST, "invalid_request", "连接目标或关系参数不匹配"),
+                ConnectionManagementError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable", "关系保存未确认，请重新读取后再操作"),
+                ConnectionManagementError::CommittedAuditUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "audit_unconfirmed", "关系已保存但完成审计未确认，请重新读取，不要重放原请求"),
+            };
+            (status, Json(json!({"error":message,"code":code,"committed": error == ConnectionManagementError::CommittedAuditUnavailable}))).into_response()
+        }
+    }
+}
+
+async fn list_connections(
+    State(state): State<AppState>,
+    Extension(pager): Extension<Arc<parking_lot::Mutex<DirectoryPager>>>,
+    headers: HeaderMap,
+    query: Result<Query<DirectoryQuery>, QueryRejection>,
+) -> impl IntoResponse {
+    if let Err(response) = require_instance_admin(&state, &headers) { return response; }
+    let config = state.core.config();
     let query = match query {
         Ok(Query(query)) => query,
         Err(_) => {
@@ -339,7 +385,8 @@ async fn list_connections(
         "nextOffset": next_offset,
         "nextCursor": cursor,
         "managementOnly": true,
-        "executionAuthorization": "unknown"
+        "executionAuthorization": "unknown",
+        "managementCapabilities": {"version":1, "relations":true, "enrollment":false, "probe":false}
     }))
     .into_response()
 }
@@ -350,6 +397,7 @@ mod tests {
     use axum::body::{to_bytes, Body};
     use axum::http::Request;
     use exm_core::config::{ExmConfig, LinkTarget};
+    use exm_core::connections::identity::{ConnectionRef, ConnectionRelation, ConnectionRelationKind, SourceLifecycle, SourceRef, SourceScope};
     use exm_core::Core;
     use std::sync::Arc;
     use tower::ServiceExt;
@@ -410,6 +458,7 @@ mod tests {
         mcp_process_marker: std::path::PathBuf,
         source_listener: std::net::TcpListener,
         app: Router,
+        core: Arc<Core>,
     }
 
     fn tree_snapshot(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
@@ -503,7 +552,8 @@ mod tests {
                 root,
                 mcp_process_marker,
                 source_listener,
-                app: crate::build_router(core),
+                app: crate::build_router(core.clone()),
+                core,
             }
         }
 
@@ -533,6 +583,27 @@ mod tests {
 
         async fn get(&self, uri: &str, key: Option<&str>) -> (StatusCode, Value) {
             self.get_with_headers(uri, key, &[]).await
+        }
+
+        fn pair(&self, project: Option<&str>) -> (ConnectionRef, ConnectionRef, ConnectionRelation) {
+            let instance = self.core.connection_registrations.instance_id();
+            let source = |subresource: &str| SourceRef::new(SourceKind::Software, "reference-documents",
+                SourceScope::new(instance, "software-owner", "account-a", project.map(str::to_owned)).unwrap(),
+                Some(subresource.to_owned()), SourceLifecycle::known("generation-1").unwrap(), "revision-1").unwrap();
+            let software = self.core.connection_registrations.register(ConnectionKind::Software, source("documents"), "同名软件").unwrap();
+            let ai = self.core.connection_registrations.register(ConnectionKind::ExternalAgent, source("assistant"), "同名软件").unwrap();
+            let relation = ConnectionRelation::new(ConnectionRelationKind::EmbeddedIn, ai.clone(), software.clone()).unwrap();
+            (software, ai, relation)
+        }
+
+        async fn put_relation(&self, uri: &str, key: Option<&str>, body: Value, extra_headers: &[(&str, &str)]) -> (StatusCode, Value) {
+            let mut request = Request::builder().method("PUT").uri(uri).header("content-type", "application/json");
+            if let Some(key) = key { request = request.header("x-auth-key", key); }
+            for (name, value) in extra_headers { request = request.header(*name, *value); }
+            let response = self.app.clone().oneshot(request.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap()).await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
         }
     }
 
@@ -684,5 +755,126 @@ mod tests {
         let (status, body) = fixture.get("/api/connections", None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(body["error"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn relation_route_uses_current_refs_exact_cas_and_only_changes_display_records() {
+        let fixture = Fixture::new("relation-fixture-key");
+        let (software, ai, relation) = fixture.pair(None);
+        let uri = format!("/api/connections/{}/relations", software.connection_id());
+        let before = tree_snapshot(&fixture.root);
+        let registration = fixture.core.connection_registrations.snapshot();
+        let config = serde_json::to_value(fixture.core.config()).unwrap();
+        let request = json!({"connection":software,"action":"upsert","relation":relation,"expectedRevision":0});
+        let (status, receipt) = fixture.put_relation(&uri, Some("relation-fixture-key"), request.clone(), &[]).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["relationId"], relation.id());
+        assert_eq!(receipt["revision"], 1);
+        assert_eq!(receipt["removed"], false);
+        assert_eq!(receipt["executionAuthorization"], "unknown");
+        assert_eq!(fixture.put_relation(&uri, Some("relation-fixture-key"), request, &[]).await.0, StatusCode::CONFLICT);
+        let (_, page) = fixture.get("/api/connections?limit=200", Some("relation-fixture-key")).await;
+        assert_eq!(page["managementCapabilities"]["relations"], true);
+        for reference in [&software, &ai] {
+            let row = page["records"].as_array().unwrap().iter().find(|row| row["reference"] == json!(reference)).unwrap();
+            assert_eq!(row["relationsTotal"], 1);
+            assert_eq!(row["relations"][0]["id"], relation.id());
+        }
+        let updated = relation.revised(1, ConnectionRelationKind::ProvidedBy, ai, software.clone()).unwrap();
+        let update = json!({"connection":software,"action":"upsert","relation":updated,"expectedRevision":1});
+        let (first, second) = tokio::join!(
+            fixture.put_relation(&uri, Some("relation-fixture-key"), update.clone(), &[]),
+            fixture.put_relation(&uri, Some("relation-fixture-key"), update, &[]));
+        assert!((first.0 == StatusCode::OK && second.0 == StatusCode::CONFLICT)
+            || (second.0 == StatusCode::OK && first.0 == StatusCode::CONFLICT));
+        let remove = json!({"connection":software,"action":"remove","relation":updated,"expectedRevision":2});
+        let (status, receipt) = fixture.put_relation(&uri, Some("relation-fixture-key"), remove, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["revision"], 3);
+        assert_eq!(receipt["removed"], true);
+        let (_, page) = fixture.get("/api/connections?limit=200", Some("relation-fixture-key")).await;
+        assert!(page["records"].as_array().unwrap().iter().all(|row| row["relationsTotal"] == 0));
+        assert_eq!(fixture.core.connection_registrations.snapshot(), registration);
+        assert_eq!(serde_json::to_value(fixture.core.config()).unwrap(), config);
+        let unrelated = |files: Vec<(std::path::PathBuf, Vec<u8>)>| files.into_iter().filter(|(path, _)| {
+            !path.starts_with("data/connection_relations") && !path.starts_with("data/dispatch_audit")
+        }).collect::<Vec<_>>();
+        assert_eq!(unrelated(tree_snapshot(&fixture.root)), unrelated(before));
+        assert!(!fixture.mcp_process_marker.exists());
+        assert_eq!(fixture.source_listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[tokio::test]
+    async fn relation_route_rejects_unauthenticated_forged_scopes_unknown_fields_and_oversize() {
+        let fixture = Fixture::new("relation-fixture-key");
+        let (software, _, relation) = fixture.pair(None);
+        let uri = format!("/api/connections/{}/relations", software.connection_id());
+        let request = json!({"connection":software,"action":"upsert","relation":relation,"expectedRevision":0});
+        let before = tree_snapshot(&fixture.root);
+        assert_eq!(fixture.put_relation(&uri, None, request.clone(), &[]).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(fixture.put_relation(&uri, Some("wrong-key"), request.clone(), &[]).await.0, StatusCode::UNAUTHORIZED);
+        for header in ["x-exm-workspace", "x-exm-project", "x-exm-session", "x-exm-actor"] {
+            assert_eq!(fixture.put_relation(&uri, Some("relation-fixture-key"), request.clone(), &[(header, "forged")]).await.0, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(fixture.put_relation(&format!("{uri}?actor=forged"), Some("relation-fixture-key"), request.clone(), &[]).await.0, StatusCode::BAD_REQUEST);
+        let mut extra = request.clone(); extra["apiKey"] = json!("relation-key-canary");
+        let (status, error) = fixture.put_relation(&uri, Some("relation-fixture-key"), extra, &[]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!error.to_string().contains("relation-key-canary"));
+        let mut oversized = request; oversized["apiKey"] = json!("x".repeat(16 * 1024));
+        assert_eq!(fixture.put_relation(&uri, Some("relation-fixture-key"), oversized, &[]).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(tree_snapshot(&fixture.root), before);
+        let unconfigured = Fixture::new("");
+        assert_eq!(unconfigured.put_relation(&uri, None, json!({}), &[]).await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn private_relations_and_recreated_endpoints_do_not_become_instance_management_access() {
+        let fixture = Fixture::new("relation-fixture-key");
+        let (software, ai, relation) = fixture.pair(None);
+        let (private_software, private_ai, private_relation) = fixture.pair(Some("private-project"));
+        let uri = format!("/api/connections/{}/relations", software.connection_id());
+        let private_uri = format!("/api/connections/{}/relations", private_software.connection_id());
+        let request = json!({"connection":private_software,"action":"upsert","relation":private_relation,"expectedRevision":0});
+        assert_eq!(fixture.put_relation(&private_uri, Some("relation-fixture-key"), request, &[]).await.0, StatusCode::NOT_FOUND);
+        // 即使已有受信私域关系，也不能通过换成公共端点猜出或重写它。
+        fixture.core.connection_registrations.with_registry(|registry| {
+            exm_core::connections::relations::ConnectionRelationService::open(&fixture.core.config().data_dir)?
+                .upsert(registry, private_relation.clone(), 0)?;
+            Ok(())
+        }).unwrap();
+        let retargeted = private_relation.revised(1, private_relation.kind(), ai.clone(), software.clone()).unwrap();
+        let request = json!({"connection":software,"action":"upsert","relation":retargeted,"expectedRevision":1});
+        assert_eq!(fixture.put_relation(&uri, Some("relation-fixture-key"), request, &[]).await.0, StatusCode::NOT_FOUND);
+        fixture.core.connection_registrations.delete(&private_ai).unwrap();
+        let before = tree_snapshot(&fixture.root);
+        let source = fixture.core.connection_registrations.get(&ai).unwrap().source().clone();
+        fixture.core.connection_registrations.delete(&ai).unwrap();
+        let replacement = fixture.core.connection_registrations.reregister(&ai, source, "同名软件").unwrap();
+        assert_ne!(ai.generation(), replacement.generation());
+        let request = json!({"connection":software,"action":"upsert","relation":relation,"expectedRevision":0});
+        assert_eq!(fixture.put_relation(&uri, Some("relation-fixture-key"), request, &[]).await.0, StatusCode::NOT_FOUND);
+        let (_, page) = fixture.get("/api/connections?limit=200", Some("relation-fixture-key")).await;
+        assert!(!page.to_string().contains("private-project"));
+        let before_relations: Vec<_> = before.into_iter().filter(|(path, _)| path.starts_with("data/connection_relations")).collect();
+        let after_relations: Vec<_> = tree_snapshot(&fixture.root).into_iter().filter(|(path, _)| path.starts_with("data/connection_relations")).collect();
+        assert_eq!(before_relations, after_relations);
+    }
+
+    #[tokio::test]
+    async fn required_management_audit_failure_does_not_create_a_relation() {
+        let fixture = Fixture::new("relation-fixture-key");
+        let (software, _, relation) = fixture.pair(None);
+        let uri = format!("/api/connections/{}/relations", software.connection_id());
+        let audit = fixture.core.config().data_dir.join("dispatch_audit");
+        assert!(!audit.exists());
+        std::fs::write(audit, b"fixture: audit directory unavailable").unwrap();
+        let before = tree_snapshot(&fixture.root);
+        let request = json!({"connection":software,"action":"upsert","relation":relation,"expectedRevision":0});
+        let (status, error) = fixture.put_relation(&uri, Some("relation-fixture-key"), request, &[]).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+        assert_eq!(tree_snapshot(&fixture.root), before);
+        assert!(!fixture.core.config().data_dir.join("connection_relations/state.json").exists());
+        assert_eq!(fixture.source_listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 }

@@ -19,6 +19,7 @@ export * from "./core";
 export * from "./identity";
 export * from "./limits";
 export * from "./workbench";
+export { peerApi } from "./peer";
 
 export const api = {
   ...apiSessions,

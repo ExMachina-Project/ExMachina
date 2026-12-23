@@ -87,7 +87,7 @@ mod channel_workflow_tests {
         let title = format!("channel:{}:{}", ch.id, key);
         let s = core
             .store
-            .create_session(&title, "default")
+            .create_session_in(&title, "default", Some(core.workspace_root().to_string_lossy().into_owned()))
             .expect("建立流会话失败");
         let _ = core.bind_flow_session(&ch.id, key, &s.id);
         s.id
@@ -898,62 +898,53 @@ mod channel_workflow_tests {
         /// 同一轮内「写文件 → 提候选」的实际路径一致（核验要求三者齐备）。
         fn submit_real_ch(
             c: &exm_core::Core,
+            source_session: &str,
             title: &str,
             triggers: &[&str],
+            source_goal: &str,
         ) -> exm_core::learning_candidates::LearningCandidate {
             use exm_core::learning_candidates::{CandidateDraft, CandidateEvidenceKind};
-            let ws = std::env::temp_dir().join(format!("exm-lrn-ch-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&ws).unwrap();
-            std::fs::write(ws.join("ARTIFACT.md"), "artifact").unwrap();
-            let session = c
-                .store
-                .create_session_in(
-                    "learn-seed",
-                    "exmachina",
-                    Some(ws.to_string_lossy().into_owned()),
-                )
-                .unwrap();
+            let session = c.store.get_session(source_session).unwrap().unwrap();
+            let ws = std::path::PathBuf::from(session.workspace.as_deref().expect("学习夹具须冻结项目"));
+            let artifact = format!("learning-artifact-{}.md", uuid::Uuid::new_v4());
+            std::fs::write(ws.join(&artifact), "artifact").unwrap();
             exm_core::round_trace::begin(&session.id);
             exm_core::round_trace::push_tool(
                 &session.id,
                 exm_core::round_trace::ToolCallRecord {
-                    call_id: "seed-write".into(),
+                    call_id: format!("seed-write-{}", uuid::Uuid::new_v4()),
                     agent_id: "exmachina".into(),
                     tool: "filesystem".into(),
-                    args: serde_json::json!({ "op": "write", "path": "ARTIFACT.md", "content": "artifact" }),
+                    args: serde_json::json!({ "op": "write", "path": artifact, "content": "artifact" }),
                     ok: true,
                     duration_ms: 1,
                     summary: String::new(),
                 },
             );
             let triggers: Vec<String> = triggers.iter().map(|s| s.to_string()).collect();
-            let evidence = vec![(CandidateEvidenceKind::ArtifactFile, "ARTIFACT.md".into())];
+            let evidence = vec![(CandidateEvidenceKind::ArtifactFile, artifact)];
             let draft = CandidateDraft {
                 target: "skill",
                 target_id: Some("learn-seed"),
                 title,
                 content: "真实产物支撑的经验",
-                scope: "global",
+                scope: "group",
                 triggers: &triggers,
                 source_session: &session.id,
-                source_goal: "g",
+                source_goal,
                 evidence: &evidence,
             };
             let cand = c.learning_submit(&draft).expect("真实证据候选过审");
             exm_core::round_trace::end(&session.id);
-            let _ = std::fs::remove_dir_all(&ws);
             cand
         }
 
-        /// 模拟「提交后、批准前内容被改坏」：直接改账本把候选内容换成敏感形态
-        /// （与 core 层 转正失败_裁决保留_失败留痕 同一手法）。转正时的第二道闸必须拦下。
+        /// 原生入口必须拒绝同id改写，不能为保留旧故障夹具而重新开放这个旁路。
         fn tamper_to_sensitive(core: &exm_core::Core, id: &str) {
             let mut all = core.store.list_learning_candidates();
             let row = all.iter_mut().find(|c| c.id == id).expect("候选应在账本里");
             row.content = "部署时用 API_KEY=sk-abcdefghijklmnopqr 直连".into();
-            core.store
-                .update_learning_candidate(row)
-                .expect("改写候选账本");
+            assert!(core.store.update_learning_candidate(row).is_err(), "候选正文在提交后不可改写");
         }
 
         #[tokio::test]
@@ -961,8 +952,8 @@ mod channel_workflow_tests {
             let (c, _dirs) = wf_core_guarded();
             let core = std::sync::Arc::new(c);
             let ch = chan(vec!["admin-1"]);
-            let cand = submit_real_ch(&core, "发布走金丝雀", &["发布", "金丝雀"]);
-            setup_flow(&core, &ch, "l1");
+            let source = setup_flow(&core, &ch, "l1");
+            let cand = submit_real_ch(&core, &source, "发布走金丝雀", &["发布", "金丝雀"], "g");
             // 普通成员读面可用
             let r = deny_of(admit(&core, &ch, &ctx("/learn", "user-9", true, "l1")).await);
             assert!(r.contains("学习候选") && r.contains("发布走金丝雀"), "{r}");
@@ -984,19 +975,20 @@ mod channel_workflow_tests {
             let (c, _dirs) = wf_core_guarded();
             let core = std::sync::Arc::new(c);
             let ch = chan(vec!["admin-1"]);
+            let source = setup_flow(&core, &ch, "l2");
+            let cand = submit_real_ch(&core, &source, "构建缓存卷", &["构建"], "g");
             // 落点技能预置版本链 v1 → v2：转正应续接为 v3，回执必须如实报 v3
             // （若回执版本写死或错位成 v1，这里才区分得出来）
             let mut pre = exm_core::types::SkillDef {
                 id: "learn-seed".into(),
                 name: "发布流程".into(),
                 instructions: "初版：发布前手工确认".into(),
+                visibility: Some(exm_core::types::SkillVisibility::Scoped(cand.source_binding.clone().unwrap())),
                 ..Default::default()
             };
             core.skill_write_versioned(&pre).unwrap();
             pre.instructions = "第二版：发布前跑一遍回归".into();
             core.skill_write_versioned(&pre).unwrap();
-            let cand = submit_real_ch(&core, "构建缓存卷", &["构建"]);
-            setup_flow(&core, &ch, "l2");
             // 非管理员拒绝（@）
             match admit(
                 &core,
@@ -1057,9 +1049,9 @@ mod channel_workflow_tests {
             );
             assert!(r.contains("失败"), "{r}");
 
-            // 批准 ≠ 生效：内容在批准前被改坏 → 转正失败，回执必须如实说失败，
+            // 批准 ≠ 生效：候选多行来源无法作为技能元数据 → 转正失败，回执必须如实说失败，
             // 不得渲染成「已写入」（否则用户以为共享技能/记忆已更新）
-            let leaky = submit_real_ch(&core, "泄露的部署脚本", &["泄露"]);
+            let leaky = submit_real_ch(&core, &source, "元数据边界验证", &["元数据"], "原任务第一行\n原任务第二行");
             tamper_to_sensitive(&core, &leaky.id);
             let r = deny_of(
                 admit(
@@ -1078,7 +1070,7 @@ mod channel_workflow_tests {
             assert!(r.contains("转正失败"), "回执应明示转正失败：{r}");
             assert!(!r.contains("已写入"), "转正失败不得渲染成已写入：{r}");
             assert!(
-                r.contains("敏感"),
+                r.contains("元数据"),
                 "回执应带真实失败原因（不是「未知原因」）：{r}"
             );
             // 落点技能未被创建（失败转正不得留下半成品）；候选状态是 approved（裁决保留）
@@ -1099,7 +1091,7 @@ mod channel_workflow_tests {
             let promo = after.promotion.as_ref().expect("应记录转正结果");
             assert!(!promo.ok, "转正应失败：{promo:?}");
             assert!(
-                promo.error.as_deref().unwrap_or("").contains("敏感"),
+                promo.error.as_deref().unwrap_or("").contains("元数据"),
                 "{:?}",
                 promo.error
             );

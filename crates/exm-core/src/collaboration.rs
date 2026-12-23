@@ -193,7 +193,7 @@ impl Core {
         };
         let created = (|| -> anyhow::Result<()> {
             for (root, target, label) in roster {
-                let session = self.store.create_bound_session(
+                let session = self.create_bound_target_session(
                     &format!("{title} · {label}"),
                     &target,
                     Some(root.clone()),

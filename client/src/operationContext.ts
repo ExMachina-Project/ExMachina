@@ -26,6 +26,7 @@ function parseTarget(value: unknown): OperationTarget | null {
 export interface OperationContextState {
   target: OperationTarget | null;
   directory: OperationTarget[];
+  hasDirectory: boolean;
   status: DirectoryState;
   error: string | null;
   revision: number;
@@ -61,7 +62,7 @@ export function createOperationContext(options: { instance: string; project?: st
     try { options.storage?.setItem(key, JSON.stringify({ version: 1, target })); } catch { /* Session-local state remains usable. */ }
   };
   return createStore<OperationContextState>((set, get) => ({
-    target: restored, directory: [], status: "idle", error: null, revision: 0, chosen,
+    target: restored, directory: [], hasDirectory: false, status: "idle", error: null, revision: 0, chosen,
     select: (target) => {
       const state = get();
       // Do not accept an arbitrary ID while the directory is stale or unavailable.
@@ -93,7 +94,7 @@ export function createOperationContext(options: { instance: string; project?: st
       })).values()];
       const current = get().target;
       const canonical = current && directory.find((item) => sameTarget(item, current));
-      set({ directory, status: "ready", error: null, ...(canonical ? { target: canonical } : {}) });
+      set({ directory, hasDirectory: true, status: "ready", error: null, ...(canonical ? { target: canonical } : {}) });
       // Missing entries stay visibly invalid; never fall back to a different Agent.
     },
     failDirectory: (version, error) => {

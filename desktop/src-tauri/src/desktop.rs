@@ -162,6 +162,215 @@ pub enum PendingApprovalCount {
     Known { count: usize, exact: bool },
 }
 
+/// 仅在桌面进程内使用，不改变 GatewayInfo 对前端的协议。
+#[derive(Clone)]
+pub struct EventGatewayScope<T> {
+    pub revision: u64,
+    pub gateway: T,
+}
+
+/// 调用方以同一 Mutex 保护范围、计数和流状态；检查代际到应用结果之间不可解锁。
+pub struct EventBridgeState<T> {
+    scope_revision: u64,
+    gateway: Option<T>,
+    counts: TrayCounts,
+    stream_connected: bool,
+}
+
+impl<T> Default for EventBridgeState<T> {
+    fn default() -> Self {
+        let mut counts = TrayCounts::default();
+        counts.pending_refresh_failed();
+        Self { scope_revision: 0, gateway: None, counts, stream_connected: false }
+    }
+}
+
+impl<T> EventBridgeState<T> {
+    fn replace_scope(&mut self, gateway: Option<T>) -> Result<u64, String> {
+        // 不允许回绕/超出 JS 安全整数后重用旧票据；相同地址/项目的再次绑定也换代。
+        let Some(revision) = self.scope_revision.checked_add(1).filter(|revision| *revision <= 9_007_199_254_740_991) else {
+            self.gateway = None;
+            self.stream_connected = false;
+            self.counts.pending_refresh_failed();
+            return Err("事件桥代际已耗尽，请重启客户端".into());
+        };
+        self.scope_revision = revision;
+        self.gateway = gateway;
+        self.stream_connected = false;
+        self.counts.reset_for_scope();
+        if self.gateway.is_none() { self.counts.pending_refresh_failed(); }
+        Ok(revision)
+    }
+
+    pub fn clear(&mut self) -> Result<u64, String> {
+        self.replace_scope(None)
+    }
+
+    pub fn bind(&mut self, expected_revision: u64, gateway: T) -> Result<u64, String> {
+        if expected_revision != self.scope_revision || self.gateway.is_some() {
+            return Err("事件桥绑定已过期，请重新选择当前项目".into());
+        }
+        self.replace_scope(Some(gateway))
+    }
+
+    pub fn is_current(&self, revision: u64) -> bool {
+        self.scope_revision == revision && self.gateway.is_some()
+    }
+
+    /// 本地进程退出/重启也作废旧连接，保留当前选择及真实的未知计数语义。
+    pub fn interrupt(&mut self, revision: u64, background: bool) -> Result<bool, String> {
+        if !self.is_current(revision) { return Ok(false); }
+        let Some(next) = self.scope_revision.checked_add(1).filter(|revision| *revision <= 9_007_199_254_740_991) else {
+            self.gateway = None;
+            self.stream_connected = false;
+            self.counts.on_stream_disconnect_in_background(background);
+            return Err("事件桥代际已耗尽，请重启客户端".into());
+        };
+        self.scope_revision = next;
+        self.stream_connected = false;
+        self.counts.on_stream_disconnect_in_background(background);
+        Ok(true)
+    }
+
+    pub fn apply<R>(&mut self, revision: u64, update: impl FnOnce(&mut TrayCounts, &mut bool) -> R) -> Option<R> {
+        if !self.is_current(revision) { return None; }
+        Some(update(&mut self.counts, &mut self.stream_connected))
+    }
+
+    pub fn counts(&self) -> &TrayCounts { &self.counts }
+
+    pub fn clear_unread(&mut self) { self.counts.clear_unread(); }
+
+    pub fn on_window_focus(&mut self, focused: bool) {
+        self.counts.on_window_focus(focused, self.stream_connected);
+    }
+}
+
+impl<T: Clone> EventBridgeState<T> {
+    pub fn current_scope(&self) -> Option<EventGatewayScope<T>> {
+        self.gateway.as_ref().map(|gateway| EventGatewayScope { revision: self.scope_revision, gateway: gateway.clone() })
+    }
+}
+
+#[cfg(test)]
+mod event_bridge_scope_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn bind(bridge: &mut EventBridgeState<&'static str>, target: &'static str) -> u64 {
+        let fence = bridge.clear().unwrap();
+        bridge.bind(fence, target).unwrap()
+    }
+
+    #[test]
+    fn 相同地址项目的往返选择仍拒绝旧握手消息和快照() {
+        let mut bridge = EventBridgeState::default();
+        let first_a = bind(&mut bridge, "url/key/workspace-A");
+        let stale_refresh = bridge.apply(first_a, |counts, connected| {
+            *connected = true;
+            counts.start_approval_refresh()
+        }).unwrap();
+        let b = bind(&mut bridge, "url/key/workspace-B");
+        let current_a = bind(&mut bridge, "url/key/workspace-A");
+        assert_ne!(first_a, current_a);
+        assert_eq!(bridge.current_scope().unwrap().gateway, "url/key/workspace-A");
+        let before = bridge.counts().clone();
+        for stale in [first_a, b] {
+            assert!(bridge.apply(stale, |counts, connected| {
+                *connected = true;
+                counts.record_event("run.finished", &json!({}), true);
+                counts.finish_approval_refresh(["旧审批".into()], stale_refresh.0, stale_refresh.1);
+            }).is_none());
+        }
+        assert_eq!(bridge.counts(), &before);
+        assert!(!bridge.stream_connected);
+        assert!(bridge.apply(current_a, |_, connected| *connected = true).is_some());
+        assert!(bridge.stream_connected);
+    }
+
+    #[test]
+    fn 清空栅栏作废迟到绑定且旧断流不能污染新范围() {
+        let mut bridge = EventBridgeState::default();
+        let old_fence = bridge.clear().unwrap();
+        let current_fence = bridge.clear().unwrap();
+        assert!(bridge.bind(old_fence, "旧项目").is_err());
+        let revision = bridge.bind(current_fence, "当前项目").unwrap();
+        assert!(bridge.bind(current_fence, "重复旧请求").is_err());
+        assert!(bridge.apply(revision, |counts, connected| {
+            *connected = true;
+            counts.set_pending_snapshot(["本轮审批".into()]);
+        }).is_some());
+        assert!(bridge.apply(old_fence, |counts, connected| {
+            *connected = false;
+            counts.on_stream_disconnect_in_background(true);
+        }).is_none());
+        assert!(bridge.stream_connected);
+        assert_eq!(bridge.counts().pending(), &PendingApprovalCount::Known { count: 1, exact: true });
+        let cleared = bridge.clear().unwrap();
+        assert!(cleared > revision);
+        assert!(bridge.current_scope().is_none());
+        assert!(bridge.apply(revision, |_, connected| *connected = true).is_none());
+        assert_eq!(bridge.counts().pending(), &PendingApprovalCount::Unavailable);
+    }
+
+    #[test]
+    fn 无连接期间的审批刷新不能恢复断流前快照() {
+        let mut bridge = EventBridgeState::default();
+        let revision = bind(&mut bridge, "项目");
+        let before_disconnect = bridge.apply(revision, |counts, connected| {
+            *connected = true;
+            counts.start_approval_refresh()
+        }).unwrap();
+        assert!(bridge.apply(revision, |counts, connected| {
+            *connected = false;
+            counts.on_stream_disconnect_in_background(true);
+        }).is_some());
+        assert_eq!(bridge.apply(revision, |counts, _| counts.finish_approval_refresh(
+            ["旧审批".into()], before_disconnect.0, before_disconnect.1,
+        )), Some(false));
+        let new_request = bridge.apply(revision, |counts, connected| (*connected).then(|| counts.start_approval_refresh())).flatten();
+        assert!(new_request.is_none());
+        assert_eq!(bridge.counts().pending(), &PendingApprovalCount::Unavailable);
+    }
+
+    #[test]
+    fn 健康中断按代际拒绝旧结果且不把未知和至少计数降格为精确零() {
+        let mut bridge = EventBridgeState::default();
+        let revision = bind(&mut bridge, "本机项目");
+        assert!(bridge.apply(revision, |counts, connected| {
+            *connected = true;
+            counts.set_pending_snapshot((0..APPROVAL_SNAPSHOT_LIMIT).map(|id| id.to_string()));
+        }).is_some());
+        assert!(tray_menu_labels(bridge.counts()).approvals.contains("至少 1000"));
+        assert!(bridge.interrupt(revision, true).unwrap());
+        assert_eq!(bridge.counts().unread(), None);
+        assert_eq!(bridge.counts().pending(), &PendingApprovalCount::Unavailable);
+        assert!(!bridge.stream_connected);
+        let current = bridge.current_scope().unwrap().revision;
+        assert_ne!(revision, current);
+        assert!(!bridge.interrupt(revision, false).unwrap());
+        assert!(bridge.apply(revision, |_, connected| *connected = true).is_none());
+        assert!(bridge.apply(current, |counts, connected| {
+            *connected = true;
+            counts.begin_pending_refresh();
+            counts.set_pending_snapshot((0..APPROVAL_SNAPSHOT_LIMIT).map(|id| id.to_string()));
+        }).is_some());
+        assert_eq!(bridge.counts().unread(), None, "重连没有凭据恢复遗漏的未读数");
+        assert!(tray_menu_labels(bridge.counts()).approvals.contains("至少 1000"));
+    }
+
+    #[test]
+    fn 代际耗尽失败关闭而不回绕接纳旧结果() {
+        let mut bridge = EventBridgeState::default();
+        bind(&mut bridge, "项目");
+        bridge.scope_revision = u64::MAX;
+        assert!(bridge.clear().is_err());
+        assert!(bridge.current_scope().is_none());
+        assert!(bridge.apply(u64::MAX, |_, _| ()).is_none());
+        assert!(!bridge.stream_connected);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayCounts {
     unread: Option<usize>,
@@ -505,7 +714,7 @@ fn badge_glyph(character: char) -> Option<[u8; 5]> {
 /// This keeps navigation in the native shell and reuses the existing chat/approval UI.
 pub fn tray_navigation_script(open_approvals: bool) -> &'static str {
     if open_approvals {
-        "(() => { let n = 0; const t = setInterval(() => { const nav = document.querySelector('[aria-label=\"查看对话\"]'); if (nav) { clearInterval(t); nav.click(); let m = 0; const s = setInterval(() => { const card = document.querySelector('.desk-center-pane:not([hidden]) .approval-card'); if (card) { clearInterval(s); card.scrollIntoView({ block: 'center', behavior: 'smooth' }); } else if (++m > 40) clearInterval(s); }, 100); } else if (++n > 40) clearInterval(t); }, 100); })()"
+        "(() => { let n = 0; const t = setInterval(() => { const nav = document.querySelector('[aria-label=\"查看对话\"]'); if (nav) { clearInterval(t); nav.click(); let m = 0; const s = setInterval(() => { const event = new Event('exm:tray-approvals', { cancelable: true }); if (!window.dispatchEvent(event) || ++m > 40) clearInterval(s); }, 100); } else if (++n > 40) clearInterval(t); }, 100); })()"
     } else {
         "document.querySelector('[aria-label=\"查看对话\"]')?.click()"
     }
@@ -839,8 +1048,10 @@ mod tests {
     fn 托盘审批菜单定位到现有审批卡片() {
         let script = tray_navigation_script(true);
         assert!(script.contains("查看对话"));
-        assert!(script.contains(".approval-card"));
-        assert!(script.contains("scrollIntoView"));
+        assert!(script.contains("exm:tray-approvals"));
+        assert!(script.contains("cancelable: true"));
+        assert!(script.contains("++m > 40"), "等待UI就绪有上限，导航不触发无限重试");
+        assert!(!script.contains("approve"), "导航不发送审批裁决");
         assert_eq!(tray_navigation_script(false), "document.querySelector('[aria-label=\"查看对话\"]')?.click()");
     }
 }

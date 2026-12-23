@@ -920,7 +920,9 @@ impl ToolGateway {
                             .map(|p| p.display().to_string().replace('\\', "/"))
                             .unwrap_or_default();
                         if norm.starts_with(".exmachina/outbox/") {
-                            let _ = self.store.outbox_push(session_id, "file", &norm, "");
+                            if let Err(error) = self.store.outbox_push(session_id, "file", &norm, "") {
+                                return ToolResult::err(format!("文件已写入，但媒体登记失败：{error}；未进入交付清单或外发，不自动重写文件"));
+                            }
                         }
                         ToolResult::ok(format!(
                             "written: {}（{} 行 / {} 字符）",
@@ -936,8 +938,7 @@ impl ToolGateway {
                 Ok(_) => ToolResult::ok(format!("mkdir: {}", target.display())),
                 Err(e) => ToolResult::err(e.to_string()),
             },
-            // 发送文件给用户（send-file 能力）：把工作区内任意文件登记为本轮
-            // 产物——轮次收束时经通道媒体链直发（IM）或控制台附件卡（WebUI）。
+            // 兼容 send_file 名称：登记本轮产物，不执行平台上传或发送。
             // 与 write→outbox 约定互补：write 只覆盖文本新建；本 op 可投递
             // 任意已有文件（含工具产物/下载物/二进制），路径不必在 outbox 目录。
             "send_file" => {
@@ -945,10 +946,9 @@ impl ToolGateway {
                     return ToolResult::err(format!("不是文件: {path}"));
                 }
                 let size = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
-                // 超大文件护栏：>200MB 拒绝（IM 平台上限普遍 50~100MB，登记了也发不出）
-                if size > 200 * 1024 * 1024 {
+                if size > crate::media_delivery::MAX_MEDIA_BYTES {
                     return ToolResult::err(format!(
-                        "文件过大（{} MB）：IM 平台普遍上限 50~100MB，请压缩或改用网盘链接",
+                        "文件过大（{} MB）：媒体登记上限64MiB；未登记或外发",
                         size / 1024 / 1024
                     ));
                 }
@@ -963,8 +963,7 @@ impl ToolGateway {
                     .chars()
                     .take(200)
                     .collect();
-                // 登记口径与 write→outbox 一致：工作区相对路径（spawn_reply 的
-                // workspace_root.join(rel) 与 WebUI /api/asset/download 都按此解析）
+                // 相对路径须由登记服务再次按原会话冻结项目读取校验。
                 let artifact_root =
                     crate::workspace::current().unwrap_or_else(|| self.workspace_root.clone());
                 let rel = target
@@ -983,9 +982,11 @@ impl ToolGateway {
                     "png" | "jpg" | "jpeg" | "gif" | "webp" => "image",
                     _ => "file",
                 };
-                let _ = self.store.outbox_push(session_id, kind, &rel, &caption);
+                if let Err(error) = self.store.outbox_push(session_id, kind, &rel, &caption) {
+                    return ToolResult::err(format!("媒体登记失败；未进入发送队列：{error}"));
+                }
                 ToolResult::ok(format!(
-                    "已登记投递：{name}（{} KB）——本轮收束时发送给用户",
+                    "已登记原会话产物：{name}（{} KB）；未上传或发送。用户须核对真实字节、目标和本任务确认；缺少独立外发owner时保持阻塞",
                     size / 1024
                 ))
             }

@@ -24,12 +24,25 @@ pub(crate) fn matches_keywords(v: &VideoItem, keywords: &[String]) -> bool {
     keywords.iter().any(|k| hay.contains(&k.to_lowercase()))
 }
 
+/// 旧评论API没有原任务/正文/账号/目标的耐久确认，也没有独立的
+/// 材料外发、当前授权、硬费用lease与完成证明。不能把开关或旧审批单
+/// 当作这些owner。没有配置开关或测试豁免可以解除此兼容写屏障；
+/// 将来的生产连接器须从MediaDeliveryService取得完整上下文后另行接线。
+pub(super) fn require_video_delivery_owner() -> anyhow::Result<()> {
+    Err(exm_core::media_delivery::MediaError {
+        delivery_unconfirmed: false, action_may_have_completed: false, replay_allowed: false,
+        code: "blocked".into(), request_id: None, commit_unconfirmed: false, retry_automatically: false,
+        error: "media_delivery_owner_missing：视频评论/回复尚无统一耐久确认和独立外发/硬费用owner；未读取写凭据、未发送。管理登录、approval=off、关闭dryRun或旧审批通过均不授予发布权".into(),
+    }.into())
+}
+
 pub(crate) async fn post_comment(
     ch: &Channel,
     item: &VideoItem,
     text: &str,
     reply_to: Option<&str>,
 ) -> anyhow::Result<()> {
+    require_video_delivery_owner()?;
     #[cfg(test)]
     assert!(
         VIDEO_HTTP_FIXTURE.try_with(|_| ()).is_err(),
@@ -411,6 +424,7 @@ pub(crate) async fn bili_post_comment(
     text: &str,
     reply_to: Option<&str>,
 ) -> anyhow::Result<()> {
+    require_video_delivery_owner()?;
     let csrf = ch
         .cfg("biliJct")
         .ok_or_else(|| anyhow::anyhow!("bilibili 缺少 biliJct（CSRF），无法发评论"))?;
@@ -801,6 +815,7 @@ pub(crate) async fn yt_post_comment(
     text: &str,
     reply_to: Option<&str>,
 ) -> anyhow::Result<()> {
+    require_video_delivery_owner()?;
     // 写操作只用 OAuth Bearer：带 API Key 可能因 Key 限制被拒
     let _ = yt_key(ch)?;
     let token = ch

@@ -6,7 +6,6 @@ import { operationContext, refreshOperationDirectory, suggestBoundTarget, useOpe
 import { useExm } from "../store";
 import { useT } from "../i18n/core";
 import { useIsNarrow } from "../useIsNarrow";
-import { canLeaveSettings } from "../settingsNavigation";
 
 export function OperationTargetSelector(): ReactElement {
   const t = useT();
@@ -25,7 +24,8 @@ export function OperationTargetSelector(): ReactElement {
     `${item.name} ${item.id} ${t(item.kind === "single" ? "operation.single" : "operation.group")}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())), [state.directory, query, t]);
   const close = () => { setOpen(false); requestAnimationFrame(() => trigger.current?.focus()); };
   const select = (target: OperationTarget | null) => {
-    if (canLeaveSettings() && operationContext.getState().select(target)) close();
+    // 只改未来操作默认，不离开页面、不丢弃草稿，因此不触发离开确认。
+    if (operationContext.getState().select(target)) close();
   };
   const content = <div className="operation-popover" role="dialog" aria-label={t("operation.label")} onKeyDown={(event) => {
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); }

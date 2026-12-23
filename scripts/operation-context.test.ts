@@ -6,9 +6,33 @@ import { createSessionsApi } from "../client/src/api/sessions";
 import type { RequestJson } from "../client/src/api/core";
 import { beginOperationTargetDraft, overrideOperationTargetDraft, resetOperationTargetDraft } from "../webui/src/operationTargetDraft";
 import { createOperationRequestGuard, type OperationRequestScope } from "../webui/src/operationRequestScope";
+import { createOperationRequestGuard as createSharedGuard } from "../client/src/operationRequestScope";
+import { pluginSourceFromHash, pluginSourceRoute } from "../webui/src/views/channels/sourceNavigation";
+import { nonAuthenticationWrites } from "./fixtures/request-oracle";
 
 const agent: OperationTarget = { kind: "single", id: "a", name: "Same name" };
 const group: OperationTarget = { kind: "group", id: "a", name: "Same name" };
+test("read-only UI request oracle excludes only exact synthetic authentication, never execution or auth mutations", () => {
+  const request = (path: string, method = "POST", body: unknown = { key: "fixture" }) => ({ path, method, body });
+  assert.deepEqual(nonAuthenticationWrites([request("/health", "GET"), request("/health", "HEAD"), request("/auth/verify")]), []);
+  for (const path of ["/auth/key", "/auth/verify/extra", "/sessions/a/chat", "/sessions/a/peer-runs/root/control", "/config", "/target", "/nexus/links"]) {
+    const action = request(path); assert.deepEqual(nonAuthenticationWrites([action]), [action]);
+  }
+  const wrongMethod = request("/auth/verify", "PUT"); assert.deepEqual(nonAuthenticationWrites([wrongMethod]), [wrongMethod]);
+  assert.throws(() => nonAuthenticationWrites([request("/auth/verify", "POST", { key: "other" })]));
+  assert.throws(() => nonAuthenticationWrites([request("/auth/verify", "POST", { key: "fixture", action: "write" })]));
+});
+test("local source navigation rejects every C0/DEL and path delimiter without weakening the allowlisted route", () => {
+  assert.equal(pluginSourceFromHash(pluginSourceRoute("插件-a")), "插件-a");
+  for (const code of [...Array.from({ length: 32 }, (_, index) => index), 127]) {
+    assert.equal(pluginSourceFromHash(pluginSourceRoute(`a${String.fromCharCode(code)}b`)), null);
+  }
+  for (const id of ["", ".", "..", "a/b", "a\\b", "a?b", "a#b", "a".repeat(257)]) {
+    assert.equal(pluginSourceFromHash(pluginSourceRoute(id)), null);
+  }
+  assert.equal(pluginSourceFromHash("#/plugins/source/%invalid"), null);
+  assert.equal(pluginSourceFromHash("https://external.invalid/source/plugin"), null);
+});
 function storage() {
   const values = new Map<string, string>();
   return { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value); } };
@@ -168,6 +192,16 @@ test("operation-target form drafts freeze the initial default and only change on
   assert.deepEqual(beginOperationTargetDraft(null), { target: null, source: "default" });
 });
 
+test("empty successful operation directories remain an observed snapshot after a failed reread", () => {
+  const context = createOperationContext({ instance: "https://empty.example/" });
+  assert.equal(context.getState().hasDirectory, false);
+  const first = context.getState().beginDirectory(); context.getState().receiveDirectory(first, []);
+  assert.equal(context.getState().hasDirectory, true); assert.deepEqual(context.getState().directory, []);
+  const failed = context.getState().beginDirectory(); context.getState().failDirectory(failed, "fixture unavailable");
+  assert.equal(context.getState().hasDirectory, true); assert.equal(context.getState().status, "error");
+  assert.deepEqual(context.getState().directory, []);
+});
+
 test("operation request generations isolate stale defaults without detaching pinned resources", () => {
   let scope: OperationRequestScope = {
     instance: "https://console.example/",
@@ -200,4 +234,24 @@ test("operation request generations isolate stale defaults without detaching pin
   const staleInstanceRequest = pinnedResourceGuard.begin({ targetSensitive: false });
   scope = { ...scope, instance: "https://other.example/" };
   assert.equal(pinnedResourceGuard.isCurrent(staleInstanceRequest), false, "a response from another instance cannot update this scope");
+});
+
+test("directory, candidate and command receipts stay in their own client lane and project generation", () => {
+  let scope = { instance: "https://console.example", project: "/a", projectGeneration: 1, target: "single:a", targetGeneration: 1 };
+  const page = createSharedGuard(() => scope);
+  const candidates = createOperationRequestGuard(() => scope);
+  const original = page.begin({ targetSensitive: false });
+  const previous = candidates.begin({ targetSensitive: false });
+  assert.equal(page.isCurrent(previous), false, "Two first requests with identical fields are not interchangeable");
+  assert.equal(page.isCurrent({ ...original }), false);
+  const latest = candidates.begin({ targetSensitive: false });
+  scope = { ...scope, target: "group:b", targetGeneration: 2 };
+  assert.ok(page.isCurrent(original) && candidates.isCurrent(latest));
+  assert.equal(candidates.isCurrent(previous), false);
+  scope = { ...scope, project: "/b", projectGeneration: 2 };
+  scope = { ...scope, project: "/a", projectGeneration: 3 };
+  assert.equal(page.isCurrent(original), false, "A → B → A invalidates the original directory, even without a read under B");
+  assert.equal(candidates.isCurrent(latest), false);
+  const next = page.begin(); page.invalidate();
+  assert.equal(page.isCurrent(next), false);
 });

@@ -12,6 +12,7 @@ impl ToolGateway {
     /// 直接写入长期技能）。delete 同理收归人工面（不可逆且模型无权裁决长期资产）。
     pub(crate) fn tool_skill_manage(
         &self,
+        agent_id: &str,
         session_id: &str,
         args: &serde_json::Value,
     ) -> ToolResult {
@@ -21,10 +22,11 @@ impl ToolGateway {
             .unwrap_or("list")
             .trim();
         match op {
-            "list" => match self.registry.load_skills() {
+            "list" => match crate::skill_selection::skills_for_session(&self.registry, &self.store, Some(session_id)) {
                 Ok(list) => {
                     let items: Vec<serde_json::Value> = list
                         .iter()
+                        .filter(|skill| skill.applies_to(agent_id))
                         .map(|s| {
                             serde_json::json!({
                                 "id": s.id,
@@ -69,7 +71,7 @@ impl ToolGateway {
                 let triggers: Vec<String> = list_arg(args, "triggers");
                 let agents: Vec<String> = list_arg(args, "agents");
                 let scope = if agents.is_empty() {
-                    "global".to_string()
+                    "group".to_string()
                 } else {
                     // 限定个体：scope 落到首个适用个体（候选 scope 是单值）
                     format!("agent:{}", agents[0])
@@ -96,7 +98,7 @@ impl ToolGateway {
                 };
                 let workspace = self.workspace_for_session_opt(session_id);
                 match crate::learning_candidates::CandidateBook::new(&self.store)
-                    .submit(workspace.as_deref(), &draft)
+                    .submit_with_registry(workspace.as_deref(), &draft, &self.registry)
                 {
                     Ok(cand) => {
                         self.emit_and_persist(crate::types::CoreEvent {
@@ -134,9 +136,11 @@ impl ToolGateway {
                 if id.is_empty() {
                     return ToolResult::err("export 需要 id");
                 }
-                match self.registry.export_skill_md(id) {
-                    Ok(Some(md)) => ToolResult::ok(md),
-                    Ok(None) => ToolResult::err(format!("技能不存在: {id}")),
+                match crate::skill_selection::skills_for_session(&self.registry, &self.store, Some(session_id)) {
+                    Ok(skills) => match skills.into_iter().find(|skill| skill.id == id && skill.applies_to(agent_id)) {
+                        Some(skill) => ToolResult::ok(crate::registry::render_skill_md(&skill)),
+                        None => ToolResult::err("技能不存在或不适用于当前作用域"),
+                    },
                     Err(e) => ToolResult::err(format!("技能导出失败: {e}")),
                 }
             }
@@ -157,7 +161,7 @@ impl ToolGateway {
                 let triggers = parsed.triggers.clone();
                 let agents = parsed.agents.clone();
                 let scope = if agents.is_empty() {
-                    "global".to_string()
+                    "group".to_string()
                 } else {
                     format!("agent:{}", agents[0])
                 };
@@ -182,7 +186,7 @@ impl ToolGateway {
                 };
                 let workspace = self.workspace_for_session_opt(session_id);
                 match crate::learning_candidates::CandidateBook::new(&self.store)
-                    .submit(workspace.as_deref(), &draft)
+                    .submit_with_registry(workspace.as_deref(), &draft, &self.registry)
                 {
                     Ok(cand) => ToolResult::ok(
                         serde_json::json!({

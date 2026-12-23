@@ -4,7 +4,11 @@ import { req } from "./core";
 import type { CronJob, CronRun } from "./core";
 import { operationBinding, targetQuery } from "../operationState";
 export const apiCron = {
-  listCron: () => operationBinding() === null ? Promise.resolve([] as CronJob[]) : req<CronJob[]>(targetQuery("/cron")),
+  listCron: (target?: string | null) => {
+    const binding = target === undefined ? operationBinding() : target;
+    if (target === undefined && binding == null) return Promise.resolve([] as CronJob[]);
+    return req<CronJob[]>(binding ? targetQuery("/cron", binding) : "/cron");
+  },
 
   createCron: (body: {
     name: string;
@@ -34,6 +38,7 @@ export const apiCron = {
     const p = new URLSearchParams();
     if (job) p.set("job", job);
     p.set("limit", String(limit));
-    return req<CronRun[]>(targetQuery(`/cron/runs?${p.toString()}`));
+    // job 是固定资源；不能再附加此刻侧栏默认而隐藏它的运行记录。
+    return req<CronRun[]>(job ? `/cron/runs?${p.toString()}` : targetQuery(`/cron/runs?${p.toString()}`));
   },
 };

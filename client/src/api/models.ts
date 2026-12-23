@@ -1,14 +1,14 @@
 //! Model profiles, provider catalogs, and capability APIs.
 
 import type { RequestJson } from "./core";
-import type { ClientIdentity, ClientIdentityPreview, LlmCapabilities, LlmProfilesInfo, ProfileModel } from "./core";
+import type { ClientIdentity, ClientIdentityPreview, LlmCapabilities, LlmProfilesInfo, ProfileModelInput } from "./core";
 export function createModelsApi(req: RequestJson) { return {
   llmProfiles: () => req<LlmProfilesInfo>("/llm/profiles"),
   previewClientIdentity: (body: { id?: string; baseUrl?: string; apiFormat?: string; model?: string; clientIdentity: ClientIdentity }) =>
     req<ClientIdentityPreview>("/llm/identity", { method: "POST", body: JSON.stringify(body) }),
 
-  saveLlmProfile: (body: { id?: string; name?: string; baseUrl?: string; apiFormat?: string; clientIdentity?: ClientIdentity; apiKey?: string; apiKeys?: (string | { keep: number })[]; clearKeys?: boolean; model?: string; models?: ProfileModel[]; fallback?: string }) =>
-    req<{ ok: boolean; id: string; mock?: boolean }>("/llm/profiles", { method: "POST", body: JSON.stringify(body) }),
+  saveLlmProfile: (body: { id?: string; expectedRevision?: string; name?: string; baseUrl?: string; apiFormat?: string; clientIdentity?: ClientIdentity; apiKey?: string; apiKeys?: (string | { keep: number })[]; clearKeys?: boolean; model?: string; models?: ProfileModelInput[]; fallback?: string }) =>
+    req<{ ok: boolean; id: string; mock?: boolean; revision?: string }>("/llm/profiles", { method: "POST", body: JSON.stringify(body) }),
 
   deleteLlmProfile: (id: string) => req<{ ok: boolean }>(`/llm/profiles/${id}`, { method: "DELETE" }),
 

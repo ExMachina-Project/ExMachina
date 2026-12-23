@@ -18,6 +18,14 @@ use std::sync::OnceLock;
 
 // ---------------------------------------------------------------- 内置命令
 
+/// 控制直答在实际发送任务中重验。/reset仅允许无旧正文的重置控制回执；
+/// 原输入冻结失败仍不能发送，其他直答不能越过调度等待跟随新绑定。
+pub(crate) fn inbound_reply_current(core: &Core, channel: &str, chat_key: &str,
+    destination: Option<&crate::platform::InboundMediaDestination>, input: &str, reply: &str) -> bool {
+    destination.is_some_and(|frozen| frozen.matches_input(core, channel, chat_key, None)
+        || (input.trim() == "/reset" && frozen.matches_reset_reply(core, channel, chat_key, reply)))
+}
+
 /// 内置命令识别结果（纯数据，便于单测）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BuiltinCmd {
@@ -41,21 +49,35 @@ pub(crate) fn parse_command(text: &str) -> Option<BuiltinCmd> {
 /// 尝试执行内置命令：命中返回回复文本（由调用方按平台发回），未命中返回 None 走正常消息流。
 /// `/new` `/sessions` `/use` 已随「聊天流固定单会话」退役：`/sessions` `/use` 与带参
 /// `/new` 在 `platform::admit` 的 `flow_command` 回执说明；这里只保留 `/status`。
-pub(crate) async fn builtin_command(
+pub(crate) async fn builtin_command_inbound(
     core: &Arc<Core>,
     ch: &Channel,
     chat_key: &str,
     text: &str,
+    destination: Option<&crate::platform::InboundMediaDestination>,
 ) -> Option<String> {
     match parse_command(text) {
-        Some(BuiltinCmd::Status) => Some(cmd_status(core, ch, chat_key)),
+        Some(BuiltinCmd::Status) => {
+            let Some(input) = destination.filter(|input| input.matches_input(core, &ch.id, chat_key, None)) else {
+                return Some("【报告】原状态查询绑定不可核验；未查询后来会话。".into());
+            };
+            let output = cmd_status(ch, input.original_session().as_ref());
+            if !input.matches_input(core, &ch.id, chat_key, None) { return Some("【报告】原状态查询绑定已变化，未交付旧结果。".into()); }
+            Some(output)
+        }
         Some(BuiltinCmd::New) | None => None,
     }
 }
 
+#[cfg(test)]
+async fn builtin_command(core: &Arc<Core>, ch: &Channel, chat_key: &str, text: &str) -> Option<String> {
+    let input = crate::platform::freeze_inbound_input(core, ch, chat_key, text);
+    builtin_command_inbound(core, ch, chat_key, text, input.as_ref()).await
+}
+
 /// /status：通道身份、连接状态（适配器上报）、当前会话、白名单口径。
-fn cmd_status(core: &Arc<Core>, ch: &Channel, chat_key: &str) -> String {
-    let gid = ch.group.clone().unwrap_or_else(|| core.active_group());
+fn cmd_status(ch: &Channel, original: Option<&exm_core::types::Session>) -> String {
+    let gid = original.map(|session| session.group_id.clone()).or_else(|| ch.group.clone()).unwrap_or_else(|| "尚未绑定对象（新会话建立时确定）".into());
     let conn = match status_of(&ch.id) {
         Some(s) => {
             let mark = if s.state == "ok" { "✅" } else { "❌" };
@@ -72,13 +94,10 @@ fn cmd_status(core: &Arc<Core>, ch: &Channel, chat_key: &str) -> String {
         // webhook/qq/wechat 桥接类没有运行时，无状态上报属正常
         None => "⚪ 无长连接（桥接类通道属正常）".to_string(),
     };
-    let sess = core
-        .flow_active_session(&ch.id, chat_key)
-        .and_then(|sid| core.store.get_session(&sid).ok().flatten());
-    let sess_line = match sess {
+    let sess_line = match original {
         Some(s) => format!(
             "· 会话：{}（状态 {}）",
-            &s.id[..s.id.len().min(12)],
+            s.id.chars().take(12).collect::<String>(),
             s.status
         ),
         None => "· 会话：尚未创建（发消息即建）".to_string(),
@@ -213,29 +232,15 @@ pub(crate) fn classify_attachment(mimetype: &str) -> &'static str {
 
 // ---------------------------------------------------------------- 语音转写注记
 
-/// 语音附件转写注记（telegram 同款能力的共用化）：转写成功返回
-/// `\n（语音转写：…）` 注记文本，失败/空结果返回空串（调用方直接 append 到正文）。
-///
-/// 为什么做成共用小件：入站语音在 napcat（record 段）/ slack（audio/* 文件）/
-/// discord（audio/* 附件）/ matrix（m.audio）都会出现，「下载成功 → core.transcribe
-/// → 失败静默降级」这段逻辑各写一遍必然漂移（有的平台会漏、报错口径会不一致）。
-/// 转写属尽力而为：失败不拦截消息，语音文件本体仍以附件注记进入会话，模型还能按路径自行处理。
+/// 通道开关不是材料外发或费用授权。未装配绑定原会话/本次输入的独立
+/// 转写owner时只保留附件与明确障碍，不借用全局/目标模型、自动选择或重试。
 pub(crate) async fn voice_transcript_note(
-    core: &exm_core::Core,
-    channel: &Channel,
-    bytes: Vec<u8>,
-    name: &str,
+    _core: &exm_core::Core,
+    _channel: &Channel,
+    _bytes: Vec<u8>,
+    _name: &str,
 ) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
-    match core
-        .transcribe_for_target(channel.group.as_deref(), &bytes, name)
-        .await
-    {
-        Ok(t) if !t.trim().is_empty() => format!("\n（语音转写：{}）", t.trim()),
-        _ => String::new(),
-    }
+    "\n（语音保留为附件；自动转写受阻：缺少绑定原会话/本次输入的材料外发与硬预算owner，未调用转写模型）".into()
 }
 
 // ---------------------------------------------------------------- 测试

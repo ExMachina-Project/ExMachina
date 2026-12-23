@@ -1,6 +1,6 @@
 /** 事件活动页：会话事件溯源 + 实时调度时间线 */
-import React, { useCallback, useEffect, useState } from "react";
-import { Button, Card, Select, Space, Spin, Tag } from "antd";
+import React, { useState } from "react";
+import { Button, Card, Input, Select, Space, Tag } from "antd";
 import { BrandEmpty } from "../components/BrandEmpty";
 import { TimelineTag } from "../components/TimelineTag";
 import { ReloadOutlined } from "@ant-design/icons";
@@ -9,6 +9,10 @@ import { PageHeader } from "../components/PageHeader";
 import { useExm } from "../store";
 import { useT } from "../i18n/core";
 import { fullTime, relativeTime } from "../time";
+import type { Session } from "../types";
+import { OperationFilter, useOperationFilter } from "../components/OperationFilter";
+import { PageToolbar, ReadState, ScopeBadge, SessionConnectionState, SessionScope } from "../components/PageState";
+import { useReadResource } from "../hooks/useReadResource";
 
 /** 事件行的语义分组类（配 .event-row.ev-* 的左缘色条） */
 function eventGroup(kind: string): string {
@@ -87,19 +91,16 @@ function describe(e: StoredEvent, t: ReturnType<typeof useT>): { tag: string; co
 
 export function ActivityView(): React.ReactElement {
   const t = useT();
-  const { sessions, timeline } = useExm();
   const [tab, setTab] = useState<"events" | "audit" | "dispatch">("events");
-  const [sid, setSid] = useState<string>("");
-  const [events, setEvents] = useState<StoredEvent[]>([]);
-  const [loading, setLoading] = useState(false);
   return (
-    <div className="pane-wrap">
+    <div className="pane-wrap scope-managed-page activity-pane">
       <PageHeader
         en="EVENTS"
         title={t("nav.events")}
         desc={t("activity.desc")}
+        scope={<ScopeBadge source="instance">{t("activity.scopeHint")}</ScopeBadge>}
         actions={
-          <Space>
+          <Space wrap>
             <Button type={tab === "events" ? "primary" : "default"} size="small" onClick={() => setTab("events")}>
               {t("activity.tabEvents")}
             </Button>
@@ -123,33 +124,19 @@ export function ActivityView(): React.ReactElement {
  *  异常（失败、受阻）红标高亮。 */
 function DispatchPane(): React.ReactElement {
   const t = useT();
-  const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
-  const [loading, setLoading] = useState(false);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const r = await api.audit({ kind: "dispatch", limit: 300 });
-      setItems(r.items);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+  const resource = useReadResource("audit:dispatch", () => api.audit({ kind: "dispatch", limit: 300 }));
+  const filters = useEventFilters();
+  const items = (resource.data?.items ?? []).filter((item) => filters.matches(String(item.status ?? ""), String(item.createdAt ?? "")));
 
   return (
     <div className="pane-body">
-      <Space style={{ marginBottom: 10 }} wrap>
-        <Button icon={<ReloadOutlined />} onClick={() => void load()}>{t("common.refresh")}</Button>
-        <span className="dim">{t("activity.dispatchHint")}</span>
-      </Space>
-      <Spin spinning={loading}>
-        {items.length === 0 && <BrandEmpty description={t("activity.dispatchEmpty")} className="pane-empty" />}
+      <ScopeBadge source="instance">{t("activity.dispatchHint")}</ScopeBadge>
+      <PageToolbar><EventFilters filters={filters} /><Button aria-label={t("common.refresh")} icon={<ReloadOutlined />} onClick={() => void resource.refresh()}>{t("common.refresh")}</Button></PageToolbar>
+      <ReadState loading={resource.loading} hasData={resource.hasData} error={resource.error} onRetry={() => void resource.refresh()} />
+      {resource.hasData && <span className="dim" role="status">{t("common.total", { n: items.length })}</span>}
+        {!items.length && !resource.loading && !resource.error && <BrandEmpty description={filters.active ? t("ux.noResults") : t("activity.dispatchEmpty")} />}
         {items.map((it, idx) => {
-          const key = String(it.id ?? idx);
+          const key = String(it.id ?? `${JSON.stringify(it)}:${idx}`);
           const ok = Boolean(it.ok);
           const abnormal = !ok || String(it.status ?? "") === "Blocked" || String(it.status ?? "") === "Failed";
           return (
@@ -162,10 +149,10 @@ function DispatchPane(): React.ReactElement {
                   {String(it.createdAt ?? "").replace("T", " ").slice(5, 16)} · {String(it.durationMs ?? 0)}ms · ↑{String(it.promptTokens ?? 0)} ↓{String(it.completionTokens ?? 0)}
                 </span>
               </div>
+              <details><summary>{t("read.details")}</summary><pre className="page-full-text" tabIndex={0}>{JSON.stringify(it, null, 2)}</pre></details>
             </Card>
           );
         })}
-      </Spin>
     </div>
   );
 }
@@ -173,77 +160,46 @@ function DispatchPane(): React.ReactElement {
 /** 工具审计视图（ops-visibility）：按个体/工具过滤的调用明细 */
 function AuditPane(): React.ReactElement {
   const t = useT();
-  const { agents } = useExm();
-  const [agent, setAgent] = useState<string | undefined>(undefined);
+  const [agent, setAgent] = useState("");
   const [tool, setTool] = useState<string>("");
-  const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
-  const [loading, setLoading] = useState(false);
-  const [expanded, setExpanded] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const r = await api.audit({ agent, tool, limit: 300 });
-      setItems(r.items);
-    } finally {
-      setLoading(false);
-    }
-  }, [agent, tool]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+  const resource = useReadResource(`audit:tools:${JSON.stringify([agent, tool])}`, () => api.audit({ agent: agent || undefined, tool: tool || undefined, limit: 300 }));
+  const filters = useEventFilters();
+  const items = (resource.data?.items ?? []).filter((item) => filters.matches(String(item.tool ?? ""), String(item.createdAt ?? "")));
 
   return (
     <div className="pane-body">
-      <Space style={{ marginBottom: 10 }} wrap>
-        <Select
-          allowClear
-          showSearch
-          style={{ minWidth: 180 }}
-          placeholder={t("activity.auditAgent")}
-          value={agent}
-          onChange={(v) => setAgent(v || undefined)}
-          options={agents.map((a) => ({ value: a.identifier, label: `${a.name} (${a.identifier})` }))}
-        />
-        <Select
-          allowClear
-          showSearch
-          style={{ minWidth: 160 }}
-          placeholder={t("activity.auditTool")}
-          value={tool || undefined}
-          onChange={(v) => setTool(v || "")}
-          options={[...new Set(items.map((i) => String(i.tool ?? "")))].filter(Boolean).map((tl) => ({ value: tl, label: tl }))}
-        />
-        <Button icon={<ReloadOutlined />} onClick={() => void load()}>{t("common.refresh")}</Button>
-      </Space>
-      <Spin spinning={loading}>
-        {items.length === 0 && <BrandEmpty description={t("activity.auditEmpty")} className="pane-empty" />}
+      <ScopeBadge source="instance">{t("scope.instanceHint")}</ScopeBadge>
+      <PageToolbar>
+        <Input allowClear aria-label={t("activity.auditAgent")} placeholder={t("activity.auditAgent")} value={agent} onChange={(event) => setAgent(event.target.value)} />
+        <Input allowClear aria-label={t("activity.auditTool")} placeholder={t("activity.auditTool")} value={tool} onChange={(event) => setTool(event.target.value)} />
+        <EventFilters filters={filters} />
+        <Button aria-label={t("common.refresh")} icon={<ReloadOutlined />} onClick={() => void resource.refresh()}>{t("common.refresh")}</Button>
+      </PageToolbar>
+      <ReadState loading={resource.loading} hasData={resource.hasData} error={resource.error} onRetry={() => void resource.refresh()} />
+      {resource.hasData && <span className="dim" role="status">{t("common.total", { n: items.length })}</span>}
+        {!items.length && !resource.loading && !resource.error && <BrandEmpty description={filters.active || agent || tool ? t("ux.noResults") : t("activity.auditEmpty")} />}
         {items.map((it, idx) => {
-          const key = String(it.callId ?? idx);
-          const isOpen = expanded === key;
+          const key = String(it.callId ?? it.id ?? `${JSON.stringify(it)}:${idx}`);
           return (
             <Card key={key} size="small" className="hud" style={{ marginBottom: 6 }}>
-              <div className="audit-row" onClick={() => setExpanded(isOpen ? null : key)} style={{ cursor: "pointer" }}>
+              <details><summary className="audit-row">
                 <Tag color={it.ok ? "success" : "error"}>{String(it.ok ? "OK" : "ERR")}</Tag>
                 <span className="mono">{String(it.tool ?? "")}</span>
                 <span className="dim">{String(it.agentId ?? "")}</span>
                 <span className="dim mono" style={{ marginLeft: "auto" }} title={fullTime(String(it.createdAt ?? ""))}>
                   {String(it.createdAt ?? "").replace("T", " ").slice(5, 16)} · {String(it.durationMs ?? 0)}ms
                 </span>
-              </div>
-              {isOpen && (
+              </summary>
                 <div className="usage-body" style={{ borderTop: "1px dashed var(--line)", marginTop: 6 }}>
                   <div className="dim" style={{ marginBottom: 4 }}>{t("activity.auditArgs")}</div>
-                  <pre className="usage-think">{JSON.stringify(it.args ?? {}, null, 2)}</pre>
+                  <pre className="usage-think" tabIndex={0}>{JSON.stringify(it.args ?? {}, null, 2)}</pre>
                   <div className="dim" style={{ margin: "6px 0 4px" }}>{t("activity.auditSummary")}</div>
-                  <pre className="usage-think">{String(it.summary ?? "")}</pre>
+                  <pre className="usage-think" tabIndex={0}>{String(it.summary ?? "")}</pre>
                 </div>
-              )}
+              </details>
             </Card>
           );
         })}
-      </Spin>
     </div>
   );
 }
@@ -251,50 +207,62 @@ function AuditPane(): React.ReactElement {
 /** 事件视图（原有会话事件溯源） */
 function EventsPane(): React.ReactElement {
   const t = useT();
-  const { sessions, timeline } = useExm();
-  const [sid, setSid] = useState<string>("");
-  const [events, setEvents] = useState<StoredEvent[]>([]);
-  const [loading, setLoading] = useState(false);
-
-  const load = useCallback(async (id: string) => {
-    if (!id) return;
-    setLoading(true);
-    try {
-      setEvents(await api.sessionEvents(id, 300));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!sid && sessions.length > 0) {
-      setSid(sessions[0].id);
-    }
-  }, [sessions, sid]);
-
-  useEffect(() => {
-    if (sid) void load(sid);
-  }, [sid, load]);
+  const timelineItems = useExm((state) => state.timeline);
+  const timelineSession = useExm((state) => state.timelineSession);
+  const selected = useExm((state) => state.selectedSession);
+  const timeline = timelineSession === selected?.id ? timelineItems : [];
+  const [sid, setSid] = useState(() => selected?.id ?? "");
+  const filter = useOperationFilter("all");
+  const candidates = useReadResource(`event-sessions:${filter.queryKey}`, () => api.listAllSessions(filter.binding), filter.enabled);
+  const source = useReadResource(`event-source:${sid}`, async () => {
+    const session = await api.getSession(sid);
+    if (session.id !== sid) throw new Error(t("operation.scopeMismatch"));
+    return session;
+  }, Boolean(sid));
+  const resource = useReadResource(`session-events:${sid}`, async () => {
+    const events = await api.sessionEvents(sid, 300);
+    if (events.some((event) => event.sessionId && event.sessionId !== sid)) throw new Error(t("operation.scopeMismatch"));
+    return events;
+  }, Boolean(sid));
+  const bound = source.data ?? (selected?.id === sid ? selected : null);
+  const sessions: Session[] = bound && !(candidates.data ?? []).some((session) => session.id === bound.id) ? [bound, ...(candidates.data ?? [])] : candidates.data ?? [];
+  const filters = useEventFilters();
+  const events = (resource.data ?? []).filter((event) => filters.matches(describe(event, t).tag, event.createdAt ?? ""));
 
   return (
     // 内层不再重复页头：标题与说明由 ActivityView 外层的 PageHeader 统一承担，
     // 此处只留会话选择与刷新（此前同一段说明在一屏内出现两次）
     <div className="pane-body">
-      <div className="pane-toolbar">
+      <PageToolbar>
+        <OperationFilter filter={filter} />
         <Select
           showSearch
+          optionFilterProp="label"
+          aria-label={t("activity.pickSession")}
+          loading={candidates.loading}
           value={sid || undefined}
           placeholder={t("activity.pickSession")}
-          style={{ minWidth: 220, flex: "1 1 220px", maxWidth: 420 }}
           onChange={(v) => setSid(v)}
-          options={sessions.map((s) => ({ value: s.id, label: `${s.title}（${s.id.slice(0, 8)}…）` }))}
+          options={[
+            ...sessions.map((s) => ({ value: s.id, label: `${s.title} · ${s.groupId} · ${s.id}` })),
+            ...(sid && !sessions.some((session) => session.id === sid) ? [{ value: sid, label: sid }] : []),
+          ]}
         />
-        <Button icon={<ReloadOutlined />} onClick={() => void load(sid)}>
+        <Button aria-label={t("common.refresh")} icon={<ReloadOutlined />} disabled={!sid} onClick={() => { void resource.refresh(); void source.refresh(); void candidates.refresh(); }}>
           {t("common.refresh")}
         </Button>
-      </div>
+      </PageToolbar>
+      <PageToolbar><EventFilters filters={filters} /></PageToolbar>
+      <ScopeBadge source={filter.source} value={filter.selection === "all" ? t("scope.all") : filter.binding ?? t("operation.none")} />
+      <ScopeBadge source="bound" value={source.data ? `${source.data.title} · ${source.data.groupId} · ${sid}` : sid || t("activity.pickSession")} />
+      <ReadState loading={candidates.loading} hasData={candidates.hasData} error={candidates.error} onRetry={() => void candidates.refresh()} />
+      <ReadState loading={source.loading} hasData={source.hasData} error={source.error} onRetry={() => void source.refresh()} />
+      <ReadState loading={resource.loading} hasData={resource.hasData} error={resource.error} onRetry={() => void resource.refresh()} />
+      {resource.hasData && <span className="dim" role="status">{t("common.total", { n: events.length })}</span>}
 
       <Card size="small" className="hud activity-live" title={t("activity.liveTitle")}>
+        <SessionScope session={selected} />
+        <SessionConnectionState sessionId={selected?.id} />
         {timeline.length === 0 ? (
           <span className="dim">{t("activity.liveEmpty")}</span>
         ) : (
@@ -310,26 +278,45 @@ function EventsPane(): React.ReactElement {
         )}
       </Card>
 
-      <Spin spinning={loading}>
         <div className="event-stream">
-          {events.length === 0 && !loading && <BrandEmpty description={t("activity.empty")} className="pane-empty" />}
+          {events.length === 0 && !resource.loading && !resource.error && <BrandEmpty description={!sid ? t("activity.pickSession") : filters.active ? t("ux.noResults") : t("activity.empty")} />}
           {events
             .slice()
             .reverse()
             .map((e, i) => {
               const d = describe(e, t);
               return (
-                <div key={i} className={`event-row ${eventGroup(d.tag)}`}>
+                <details key={`${sid}:${e.id ?? `${JSON.stringify(e)}:${i}`}`} className={`event-entry ${eventGroup(d.tag)}`}><summary className={`event-row ${eventGroup(d.tag)}`}>
                   <Tag color={d.color} className="mono">
                     {d.tag}
                   </Tag>
                   <span className="event-text">{d.text}</span>
-                  <span className="mono dim event-time" title={fullTime(e.createdAt)}>{relativeTime(e.createdAt)}</span>
-                </div>
+                  <time className="mono dim event-time" dateTime={e.createdAt} title={fullTime(e.createdAt)}>{relativeTime(e.createdAt)}</time>
+                </summary><pre className="page-full-text" tabIndex={0}>{JSON.stringify(e, null, 2)}</pre></details>
               );
             })}
         </div>
-      </Spin>
     </div>
   );
+}
+
+/** 明确只过滤本次已加载记录，不冒充服务端完整历史检索。 */
+function useEventFilters() {
+  const [kind, setKind] = useState("");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  return { kind, setKind, from, setFrom, to, setTo, active: Boolean(kind.trim() || from || to),
+    matches: (type: string, at: string) => type.toLocaleLowerCase().includes(kind.trim().toLocaleLowerCase())
+      && (!from || Date.parse(at) >= Date.parse(from)) && (!to || Date.parse(at) <= Date.parse(to)),
+  };
+}
+function EventFilters({ filters }: { filters: ReturnType<typeof useEventFilters> }) {
+  const t = useT();
+  return <>
+    <Input allowClear aria-label={t("activity.kindFilter")} placeholder={t("activity.kindFilter")} value={filters.kind} onChange={(event) => filters.setKind(event.target.value)} />
+    <label className="event-date-filter">{t("activity.from")}<Input type="datetime-local" value={filters.from} onChange={(event) => filters.setFrom(event.target.value)} /></label>
+    <label className="event-date-filter">{t("activity.to")}<Input type="datetime-local" value={filters.to} onChange={(event) => filters.setTo(event.target.value)} /></label>
+    <Button disabled={!filters.active} onClick={() => { filters.setKind(""); filters.setFrom(""); filters.setTo(""); }}>{t("activity.clearFilters")}</Button>
+    <span className="dim">{t("activity.loadedOnly")}</span>
+  </>;
 }

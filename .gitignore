@@ -27,6 +27,9 @@ entities/active_workspace
 !.githooks/
 !.gitkeep
 
+# 可选本地 Cargo 路径覆盖；公共构建只使用提交的 Git rev / Cargo.lock。
+/.cargo/local.toml
+
 # 杂项
 *.db
 *.db-journal
@@ -58,6 +61,16 @@ openspec/changes/
 !/docs/客户端兼容身份.md
 !/docs/智能体模型分配.md
 !/docs/设备连接.md
+!/docs/记忆图.md
+!/docs/平级组.md
+!/docs/上下文片段投影.md
+!/docs/会话临时指令.md
+!/docs/桌面对话能力对齐.md
+!/docs/execution-backends.md
+!/docs/媒体预览与交付.md
+!/docs/连接事件订阅.md
+!/docs/连接器参考协议.md
+!/docs/外部任务协议.md
 !/docs/command-directory.md
 !/docs/command-entry-matrix.md
 !/docs/生产环境验证手册.md

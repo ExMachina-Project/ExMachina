@@ -238,10 +238,10 @@ impl ToolGateway {
                         .strip_prefix(&root)
                         .map(|p| p.display().to_string().replace('\\', "/"))
                         .unwrap_or_else(|_| shot.path.clone());
-                    // 产物登记（D12）：截图自动进入会话 outbox，通道投递
-                    let _ = self
-                        .store
-                        .outbox_push(session_id, "image", &rel, "屏幕截图");
+                    // 仅登记原会话来源；失败不能继续暴露为可交付图像。
+                    if self.store.outbox_push(session_id, "image", &rel, "屏幕截图").is_err() {
+                        return ToolResult::err("截屏已保存，但原会话耐久来源登记失败；未发布预览或外发引用，不自动重试");
+                    }
                     ToolResult::ok(format!(
                         "【报告】截屏完成：{}，缩放后 {}x{}，文件 {rel}\n（图像将根据当前模型的视觉能力回灌；若模型不支持视觉，会明确报告降级）",
                         shot.monitor, shot.width, shot.height

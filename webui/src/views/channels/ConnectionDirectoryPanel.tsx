@@ -3,11 +3,17 @@ import { Alert, Button, Card, Input, Select, Space, Spin, Tag } from "antd";
 import { api } from "../../api";
 import {
   ConnectionDirectoryError,
+  connectionRelationValue,
   type ConnectionDirectoryPage,
   type ConnectionDirectoryQuery,
   type ConnectionDirectoryRecord,
   type ConnectionSourceKind,
 } from "../../api/nexus";
+import { ConnectionRelationDialog, type ConnectionManagementState, type ConnectionRelationDraft } from "./ConnectionRelationDialog";
+import { useExm } from "../../store";
+import { connectionViewKey, createConnectionReadGuard } from "./connectionScope";
+import { localSourceAction } from "./sourceNavigation";
+import type { OperationRequestTicket } from "../../operationRequestScope";
 import { BrandEmpty } from "../../components/BrandEmpty";
 import { useT } from "../../i18n/core";
 import "./ConnectionDirectoryPanel.css";
@@ -15,6 +21,7 @@ import "./ConnectionDirectoryPanel.css";
 const PAGE_SIZE = 50;
 
 interface DirectoryState {
+  ticket: OperationRequestTicket | null;
   page: ConnectionDirectoryPage | null;
   loading: boolean;
   error: string | null;
@@ -48,30 +55,30 @@ function errorMessage(error: unknown, t: ReturnType<typeof useT>): string {
     if (error.code === "cursor_expired") return t("nexus.catalogCursorExpired");
     if (error.code === "invalid_response") return t("nexus.catalogInvalid");
   }
-  return t("nexus.catalogFailed", { error: error instanceof Error ? error.message : String(error) });
+  return t("nexus.catalogFailed", { error: error instanceof ConnectionDirectoryError ? error.code : "unavailable" });
 }
 
 function displayValue(value: string | null | undefined): string {
   return value?.trim() || "—";
 }
 
-function relationEndpointLabel(endpoint: unknown): string {
-  if (!endpoint || typeof endpoint !== "object") return "—";
-  if ("displayName" in endpoint && typeof endpoint.displayName === "string") return endpoint.displayName;
-  if ("connectionId" in endpoint && typeof endpoint.connectionId === "string") return endpoint.connectionId;
-  return "—";
-}
-
 function DirectoryRecordCard({
   record,
   onOpenSource,
+  active,
+  canManageRelations,
+  onManageRelation,
 }: {
   record: ConnectionDirectoryRecord;
   onOpenSource: (surface: string, sourceId: string) => void;
+  active: boolean;
+  canManageRelations: boolean;
+  onManageRelation: (draft: ConnectionRelationDraft) => void;
 }): React.ReactElement {
   const t = useT();
   const source = record.sourceRef;
   const editTarget = record.sourceEditTarget;
+  const action = localSourceAction(record);
   const titleId = `connection-${encodeURIComponent(identityKey(record))}`;
   const relations = record.relations ?? [];
   return (
@@ -150,19 +157,21 @@ function DirectoryRecordCard({
             <h3>{t("nexus.catalogRelations", { count: record.relationsTotal ?? relations.length })}</h3>
             {relations.length === 0 ? <p className="dim">{t("nexus.catalogNoRelations")}</p> : (
               <ul className="connection-directory-relations">
-                {relations.map((entry, index) => {
-                  const relation = entry.relation ?? entry;
-                  const from = entry.from;
-                  const to = entry.to;
+                {relations.map((entry) => {
+                  const managed = connectionRelationValue(entry);
                   return (
-                    <li key={relation.id ?? `${relation.kind ?? "relation"}:${index}`}>
-                      <Tag>{t(`nexus.catalogRelationKind.${relation.kind ?? "unknown"}`)}</Tag>
-                      <span>{from?.displayName ?? relationEndpointLabel(relation.from)}</span>
+                    <li key={entry.id}>
+                      <Tag>{t(`nexus.catalogRelationKind.${entry.kind}`)}</Tag>
+                      <span>{entry.from.displayName}</span>
                       <span aria-hidden="true">→</span>
-                      <span>{to?.displayName ?? relationEndpointLabel(relation.to)}</span>
-                      {relation.revision !== undefined && <span className="mono dim">r{relation.revision}</span>}
-                      {(from?.reference ?? relation.from) && <code>{JSON.stringify(from?.reference ?? relation.from)}</code>}
-                      {(to?.reference ?? relation.to) && <code>{JSON.stringify(to?.reference ?? relation.to)}</code>}
+                      <span>{entry.to.displayName}</span>
+                      <span className="mono dim">r{entry.revision}</span>
+                      <code>{JSON.stringify(managed.from)}</code>
+                      <code>{JSON.stringify(managed.to)}</code>
+                      {record.reference && canManageRelations && <Space wrap>
+                        <Button size="small" onClick={() => onManageRelation({ record, relation: managed })}>{t("nexus.catalogEditRelation")}</Button>
+                        <Button size="small" danger onClick={() => onManageRelation({ record, relation: managed, remove: true })}>{t("nexus.catalogRemoveRelation")}</Button>
+                      </Space>}
                     </li>
                   );
                 })}
@@ -170,6 +179,7 @@ function DirectoryRecordCard({
             )}
             {record.relationsTruncated && <p className="dim">{t("nexus.catalogRelationsTruncated")}</p>}
             <p className="connection-directory-boundary-note">{t("nexus.catalogRelationBoundary")}</p>
+            {record.reference && <Button disabled={!canManageRelations} onClick={() => onManageRelation({ record })}>{t("nexus.catalogAddRelation")}</Button>}
           </div>
 
           <div className="connection-directory-source-action">
@@ -177,8 +187,8 @@ function DirectoryRecordCard({
               <strong>{t("nexus.catalogSourceManagement")}</strong>
               <div className="mono dim">{editTarget.surface} · {editTarget.sourceId}</div>
             </div>
-            {editTarget.surface === "nexus_links" ? (
-              <Button onClick={() => onOpenSource(editTarget.surface, editTarget.sourceId)}>{t("nexus.catalogOpenSource")}</Button>
+            {action ? (
+              <Button disabled={!active} onClick={() => onOpenSource(editTarget.surface, editTarget.sourceId)}>{t(action)}</Button>
             ) : (
               <Button disabled title={t("nexus.catalogSourceNotReady")}>{t("nexus.catalogSourceNotReady")}</Button>
             )}
@@ -189,10 +199,40 @@ function DirectoryRecordCard({
   );
 }
 
-export function ConnectionDirectoryPanel({
-  onOpenSource,
-}: {
+interface DirectoryProps {
   onOpenSource: (surface: string, sourceId: string) => void;
+  onManagementStateChange?: (state: ConnectionManagementState) => void;
+}
+
+interface Editor {
+  draft: ConnectionRelationDraft;
+  view: string;
+  current: () => boolean;
+  refresh: () => void;
+  invalidate: () => void;
+}
+
+export function ConnectionDirectoryPanel({ onOpenSource, onManagementStateChange }: DirectoryProps): React.ReactElement {
+  const t = useT();
+  const view = useExm(connectionViewKey);
+  const [editor, setEditor] = useState<Editor | null>(null);
+  const managementState = useCallback((next: ConnectionManagementState) => onManagementStateChange?.(next), [onManagementStateChange]);
+  // 换项目时丢弃旧结果、筛选及游标；弹窗保留原稿供核对，不能转交新页面。
+  return <>
+    {view === null ? <Alert type="warning" title={t("nexus.catalogScopePending")} /> :
+      <DirectoryBrowser key={view} view={view} onOpenSource={onOpenSource} edit={setEditor} editing={!!editor} />}
+    {editor && <ConnectionRelationDialog draft={editor.draft} current={editor.current} retired={view !== editor.view}
+      onStateChange={managementState} onClose={(saved, recheck) => {
+        setEditor(null);
+        if (!editor.current()) return;
+        if (saved) editor.refresh();
+        else if (recheck) editor.invalidate();
+      }} />}
+  </>;
+}
+
+function DirectoryBrowser({ onOpenSource, view, edit, editing }: Pick<DirectoryProps, "onOpenSource"> & {
+  view: string; edit: (editor: Editor) => void; editing: boolean;
 }): React.ReactElement {
   const t = useT();
   const [searchDraft, setSearchDraft] = useState("");
@@ -201,7 +241,7 @@ export function ConnectionDirectoryPanel({
   const currentQuery = useRef<ConnectionDirectoryQuery>({ limit: PAGE_SIZE });
   /** Request history keeps the offset and cursor pair for each rendered page. */
   const pageRequests = useRef<ConnectionDirectoryQuery[]>([{ limit: PAGE_SIZE, offset: 0 }]);
-  const generation = useRef(0);
+  const [guard] = useState(createConnectionReadGuard);
   const controller = useRef<AbortController | null>(null);
   const lastRequest = useRef<{ query: ConnectionDirectoryQuery; pageIndex: number }>({
     query: currentQuery.current,
@@ -210,8 +250,9 @@ export function ConnectionDirectoryPanel({
   const translate = useRef(t);
   translate.current = t;
   const [state, setState] = useState<DirectoryState>({
+    ticket: null,
     page: null,
-    loading: false,
+    loading: true,
     error: null,
     stale: false,
     cursorExpired: false,
@@ -223,11 +264,12 @@ export function ConnectionDirectoryPanel({
     query: ConnectionDirectoryQuery,
     pageIndex: number,
   ) => {
+    if (view !== connectionViewKey(useExm.getState())) return;
     lastRequest.current = { query, pageIndex };
     controller.current?.abort();
     const requestController = new AbortController();
     controller.current = requestController;
-    const requestGeneration = ++generation.current;
+    const ticket = guard.begin();
     const normalized = { ...query, limit: PAGE_SIZE };
     const requestedKey = queryKey(query);
     setState((current) => ({
@@ -240,12 +282,16 @@ export function ConnectionDirectoryPanel({
         || current.queryKey !== requestedKey || current.pageIndex !== pageIndex
       ),
     }));
+    const active = () => !requestController.signal.aborted && guard.isCurrent(ticket);
     try {
+      // StrictMode 会在同一轮挂载、清理再挂载。先让清理撤销旧票据，避免发出已失效的 GET。
+      await Promise.resolve();
+      if (!active()) return;
       const page = await api.connectionDirectory(normalized, requestController.signal);
-      if (requestController.signal.aborted || generation.current !== requestGeneration) return;
-      setState({ page, loading: false, error: null, stale: false, cursorExpired: false, queryKey: requestedKey, pageIndex });
+      if (!active()) return;
+      setState({ ticket, page, loading: false, error: null, stale: false, cursorExpired: false, queryKey: requestedKey, pageIndex });
     } catch (error) {
-      if (requestController.signal.aborted || generation.current !== requestGeneration) return;
+      if (!active()) return;
       setState((current) => ({
         ...current,
         loading: false,
@@ -254,7 +300,7 @@ export function ConnectionDirectoryPanel({
         cursorExpired: error instanceof ConnectionDirectoryError && error.code === "cursor_expired",
       }));
     }
-  }, []);
+  }, [guard, view]);
 
   useEffect(() => {
     // The first request may omit offset, while its saved page position is explicit for
@@ -262,11 +308,11 @@ export function ConnectionDirectoryPanel({
     pageRequests.current = [{ ...currentQuery.current, offset: 0 }];
     void loadPage(pageRequests.current[0], 0);
     return () => {
-      generation.current += 1;
+      guard.invalidate();
       controller.current?.abort();
       controller.current = null;
     };
-  }, [loadPage]);
+  }, [guard, loadPage]);
 
   const applyQuery = (query: ConnectionDirectoryQuery) => {
     const normalized = { ...query, limit: PAGE_SIZE };
@@ -295,14 +341,36 @@ export function ConnectionDirectoryPanel({
   };
 
   const page = state.page;
+  const current = () => !!state.ticket && !state.stale && !state.loading && guard.isCurrent(state.ticket);
+  const startEdit = (draft: ConnectionRelationDraft) => {
+    if (editing || !current() || !page?.managementCapabilities?.relations) return;
+    edit({ draft, view, current, invalidate: () => {
+      guard.invalidate();
+      setState((previous) => ({ ...previous, ticket: null, stale: true, error: t("nexus.catalogRelationRecheck") }));
+    }, refresh: () => {
+      // 写入使原游标失效，回到原筛选的第一页。
+      applyQuery({ ...currentQuery.current, offset: 0, cursor: undefined });
+    } });
+  };
   return (
-    <section className="connection-directory" aria-label={t("nexus.catalogTitle")}>
+    <section className="connection-directory" aria-label={t("nexus.catalogTitle")} inert={editing}>
       <Alert
         type="info"
         showIcon
         title={t("nexus.catalogBoundary")}
+        description={t("nexus.catalogRegistrationBoundary")}
         className="connection-directory-boundary"
       />
+      <details className="connection-directory-support">
+        <summary>{t("nexus.supportTitle")}</summary>
+        <dl>
+          <dt>{t("nexus.supportCatalog")}</dt><dd>{t("nexus.supportCatalogScope")}</dd>
+          <dt>{t("nexus.supportDesign")}</dt><dd>{t("nexus.supportDesignScope")}</dd>
+          <dt>{t("nexus.supportSimulation")}</dt><dd>{t("nexus.supportSimulationScope")}</dd>
+          <dt>{t("nexus.supportProducts")}</dt><dd>{t("nexus.supportProductsScope")}</dd>
+          <dt>{t("nexus.supportFuture")}</dt><dd>{t("nexus.supportFutureScope")}</dd>
+        </dl>
+      </details>
       <div className="connection-directory-filters">
         <Input.Search
           allowClear
@@ -343,7 +411,7 @@ export function ConnectionDirectoryPanel({
           className="connection-directory-filter connection-directory-source-filter"
         />
         <div className="connection-directory-actions">
-          <Button loading={state.loading} onClick={refreshDirectory}>
+          <Button aria-label={state.cursorExpired ? t("nexus.catalogRecheck") : t("common.refresh")} loading={state.loading} onClick={refreshDirectory}>
             {state.cursorExpired ? t("nexus.catalogRecheck") : t("common.refresh")}
           </Button>
           <Button
@@ -392,7 +460,12 @@ export function ConnectionDirectoryPanel({
             ) : (
               <div className="connection-directory-records" aria-live="polite">
                 {page.records.map((record) => (
-                  <DirectoryRecordCard key={identityKey(record)} record={record} onOpenSource={onOpenSource} />
+                  <DirectoryRecordCard key={identityKey(record)} record={record}
+                    onOpenSource={(surface, id) => { if (!editing && current()) onOpenSource(surface, id); }}
+                    active={!editing && !state.stale && !state.loading && record.readiness.freshness !== "stale"}
+                    canManageRelations={!editing && !state.stale && !state.loading && record.readiness.freshness !== "stale"
+                      && !!record.registrationState && page.managementCapabilities?.relations === true}
+                    onManageRelation={startEdit} />
                 ))}
               </div>
             )}

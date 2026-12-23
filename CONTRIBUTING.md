@@ -8,11 +8,20 @@ Thank you for your interest in EXMACHINA! | 感谢你关注 EXMACHINA！
 git clone https://github.com/ExMachina-Project/ExMachina.git
 cd ExMachina
 npm install && npm run build:webui
-cargo test --workspace
+cargo install cargo-nextest --version 0.9.96 --locked --no-default-features --features default-no-update
+npm test
 npm run test:ui
 ```
 
 All tests passing means you're ready to develop. | 全部测试通过即可开始开发。
+
+共享 Rust 依赖由 Cargo 按 Git 提交和 `Cargo.lock` 获取，不需要相邻 ExM-Core 目录。
+可选本地双仓联调及锁项更新纪律见 [共享 Rust 依赖](docs/开发规范.md#共享-rust-依赖)。
+
+Full Rust validation uses one process per test and serial scheduling via pinned nextest, with doc tests separately.
+全量 Rust 验收使用固定版本 nextest 逐用例进程隔离并串行调度，再独立运行 doc tests。
+来源协调器按宿主进程保留256根/1024别名和永久关闭闩；普通单进程全量 `cargo test` 会累积临时根，
+仅 `--test-threads=1` 不能隔离这些状态。容量、ABA、Drop/重开用例内部仍保持同一进程，不清闩或提高生产限额。
 
 `npm run test:ui` 使用 Playwright Core 与本机 Chromium，分别启动两端临时 Vite 服务，通过独立 HTTP/WS 夹具测试 WebUI 和 React 桌面。
 它不连接正在运行的网关、不调用真实模型、不修改用户会话；运行结束关闭浏览器与测试服务。
@@ -62,12 +71,12 @@ scripts/              # Build, validation, UI regression and install tools | 构
 
 1. Fork this repository | Fork 本仓库
 2. Create a feature branch: `git checkout -b feat/your-feature` | 创建特性分支
-3. Ensure tests pass: `cargo test --workspace && npm run build:webui` | 确保测试通过
+3. Ensure tests pass: `npm test` and `npm run build:webui` | 确保测试通过
 4. Submit a PR targeting `dev` with a clear description | 提交 PR 并描述改动，**目标分支为 `dev`**
 
 ### PR Checklist | PR 检查清单
 
-- [ ] `cargo test --workspace` passes | 测试通过
+- [ ] `npm test` passes (isolated Rust tests plus doc tests) | 进程隔离 Rust 及文档测试通过
 - [ ] `cargo check --workspace` no warnings | 无警告
 - [ ] `npm run build:webui` passes | WebUI 构建通过
 - [ ] Data structure changes documented in `docs/` | 数据结构变更已更新文档

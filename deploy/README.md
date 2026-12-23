@@ -76,8 +76,7 @@ chmod 600 .docker/config.json
 
 ```bash
 # 1. 在源码仓库构建（GIT_HASH 带进 /api/version 便于核对）
-docker build --build-context exm-agent-core=../ExM-Core \
-  --build-arg GIT_HASH=<commit> -t exmachina:<commit> .
+docker build --build-arg GIT_HASH=<commit> -t exmachina:<commit> .
 
 # 2. 部署目录 .env 切换镜像源
 #    EXM_IMAGE=exmachina:<commit>
@@ -95,9 +94,10 @@ curl http://localhost:4173/api/version   # gitHash 应为 <commit>
 
 ### 可选任务工作台镜像
 
-源码构建依赖相邻 `../ExM-Core` 的 `exm-agent-core` crate，须显式传入
-`--build-context exm-agent-core=../ExM-Core`。该上下文只复制 crate 的清单和 `src/`，
-不修改共享源码，不挂载到运行容器；缺少时构建失败，不使用未知远程镜像回落。
+源码构建只需本仓库。`exm-agent-core` 由 Cargo 通过 HTTPS 获取根 `Cargo.toml` 指定的
+ExM-Core 固定提交，`Cargo.lock` 锁定同一来源；无需相邻目录或额外 `--build-context`。
+镜像只复制公共 Cargo 配置，不使用开发者的 `.cargo/local.toml`；网络或固定提交不可用时
+构建失败，不回落宿主源码、浮动分支或未知远程镜像，运行镜像不依赖共享库源码目录。
 部署未提交工作区时，镜像标签及 `GIT_HASH` 应包含工作区内容摘要，不能冒称纯提交版本。
 
 默认 `docker build .` 仍生成轻量运行镜像；需要在容器内执行 Node/npm
@@ -108,7 +108,7 @@ curl http://localhost:4173/api/version   # gitHash 应为 <commit>
 
 ```bash
 GIT_HASH=$(git rev-parse --short HEAD)
-docker build --target workbench --build-context exm-agent-core=../ExM-Core \
+docker build --target workbench \
   --build-arg "GIT_HASH=$GIT_HASH" \
   -t "exmachina-workbench:$GIT_HASH" .
 
@@ -163,13 +163,40 @@ docker compose -f deploy/docker-compose.workbench.yml down
 能力查询应如实报告 `rustc`/`cargo` 缺口：
 
 ```bash
-docker build --target rust-workbench --build-context exm-agent-core=../ExM-Core \
+docker build --target rust-workbench \
   --build-arg GIT_HASH="$GIT_HASH" \
   -t exmachina-rust-workbench:"$GIT_HASH" .
 ```
 
 无外部 registry 依赖的小项目可在该容器内用 `cargo test --offline` 验证；
 未选择扩展或空间不足时不得回落到宿主编译器。
+
+### 确定性代码与开发服务容器验收
+
+以下入口使用本地脚本化 provider 驱动真实网关/Core 工具，不调用生产模型，不代表 MiniMax 真实模型验收通过。
+应显式选用当前源码构建的镜像；旧镜像缺少当前协议字段时验收失败，不降低断言或回落到宿主执行：
+
+```bash
+python3 -B scripts/workbench_source.py --project .
+python3 -B scripts/workbench_code_acceptance.py \
+  --image "exmachina-workbench:$GIT_HASH" --language node
+python3 -B scripts/workbench_code_acceptance.py \
+  --image "exmachina-rust-workbench:$GIT_HASH" --language rust
+python3 -B scripts/workbench_service_acceptance.py \
+  --image "exmachina-workbench:$GIT_HASH"
+python3 -B scripts/workbench_document_acceptance.py \
+  --image "exmachina-data-workbench:$GIT_HASH" \
+  --without-dependencies-image "exmachina-workbench:$GIT_HASH"
+```
+
+- `--project .` 只读核验公共清单中的完整 Git `rev` 与锁项一致，输出版本、地址和提交；不下载源码、不编译，也不冒称远端可达或构建成功。真正获取由 Docker 内的 `cargo build --locked` 完成，任何获取失败仍使门禁失败。
+- GitHub runner 与本地正式构建读取同一提交，不要求上传本机相邻目录，也不需要个人 SSH 凭据；不切换 runner、不把本机结果记为远端 CI 通过。可选 `--source /绝对路径/ExM-Core` 只供本地联调源码摘要诊断，不改变镜像输入或证明正式构建已使用这份源码。
+- 代码入口验证既有测试实际失败、Agent `read`/`patch`、真实构建/测试通过、生成产物及 Git 差异，核对 HEAD/index 不变。Node 与 Rust 独立报告；缺 Rust 镜像不能算作整项通过。
+- 服务入口分别验证数字 UID、具名用户和缺失用户；有效身份下覆盖前台、后台、审批回放的 UID/GID、HOME/cwd 和环境净化，实际读取 HTTP 内容、回收 stdout/stderr，并拒绝跨会话/项目 poll/kill。停止或到期后必须关闭三层进程树及监听端口。
+- 服务重建验收只复制该次合成项目和状态的有界快照，强制停止并移除原容器，再新建容器回读 `interrupted`/`unknown`、保留输出及核验提示，断言原命令没有重放；不使用生产状态或宿主挂载。
+- 文档入口核对镜像内验证脚本摘要和固定依赖版本，实际生成、提取并回读 PDF/DOCX/XLSX；基础镜像必须明确报告缺依赖且不产生夹具。正反例任一不符均失败，不以缺依赖的非零退出冒充正例通过。
+- 入口先执行 `scripts/agent-acceptance.json` 的资源预检。验收容器断网、只读根文件系统、非 root、移除 capabilities、限制 CPU/内存/进程与 tmpfs；oracle 固化于派生镜像的只读 `/opt`，不向宿主发布端口。脚本只清理自己创建的容器和临时镜像标签。
+- JSON 结果、Git patch 和日志写入 `/tmp/opencode/workbench-code-*`、`/tmp/opencode/workbench-service-*` 或 `/tmp/opencode/workbench-document-*`，不进入 Git。任一断言、依赖、时限或清理失败均以非零状态退出，不静默跳过。
 
 ### 可选数据/文档依赖层
 
@@ -184,7 +211,7 @@ PDF 和 Office 文档依赖不包含在默认轻量镜像或普通 `workbench` �
 
 ```bash
 GIT_HASH=$(git rev-parse --short HEAD)
-docker build --target data-workbench --build-context exm-agent-core=../ExM-Core \
+docker build --target data-workbench \
   --build-arg "GIT_HASH=$GIT_HASH" \
   -t "exmachina-data-workbench:$GIT_HASH" .
 

@@ -140,18 +140,14 @@ pub fn run_skill_export(core: &Core, id: &str, out: &str) -> anyhow::Result<()> 
 
 /// 技能版本历史（capability-parity 6.5）：CLI 与 REST/面板共用 registry 同一事实源。
 pub fn run_skill_versions(core: &Core, id: &str) -> anyhow::Result<()> {
-    let history = core.skill_history_detailed(id)?;
+    // 一次快照读取历史、当前版本和删除态，避免删除/恢复夹在两次读之间造成
+    // 「最后归档版本被误报为当前」的治理面竞态。
+    let (history, current, deleted) = core.skill_history_snapshot(id)?;
     if history.is_empty() {
         anyhow::bail!("技能包不存在或无版本记录: {id}");
     }
     println!("{}", format!("技能包 {id} 版本历史（旧 → 新）").bold());
-    // 已删除：没有「当前生效版本」——与 REST 同一口径，不能把最后一个归档版本报成生效中
-    let deleted = core.skill_is_deleted(id)?;
-    let current = if deleted {
-        None
-    } else {
-        history.last().map(|r| r.version)
-    };
+    // 已删除：没有「当前生效版本」——与 REST 同一口径。
     if deleted {
         println!("  {}", warn("技能包已删除：历史保留，可回滚恢复任一版本"));
     }
@@ -635,10 +631,12 @@ pub fn run_model_add(
     model: &str,
 ) -> anyhow::Result<()> {
     use exm_core::config::LlmProfile;
-    let mut cfg = (*core.config()).clone();
+    let expected = core.config();
+    let mut cfg = (*expected).clone();
     let profile = LlmProfile {
         fallback: None,
         id: id.trim().to_string(),
+        revision: String::new(),
         name: name.trim().to_string(),
         base_url: base_url.trim().to_string(),
         api_key: api_key.trim().to_string(),
@@ -669,13 +667,14 @@ pub fn run_model_add(
         };
     }
     cfg.use_mock = cfg.use_mock || exm_core::config::mock_enabled_from_env();
-    core.apply_config(cfg)?;
+    core.apply_config_if_current(&expected, cfg)?;
     println!("{} 模型档案已保存：{}", ok("完成"), id.cyan());
     Ok(())
 }
 
 pub fn run_model_use(core: &Core, id: &str) -> anyhow::Result<()> {
-    let mut cfg = (*core.config()).clone();
+    let expected = core.config();
+    let mut cfg = (*expected).clone();
     let Some(p) = cfg.llm_profiles.iter().find(|p| p.id == id).cloned() else {
         anyhow::bail!("档案不存在: {id}");
     };
@@ -694,7 +693,7 @@ pub fn run_model_use(core: &Core, id: &str) -> anyhow::Result<()> {
     };
     cfg.use_mock = cfg.use_mock || exm_core::config::mock_enabled_from_env();
     let base = cfg.llm.base_url.clone();
-    core.apply_config(cfg)?;
+    core.apply_config_if_current(&expected, cfg)?;
     println!(
         "{} 已切换到档案 {}（{}）",
         ok("完成"),
@@ -705,7 +704,8 @@ pub fn run_model_use(core: &Core, id: &str) -> anyhow::Result<()> {
 }
 
 pub fn run_model_remove(core: &Core, id: &str) -> anyhow::Result<()> {
-    let mut cfg = (*core.config()).clone();
+    let expected = core.config();
+    let mut cfg = (*expected).clone();
     if cfg.llm_profiles.len() <= 1 {
         anyhow::bail!("至少保留一个模型档案");
     }
@@ -730,7 +730,7 @@ pub fn run_model_remove(core: &Core, id: &str) -> anyhow::Result<()> {
         };
     }
     cfg.use_mock = cfg.use_mock || exm_core::config::mock_enabled_from_env();
-    core.apply_config(cfg)?;
+    core.apply_config_if_current(&expected, cfg)?;
     println!("{} 模型档案已删除：{id}", ok("完成"));
     Ok(())
 }

@@ -122,7 +122,12 @@ export function NexusTopology({
                 key={n.id}
                 transform={`translate(${p.x},${p.y})`}
                 className={`topo-node${dim ? " topo-dim" : ""}${n.id === selected ? " topo-node-sel" : ""}`}
+                role="button"
+                tabIndex={0}
+                aria-label={n.name}
+                aria-pressed={n.id === selected}
                 onClick={() => setSelected(n.id === selected ? null : n.id)}
+                onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setSelected(n.id === selected ? null : n.id); } }}
               >
                 <circle r={16} className={`topo-node-circle${n.enabled ? "" : " topo-node-off"}`} />
                 <text y={-24} textAnchor="middle" className="topo-node-label">{n.name}</text>

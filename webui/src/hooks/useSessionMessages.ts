@@ -1,45 +1,28 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect } from "react";
 import { api } from "../api";
 import type { ChatMessage } from "../types";
+import { useReadResource } from "./useReadResource";
 
 /** Read-only session views share one request generation for initial and event refreshes. */
 export function useSessionMessages(sessionId?: string, refreshIntervalMs?: number) {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [loading, setLoading] = useState(false);
-  const generation = useRef(0);
-  const visible = useRef(document.visibilityState === "visible");
+  const id = sessionId ?? "";
+  const resource = useReadResource<ChatMessage[]>(`session-messages:${JSON.stringify(sessionId ?? null)}`, () => api.messages(id), Boolean(id));
+  const { refresh } = resource;
   useEffect(() => {
-    let disposed = false;
-    setMessages([]);
-    setLoading(Boolean(sessionId));
-    const load = async () => {
-      if (!sessionId || !visible.current) return;
-      const request = ++generation.current;
-      try {
-        const next = await api.messages(sessionId);
-        if (!disposed && request === generation.current) setMessages(next);
-      } catch {
-        // A failed refresh preserves the last successful history.
-      } finally {
-        if (!disposed && request === generation.current) setLoading(false);
-      }
+    if (!id) return;
+    const load = () => { if (document.visibilityState === "visible") void refresh(); };
+    const onRefresh = (event: Event) => {
+      const changed = (event as CustomEvent<string | undefined>).detail;
+      if (!changed || changed === id) load();
     };
-    void load();
-    const refresh = (event: Event) => {
-      const id = (event as CustomEvent<string | undefined>).detail;
-      if (!id || id === sessionId) void load();
-    };
-    window.addEventListener("exm:bound-refresh", refresh);
-    const onVisibility = () => { visible.current = document.visibilityState === "visible"; if (visible.current) void load(); };
-    document.addEventListener("visibilitychange", onVisibility);
-    const timer = refreshIntervalMs ? window.setInterval(() => { if (visible.current) void load(); }, refreshIntervalMs) : undefined;
+    window.addEventListener("exm:bound-refresh", onRefresh);
+    document.addEventListener("visibilitychange", load);
+    const timer = refreshIntervalMs ? window.setInterval(load, refreshIntervalMs) : undefined;
     return () => {
-      disposed = true;
-      generation.current += 1;
       if (timer) window.clearInterval(timer);
-      window.removeEventListener("exm:bound-refresh", refresh);
-      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("exm:bound-refresh", onRefresh);
+      document.removeEventListener("visibilitychange", load);
     };
-  }, [sessionId, refreshIntervalMs]);
-  return { messages, loading };
+  }, [id, refreshIntervalMs, refresh]);
+  return { messages: resource.data ?? [], hasData: resource.hasData, loading: resource.loading, error: resource.error, refresh };
 }

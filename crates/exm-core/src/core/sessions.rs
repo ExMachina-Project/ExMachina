@@ -137,6 +137,7 @@ impl Core {
         let _guard = lock
             .try_lock()
             .map_err(|_| anyhow::anyhow!("会话正在处理中，请等待当前任务完成后再撤销"))?;
+        anyhow::ensure!(!crate::round_trace::is_running(session_id), "会话正在处理中，请等待当前任务完成后再撤销");
         let session = self
             .store
             .get_session(session_id)?
@@ -154,31 +155,14 @@ impl Core {
         } else {
             None
         };
-        let cursor = self.cursor_at_turn(session_id, upto_turn)?;
-
-        // 游标回退 + 归档（spec：被截断内容保留归档视图）
-        let archived = self.store.truncate_messages(session_id, cursor)?;
-
-        // 上下文重建：截断后滚动摘要失效（摘要覆盖越过游标即重置，按截断后历史重建）
-        // P2-8：上一行存在性校验与此处重查之间会话可被并发删除——不再 unwrap，
-        // 查不到按「无摘要」处理（截断已成功，摘要重建跳过不致命）
-        if let Some(session) = self.store.get_session(session_id)? {
-            if session.summary_upto.map(|u| u > cursor).unwrap_or(false) {
-                let _ = self.store.update_compaction(session_id, "", 0);
-            }
-        }
+        anyhow::ensure!(session.id == session_id, "原会话身份不符");
+        let history = self.store.restore_turn(&session, upto_turn, None)?;
+        let (cursor, archived) = (history.cursor, history.archived);
 
         // 检查点联动回滚：该轮之后各快照登记的文件变更，按轮次倒序恢复
         let mut restored: Vec<String> = Vec::new();
         if restore_files {
-            let mut later: Vec<TurnSnapshot> = self
-                .store
-                .list_turn_snapshots(session_id)?
-                .into_iter()
-                .filter(|s| s.turn > upto_turn && !s.checkpoint_ids.is_empty())
-                .collect();
-            later.sort_by_key(|s| std::cmp::Reverse(s.turn)); // 后轮先回滚（后者覆盖前者的场景）
-            for snap in later {
+            for snap in history.later {
                 for cp in snap.checkpoint_ids.iter().rev() {
                     let Some((date, rel)) = cp.split_once('/') else {
                         continue;
@@ -209,8 +193,7 @@ impl Core {
             }
         }
 
-        // 孤儿快照清理 + 审计 + 事件
-        let _ = self.store.prune_turn_snapshots_after(session_id, upto_turn);
+        // 只在历史、派生状态和快照裁剪全部确认之后发布。
         self.store.audit_tool_best_effort(
             "webui",
             "session_undo",
@@ -252,14 +235,19 @@ impl Core {
     /// 会话分支派生（9.4）：新会话携带截至该轮的完整历史副本与派生来源标注；
     /// 组归属（= 权限与成员上下文）继承，原会话不变。返回新会话。
     pub fn fork_session(&self, session_id: &str, upto_turn: usize) -> anyhow::Result<Session> {
+        let lock = self.run_lock(session_id);
+        let _guard = lock.try_lock().map_err(|_| anyhow::anyhow!("会话正在处理中，请等待当前任务完成后再分叉"))?;
+        anyhow::ensure!(!crate::round_trace::is_running(session_id), "会话正在处理中，请等待当前任务完成后再分叉");
         let src = self
             .store
             .get_session(session_id)?
             .ok_or_else(|| anyhow::anyhow!("会话不存在: {session_id}"))?;
         anyhow::ensure!(src.collaboration_id.is_none(), "协作成员会话不能单独分叉");
-        let cursor = self.cursor_at_turn(session_id, upto_turn)?;
+        anyhow::ensure!(src.id == session_id, "原会话身份不符");
         let now = now_iso();
-        let fork = Session {
+        let mut fork = Session {
+            group_type: src.group_type,
+            group_snapshot: src.group_snapshot.clone(),
             id: new_id(),
             title: format!("{}（分支·至第 {upto_turn} 轮）", src.title),
             status: "active".into(),
@@ -269,7 +257,7 @@ impl Core {
             workspace: src.workspace.clone(),
             collaboration_id: None,
             memory_partition: src.memory_partition.clone(), // 记忆分区随会话继承
-            rolling_summary: None,                          // 摘要按副本历史重建
+            rolling_summary: None, // 仅可由同代检查点填充
             summary_upto: None,
             summary_cursor: None,
             parent_session: Some(src.id.clone()),
@@ -279,14 +267,11 @@ impl Core {
             pinned: false,     // 置顶不继承分支
             archived_at: None, // 归档态不继承分支（分支从活跃态开始）
             message_count: None,
-            ledger: src.ledger.clone(),
+            ledger: SessionLedger::default(),
             created_at: now.clone(),
             updated_at: now,
         };
-        self.store.insert_session(&fork)?;
-        let copied = self
-            .store
-            .copy_messages_prefix(session_id, &fork.id, cursor)?;
+        let copied = self.store.restore_turn(&src, upto_turn, Some(&mut fork))?.cursor;
         self.store.audit_tool_best_effort(
             "webui",
             "session_fork",
@@ -307,11 +292,24 @@ impl Core {
     /// 停止会话运行中的轮次：置位取消令牌（工具循环检查点终止），返回已执行的工具次数。
     /// 空闲会话（无运行中轮次）返回错误。
     pub fn stop_session(&self, session_id: &str) -> anyhow::Result<usize> {
+        self.media_delivery.stop_session(session_id);
+        self.devices().end_session(session_id);
         if !crate::round_trace::is_running(session_id) {
             anyhow::bail!("该会话当前没有运行中的任务");
         }
+        let stopped_peer_sessions = if let Some(session) = self.store.get_session(session_id)?.filter(|session| session.group_type == GroupType::Peer) {
+            crate::peer::PeerStore::open(self.store.clone())?.stop_bound_session(&session)?
+        } else { Vec::new() };
         crate::round_trace::request_cancel(session_id);
+        let connection_stop = crate::connections::operation_ledger::ConnectionOperationLedger::open_existing(&self.config().data_dir)
+            .and_then(|ledger| ledger.map(|ledger| ledger.close_session(session_id)).transpose());
         let tools = self.orchestrator().tools.clone();
+        for child in stopped_peer_sessions {
+            self.devices().end_session(&child);
+            self.media_delivery.stop_session(&child);
+            tools.cancel_background_session(&child); tools.cancel_spawn_children(&child);
+            self.cancel_pending_approvals(&child); self.mcp.close_session(&child);
+        }
         tools.cancel_background_session(session_id);
         self.mcp.close_session(session_id);
         let cancelled_spawns = tools.cancel_spawn_children(session_id);
@@ -326,6 +324,7 @@ impl Core {
             ),
             0,
         );
+        connection_stop?;
         Ok(n)
     }
 
@@ -354,6 +353,8 @@ impl Core {
             session.collaboration_id.is_none(),
             "协作成员会话不能单独 steering"
         );
+        anyhow::ensure!(session.group_type != GroupType::Peer || !crate::round_trace::is_running(session_id),
+            "平级根的本次用户约束已冻结；请先停止再发起新任务，或用/peer查看及裁决，不将迟到steering隐式广播给成员");
 
         let source = source.unwrap_or("unknown");
         let marker = format!("steer:{source}");
@@ -415,9 +416,12 @@ impl Core {
         anyhow::ensure!(
             self.store
                 .get_session(id)?
-                .is_none_or(|s| s.collaboration_id.is_none()),
-            "协作成员会话不能单独删除"
+                .is_none_or(|s| s.id == id && s.collaboration_id.is_none()),
+            "会话身份不符或协作成员会话不能单独删除"
         );
+        self.devices().end_session(id);
+        self.media_delivery.stop_session(id);
+        let _ = crate::image_stash::take(id);
         crate::orchestrator::unmark_im_session(id);
         crate::round_trace::request_cancel(id);
         crate::round_trace::clear_steering(id);
@@ -428,7 +432,9 @@ impl Core {
         orch.tools.clear_tool_budget(id);
         orch.tools.close_browser_session(id)?;
         self.mcp.close_session(id);
-        orch.tools.delete_session_with_background(id)
+        orch.tools.delete_session_with_background(id)?;
+        crate::task_queue::clear(id);
+        Ok(())
     }
     /// 会话置顶切换（列表置顶分组数据源）
     pub fn toggle_session_pin(&self, id: &str, pinned: bool) -> anyhow::Result<()> {
@@ -477,7 +483,23 @@ impl Core {
     }
     pub fn create_session(&self, title: &str) -> anyhow::Result<Session> {
         let gid = self.registry.active_scope();
-        self.store.create_session(title, &gid)
+        self.create_session_for_target_in(title, &gid, None)
+    }
+    pub fn create_session_for_target_in(&self, title: &str, target: &str, workspace: Option<String>) -> anyhow::Result<Session> {
+        self.create_bound_target_session(title, target, workspace, None)
+    }
+    pub(crate) fn create_bound_target_session(&self, title: &str, target: &str, workspace: Option<String>, collaboration_id: Option<String>) -> anyhow::Result<Session> {
+        self.registry.with_group_type(target, |snapshot| {
+            let workspace = if let Some(meta) = snapshot.as_ref().filter(|meta| meta.group_type == GroupType::Peer) {
+                // 新会话才取已配置对象/宿主根；旧会话执行从不重读侧栏或cwd补归属。
+                let configured = meta.workspace.as_ref().map(std::path::PathBuf::from)
+                    .map(|path| if path.is_absolute() { path } else { self.config().workspace_root.join(path) })
+                    .unwrap_or_else(|| self.config().workspace_root.clone());
+                let path = workspace.unwrap_or_else(|| configured.to_string_lossy().into_owned());
+                Some(crate::workspace::pinned(&path)?.to_string_lossy().into_owned())
+            } else { workspace };
+            self.store.create_typed_session(title, target, workspace, collaboration_id, snapshot)
+        })
     }
     pub fn list_sessions(&self) -> anyhow::Result<Vec<Session>> {
         let mut list = self.store.list_sessions()?;

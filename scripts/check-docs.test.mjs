@@ -5,9 +5,42 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { checkConnectionDocs, readProjectFile } from "./check-connection-docs.mjs";
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
 const checker = path.join(scripts, "check-docs.mjs");
+test("设备指南的全部可执行示例只走固定的无硬件入口", () => {
+  const guide = readProjectFile("docs/设备连接.md");
+  const blocks = [...guide.matchAll(/^```(\w*)\n([\s\S]*?)^```$/gm)];
+  assert.deepEqual(blocks.map(([, language]) => language), ["sh", "json", "json"]);
+  assert.equal(blocks[0][2].trim(), "npm run test:device-examples");
+  assert.equal(JSON.parse(readProjectFile("package.json")).scripts["test:device-examples"],
+    "node --import tsx --test scripts/device-examples.test.ts");
+  for (const path of ["README.md", "README_EN.md", "docs/协议与契约.md", "docs/开发规范.md", "docs/README.md"]) {
+    const text = readProjectFile(path);
+    const link = path.startsWith("docs/") ? "设备连接.md" : "docs/设备连接.md";
+    assert.ok(text.includes(`](${link}#无硬件示例)`), `${path} 缺少示例入口`);
+  }
+});
+
+test("connector matrix separates real, simulated and future scope and pins loopback commands", () => {
+  checkConnectionDocs();
+  for (const [doc, before, after] of [
+    ["docs/连接器参考协议.md", "| 未验证 |", "| 已验证 |"],
+    ["docs/连接器参考协议.md", "| 后续，非本次支持 |", "| 可用 |"],
+    ["docs/连接器参考协议.md", "| 平级成员 |", "| 层级成员 |"],
+    ["docs/连接器参考协议.md", "test_connection_reference_ai.py", "test_connection_reference_events.py"],
+    ["docs/连接事件订阅.md", "examples.py events", "examples.py events --serve"],
+    ["docs/外部任务协议.md", "examples.py ai", "examples.py documents"],
+    ["README.md", "#连接器支持矩阵-v1", "#旧矩阵"],
+    ["docs/架构与设计.md", "真实产品与硬件未验证", "已支持所有厂商"],
+  ]) {
+    const changed = readProjectFile(doc).replace(before, after);
+    assert.throws(() => checkConnectionDocs((file) => file === doc ? changed : readProjectFile(file)),
+      assert.AssertionError, `${doc}: ${after}`);
+  }
+});
+
 function fixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "exm-docs-policy-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -27,7 +60,7 @@ function fixture(t) {
 
 test("maintained development/design documents are accepted", (t) => {
   const f = fixture(t);
-  for (const name of ["docs/README.md", "docs/开发规范.md", "docs/架构与设计.md", "docs/协议与契约.md"]) f.add(name);
+  for (const name of ["docs/README.md", "docs/开发规范.md", "docs/架构与设计.md", "docs/协议与契约.md", "docs/设备连接.md", "docs/连接事件订阅.md", "docs/连接器参考协议.md", "docs/外部任务协议.md"]) f.add(name);
   assert.equal(f.check().status, 0);
   assert.equal(f.check("--staged").status, 0);
 });

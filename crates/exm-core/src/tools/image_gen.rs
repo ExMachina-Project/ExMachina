@@ -119,7 +119,7 @@ impl ToolGateway {
             return ToolResult::err(format!("发件箱登记失败：{e}"));
         }
         ToolResult::ok(format!(
-            "图片已生成并登记投递（{fmt}，{}×{}，{kib:.0} KB，收束时随回复送达）",
+            "图片已生成并登记原会话预览（{fmt}，请求尺寸{}×{}，{kib:.0} KB）；未上传、发送或确认验收，须用户显式核对并具备独立外发授权",
             size.split_once('x').map(|(w, _)| w).unwrap_or("?"),
             size.split_once('x').map(|(_, h)| h).unwrap_or("?"),
             kib = bytes.len() as f64 / 1024.0

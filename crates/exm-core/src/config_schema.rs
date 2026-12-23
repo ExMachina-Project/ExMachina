@@ -13,6 +13,12 @@ pub fn config_schema() -> serde_json::Value {
             { "key": "experiments.dynamicCompaction", "label": "动态上下文压缩", "kind": "boolean",
               "default": "false", "required": false,
               "help": "（实验性）模型获得 context_compact 工具，自行判断压缩时机：上下文冗长、早期细节不再关键时主动把旧历史压成滚动摘要。关闭时按条数阈值自动压缩" },
+            { "key": "experiments.contextPruning", "label": "片段上下文投影（实验性）", "kind": "boolean",
+              "default": "false", "required": false,
+              "help": "默认关闭。只改变发送给模型的片段投影，原历史保留；与动态压缩、滑动窗口互斥，冲突保存会拒绝。保护内容超窗时明确受阻，不回退全量压缩。Summary 必须固定完整档案/模型，否则保留原文，不额外选模型。" },
+            { "key": "experiments.instructionMemory", "label": "会话临时指令记忆（实验性）", "kind": "boolean",
+              "default": "false", "required": false,
+              "help": "默认关闭，独立于上下文投影和长期记忆。仅维护宿主确认有控制权的用户任务输入；失败保留完整原输入，保护超窗受阻。Summary须固定完整档案/模型；重新开启需显式核对旧记录，不自动回填历史或修改AGENTS.md。" },
             { "key": "experiments.groupSharedContext", "label": "智能体组共享上下文", "kind": "boolean",
               "default": "false", "required": false,
               "help": "（实验性）派发子个体时自动携带组主会话的滚动摘要与最近对话窗口，子个体不再只有 objective 孤岛视角；会放大派发 token 开销" },
@@ -89,6 +95,34 @@ pub fn config_schema() -> serde_json::Value {
     });
     let defaults = serde_json::to_value(crate::config::ConnectionFabricConfig::default()).unwrap();
     let fields = experiments_group["fields"].as_array_mut().unwrap();
+    for (name, label, default, minimum, maximum) in [
+        ("maxEntries", "有效临时指令数上限", 64u64, 1u64, 64u64),
+        ("maxEntryChars", "单条临时指令字符上限", 1000, 1, 1000),
+        ("maxTotalChars", "有效临时指令总字符上限", 8000, 1, 8000),
+        ("maxInputChars", "指令维护请求字符上限", 16384, 256, 16384),
+        ("maxCalls", "每根指令维护调用上限", 2, 1, 2),
+        ("timeoutMs", "每根指令维护总时限（毫秒）", 10000, 1, 10000),
+        ("maxOutputTokens", "指令维护输出token上限", 2048, 64, 2048),
+    ] {
+        fields.push(serde_json::json!({"key":format!("experiments.instructionMemoryLimits.{name}"),"label":label,"kind":"number",
+            "default":default.to_string(),"min":minimum,"max":maximum,"required":false,"showIf":{"field":"experiments.instructionMemory","equals":true},
+            "help":"只能收紧硬上限；失败、取消、重启或分支不重置未知维护占用。此限额不是额外执行或费用授权。"}));
+    }
+    for (name, label, default, minimum, maximum) in [
+        ("maxCandidates", "片段治理每批候选上限", 32u64, 1u64, 32u64),
+        ("maxCalls", "每根执行治理调用上限", 2, 1, 2),
+        ("timeoutMs", "每根治理总时限（毫秒）", 15000, 1, 15000),
+        ("maxInputChars", "治理请求字符上限", 32768, 256, 32768),
+        ("maxOutputTokens", "单次治理输出 token 上限", 2048, 64, 2048),
+        ("cooldownMs", "片段治理冷却（毫秒）", 30000, 1000, 300000),
+    ] {
+        fields.push(serde_json::json!({
+            "key": format!("experiments.contextPruningLimits.{name}"), "label": label, "kind": "number",
+            "default": default.to_string(), "min": minimum, "max": maximum, "required": false,
+            "showIf": {"field":"experiments.contextPruning","equals":true},
+            "help":"硬上限只能收紧；未知用量继续占用，不因取消、重启、恢复或切换页面退款。治理限额不是额外执行或费用授权。"
+        }));
+    }
     fields.push(serde_json::json!({
         "key": "experiments.connectionFabric.enabled", "label": "统一连接层（实验性）", "kind": "boolean",
         "default": "false", "required": false, "primary": true,

@@ -1,5 +1,5 @@
 /** Instance-level connections and capabilities. Agent rules live in agent settings. */
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Button, Form, Input, Modal, Select, Spin, Tabs, message,
 } from "antd";
@@ -11,6 +11,7 @@ import { api, KEY_MASK, KEY_CLEAR, type ClientIdentity, type LlmProfile, type Ll
 import { putTestRecord } from "../../testLog";
 import { PageHeader } from "../../components/PageHeader";
 import { SettingsDialog } from "../../components/SettingsDialog";
+import { ReadState, ScopeBadge } from "../../components/PageState";
 import { useT } from "../../i18n/core";
 
 /** 厂商预设：选中即填端点、协议与常用模型名（模型名可在表单里改） */
@@ -44,6 +45,9 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
   const [editorSection, setEditorSection] = useState("connection");
   const dirty = modal && watched !== baseline;
   const profiles = useMemo(() => info?.profiles ?? [], [info]);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const loadSequence = useRef(0);
+  const submitPending = useRef(false);
 
   /** 拉取端点可用模型：编辑态按档案 id（沿用已存密钥）；新建态用表单当前端点 + 首行明文密钥。
    *  拉取成功后弹选择窗，勾选的模型才合入表单清单（保留既有行的能力标记，仅补缺）。 */
@@ -127,18 +131,22 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
   };
 
   const load = useCallback(async () => {
+    const request = ++loadSequence.current;
     setLoading(true);
     try {
-      setInfo(await api.llmProfiles());
+      const next = await api.llmProfiles();
+      if (request !== loadSequence.current) return;
+      setInfo(next); setLoadError(null);
     } catch (error) {
-      message.error(String(error));
+      if (request === loadSequence.current) setLoadError(String(error));
     } finally {
-      setLoading(false);
+      if (request === loadSequence.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     if (active) void load();
+    return () => { ++loadSequence.current; };
   }, [load, active]);
 
   const openCreate = () => {
@@ -191,6 +199,8 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
   };
 
   const submit = async () => {
+    if (submitPending.current) return;
+    submitPending.current = true;
     // 校验规则用 validateFields；取值用 getFieldsValue(true)——
     // 掩码行的 keep 无控件绑定，validateFields 只返回已注册字段会把它丢掉
     try {
@@ -198,6 +208,7 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
     } catch (error) {
       const first = (error as { errorFields?: { name: (string | number)[] }[] }).errorFields?.[0]?.name?.[0];
       setEditorSection(first === "models" || first === "model" ? "catalog" : first === "clientIdentity" || first === "clientHeaders" ? "identity" : first === "fallback" ? "advanced" : "connection");
+      submitPending.current = false;
       return;
     }
     const v = form.getFieldsValue(true);
@@ -248,6 +259,7 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
     } catch (e) {
       message.error(t("common.saveFailed", { err: String(e) }));
     } finally {
+      submitPending.current = false;
       setSaving(false);
     }
   };
@@ -314,12 +326,14 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
         en="MODELS"
         title={t("nav.models")}
         desc={t("ux.modelsDescription")}
+        scope={<ScopeBadge source="instance">{t("scope.modelsHint")}</ScopeBadge>}
         actions={<>
           {tab === "providers" && <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>{t("models.add")}</Button>}
           {tab === "providers" && <Button icon={<ApiOutlined />} onClick={() => void test(undefined)} loading={testing === "__resolved__"}>{t("models.testGlobal")}</Button>}
           <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()} aria-label={t("common.refresh")} />
         </>}
       />
+      <ReadState loading={loading} hasData={Boolean(info)} error={loadError} onRetry={() => void load()} />
       <Tabs className="settings-page-tabs" activeKey={tab} onChange={(next) => setTab(next as Tab)} items={[
         { key: "providers", label: <>{t("models.tabProviders")} <span className="settings-count">{profiles.length}</span></>, children:
           <Spin classNames={{ root: "provider-workspace-loading" }} spinning={loading}><ProviderWorkspace profiles={profiles} active={info?.active} testing={testing} onEdit={openEdit}

@@ -47,7 +47,16 @@ impl LocalRegistry {
     }
 
     pub fn active_group_meta(&self) -> Option<GroupMeta> {
-        self.group_meta(&self.active_group())
+        let id = self.active_group();
+        let current = self.group_meta(&id)?;
+        let snapshot = round_scope_decl::ROUND_GROUP_META.try_with(Clone::clone).ok().flatten();
+        if let Some(mut snapshot) = snapshot.filter(|snapshot| snapshot.id == id) {
+            // 旧会话类型保持，但旧自优化开关不能恢复当前已撤销的管理权限。
+            if !current.self_optimize_enabled() || current.group_type == crate::types::GroupType::Peer {
+                snapshot.self_optimize = None;
+            }
+            Some(snapshot)
+        } else { Some(current) }
     }
 
     pub fn set_active_group(&self, gid: &str) -> anyhow::Result<()> {
@@ -62,6 +71,7 @@ impl LocalRegistry {
     /// 组改名（group-rename）：仅改显示名；组 id 与编成目录不动，落盘 group.json。
     /// 内置组同样放行——「定义受保护」指编成（增删个体），组元数据（名称/模型/工作区）向来可编辑。
     pub fn rename_group(&self, gid: &str, name: &str) -> anyhow::Result<GroupMeta> {
+        let _admission = self.group_mutation_guard(gid)?;
         let name = name.trim();
         if name.is_empty() {
             anyhow::bail!("组名不能为空");
@@ -77,8 +87,10 @@ impl LocalRegistry {
     /// 自我优化开关（group-self-optimize）：开启后主智能体可经 agent_manage
     /// 自行增删改本组子个体（编成保护按此口径放宽）；落盘 group.json。
     pub fn set_group_self_optimize(&self, gid: &str, enabled: bool) -> anyhow::Result<GroupMeta> {
+        let _admission = self.group_mutation_guard(gid)?;
         let mut groups = self.groups.write();
         let g = groups.get_mut(gid).context("组不存在")?;
+        anyhow::ensure!(!enabled || g.meta.group_type != crate::types::GroupType::Peer, "平级协作不授予自动修改编成权");
         g.meta.self_optimize = if enabled { Some(true) } else { None };
         let meta_path = g.dir.join("group.json");
         std::fs::write(&meta_path, serde_json::to_string_pretty(&g.meta)?)?;
@@ -88,8 +100,12 @@ impl LocalRegistry {
     /// 组改 id（group-rename 的 id 侧）：编成目录整体改名 + 内存键迁移。
     /// 硬约束：新 id 合法且未被占用；激活组不可改（active_group 落盘引用随目录失效）。
     /// 会话/记忆等外部引用由 Core 层（rename_group_refs）在本方法成功后迁移。
-    /// 返回迁移前的旧 id 调用方不需要——本方法内部已自洽；Err 时零落盘副作用。
+    /// 目录改名之前失效旧学习代际；I/O失败可能已有部分变更，不宣称事务或自动重试。
     pub fn change_group_id(&self, old_id: &str, new_id: &str) -> anyhow::Result<GroupMeta> {
+        let coordination = self.learning_mutation_lock()?;
+        let _mutation = coordination.lock();
+        let runs = self.group_runs.lock();
+        anyhow::ensure!(runs.get(old_id).copied().unwrap_or(0) == 0, "组任务运行中不能更改组id");
         let new_id = new_id.trim();
         if new_id == old_id {
             // 幂等：同 id 直接返回现元数据
@@ -105,11 +121,14 @@ impl LocalRegistry {
         if groups.contains_key(new_id) {
             anyhow::bail!("组已存在: {new_id}");
         }
-        let mut g = groups.remove(old_id).context("组不存在")?;
+        let g = groups.get_mut(old_id).context("组不存在")?;
         // 目录整体改名（组内 SOUL/MEMORY/agents/prompts 全部随迁）
         let new_dir = self.dir.join("groups").join(new_id);
         if new_dir.exists() {
             anyhow::bail!("目标编成目录已存在: {}", new_dir.display());
+        }
+        for id in g.defs.keys() {
+            self.retire_learning_registration_locked(old_id, Some(&g.meta.created_at), id)?;
         }
         std::fs::rename(&g.dir, &new_dir).with_context(|| {
             format!(
@@ -122,6 +141,7 @@ impl LocalRegistry {
         g.meta.id = new_id.to_string();
         let meta_path = g.dir.join("group.json");
         std::fs::write(&meta_path, serde_json::to_string_pretty(&g.meta)?)?;
+        let g = groups.remove(old_id).context("原组存储身份丢失")?;
         groups.insert(new_id.to_string(), g);
         Ok(groups.get(new_id).context("组不存在")?.meta.clone())
     }
@@ -341,6 +361,9 @@ impl LocalRegistry {
             Some(id) => anyhow::bail!("非法组 id: {id}（仅允许字母/数字/-/_，≤48 字符）"),
             None => format!("g-{}", &crate::types::new_id()[..8]),
         };
+        let coordination = self.learning_mutation_lock()?;
+        let _mutation = coordination.lock();
+        let _admission = self.group_mutation_guard(&gid)?;
         let mut groups = self.groups.write();
         if groups.contains_key(&gid) {
             anyhow::bail!("组已存在: {gid}");
@@ -349,8 +372,10 @@ impl LocalRegistry {
             anyhow::bail!("组名不能为空");
         }
         let gdir = self.dir.join("groups").join(&gid);
+        anyhow::ensure!(!gdir.exists(), "组目录已存在但未登记；禁止覆盖，须先人工核验");
         std::fs::create_dir_all(&gdir)?;
         let meta = GroupMeta {
+            group_type: Default::default(),
             id: gid.clone(),
             name: name.trim().to_string(),
             description: description.trim().to_string(),
@@ -373,18 +398,24 @@ impl LocalRegistry {
 
     /// 删除自定义组（内置组与激活组不可删）
     pub fn delete_group(&self, gid: &str) -> anyhow::Result<()> {
+        let coordination = self.learning_mutation_lock()?;
+        let _mutation = coordination.lock();
+        let runs = self.group_runs.lock();
+        anyhow::ensure!(runs.get(gid).copied().unwrap_or(0) == 0, "组任务运行中不能删除组");
         if gid == "exmachina" || self.group_meta(gid).map(|m| m.builtin).unwrap_or(false) {
             anyhow::bail!("内置组不可删除");
         }
         if self.active_group() == gid {
             anyhow::bail!("激活组不可删除，请先切换到其他组");
         }
-        if !self.groups.read().contains_key(gid) {
-            anyhow::bail!("组不存在: {gid}");
+        let mut groups = self.groups.write();
+        let group = groups.get(gid).context("组不存在")?;
+        for id in group.defs.keys() {
+            self.retire_learning_registration_locked(gid, Some(&group.meta.created_at), id)?;
         }
         let gdir = self.dir.join("groups").join(gid);
         std::fs::remove_dir_all(gdir)?;
-        self.groups.write().remove(gid);
+        groups.remove(gid);
         Ok(())
     }
 
@@ -396,6 +427,7 @@ impl LocalRegistry {
 
     /// 导出组为 bundle：组元信息 + 全部个体定义 + 提示词正文（一条 JSON 可分享）
     pub fn export_group(&self, gid: &str) -> anyhow::Result<serde_json::Value> {
+        let _admission = self.group_mutation_guard(gid)?;
         let groups = self.groups.read();
         let g = groups.get(gid).context("组不存在")?;
         let mut agents: Vec<serde_json::Value> = Vec::new();
@@ -408,8 +440,10 @@ impl LocalRegistry {
             } else {
                 g.dir.join("prompts").join(&d.prompt_file)
             };
-            if let Ok(text) = std::fs::read_to_string(&pp) {
-                prompts.insert(d.prompt_file.clone(), serde_json::Value::String(text));
+            match std::fs::read_to_string(&pp) {
+                Ok(text) => { prompts.insert(d.prompt_file.clone(), serde_json::Value::String(text)); }
+                Err(error) if g.meta.group_type == crate::types::GroupType::Peer => return Err(error).context("平级组提示词不可读，拒绝导出不完整bundle"),
+                Err(_) => (),
             }
         }
         agents.sort_by(|a, b| {
@@ -419,13 +453,9 @@ impl LocalRegistry {
         });
         Ok(serde_json::json!({
             "schema": "exmachina.group-bundle",
-            "version": 1,
-            "group": {
-                "id": gid,
-                "name": g.meta.name,
-                "description": g.meta.description,
-                "primary": g.meta.primary,
-            },
+            "version": if g.meta.group_type == crate::types::GroupType::Peer { 2 } else { 1 },
+            "capability": if g.meta.group_type == crate::types::GroupType::Peer { Some("peer-agent-groups-v1") } else { None },
+            "group": g.meta,
             "agents": agents,
             "prompts": prompts,
         }))
@@ -442,6 +472,19 @@ impl LocalRegistry {
             "bundle 格式不符（缺少 schema 标记）"
         );
         let ginfo = bundle.get("group").context("bundle 缺少 group 字段")?;
+        let kind: crate::types::GroupType = serde_json::from_value(ginfo.get("groupType").cloned().unwrap_or(serde_json::json!("hierarchical")))?;
+        if kind == crate::types::GroupType::Peer {
+            anyhow::ensure!(bundle.get("version").and_then(|v| v.as_u64()) == Some(2)
+                && bundle.get("capability").and_then(|v| v.as_str()) == Some("peer-agent-groups-v1"), "平级组bundle须明确版本2与能力标记");
+            let mut meta: GroupMeta = serde_json::from_value(ginfo.clone())?;
+            meta.id = new_id.unwrap_or_else(|| format!("g-{}", &crate::types::new_id()[..8]));
+            let members: Vec<AgentDefinition> = serde_json::from_value(bundle.get("agents").context("bundle缺少agents")?.clone())?;
+            let prompts = bundle.get("prompts").and_then(|value| value.as_object()).cloned().unwrap_or_default();
+            anyhow::ensure!(members.iter().all(|member| prompts.get(&member.prompt_file).is_some_and(|value| value.is_string())),
+                "平级bundle必须包含每位成员的原提示词，不能用模板静默替代");
+            return self.publish_peer_group(meta, members, &prompts);
+        }
+        anyhow::ensure!(bundle.get("version").and_then(|v| v.as_u64()).unwrap_or(1) == 1, "不支持的组bundle版本");
         let name = ginfo
             .get("name")
             .and_then(|v| v.as_str())

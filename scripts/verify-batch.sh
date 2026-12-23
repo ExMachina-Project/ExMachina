@@ -3,6 +3,7 @@
 # 串联：Rust、隔离 e2e、两端类型与构建、浏览器交互回归。
 # 任一步失败即退出非零；全过打印各步耗时与总计。
 # 用法：scripts/verify-batch.sh [--skip-e2e]   # --skip-e2e 跳过 e2e（无数据库环境时）
+# 预装cargo-nextest 0.9.96（关闭自更新），不在验收脚本中更换runner/网络配置。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -34,7 +35,8 @@ run_step() {
 TOTAL_START=$(date +%s.%N)
 
 run_step "clippy -D warnings" cargo clippy --workspace --all-targets --locked -- -D warnings
-run_step "workspace 测试" cargo test --workspace --locked
+run_step "workspace 测试（逐用例隔离/串行/不重试）" npm run test:rust
+run_step "Rust documentation tests" npm run test:rust-doc
 if [ "$SKIP_E2E" != "--skip-e2e" ]; then
   run_step "e2e" cargo run -p exm-gateway --example e2e --locked
 else

@@ -16,6 +16,7 @@ pub const CONFIG_VERSION: u32 = 4;
 
 mod automation;
 mod client_identity;
+mod compaction_trigger;
 mod connection_fabric;
 mod exec_identity;
 mod llm;
@@ -25,6 +26,7 @@ mod security;
 
 pub use automation::*;
 pub use client_identity::*;
+pub use compaction_trigger::*;
 pub use connection_fabric::*;
 pub use exec_identity::*;
 pub use llm::*;
@@ -34,6 +36,9 @@ pub use security::*;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod profile_revision_tests;
 
 fn default_true() -> bool {
     true
@@ -280,7 +285,7 @@ struct LlmProfileFile {
     #[serde(default)]
     fallback: Option<String>,
     /// 模型清单（模型名 + 视觉/语音能力开关）
-    #[serde(default)]
+    #[serde(default, deserialize_with = "compaction_trigger::deserialize_stored_models")]
     models: Option<Vec<ModelEntry>>,
     /// 历史遗留：档案级嵌入模型（现由「记忆」页的语义检索设置管理）
     #[serde(default)]
@@ -311,6 +316,7 @@ impl LlmProfileFile {
         };
         LlmProfile {
             id: self.id,
+            revision: String::new(),
             name: self.name,
             base_url: self.base_url,
             api_key: self.api_key,
@@ -322,7 +328,7 @@ impl LlmProfileFile {
                 .models
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|m| !m.model.trim().is_empty())
+                .filter(|m| !m.model.trim().is_empty() || m.compaction_trigger.is_some())
                 .collect(),
             fallback: self.fallback,
         }
@@ -679,6 +685,7 @@ impl ExmConfig {
         if llm_profiles.is_empty() {
             llm_profiles.push(LlmProfile {
                 id: "default".into(),
+                revision: String::new(),
                 name: "默认".into(),
                 base_url: llm.base_url.clone(),
                 api_key: llm.api_key.clone(),
@@ -813,6 +820,17 @@ impl ExmConfig {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
+        self.save_with_durability(false)
+    }
+
+    /// 设备等不可重放提交使用；普通配置保存行为保持不变。
+    pub(crate) fn save_durable(&self) -> anyhow::Result<()> {
+        self.save_with_durability(true)
+    }
+
+    fn save_with_durability(&self, durable: bool) -> anyhow::Result<()> {
+        self.validate_model_compaction()?;
+        self.experiments.validate_context_policy()?;
         self.experiments.connection_fabric.validate()?;
         self.llm.client_identity.request_headers()?;
         for profile in &self.llm_profiles {
@@ -930,7 +948,28 @@ impl ExmConfig {
         if let Some(parent) = self.config_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&self.config_path, serde_json::to_string_pretty(&file)?)?;
+        let serialized = serde_json::to_string_pretty(&file)?;
+        if durable {
+            use std::io::Write;
+            let parent = self.config_path.parent().ok_or_else(|| anyhow::anyhow!("配置目录缺失"))?;
+            if let Ok(metadata) = std::fs::symlink_metadata(&self.config_path) {
+                anyhow::ensure!(metadata.is_file() && !metadata.file_type().is_symlink(), "设备配置不可为链接或特殊文件");
+            }
+            let temporary = parent.join(format!(".device-config-{}.tmp", uuid::Uuid::new_v4()));
+            let result = (|| -> anyhow::Result<()> {
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+                let mut handle = options.open(&temporary)?;
+                handle.write_all(serialized.as_bytes())?;
+                handle.sync_all()?;
+                std::fs::rename(&temporary, &self.config_path)?;
+                std::fs::File::open(parent)?.sync_all()?;
+                Ok(())
+            })();
+            if result.is_err() { let _ = std::fs::remove_file(&temporary); }
+            result?;
+        } else { std::fs::write(&self.config_path, serialized)?; }
         Ok(())
     }
 
@@ -959,6 +998,17 @@ fn read_config_file(path: &Path) -> ConfigFile {
 
 /// 版本迁移：低版本文件补齐新字段默认值后回写
 fn migrate_file(mut file: ConfigFile, path: &Path) -> ConfigFile {
+    if file.llm_profiles.as_ref().is_some_and(|profiles| {
+        let mut ids = std::collections::HashSet::new();
+        profiles.iter().any(|profile| {
+            !ids.insert(&profile.id) || profile.models.as_deref().is_some_and(|models| {
+                validate_compaction_models(models).is_err()
+                    || models.iter().any(|model| model.compaction_trigger.is_some_and(|trigger| !trigger.is_inherit()))
+            })
+        })
+    }) {
+        return file;
+    }
     // Retain invalid new configuration for an explicit startup error; never
     // serialize the loader's safe placeholders back over a user's input.
     if file

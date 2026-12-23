@@ -13,6 +13,12 @@ use serde_json::{json, Value};
 
 mod llm;
 mod model_routing;
+mod peer;
+mod context_pruning;
+mod instructions;
+mod devices;
+mod media;
+mod memory_graph_scope_repair;
 
 /// 单端点描述（清单条目）
 pub struct Endpoint {
@@ -148,6 +154,16 @@ pub fn endpoints() -> Vec<Endpoint> {
         Endpoint::new("get", "/api/sessions/:id/tokens", "token 用量统计"),
         Endpoint::new("get", "/api/sessions/:id/graph", "编排图（任务 DAG）"),
         Endpoint::new("get", "/api/sessions/:id/evidence", "证据链视图"),
+        Endpoint::new("get", "/api/sessions/:session/peer-runs", "列出原会话平级根摘要（管理身份及冻结项目）"),
+        Endpoint::new("get", "/api/sessions/:session/context-pruning", "只读片段投影、保护、批次与治理用量（零模型调用）"),
+        Endpoint::new("get", "/api/sessions/:session/context-pruning/fragments/:fragment", "显式展开原片段，不恢复缺失旧原文"),
+        Endpoint::new("post", "/api/sessions/:session/context-pruning/control", "按原会话版本固定/恢复片段或撤销治理批次"),
+        Endpoint::new("get", "/api/sessions/:session/instructions", "只读会话临时指令、来源、未提取输入和重开核对状态"),
+        Endpoint::new("get", "/api/sessions/:session/instructions/history", "只读临时指令完整版本历史，不提取或激活旧记录"),
+        Endpoint::new("post", "/api/sessions/:session/instructions/control", "按原会话版本修订/固定/撤销/恢复临时指令及管理任务作用域"),
+        Endpoint::new("get", "/api/sessions/:session/peer-runs/:run", "平级实例/任务板/消息/汇报者与项目写屏障"),
+        Endpoint::new("post", "/api/sessions/:session/peer-runs/:run/control", "按原根revision显式裁决，不自动重放"),
+        Endpoint::new("post", "/api/sessions/:session/peer-runs/:run/recover", "核验无宿主旧根并标记中断，不恢复模型或工具"),
         Endpoint::new("get", "/api/sessions/:id/snapshots", "轮次快照列表"),
         Endpoint::new("get", "/api/sessions/:id/archive", "归档视图"),
         Endpoint::new("post", "/api/sessions/:id/chat", "发送一轮对话"),
@@ -190,12 +206,12 @@ pub fn endpoints() -> Vec<Endpoint> {
         Endpoint::new(
             "get",
             "/api/learning/candidates",
-            "学习候选清单（状态过滤；候选绑定真实证据）",
+            "学习候选清单（状态过滤；候选绑定真实证据；转正回执含 commitUnconfirmed，账本关闭返回409/learning_commit_unconfirmed，禁止重放）",
         ),
         Endpoint::new(
             "post",
             "/api/learning/candidates/:id",
-            "学习候选人工裁决（approve/reject，一次定局）",
+            "学习候选人工裁决（approve/reject，一次定局；promotion含commitUnconfirmed/replayAllowed=false，载体或回执提交未知不得重试；账本提交未知返回409/learning_commit_unconfirmed）",
         ),
         // ---------------- 智能体与组
         Endpoint::new("get", "/api/agents", "智能体列表"),
@@ -215,6 +231,7 @@ pub fn endpoints() -> Vec<Endpoint> {
         Endpoint::new("get", "/api/groups/active", "当前活跃组"),
         Endpoint::new("put", "/api/groups/active", "切换活跃组"),
         Endpoint::new("put", "/api/groups/:id", "更新组"),
+        Endpoint::new("put", "/api/groups/:id/type", "显式转换组类型，仅作用于新会话"),
         Endpoint::new("delete", "/api/groups/:id", "删除组"),
         Endpoint::new("post", "/api/groups/:id/activate", "激活组"),
         Endpoint::new("get", "/api/groups/:id/agents", "组内智能体列表"),
@@ -302,13 +319,23 @@ pub fn endpoints() -> Vec<Endpoint> {
         ),
         Endpoint::new("post", "/api/memory/search", "记忆检索"),
         Endpoint::new("get", "/api/memory/stats", "记忆统计"),
+        Endpoint::new("get", "/api/memory/graph", "有界记忆图管理查询（只读，不提取/迁移）"),
+        Endpoint::new("post", "/api/memory/graph/edits", "冻结对象与版本CAS的图纠错（不改来源正文，不调用模型）"),
+        Endpoint::new("get", "/api/memory/graph/export", "显式管理范围内的完整引用闭包图备份（不同于旧来源JSONL）"),
+        Endpoint::new("get", "/api/memory/graph/status", "冻结管理范围的当前来源待处理/领取/完成/失败计数；只读零提取"),
+        Endpoint::new("get", "/api/memory/graph/source/{id}", "冻结管理范围核对当前来源权限后读取明确原版本；只读零提取"),
+        Endpoint::new("get", "/api/memory/graph/migration", "本地已登记隔离副本的只读预检与checkpoint；不接收文件路径"),
+        Endpoint::new("post", "/api/memory/graph/migration", "明确副本ID/对象/版本/摘要的单批接纳、暂停、继续或显式重开；零模型调用"),
+        Endpoint::new("post", "/api/memory/graph/reopen", "显式重开核验图提交状态（不重放变更或模型请求）"),
+        Endpoint::new("post", "/api/memory/graph/scope-repair/plan", "显式批准项目与完整目标版本的旧项目归属修复计划；零写入/模型调用"),
+        Endpoint::new("post", "/api/memory/graph/scope-repair/confirm", "逐来源确认后的专用归属修复；普通图更新不可借此搬域"),
         Endpoint::new("post", "/api/memory/reindex", "重建记忆索引"),
         Endpoint::new("post", "/api/memory/decay", "触发记忆衰减"),
         Endpoint::new("post", "/api/memory/render", "渲染浅层快照"),
         Endpoint::new("delete", "/api/memory/:id", "删除记忆"),
         Endpoint::new("put", "/api/memory/:id", "编辑记忆条目"),
         Endpoint::new("post", "/api/memory/:id/pin", "记忆置顶切换"),
-        Endpoint::new("get", "/api/memory/:id/versions", "记忆版本历史（含遗忘标记）"),
+        Endpoint::new("get", "/api/memory/:id/versions", "原子快照读取记忆版本及遗忘标记；正文投影不返回候选私域或登记代际"),
         Endpoint::new("post", "/api/memory/:id/rollback", "记忆回滚到历史版本（产生新版本）"),
         Endpoint::new("post", "/api/memory/:id/restore", "撤销遗忘（以被遗忘时的内容重建）"),
         Endpoint::new("get", "/api/memory/forgotten", "已遗忘记忆清单（可撤销；最近遗忘在前）"),
@@ -346,25 +373,26 @@ pub fn endpoints() -> Vec<Endpoint> {
         Endpoint::new("get", "/api/checkpoints", "检查点列表"),
         Endpoint::new("post", "/api/checkpoints/restore", "回滚到检查点"),
         // ---------------- 技能包
-        Endpoint::new("get", "/api/skills", "技能包列表"),
-        Endpoint::new("post", "/api/skills", "创建技能包"),
-        Endpoint::new("post", "/api/skills/import", "导入技能包"),
+        Endpoint::new("get", "/api/skills", "技能包列表（提交待核验关闭同根读写，返回409/skill_commit_unconfirmed，禁止重放）"),
+        Endpoint::new("post", "/api/skills", "创建或版本化更新技能包（提交未知返回409/skill_commit_unconfirmed）"),
+        Endpoint::new("post", "/api/skills/import", "导入技能包（同一版本链；提交未知返回409/skill_commit_unconfirmed）"),
         Endpoint::new(
             "get",
             "/api/skills/deleted",
-            "已删除技能清单（历史保留，可回滚恢复；最近删除在前）",
+            "已删除技能清单（历史保留；提交未知返回409/skill_commit_unconfirmed，不自动恢复）",
         ),
-        Endpoint::new("get", "/api/skills/:id/export", "导出技能包"),
-        Endpoint::new("delete", "/api/skills/:id", "删除技能包"),
+        Endpoint::new("get", "/api/skills/:id/export", "导出技能包（提交未知时返回409，不旁路关闭状态）"),
+        Endpoint::new("delete", "/api/skills/:id", "删除技能包（标记先耐久发布；提交未知返回409/skill_commit_unconfirmed）"),
+        Endpoint::new("put", "/api/skills/:id", "按expectedVersion编辑技能并保留冻结范围（版本冲突或提交未知返回409，禁止自动重试）"),
         Endpoint::new(
             "get",
             "/api/skills/:id/versions",
-            "技能版本历史（旧→新；已删除时 current 为 null）",
+            "技能版本历史（旧→新；已删除时 current 为 null；提交未知返回409）",
         ),
         Endpoint::new(
             "post",
             "/api/skills/:id/rollback",
-            "技能回滚（历史版本经同一校验成为新版本行）",
+            "技能回滚（历史版本经同一校验成为新版本行；提交未知返回409/skill_commit_unconfirmed）",
         ),
         // ---------------- 插件
         Endpoint::new("get", "/api/plugins", "插件列表"),
@@ -417,12 +445,34 @@ pub fn endpoints() -> Vec<Endpoint> {
             "/api/connections",
             "实例管理只读来源目录（search/kind/sourceKind/limit/offset/cursor；翻页使用nextCursor；不探测、不构成执行授权）",
         ),
+        Endpoint::new(
+            "put",
+            "/api/connections/:id/relations",
+            "实例管理展示关系CAS（connection完整引用/action=upsert|remove/relation/expectedRevision；409版本冲突；不授予执行权、不编辑来源或设备绑定）",
+        ),
         Endpoint::new("get", "/api/nexus/links", "拓扑连边列表"),
         Endpoint::new("post", "/api/nexus/links", "保存拓扑连边"),
         Endpoint::new("delete", "/api/nexus/links/:id", "删除拓扑连边"),
         Endpoint::new("post", "/api/nexus/links/:id/probe", "连边连通探测"),
         Endpoint::new("get", "/api/nexus/graph", "拓扑图数据"),
         Endpoint::new("put", "/api/nexus/edges", "编辑拓扑边"),
+        Endpoint::new("get", "/api/nexus/devices", "实验性物理设备目录（零探测）"),
+        Endpoint::new("post", "/api/nexus/devices/discover", "用户确认的一次有界设备发现"),
+        Endpoint::new("delete", "/api/nexus/devices/:id", "解绑独立物理设备"),
+        Endpoint::new("get", "/api/nexus/devices/:id/status", "设备状态（实验关闭时仅缓存）"),
+        Endpoint::new("post", "/api/nexus/devices/:id/pair", "确认配对并限定主体授权"),
+        Endpoint::new("post", "/api/nexus/devices/:id/grants", "授予原会话/Agent设备能力"),
+        Endpoint::new("post", "/api/nexus/devices/:id/revoke", "撤销设备授权并请求停止"),
+        Endpoint::new("post", "/api/nexus/devices/:id/connect", "显式连接物理设备"),
+        Endpoint::new("post", "/api/nexus/devices/:id/disconnect", "显式断开物理设备"),
+        Endpoint::new("post", "/api/nexus/devices/:id/camera-confirmation", "创建60秒一次性摄像头确认"),
+        Endpoint::new("post", "/api/nexus/devices/:id/actions/audio-play", "播放原会话登记音频"),
+        Endpoint::new("post", "/api/nexus/devices/:id/actions/camera-capture", "消费确认并采集单帧"),
+        Endpoint::new("post", "/api/nexus/devices/:id/actions/:request/cancel", "请求取消原设备活动"),
+        Endpoint::new("get", "/api/sessions/:id/media", "原会话媒体登记和确认清单（零外发）"),
+        Endpoint::new("post", "/api/sessions/:id/media", "媒体精确确认、单次发送或原请求核验"),
+        Endpoint::new("get", "/api/sessions/:id/media/asset", "认证后回读原会话真实媒体字节"),
+        Endpoint::new("get", "/api/sessions/:id/backend-jobs", "只读耐久后端作业，不重连或重放"),
         // ---------------- 剧本与自检
         Endpoint::new("get", "/api/playbooks", "剧本列表"),
         Endpoint::new("get", "/api/selfcheck", "系统自检"),
@@ -439,6 +489,12 @@ pub fn endpoints() -> Vec<Endpoint> {
     .into_iter()
     .map(llm::describe)
     .map(model_routing::describe)
+    .map(peer::describe)
+    .map(devices::describe)
+    .map(media::describe)
+    .map(memory_graph_scope_repair::describe)
+    .map(context_pruning::describe)
+    .map(instructions::describe)
     .collect()
 }
 
@@ -466,6 +522,12 @@ pub fn generate() -> Value {
         .as_object_mut()
         .unwrap()
         .extend(model_routing::schemas().as_object().unwrap().clone());
+    schemas.as_object_mut().unwrap().extend(peer::schemas().as_object().unwrap().clone());
+    schemas.as_object_mut().unwrap().extend(context_pruning::schemas().as_object().unwrap().clone());
+    schemas.as_object_mut().unwrap().extend(instructions::schemas().as_object().unwrap().clone());
+    schemas.as_object_mut().unwrap().extend(devices::schemas().as_object().unwrap().clone());
+    schemas.as_object_mut().unwrap().extend(media::schemas().as_object().unwrap().clone());
+    schemas.as_object_mut().unwrap().extend(memory_graph_scope_repair::schemas().as_object().unwrap().clone());
     let mut paths = serde_json::Map::new();
     for ep in endpoints() {
         let entry = paths
@@ -520,6 +582,11 @@ pub fn generate() -> Value {
                 | ("put", "/api/llm/active" | "/api/llm/capabilities")
         ) {
             op["responses"]["500"] = error_response("配置保存或运行时更新失败");
+        }
+        if (ep.method, ep.path) == ("post", "/api/llm/profiles") {
+            op["responses"]["409"] = error_response("读取版本缺失、过期或保存并发冲突；拒绝覆盖新配置，须显式重读，不自动重放");
+            op["responses"]["422"] = json!({"description":"JSON字段类型、空值或逐模型策略的闭合参数无效；未写入配置"});
+            op["responses"]["501"] = error_response("逐模型触发运行时未就绪；显式覆盖未保存");
         }
         if let Some(req) = ep.request {
             op["requestBody"] = req;
@@ -578,6 +645,17 @@ pub fn generate() -> Value {
                 }}}});
             }
         }
+        if ep.path == "/api/approvals" && ep.method == "get" {
+            op["description"] = json!("默认列出当前项目范围内全部对象的审批；省略 workspace 只返回无项目审批。target 仅过滤浏览，不改变原审批、会话归属或裁决权限；须先检查 /api/health.features 的 approval-target-v1。");
+            op["parameters"] = json!([
+                {"name": "status", "in": "query", "schema": {"type": "string"}, "description": "pending/approved/executed/denied/failed；省略返回全部状态"},
+                {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 50}},
+                {"name": "workspace", "in": "query", "schema": {"type": "string"}, "description": "固定项目绝对目录；须与连接项目一致"},
+                {"name": "target", "in": "query", "schema": {"type": "string"}, "description": "组 ID 或 single:<id>；根据审批原会话过滤，无效对象返回400，不回落全局 active"}
+            ]);
+            op["responses"]["400"] = error_response("对象或项目参数无效");
+            op["responses"]["403"] = error_response("实例鉴权或项目访问被拒绝");
+        }
         if ep.path.starts_with("/api/collaborations") {
             let mut parameters = vec![
                 json!({"name": "X-Exm-Workspace", "in": "header", "required": true,
@@ -606,6 +684,12 @@ pub fn generate() -> Value {
                 op["responses"]["409"] = error_response("轮次或成员状态冲突");
             }
         }
+        peer::decorate_operation(ep.method, ep.path, &mut op);
+        context_pruning::decorate_operation(ep.path, &mut op);
+        instructions::decorate_operation(ep.path, &mut op);
+        devices::decorate_operation(ep.path, &mut op);
+        media::decorate_operation(ep.path, ep.method, &mut op);
+        memory_graph_scope_repair::decorate_operation(ep.path, &mut op);
         entry[ep.method] = op;
     }
     json!({
@@ -629,6 +713,10 @@ pub fn generate() -> Value {
                     "type": "http",
                     "scheme": "bearer",
                     "description": "Authorization: Bearer <实例访问密钥>；与 X-Auth-Key 等价。",
+                },
+                "legacyAssetKey": {
+                    "type": "apiKey", "in": "query", "name": "key",
+                    "description": "仅限GET /api/asset与/api/asset/download的历史浏览器子资源；仍需原会话和耐久来源，不适用于媒体管理或其他API。",
                 }
             },
             "schemas": schemas,

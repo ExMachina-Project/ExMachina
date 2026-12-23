@@ -1,6 +1,6 @@
 //! 显式连接关系与来源编辑委托；不会修改来源配置、设备配对、Agent 绑定或 grant。
 //!
-//! 单个 Core 对同一 root 持有一个 service，所有调用者共享其 clone/Arc；Mutex 覆盖
+//! 同进程同一规范化 root 的 open/clone 共享一个 service；Mutex 覆盖
 //! 关系 CAS、克隆、FsDb 单文档提交及内存替换。写盘失败不发布内存值。此处不是
 //! 跨进程事务或掉电持久性协议，存储保证沿用 FsDb；不得并行打开独立写者。
 //!
@@ -17,15 +17,16 @@ use crate::fsdb::FsDb;
 use anyhow::{ensure, Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, Weak};
 
 pub const CONNECTION_RELATION_SCHEMA_VERSION: u16 = 1;
 const COLLECTION: &str = "connection_relations";
 const DOCUMENT_ID: &str = "state";
 const MAX_RELATION_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RELATION_RECORDS: usize = 4096; // 含 tombstone，不自动裁掉历史 ID。
 
 /// 仅供原来源服务分派的编辑目标，不是 URL、执行命令、配置正文或授权票据。
 ///
@@ -182,6 +183,7 @@ impl RelationDocument {
     }
 
     fn validate(&self) -> Result<()> {
+        ensure!(self.relations.len() <= MAX_RELATION_RECORDS, "关系记录超过存储上限");
         ensure!(
             self.schema_version == CONNECTION_RELATION_SCHEMA_VERSION,
             "不支持的连接关系 schemaVersion"
@@ -236,7 +238,9 @@ struct RelationServiceInner {
     document: Mutex<RelationDocument>,
 }
 
-/// clone 共享同一锁和已提交值。Core 须保证同一 root 只有一个独立 service 写者。
+static OPEN_RELATION_STORES: OnceLock<Mutex<HashMap<PathBuf, Weak<RelationServiceInner>>>> = OnceLock::new();
+
+/// 同一进程的 open/clone 共享同一锁和已提交值；不支持跨进程多写者。
 #[derive(Clone)]
 pub struct ConnectionRelationService {
     inner: Arc<RelationServiceInner>,
@@ -246,17 +250,18 @@ impl ConnectionRelationService {
     /// 打开既有单文档；缺失才视为空，损坏/未知版本不得静默重置。
     /// 不需要原来源句柄，不启动进程、不探测网络，也不恢复任何执行授权。
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
-        let db = FsDb::open(root)?;
-        let document = db
-            .get::<RelationDocument>(COLLECTION, DOCUMENT_ID)?
-            .unwrap_or_else(RelationDocument::empty);
+        let canonical_root = FsDb::open(root)?.root().canonicalize()?;
+        let mut stores = OPEN_RELATION_STORES.get_or_init(Mutex::default).lock();
+        stores.retain(|_, store| store.strong_count() > 0);
+        if let Some(inner) = stores.get(&canonical_root).and_then(Weak::upgrade) {
+            return Ok(Self { inner });
+        }
+        let db = FsDb::open(&canonical_root)?;
+        let document = Self::read_document(&canonical_root)?;
         document.validate()?;
-        Ok(Self {
-            inner: Arc::new(RelationServiceInner {
-                db,
-                document: Mutex::new(document),
-            }),
-        })
+        let inner = Arc::new(RelationServiceInner { db, document: Mutex::new(document) });
+        stores.insert(canonical_root, Arc::downgrade(&inner));
+        Ok(Self { inner })
     }
 
     /// Read the existing relation document without creating a database, collection directory,
@@ -266,8 +271,18 @@ impl ConnectionRelationService {
         root: impl AsRef<Path>,
         registry: &RegistrationRegistry,
     ) -> Result<Vec<ConnectionRelationView>> {
+        let document = Self::read_document(root.as_ref())?;
+        document.validate_instance(registry)?;
+        Ok(document
+            .relations
+            .iter()
+            .filter(|record| !record.removed)
+            .filter_map(|record| ConnectionRelationView::current(registry, &record.relation))
+            .collect())
+    }
+
+    fn read_document(root: &Path) -> Result<RelationDocument> {
         let path = root
-            .as_ref()
             .join(COLLECTION)
             .join(format!("{DOCUMENT_ID}.json"));
         let mut options = std::fs::OpenOptions::new();
@@ -279,7 +294,7 @@ impl ConnectionRelationService {
         }
         let file = match options.open(&path) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(RelationDocument::empty()),
             Err(error) => return Err(error.into()),
         };
         anyhow::ensure!(file.metadata()?.is_file(), "关系文档不是普通文件");
@@ -295,13 +310,14 @@ impl ConnectionRelationService {
             "关系文档超过读取上限"
         );
         let document: RelationDocument = serde_json::from_slice(&bytes)?;
-        document.validate_instance(registry)?;
-        Ok(document
-            .relations
-            .iter()
-            .filter(|record| !record.removed)
-            .filter_map(|record| ConnectionRelationView::current(registry, &record.relation))
-            .collect())
+        document.validate()?;
+        Ok(document)
+    }
+
+    /// 管理 CAS 的旧端点可见性检查，包含 tombstone；不可直接对查询者暴露。
+    pub(crate) fn stored_relation(&self, relation_id: &str) -> Option<ConnectionRelation> {
+        self.inner.document.lock().relations.iter().find(|record| record.relation.id() == relation_id)
+            .map(|record| record.relation.clone())
     }
 
     /// 创建用 expected_revision=0 且候选 revision=1；更新必须提交当前 revision+1。
@@ -350,6 +366,7 @@ impl ConnectionRelationService {
             next.relations.push(record);
         }
         next.validate()?;
+        ensure!(serde_json::to_vec_pretty(&next)?.len() <= MAX_RELATION_DOCUMENT_BYTES, "关系文档超过存储上限");
         self.inner.db.put(COLLECTION, DOCUMENT_ID, &next)?;
         *document = next;
         Ok(relation)
@@ -390,6 +407,7 @@ impl ConnectionRelationService {
             removed: true,
         };
         next.validate()?;
+        ensure!(serde_json::to_vec_pretty(&next)?.len() <= MAX_RELATION_DOCUMENT_BYTES, "关系文档超过存储上限");
         self.inner.db.put(COLLECTION, DOCUMENT_ID, &next)?;
         *document = next;
         Ok(revision)
@@ -721,6 +739,33 @@ mod tests {
                 .relation(),
             &updated
         );
+    }
+
+    #[test]
+    fn independent_opens_share_the_canonical_writer_without_creating_missing_relation_paths() {
+        let root = TempRoot::new();
+        let mut registry = RegistrationRegistry::new(INSTANCE).unwrap();
+        let (software, ai) = pair(&mut registry, "account-a", "project-a");
+        let first = ConnectionRelationService::open(&root.0).unwrap();
+        let second = ConnectionRelationService::open(root.0.join(".")).unwrap();
+        assert!(Arc::ptr_eq(&first.inner, &second.inner));
+        assert!(!root.0.join(COLLECTION).exists(), "opening a missing relation document must not create its collection");
+        let edge = relation(&software, &ai);
+        first.upsert(&registry, edge.clone(), 0).unwrap();
+        let updated = edge.revised(1, ConnectionRelationKind::ProvidedBy, ai, software).unwrap();
+        second.upsert(&registry, updated.clone(), 1).unwrap();
+        assert!(first.upsert(&registry, updated.clone(), 1).is_err());
+        assert_eq!(first.get(&registry, edge.id()).unwrap().unwrap().relation(), &updated);
+    }
+
+    #[test]
+    fn oversized_relation_document_is_rejected_before_unbounded_decode() {
+        let root = TempRoot::new();
+        std::fs::create_dir_all(root.0.join(COLLECTION)).unwrap();
+        let file = std::fs::File::create(root.document_path()).unwrap();
+        file.set_len(MAX_RELATION_DOCUMENT_BYTES as u64 + 1).unwrap();
+        assert!(ConnectionRelationService::open(&root.0).is_err());
+        assert_eq!(std::fs::metadata(root.document_path()).unwrap().len(), MAX_RELATION_DOCUMENT_BYTES as u64 + 1);
     }
 
     #[test]

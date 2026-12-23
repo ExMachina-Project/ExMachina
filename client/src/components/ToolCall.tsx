@@ -132,7 +132,7 @@ function TerminalView({ c }: { c: ToolCallItem }): React.ReactElement | null {
 
 /** 单条工具卡：状态图标 + 摘要行 + 可展开详情（参数 / 结果 / diff / 截图 / 回滚） */
 export function ToolCallCard({ c, sessionId, turn }: { c: ToolCallItem; sessionId?: string; turn?: number }): React.ReactElement {
-  const { api, assetUrl } = useClientServices();
+  const { api, t } = useClientServices();
   const [open, setOpen] = useState(false);
   const [rolling, setRolling] = useState(false);
   const [rolled, setRolled] = useState(false);
@@ -205,11 +205,7 @@ export function ToolCallCard({ c, sessionId, turn }: { c: ToolCallItem; sessionI
           {isEdit && <DiffView c={c} />}
           {c.tool === "terminal" && <TerminalView c={c} />}
           {c.images && c.images.length > 0 && (
-            <div className="tool-shots">
-              {c.images.map((p, i) => (
-                <img key={i} src={assetUrl(p, sessionId)} alt={`screenshot-${i + 1}`} className="tool-shot" loading="lazy" />
-              ))}
-            </div>
+            <div className="tool-media-registration" role="note">{t("media.registeredHint")}</div>
           )}
           {Object.keys(c.args ?? {}).length > 0 && !isEdit && (
             <pre className="tool-args">{JSON.stringify(c.args, null, 2).slice(0, 2000)}</pre>

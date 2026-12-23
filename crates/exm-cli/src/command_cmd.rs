@@ -11,8 +11,8 @@ use exm_core::Core;
 use serde_json::Value;
 use std::sync::Arc;
 
-pub(crate) fn is_extension(name: &str) -> bool {
-    name.starts_with("plugin.") || name.starts_with("skill.")
+pub(crate) fn is_service_command(name: &str) -> bool {
+    name.starts_with("plugin.") || name.starts_with("skill.") || name.starts_with("peer.") || name.starts_with("context.prune.") || name.starts_with("instructions.")
 }
 
 fn local_context(entry: CommandEntry, session: Option<&str>) -> CommandTransportContext {
@@ -75,6 +75,18 @@ pub(crate) fn command_directory(
     let registry = crate::cli_command_registry()?;
     let query = context.directory_query(None, false);
     let mut snapshot = registry.query(&query);
+    if let Ok(instructions) = core.instruction_memory_directory(&context) {
+        snapshot.entries.retain(|entry| !entry.descriptor.name.starts_with("instructions."));
+        snapshot.entries.extend(instructions.entries);
+    }
+    if let Ok(pruning) = core.context_pruning_directory(&context) {
+        snapshot.entries.retain(|entry| !entry.descriptor.name.starts_with("context.prune."));
+        snapshot.entries.extend(pruning.entries);
+    }
+    if let Ok(peer) = core.peer_command_directory(&context) {
+        snapshot.entries.retain(|entry| !entry.descriptor.name.starts_with("peer."));
+        snapshot.entries.extend(peer.entries);
+    }
     match core.extension_command_directory(&context, ToolScope::Computer) {
         Ok(dynamic) => {
             snapshot.entries.extend(dynamic.entries);
@@ -188,13 +200,13 @@ pub(crate) async fn execute(
     raw_args: &str,
     format: CommandOutputFormat,
 ) -> CommandResult {
-    let context = local_context(entry, session);
+    let mut context = local_context(entry, session);
     let mut request = CommandRequest {
         protocol_version: COMMAND_PROTOCOL_VERSION,
         request_id: exm_core::types::new_id(),
         command: name.into(),
         command_version: version,
-        args: Value::Null,
+        args: if name.starts_with("peer.") || name.starts_with("context.prune.") || name.starts_with("instructions.") { serde_json::json!({}) } else { Value::Null },
         session: context.session.clone(),
         project: None,
         flow: None,
@@ -210,11 +222,21 @@ pub(crate) async fn execute(
                 return CommandResult::failure(
                     &request,
                     CommandErrorCategory::InvalidArgs,
-                    "扩展命令参数必须是合法的 JSON 对象",
+                    "命令参数必须是合法的 JSON 对象",
                     None,
                 )
             }
         }
+    }
+    if name.starts_with("peer.") || name.starts_with("context.prune.") || name.starts_with("instructions.") {
+        let workspace = session.and_then(|id| core.store.get_session(id).ok().flatten()).and_then(|bound| bound.workspace);
+        let Some(workspace) = workspace else {
+            return CommandResult::failure(&request, CommandErrorCategory::NotFound, "平级命令须显式绑定原根会话及其冻结项目；不使用cwd或侧栏补归属", None);
+        };
+        context.project = Some(workspace.clone()); request.project = Some(workspace);
+        if name.starts_with("instructions.") { return core.execute_instruction_command(request, &context).await; }
+        if name.starts_with("context.prune.") { return core.execute_context_pruning_command(request, &context).await; }
+        return core.execute_peer_command(request, &context).await;
     }
     core.execute_extension_command(request, &context, ToolScope::Computer)
         .await
@@ -230,7 +252,7 @@ pub(crate) struct ReportedCommandFailure;
 
 impl std::fmt::Display for ReportedCommandFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("扩展命令执行失败")
+        f.write_str("命令执行失败或完成审计待核验；不自动重放")
     }
 }
 

@@ -1,5 +1,7 @@
 import { tr } from "../i18n/core";
 import { gatewayAssetUrl } from "../../../client/src/api/core";
+import { deviceError } from "../../../client/src/api/devices";
+import { mediaError } from "../../../client/src/api/media";
 export * from "../../../client/src/api/core";
 
 /** WebUI 只管理托管当前页面的实例；独立应用使用 client/ 的隔离连接。
@@ -17,11 +19,20 @@ export function authHeaders(): Record<string, string> {
   return key ? { "X-Auth-Key": key } : {};
 }
 
-export async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(`${serverBase()}/api${path}`, {
-    headers: { "Content-Type": "application/json", ...authHeaders() },
-    ...init,
-  });
+export async function req<T>(path: string, init?: RequestInit, responseType: "json" | "text" = "json"): Promise<T> {
+  // 资源页不再由侧栏门控重挂载；每个显式查询自行拒绝会忽略 target 的旧网关。
+  if (new URL(path, location.origin).searchParams.has("target")) {
+    await requireFeature(path.startsWith("/approvals?") ? "approval-target-v1" : "operation-scope-v1");
+  }
+  const headers = new Headers(init?.headers);
+  headers.set("Content-Type", "application/json");
+  Object.entries(authHeaders()).forEach(([key, value]) => headers.set(key, value));
+  const resp = await fetch(`${serverBase()}/api${path}`, { ...init, headers });
+  if (resp.status !== 200 && path.startsWith("/nexus/devices")) throw deviceError(await resp.json().catch(() => null), resp.status);
+  if (resp.status !== 200 && path === "/nexus/graph" && headers.has("X-Exm-Workspace")) {
+    throw deviceError(await resp.json().catch(() => null), resp.status);
+  }
+  if (!resp.ok && /^\/sessions\/[^/]+\/media(?:[/?]|$)/.test(path)) throw mediaError(await resp.json().catch(() => null), resp.status);
   if (resp.status === 401) {
     // 密钥失效才清键回登录门；无 key 的 401 = 未登录（dev 源首访 / 角标预热早于
     // 登录门），不 reload——否则挂载期轮询（approvals/flows 角标）会触发
@@ -45,7 +56,19 @@ export async function req<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(msg);
   }
-  return (await resp.json()) as T;
+  return (responseType === "text" ? await resp.text() : await resp.json()) as T;
+}
+
+const featureChecks = new Map<string, Promise<void>>();
+export function requireFeature(feature: string): Promise<void> {
+  const key = `${accessKey()}:${feature}`;
+  const existing = featureChecks.get(key);
+  if (existing) return existing;
+  const request = req<{ features?: string[] }>("/health").then((health) => {
+    if (!health.features?.includes(feature)) throw new Error(tr("operation.unsupported"));
+  }).finally(() => { featureChecks.delete(key); });
+  featureChecks.set(key, request);
+  return request;
 }
 
 /** 工作区资产 URL（computer 截图 / 工具输出预览）：<img> 无法带请求头，密钥走查询参数 */

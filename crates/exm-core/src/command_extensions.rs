@@ -195,7 +195,12 @@ impl Core {
             experiments.dynamic_compaction,
             experiments.sliding_context_window,
             experiments.meta_agent,
+            experiments.context_pruning,
         );
+        let mut specs = specs;
+        if let (Some(def), Some(session)) = (def.as_ref(), session_id) {
+            specs.extend(tools.device_tool_specs(&def.identifier, session, &allowlist));
+        }
         let dispatched: std::collections::HashSet<&str> =
             specs.iter().map(|s| s.name.as_str()).collect();
         for tool in crate::types::ToolName::all() {
@@ -236,6 +241,9 @@ impl Core {
             } else {
                 // allowlist 过审但未下发：按 ready 门逐一归因
                 let (status, reason) = match tool {
+                    crate::types::ToolName::DeviceAudioPlay | crate::types::ToolName::DeviceCameraCapture => (
+                        CapabilityStatus::MissingDependency, "设备实验、明确主体/原会话grant、适配器或视觉能力未就绪；摄像头仍需逐次确认".into(),
+                    ),
                     crate::types::ToolName::WebSearch if !tools.search_ready() => (
                         CapabilityStatus::MissingDependency,
                         "联网搜索后端未配置".into(),
@@ -281,13 +289,16 @@ impl Core {
                     }
                     crate::types::ToolName::ContextCompact
                         if !experiments.dynamic_compaction
-                            || experiments.sliding_context_window =>
+                            || experiments.sliding_context_window || experiments.context_pruning =>
                     {
                         (
                             CapabilityStatus::MissingDependency,
-                            "实验开关未开或与滑动窗口互斥".into(),
+                            "旧动态压缩未开启，或与滑动/片段投影策略互斥".into(),
                         )
                     }
+                    crate::types::ToolName::ContextView | crate::types::ToolName::ContextPrune if !experiments.context_pruning => (
+                        CapabilityStatus::MissingDependency, "contextPruning实验未开启；片段工具还需本执行独立视图".into(),
+                    ),
                     crate::types::ToolName::MetaObserve
                     | crate::types::ToolName::MetaPropose
                     | crate::types::ToolName::MetaBuild
@@ -415,7 +426,7 @@ impl Core {
                 .require_plugin_execution_capability(&descriptor.name, capability)
                 .map_err(|_| error(CommandErrorCategory::Internal, "扩展命令装配失败"))?;
         }
-        let skills = self.registry.load_skills_readonly().unwrap_or_else(|_| {
+        let skills = crate::skill_selection::skills_for_session(&self.registry, &self.store, context.session.as_deref()).unwrap_or_else(|_| {
             registry.push_diagnostic(CommandRegistryDiagnostic {
                 severity: CommandDiagnosticSeverity::Error,
                 category: CommandErrorCategory::Unavailable,
@@ -428,6 +439,9 @@ impl Core {
             Vec::new()
         });
         for skill in skills {
+            // 先裁剪个体轴，不能先注册名称/说明再仅把命令标成不可执行。
+            if !skill.agents.is_empty() && !subject.as_ref()
+                .is_some_and(|subject| skill.applies_to(&subject.agent.identifier)) { continue; }
             let name = match registry.register_skill_command(&skill) {
                 Ok(name) => name,
                 Err(diagnostic) => {
@@ -607,7 +621,8 @@ impl CommandHandler for ExtensionHandler {
                 .load_skills_readonly()
                 .map_err(|_| error(CommandErrorCategory::Unavailable, "无法读取技能"))?
                 .into_iter()
-                .find(|skill| skill.id == id && skill.applies_to(&subject.agent.identifier))
+                .find(|skill| skill.id == id && skill.applies_to(&subject.agent.identifier)
+                    && crate::skill_selection::visible_in_session(&self.core.store, skill, Some(session_id), Some(&self.core.registry)))
                 .ok_or_else(|| error(CommandErrorCategory::Forbidden, "技能不可用"))?;
             let input = request
                 .args
@@ -1303,6 +1318,7 @@ mod tests {
             experiments.dynamic_compaction,
             experiments.sliding_context_window,
             experiments.meta_agent,
+            experiments.context_pruning,
         );
         let dispatched: std::collections::HashSet<&str> =
             specs.iter().map(|s| s.name.as_str()).collect();
@@ -1393,7 +1409,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        fixture.core.rebuild_orchestrator().expect("重装配");
+        fixture.core.rebuild_orchestrator(None).expect("重装配");
         let narrow =
             fixture
                 .core

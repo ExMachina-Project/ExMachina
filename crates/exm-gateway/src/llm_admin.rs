@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use exm_core::config::{ClientIdentity, LlmProfile, ModelEntry};
+use exm_core::config::{ClientIdentity, CompactionTrigger, LlmProfile, ModelEntry};
 use exm_core::provider::{ChatMessage, ChatRequest, OpenAiCompatibleProvider};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -42,6 +42,7 @@ fn profile_json(p: &LlmProfile) -> Value {
         .collect();
     json!({
         "id": p.id, "name": p.name, "baseUrl": p.base_url,
+        "revision": p.revision,
         "apiKey": mask_key(&p.api_key),
         "apiKeys": keys,
         "apiFormat": if p.api_format.is_empty() { "openai" } else { &p.api_format },
@@ -66,6 +67,9 @@ pub async fn list_profiles(State(st): State<AppState>) -> impl IntoResponse {
 pub struct LlmProfileBody {
     #[serde(default)]
     pub id: Option<String>,
+    /// 客户端读取档案时的原版本；存在时必须匹配，显式策略更新不得省略。
+    #[serde(default)]
+    pub expected_revision: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -99,9 +103,9 @@ pub struct LlmProfileBody {
 pub struct ModelEntryBody {
     pub model: String,
     #[serde(default)]
-    pub vision: bool,
+    pub vision: Option<bool>,
     #[serde(default)]
-    pub audio: bool,
+    pub audio: Option<bool>,
     #[serde(default)]
     pub context_window: Option<u64>,
     #[serde(default)]
@@ -112,6 +116,9 @@ pub struct ModelEntryBody {
     pub usage_notes: Option<String>,
     #[serde(default)]
     pub auto_eligible: Option<bool>,
+    /// 省略沿用该档案同名模型的旧策略；显式继承清除，null 不代表保留。
+    #[serde(default, deserialize_with = "exm_core::config::deserialize_compaction_trigger")]
+    pub compaction_trigger: Option<CompactionTrigger>,
 }
 
 /// Key 池条目：结构化提交让「沿用位」携带旧池引用（删行/插行后不串位），纯掩码字符串保持兼容
@@ -122,6 +129,48 @@ pub enum ApiKeyEntry {
     Text(String),
     /// 沿用旧池第 keep 把键（0 起）
     Keep { keep: usize },
+}
+
+fn profile_revision_matches(existing: Option<&LlmProfile>, body: &LlmProfileBody) -> bool {
+    match body.expected_revision.as_deref() {
+        Some(revision) => !revision.is_empty()
+            && existing.is_some_and(|profile| profile.revision == revision),
+        None => {
+            // 旧客户端省略新字段仍可局部更新；不能借此为显式策略重签读取基线。
+            !existing.is_some_and(|_| body.models.as_ref().is_some_and(|models| {
+                models.iter().any(|model| model.compaction_trigger.is_some())
+            }))
+        }
+    }
+}
+
+fn validate_model_input(models: Option<&[ModelEntryBody]>) -> Result<(), &'static str> {
+    if models.is_some_and(|models| models.iter().any(|model| {
+        model.model.trim().is_empty() && model.compaction_trigger.is_some()
+    })) {
+        return Err("压缩策略必须绑定非空的完整模型身份");
+    }
+    Ok(())
+}
+
+fn config_write_error(error: anyhow::Error) -> axum::response::Response {
+    if let Some(device) = error.downcast_ref::<exm_core::device::DeviceError>() {
+        if device.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                "ok":false,"code":"device_commit_unconfirmed","requestId":device.request_id,
+                "commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
+                "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"
+            }))).into_response();
+        }
+    }
+    if error.is::<exm_core::ConfigRevisionConflict>() {
+        return (StatusCode::CONFLICT, Json(json!({
+            "ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+            "replayAllowed":false,"retryAutomatically":false,
+            "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"
+        }))).into_response();
+    }
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":error.to_string()}))).into_response()
 }
 
 fn resolve_profile_input(existing: Option<&LlmProfile>, v: &LlmProfileBody) -> LlmProfile {
@@ -202,13 +251,17 @@ fn resolve_profile_input(existing: Option<&LlmProfile>, v: &LlmProfileBody) -> L
                     .unwrap_or_default();
                 ModelEntry {
                     model: m.model.trim().to_string(),
-                    vision: m.vision,
-                    audio: m.audio,
+                    vision: m.vision.unwrap_or(old.vision),
+                    audio: m.audio.unwrap_or(old.audio),
                     context_window: m.context_window.unwrap_or(old.context_window),
                     purposes: m.purposes.clone().unwrap_or(old.purposes),
                     cost: m.cost.unwrap_or(old.cost),
                     usage_notes: m.usage_notes.clone().unwrap_or(old.usage_notes),
                     auto_eligible: m.auto_eligible.unwrap_or(old.auto_eligible),
+                    compaction_trigger: m
+                        .compaction_trigger
+                        .or(old.compaction_trigger)
+                        .filter(|trigger| !trigger.is_inherit()),
                 }
             })
             .filter(|m| !m.model.is_empty())
@@ -225,13 +278,13 @@ fn resolve_profile_input(existing: Option<&LlmProfile>, v: &LlmProfileBody) -> L
     if !model_name.is_empty() && !models.iter().any(|m| m.model == model_name) {
         models.insert(
             0,
-            ModelEntry {
-                model: model_name.clone(),
-                vision: false,
-                audio: false,
-                context_window: 0,
-                ..Default::default()
-            },
+            existing
+                .and_then(|profile| profile.models.iter().find(|model| model.model == model_name))
+                .cloned()
+                .unwrap_or_else(|| ModelEntry {
+                    model: model_name.clone(),
+                    ..Default::default()
+                }),
         );
     }
     LlmProfile {
@@ -239,6 +292,7 @@ fn resolve_profile_input(existing: Option<&LlmProfile>, v: &LlmProfileBody) -> L
             .id
             .clone()
             .unwrap_or_else(|| existing.map(|e| e.id.clone()).unwrap_or_default()),
+        revision: String::new(),
         name: v.name.clone().unwrap_or_else(|| {
             existing
                 .map(|e| e.name.clone())
@@ -274,10 +328,24 @@ pub async fn save_profile(
     State(st): State<AppState>,
     Json(b): Json<LlmProfileBody>,
 ) -> impl IntoResponse {
-    let mut cfg = (*st.core.config()).clone();
+    let expected = st.core.config();
+    let mut cfg = (*expected).clone();
     let existing =
         b.id.as_deref()
             .and_then(|id| cfg.llm_profiles.iter().find(|p| p.id == id));
+    if let Err(error) = st.core.preflight_config_snapshot(&expected) {
+        return config_write_error(error);
+    }
+    if !profile_revision_matches(existing, &b) {
+        return (StatusCode::CONFLICT, Json(json!({
+            "ok":false,"code":"llm_profile_revision_conflict",
+            "commitUnconfirmed":false,"replayAllowed":false,"retryAutomatically":false,
+            "error":"档案读取版本缺失或已变化；未写入，请显式重读后重新确认"
+        }))).into_response();
+    }
+    if let Err(error) = validate_model_input(b.models.as_deref()) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response();
+    }
     let mut profile = resolve_profile_input(existing, &b);
     if profile.id.is_empty() {
         profile.id = format!("p{}", &exm_core::types::new_id()[..6]);
@@ -295,6 +363,16 @@ pub async fn save_profile(
             Json(json!({ "error": error.to_string() })),
         )
             .into_response();
+    }
+    if let Err(error) = exm_core::config::validate_compaction_models(&profile.models) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response();
+    }
+    if profile.models.iter().any(|model| model.compaction_trigger.is_some_and(|trigger| !trigger.is_inherit())) {
+        return (StatusCode::NOT_IMPLEMENTED, Json(json!({
+            "code":"compaction_trigger_unavailable",
+            "error":"逐模型触发的计数、发布与预算运行时尚未就绪，未保存覆盖",
+            "retryAutomatically":false
+        }))).into_response();
     }
     if profile.models.len() > 1000
         || profile.models.iter().any(|m| {
@@ -329,15 +407,14 @@ pub async fn save_profile(
         };
     }
     cfg.use_mock = cfg.use_mock || exm_core::config::mock_enabled_from_env();
-    match st.core.apply_config(cfg) {
-        Ok(_) => {
-            Json(json!({ "ok": true, "id": profile.id, "mock": st.core.is_mock() })).into_response()
+    match st.core.apply_config_snapshot_if_current(&expected, cfg) {
+        Ok(committed) => {
+            let saved = committed.llm_profiles.iter().find(|saved| saved.id == profile.id)
+                .expect("本次配置发布保留了已验证的档案");
+            Json(json!({ "ok": true, "id": saved.id, "mock": committed.use_mock,
+                "revision":saved.revision })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(error) => config_write_error(error),
     }
 }
 
@@ -345,7 +422,8 @@ pub async fn delete_profile(
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let mut cfg = (*st.core.config()).clone();
+    let expected = st.core.config();
+    let mut cfg = (*expected).clone();
     if cfg.llm_profiles.len() <= 1 {
         return (
             StatusCode::BAD_REQUEST,
@@ -376,8 +454,22 @@ pub async fn delete_profile(
     }
     cfg.use_mock = cfg.use_mock || exm_core::config::mock_enabled_from_env();
     let active = cfg.active_profile.clone();
-    match st.core.apply_config(cfg) {
+    match st.core.apply_config_if_current(&expected, cfg) {
         Ok(_) => Json(json!({ "ok": true, "active": active })).into_response(),
+        Err(error) if error.downcast_ref::<exm_core::device::DeviceError>().is_some_and(|error|
+            error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"code":"device_commit_unconfirmed",
+                "requestId":error.downcast_ref::<exm_core::device::DeviceError>().and_then(|error| error.request_id.as_deref()),
+                "commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
+                "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"})),
+        ).into_response(),
+        Err(error) if error.is::<exm_core::ConfigRevisionConflict>() => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+                "replayAllowed":false,"retryAutomatically":false,
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"})),
+        ).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
@@ -394,7 +486,8 @@ pub async fn activate_profile(
     let Some(id) = b.id.clone() else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "需要 id" }))).into_response();
     };
-    let mut cfg = (*st.core.config()).clone();
+    let expected = st.core.config();
+    let mut cfg = (*expected).clone();
     let Some(p) = cfg.llm_profiles.iter().find(|p| p.id == id).cloned() else {
         return (
             StatusCode::NOT_FOUND,
@@ -418,10 +511,24 @@ pub async fn activate_profile(
         model: p.model,
     };
     cfg.use_mock = cfg.use_mock || exm_core::config::mock_enabled_from_env();
-    match st.core.apply_config(cfg) {
+    match st.core.apply_config_if_current(&expected, cfg) {
         Ok(_) => {
             Json(json!({ "ok": true, "active": id, "mock": st.core.is_mock() })).into_response()
         }
+        Err(error) if error.downcast_ref::<exm_core::device::DeviceError>().is_some_and(|error|
+            error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"code":"device_commit_unconfirmed",
+                "requestId":error.downcast_ref::<exm_core::device::DeviceError>().and_then(|error| error.request_id.as_deref()),
+                "commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
+                "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"})),
+        ).into_response(),
+        Err(error) if error.is::<exm_core::ConfigRevisionConflict>() => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+                "replayAllowed":false,"retryAutomatically":false,
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"})),
+        ).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
@@ -440,6 +547,7 @@ pub async fn test_profile(
         Some(id) => cfg.llm_profiles.iter().find(|p| p.id == *id).cloned(),
         None => Some(LlmProfile {
             id: "resolved".into(),
+            revision: String::new(),
             name: "resolved".into(),
             base_url: cfg.llm.base_url.clone(),
             api_key: cfg.llm.api_key.clone(),
@@ -580,7 +688,8 @@ pub async fn put_capabilities(
     State(st): State<AppState>,
     Json(b): Json<CapabilitiesBody>,
 ) -> impl IntoResponse {
-    let mut cfg = (*st.core.config()).clone();
+    let expected = st.core.config();
+    let mut cfg = (*expected).clone();
     if let Some(v) = b.speech {
         cfg.speech_model = v.trim().to_string();
     }
@@ -594,7 +703,7 @@ pub async fn put_capabilities(
         cfg.memory_semantic_model = v.trim().to_string();
     }
     cfg.use_mock = cfg.use_mock || exm_core::config::mock_enabled_from_env();
-    match st.core.apply_config(cfg) {
+    match st.core.apply_config_if_current(&expected, cfg) {
         Ok(_) => {
             let cfg = st.core.config();
             Json(json!({
@@ -606,6 +715,20 @@ pub async fn put_capabilities(
             }))
             .into_response()
         }
+        Err(error) if error.downcast_ref::<exm_core::device::DeviceError>().is_some_and(|error|
+            error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"code":"device_commit_unconfirmed",
+                "requestId":error.downcast_ref::<exm_core::device::DeviceError>().and_then(|error| error.request_id.as_deref()),
+                "commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
+                "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"})),
+        ).into_response(),
+        Err(error) if error.is::<exm_core::ConfigRevisionConflict>() => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+                "replayAllowed":false,"retryAutomatically":false,
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"})),
+        ).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
@@ -632,6 +755,10 @@ pub fn routes() -> Router<AppState> {
 }
 
 // ---------------------------------------------------------------- 远端模型清单拉取（模型页「获取可用模型」）
+
+#[cfg(test)]
+#[path = "llm_admin/compaction_tests.rs"]
+mod compaction_tests;
 
 /// 拉取端点的可用模型清单：按档案 id 解析（沿用已存密钥，掩码语义安全）或显式端点+明文密钥。
 /// openai → GET /models；anthropic → GET /v1/models；gemini → GET /v1beta/models；
@@ -797,6 +924,7 @@ mod key_tests {
     fn existing() -> LlmProfile {
         LlmProfile {
             id: "p1".into(),
+            revision: String::new(),
             name: "测试档案".into(),
             base_url: "https://api.test.com/v1".into(),
             api_key: "sk-main".into(),

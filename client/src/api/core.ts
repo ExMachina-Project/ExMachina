@@ -83,6 +83,17 @@ export interface GatewayConfig {
   trash?: { retentionDays: number; maxBytes: number };
   /** 实验性功能开关 */
   experiments?: {
+    /** 默认关闭；配置启用不代表发现、配对、采集或真实设备后端已获授权。 */
+    deviceConnectivity?: {
+      enabled: boolean;
+      maxDiscoverySecs: number;
+      maxDiscoveryResults: number;
+      maxAudioBytes: number;
+      maxAudioDurationSecs: number;
+      maxImageBytes: number;
+      maxImageEdge: number;
+      captureIntervalSecs: number;
+    };
     /** 独立默认关闭；这里只是配置，不代表连接执行已就绪。 */
     connectionFabric?: {
       enabled: boolean;
@@ -98,6 +109,10 @@ export interface GatewayConfig {
       catalogPageSize: number;
     };
     dynamicCompaction: boolean;
+    contextPruning?: boolean;
+    instructionMemory?: boolean;
+    instructionMemoryLimits?: { maxEntries: number; maxEntryChars: number; maxTotalChars: number; maxInputChars: number; maxCalls: number; timeoutMs: number; maxOutputTokens: number };
+    contextPruningLimits?: { maxCandidates: number; maxCalls: number; timeoutMs: number; maxInputChars: number; maxOutputTokens: number; cooldownMs: number };
     groupSharedContext: boolean;
     llmDrivenMemory: boolean;
     slidingContextWindow: boolean;
@@ -167,8 +182,11 @@ export interface MemoryEntry {
   id: string;
   kind: string;
   scope: string;
+  /** 明确的项目身份；旧条目缺失不等于当前项目。 */
+  projectId?: string;
   sessionId?: string;
   agentId?: string;
+  groupId?: string;
   title: string;
   body: string;
   tags: string[];
@@ -244,6 +262,7 @@ export interface TemplateInfo {
 }
 
 export interface GroupMeta {
+  groupType?: "hierarchical" | "peer";
   id: string;
   name: string;
   description: string;
@@ -260,6 +279,29 @@ export interface GroupMeta {
   createdAt: string;
 }
 
+/** 冻结来源的只读投影，不是授权票据；不得据此绕过宿主的当前来源/登记复核。 */
+export interface LearningSourceScope {
+  version: number;
+  sourceSession: string;
+  sourceCreatedAt: string;
+  /** 旧来源缺宿主代际时只可治理，不由客户端补签。 */
+  sourceGeneration?: string;
+  domain: string;
+  sessionOnly: boolean;
+  agent?: {
+    version: number;
+    identifier: string;
+    definition: string;
+    /** 旧摘要可缺失；读取不得补发。 */
+    registration?: string;
+    groupCreatedAt: string | null;
+  };
+}
+
+export type SkillVisibility =
+  | { kind: "global" }
+  | { kind: "scoped"; binding: LearningSourceScope };
+
 export interface SkillDef {
   id: string;
   name: string;
@@ -267,15 +309,33 @@ export interface SkillDef {
   triggers: string[];
   instructions: string;
   agents: string[];
+  /** 诊断元数据；缺失或空不表示运行依赖已满足。 */
+  requiredTools?: string[];
+  dependencies?: string[];
   createdAt: string;
   /** 运行期统计（侧车聚合；不写入 SKILL.md） */
   useCount?: number;
   successCount?: number;
   lastUsedAt?: string;
-  /** manual | agent | import */
+  /** manual | agent | import | learning；来源标签本身不授予读取权。 */
   source?: string;
   /** 版本号（capability-parity 6.5）：每次版本化写入 +1，回滚 = 以旧内容写新版本行 */
   version?: number;
+  updatedAt?: string;
+  /** 共享存储不表示全局可见；旧 learning 技能缺失此字段时不可注入。 */
+  visibility?: SkillVisibility | null;
+}
+
+/** 只编辑内容；来源、冻结范围和创建身份由服务端原样继承。缺席字段保留原值。 */
+export interface SkillContentUpdate {
+  expectedVersion: number;
+  name: string;
+  instructions: string;
+  description?: string;
+  triggers?: string[];
+  agents?: string[];
+  requiredTools?: string[];
+  dependencies?: string[];
 }
 
 // ---------------- 版本链（capability-parity 6.5）----------------
@@ -325,10 +385,18 @@ export interface MemoryRestoreReceipt {
 export interface SkillHistoryRow {
   version: number;
   name: string;
-  /** 该版本写时的描述（归档损坏时为空串） */
+  /** 该版本写时的描述；坏归档导致整次读取失败。 */
   description: string;
   /** 该版本写时的完整指令（= SKILL.md 正文）——据此判断回滚目标 */
   instructions: string;
+  source: string;
+  visibility: SkillVisibility | null;
+  agents: string[];
+  triggers: string[];
+  requiredTools: string[];
+  dependencies: string[];
+  createdAt: string;
+  updatedAt: string;
 }
 
 /** GET /api/skills/:id/versions —— 已删除：current=null、deleted=true */
@@ -468,6 +536,8 @@ export interface ApprovalRequest {
   result?: string;
   createdAt: string;
   decidedAt?: string;
+  originUser?: string;
+  originRole?: string;
 }
 
 /**
@@ -714,6 +784,8 @@ export interface ClientIdentityPreview {
 
 export interface LlmProfile {
   id: string;
+  /** Core签发的读取版本；重启换代失效。旧网关缺失时不得提交逐模型策略。 */
+  revision?: string;
   name: string;
   baseUrl: string;
   apiFormat?: string;
@@ -740,7 +812,12 @@ export interface ProfileModel {
   cost?: ModelCost;
   usageNotes?: string;
   autoEligible?: boolean;
+  /** 省略保留，显式 inherit 清除；运行时能力未声明前不能提交覆盖。 */
+  compactionTrigger?: import("../modelCompaction").CompactionTrigger;
 }
+
+/** 每条模型可省略元数据；models数组仍是完整目录替换，不是按行追加/补丁。 */
+export type ProfileModelInput = Pick<ProfileModel, "model"> & Partial<Omit<ProfileModel, "model">>;
 
 /** 能力模型槽位："档案ID" 或 "档案ID/模型名"；空 = 全局档案默认（TTS tts-1 / STT whisper-1 / 仅词项召回） */
 export interface LlmCapabilities {
@@ -793,5 +870,6 @@ export interface MemoryStats {
 }
 
 export function gatewayAssetUrl(base: string, key: string, path: string, sessionId?: string, download = false): string {
-  return `${base}/api/asset${download ? "/download" : ""}?path=${encodeURIComponent(path)}&key=${encodeURIComponent(key)}${sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : ""}`;
+  if (!sessionId) throw new Error("Asset reads require the original session; no global workspace fallback");
+  return `${base}/api/asset${download ? "/download" : ""}?path=${encodeURIComponent(path)}&key=${encodeURIComponent(key)}&sessionId=${encodeURIComponent(sessionId)}`;
 }

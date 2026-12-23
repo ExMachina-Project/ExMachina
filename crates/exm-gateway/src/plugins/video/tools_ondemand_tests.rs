@@ -816,6 +816,68 @@ async fn 双平台真实待审单在安全配置变更后失败_拒绝不调用�
         .await;
 }
 
+/// 开发回归，留待统一测试阶段；只读夹具从不接受外部POST。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn 双平台关闭演练或批准旧草案均不取得媒体外发权() {
+    let fixture = Fixture::start().await;
+    VIDEO_HTTP_FIXTURE.scope(fixture.base.clone(), async {
+        let core = core();
+        let weak = Arc::downgrade(&core);
+        core.register_video_act_executor(Arc::new(move |payload| {
+            let weak = weak.clone();
+            Box::pin(async move { execute_act_payload(&weak.upgrade().unwrap(), &payload).await })
+        }));
+        for (kind, video) in [("bilibili", BVID), ("youtube", YTID)] {
+            for approval in ["off", "always"] {
+                let mut selected = channel(kind, "selected");
+                for (key, value) in [("comment", "true"), ("reply", "true"), ("dryRun", "false"), ("approval", approval)] {
+                    selected.config.insert(key.into(), value.into());
+                }
+                // 合成字符串不是实际账号；拒绝必须发生在写凭据或指纹养护之前。
+                selected.config.insert("biliJct".into(), "fixture-not-a-credential".into());
+                selected.config.insert("accessToken".into(), "fixture-not-a-credential".into());
+                platform::save_channels(&core, std::slice::from_ref(&selected)).unwrap();
+                reconcile_ondemand(&core);
+                let gateway = core.orchestrator().tools.clone();
+                let session = core.create_session("本地外发否定矩阵").unwrap().id;
+                let result = gateway.execute_named("machina", &session, &[], "video__act",
+                    &json!({"videoId":video,"comment":"开头的转场很利落"})).await;
+                if approval == "off" {
+                    assert!(!result.ok, "缺独立owner不能当作发送成功");
+                    assert!(result.error.as_deref().unwrap_or_default().contains("media_delivery_owner_missing"));
+                } else {
+                    assert!(result.ok && result.output.contains("人工审批") && result.output.contains("不会发布"));
+                    let pending = core.approval_list(Some("pending"), 10).unwrap();
+                    assert_eq!(pending.len(), 1);
+                    let before = fixture.count();
+                    let decided = core.approval_decide(&pending[0].id, true).await.unwrap();
+                    assert_eq!(decided.status, "failed");
+                    assert!(decided.result.as_deref().unwrap_or_default().contains("media_delivery_owner_missing"));
+                    assert_eq!(fixture.count(), before, "批准旧草案也不读取写凭据或发起后续请求");
+                }
+                assert_eq!(VideoState::load(&core, "selected").actions_today, 0);
+                assert_eq!(session_state(&session).lock().acted, 0);
+                // 中央分发与两种底层写函数分别拒绝，不能绕过工具层。
+                let item = VideoItem { platform: kind.into(), id: video.into(), aid: Some(170001),
+                    title: String::new(), description: String::new(), author: String::new(), views: 0 };
+                let before = fixture.count();
+                for reply in [None, Some("seen-local-comment")] {
+                    for error in [
+                        post_comment(&selected, &item, "local draft", reply).await.unwrap_err(),
+                        bili_post_comment(&selected, 170001, "local draft", reply).await.unwrap_err(),
+                        yt_post_comment(&selected, &item, "local draft", reply).await.unwrap_err(),
+                    ] {
+                        let error = error.downcast_ref::<exm_core::media_delivery::MediaError>().expect("稳定媒体拒绝类型");
+                        assert_eq!(error.code, "blocked"); assert!(!error.retry_automatically); assert!(!error.commit_unconfirmed);
+                    }
+                }
+                assert_eq!(fixture.count(), before);
+                gateway.clear_session_tools(&session); drop_session(&session);
+            }
+        }
+    }).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 自动观看会话仍绑定原通道_明确跨平台输入不能重定向() {
     let fixture = Fixture::start().await;

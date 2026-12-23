@@ -6,6 +6,38 @@
 use super::gateway::ToolGateway;
 use super::ToolName;
 
+/// 平台声明只裁剪交互子操作，不将普通终端可用解释成PTY已验证。
+fn terminal_parameters(interactive_supported: bool) -> serde_json::Value {
+    let mut parameters = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "command": { "type": "string", "description": "op=run 时必填；支持 | && || ; 链式命令（每段须都在白名单）；` $( > < & 等逃逸/重定向符不支持" },
+            "op": { "type": "string", "enum": ["run", "poll", "kill", "list", "write", "resize", "eof"], "description": "默认 run；list 列出本会话后台任务（无需 taskId）；write/resize/eof 仅用于 interactive 会话" },
+            "taskId": { "type": "string", "description": "op=poll/kill/write/resize/eof 时的后台任务 id" },
+            "data": { "type": "string", "maxLength": 32768, "x-exm-maxBytes": 32768, "description": "op=write 的原PTY输入，最多32768个UTF-8字节、250ms有界提交；部分发送不代表整段成功，不自动重发前缀" },
+            "cols": { "type": "integer", "minimum": 1, "maximum": 500, "description": "op=resize 时的终端列数" },
+            "rows": { "type": "integer", "minimum": 1, "maximum": 200, "description": "op=resize 时的终端行数" },
+            "cursor": { "type": "integer", "minimum": 0, "description": "op=poll 的输出字节游标，初次传 0，随后传结果的 nextCursor；不传分页参数时返回文本尾部" },
+            "limitBytes": { "type": "integer", "minimum": 4, "maximum": 8192, "description": "分页最多返回的 UTF-8 正文字节（默认 4096，不含 JSON 封套）" },
+            "waitMs": { "type": "integer", "minimum": 0, "maximum": 2000, "description": "游标已在运行中任务末尾时，最多等待新输出或终态的毫秒数（默认 0）" },
+            "background": { "type": "boolean", "description": "true = 后台执行并立即返回任务 id（实例默认最多4个运行项，900秒截止）。停止/回收未确认保留unknown及槽位，不能把请求取消当作已回收" },
+            "timeoutSecs": { "type": "integer", "description": "命令超时（秒）。前台上限由安全设置决定；后台默认及上限为900秒，可显式请求更短期限" },
+            "interactive": { "type": "boolean", "description": "显式请求Unix交互终端，必须同时background=true；原master和child须支持可中断I/O及有界回收，否则启动前拒绝，不切换runner。EOF仅支持canonical模式；raw模式应显式终止" }
+        },
+        "required": []
+    });
+    if !interactive_supported {
+        let properties = parameters["properties"].as_object_mut().expect("静态终端schema对象");
+        properties.insert("op".into(), serde_json::json!({"type":"string","enum":["run","poll","kill","list"],
+            "description":"默认run；当前平台仅普通前台/后台终端，不提供PTY交互子操作"}));
+        properties.insert("interactive".into(), serde_json::json!({"type":"boolean","const":false,
+            "description":"当前平台缺少可中断PTY I/O与有界回收后端，仅允许false；不切换runner冒充交互终端"}));
+        properties.insert("taskId".into(), serde_json::json!({"type":"string","description":"op=poll/kill时的普通后台任务id"}));
+        for key in ["data", "cols", "rows"] { properties.remove(key); }
+    }
+    parameters
+}
+
 impl ToolGateway {
     /// 原生 function calling：按白名单生成工具 schema（docs/协议与契约.md）。
     /// `search_ready` / `browser_ready` 决定联网搜索与浏览器工具是否下发——
@@ -105,7 +137,7 @@ impl ToolGateway {
         );
         push(
             ToolName::Filesystem,
-            "文件系统操作：write（整文件写入/新建）、mkdir、list（条目清单）、delete（移入回收站可恢复，不裸删）、rename（重命名/移动，不覆盖已存在目标）、send_file（把工作区内文件发送给用户——任意类型含二进制，本轮收束时经通道直发；要给用户交付文件时优先用这个。禁止在回复文本里编造下载链接或 sandbox:/file:// 之类的伪 URL——交付文件只走 send_file，链接由系统按通道能力生成）",
+            "文件系统操作：write（整文件写入/新建）、mkdir、list（条目清单）、delete（移入回收站可恢复，不裸删）、rename（重命名/移动，不覆盖已存在目标）、send_file（兼容名称：只把冻结原项目内≤64MiB文件登记为原会话产物，校验真实字节，不上传或自动发送。外部媒体发送/发布须用户核对本次任务、摘要、账号和目标，且另有当前执行、材料外发与预算owner；未装配时阻塞。登记不是已交付、已观察、已播放或用户验收。禁止编造下载链接、sandbox:/file://或声称平台已收到）",
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -118,24 +150,7 @@ impl ToolGateway {
                 "required": ["op", "path"]
             }),
         );
-        push(ToolName::Terminal, "在工作区内执行终端命令（白名单 + 审批闸门）。长任务用 background=true 启动后轮询 taskId", serde_json::json!({
-            "type": "object",
-            "properties": {
-                "command": { "type": "string", "description": "op=run 时必填；支持 | && || ; 链式命令（每段须都在白名单）；` $( > < & 等逃逸/重定向符不支持" },
-                "op": { "type": "string", "enum": ["run", "poll", "kill", "list", "write", "resize", "eof"], "description": "默认 run；list 列出本会话后台任务（无需 taskId）；write/resize/eof 仅用于 interactive 会话" },
-                "taskId": { "type": "string", "description": "op=poll/kill/write/resize/eof 时的后台任务 id" },
-                "data": { "type": "string", "description": "op=write 时写入 PTY 的标准输入" },
-                "cols": { "type": "integer", "minimum": 1, "maximum": 500, "description": "op=resize 时的终端列数" },
-                "rows": { "type": "integer", "minimum": 1, "maximum": 200, "description": "op=resize 时的终端行数" },
-                "cursor": { "type": "integer", "minimum": 0, "description": "op=poll 的输出字节游标，初次传 0，随后传结果的 nextCursor；不传分页参数时返回文本尾部" },
-                "limitBytes": { "type": "integer", "minimum": 4, "maximum": 8192, "description": "分页最多返回的 UTF-8 正文字节（默认 4096，不含 JSON 封套）" },
-                "waitMs": { "type": "integer", "minimum": 0, "maximum": 2000, "description": "游标已在运行中任务末尾时，最多等待新输出或终态的毫秒数（默认 0）" },
-                "background": { "type": "boolean", "description": "true = 后台执行并立即返回任务 id（实例最多 4 个运行项，默认 900 秒截止，超时后终止并回收）" },
-                "timeoutSecs": { "type": "integer", "description": "命令超时（秒）。前台上限由安全设置决定；后台默认及上限为 900 秒，可显式请求更短期限" },
-                "interactive": { "type": "boolean", "description": "显式请求交互终端；必须与 background=true 一起使用，启动后用 write/resize/eof 操作" }
-            },
-            "required": []
-        }));
+        push(ToolName::Terminal, "在工作区内执行终端命令（白名单 + 审批闸门）。长任务用 background=true 启动后轮询 taskId；交互子操作按平台裁剪，启动不证明测试完成或外部效果已确认", terminal_parameters(cfg!(unix)));
         push(
             ToolName::WebSearch,
             "联网搜索并返回结果摘要（标题 + 链接 + 摘要）。主动使用：时效性问题（新闻/版本/价格）、待核验的具体事实（数字/日期/参数）、没把握的概念——先搜再答，不要凭训练记忆编造；搜索未果换关键词重试（最多 2 轮）后如实说明",
@@ -424,6 +439,15 @@ impl ToolGateway {
             },
             "required": []
         }));
+        push(ToolName::ContextView, "只读本执行获准的片段元信息，可按fragmentId展开原文；不能指定其他会话、实例或路径。不运行治理模型。", serde_json::json!({
+            "type":"object","properties":{"fragmentId":{"type":"string"}},"additionalProperties":false
+        }));
+        push(ToolName::ContextPrune, "仅向当前片段视图提交keep/exclude/summarize候选；宿主强制保护并CAS校验，不授予删除原历史、恢复工具或人工固定权限。", serde_json::json!({
+            "type":"object","properties":{"expectedRevision":{"type":"integer","minimum":0},"proposals":{"type":"array","minItems":1,"maxItems":32,"items":{
+                "type":"object","properties":{"fragmentId":{"type":"string"},"sourceVersion":{"type":"string"},"reason":{"type":"string","maxLength":1024},
+                "action":{"type":"object","properties":{"action":{"type":"string","enum":["keep","exclude","summarize"]},"summary":{"type":"string","maxLength":8192}},"required":["action"],"additionalProperties":false}},
+                "required":["fragmentId","sourceVersion","reason","action"],"additionalProperties":false}}},"required":["expectedRevision","proposals"],"additionalProperties":false
+        }));
         push(ToolName::MetaObserve, "（元智能体）读运行数据聚合：按 agent 维度的工具统计（次数/失败率/平均耗时/最近失败）与经验要点现状（7 天窗口）。改进提议前先观测,让依据落在数据上", serde_json::json!({
             "type": "object",
             "properties": {
@@ -493,11 +517,12 @@ impl ToolGateway {
         dynamic_compaction: bool,
         sliding_window: bool,
         meta_agent: bool,
+        context_pruning: bool,
     ) -> Vec<crate::provider::ToolSpec> {
         // 滑动窗口模式与动态压缩互斥：同为「何时压缩」的决策权归属，
         // 滑动窗口 = 交回程序窗口语义（不主动压）；动态压缩 = 交模型。
         // slidingContextWindow 开启时 context_compact 一律不下发。
-        let mut specs = if dynamic_compaction && !sliding_window {
+        let mut specs = if dynamic_compaction && !sliding_window && !context_pruning {
             specs
         } else {
             specs
@@ -505,6 +530,7 @@ impl ToolGateway {
                 .filter(|s| s.name != ToolName::ContextCompact.key())
                 .collect()
         };
+        if !context_pruning { specs.retain(|spec| !matches!(spec.name.as_str(), "context_view" | "context_prune")); }
         // meta 工具组（实验性 metaAgent）:关闭时从下发面剔除（allowlist 里有也不下发了
         // ——工具面承诺与执行一致性;开启时注入三件套,无需逐个编成授权）
         if !meta_agent {
@@ -516,5 +542,30 @@ impl ToolGateway {
             });
         }
         specs
+    }
+}
+
+#[cfg(test)]
+mod terminal_platform_tests {
+    use super::*;
+
+    #[test]
+    fn non_unix_schema_keeps_plain_terminal_without_advertising_unavailable_pty_operations() {
+        let parameters = terminal_parameters(false); let properties = parameters["properties"].as_object().unwrap();
+        assert_eq!(properties["op"]["enum"], serde_json::json!(["run", "poll", "kill", "list"]));
+        assert_eq!(properties["interactive"]["const"], false);
+        for key in ["data", "cols", "rows"] { assert!(!properties.contains_key(key)); }
+        for key in ["command", "background", "timeoutSecs", "taskId", "cursor", "limitBytes", "waitMs"] { assert!(properties.contains_key(key)); }
+    }
+
+    #[test]
+    fn unix_schema_reports_bounded_input_without_claiming_a_verified_backend() {
+        let parameters = terminal_parameters(true); let properties = parameters["properties"].as_object().unwrap();
+        assert_eq!(properties["op"]["enum"], serde_json::json!(["run", "poll", "kill", "list", "write", "resize", "eof"]));
+        assert_eq!(properties["data"]["x-exm-maxBytes"], 32768);
+        assert!(properties["interactive"].get("const").is_none());
+        let specs = ToolGateway::tool_specs(&[ToolName::Terminal], false, false, false, false, false, false);
+        assert_eq!(specs.len(), 1); assert_eq!(specs[0].parameters, terminal_parameters(cfg!(unix)));
+        assert!(ToolGateway::tool_specs(&[], false, false, false, false, false, false).is_empty());
     }
 }

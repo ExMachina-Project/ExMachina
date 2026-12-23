@@ -6,6 +6,7 @@ import { initialRouting, routingValidation } from "../modelRouting";
 import { useT } from "../i18n/core";
 import { ModelRoutingEditor } from "./ModelRoutingEditor";
 import { SettingsDialog } from "./SettingsDialog";
+import { GroupTypeControl } from "../../../client/src/components/GroupTypeControl";
 
 export function GroupSettingsDialog({ group, profiles, onClose, onSaved, allowIdChange = false, active = false, initialSection = "general" }: {
   group: GroupMeta; profiles: LlmProfile[]; onClose: () => void; onSaved: (id: string) => void | Promise<void>; allowIdChange?: boolean; active?: boolean; initialSection?: string;
@@ -18,6 +19,7 @@ export function GroupSettingsDialog({ group, profiles, onClose, onSaved, allowId
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [section, setSection] = useState(initialSection);
+  const [kind, setKind] = useState(group.groupType ?? "hierarchical");
   const dirty = JSON.stringify(draft) !== JSON.stringify(baseline);
   const save = async () => {
     if (!draft.name.trim() || !/^[A-Za-z0-9_-]{1,48}$/.test(draft.id)) { setSection("general"); message.warning(t(!draft.name.trim() ? "groups.f.nameRequired" : "groups.idPattern")); return; }
@@ -50,6 +52,12 @@ export function GroupSettingsDialog({ group, profiles, onClose, onSaved, allowId
     children={(content) => <Form layout="vertical" disabled={saving}>{error && <Alert type="error" showIcon title={error} />}{content}</Form>}
     sections={[
       { key: "general", label: t("ux.groupGeneral"), description: t("ux.groupScope"), icon: <TeamOutlined />, content: <>
+        <Form.Item label={t("peer.type")}><GroupTypeControl key={liveId} api={api} group={{ ...group, id: liveId, name: baseline.name, groupType: kind }}
+          t={t} disabled={saving || dirty} onBusyChange={setSaving} onConverted={async (next) => {
+            setKind(next.groupType ?? "hierarchical");
+            setDraft((current) => ({ ...current, selfOptimize: next.selfOptimize ?? false })); setBaseline((current) => ({ ...current, selfOptimize: next.selfOptimize ?? false }));
+            await onSaved(next.id);
+          }} /></Form.Item>
         <Form.Item label={t("groups.f.name")} required><Input aria-label={t("groups.f.name")} value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} /></Form.Item>
         <Form.Item label={t("groups.f.workspace")} extra={t("groups.f.workspaceHelp")}><Input aria-label={t("groups.f.workspace")} placeholder={t("groups.f.wsPh")} value={draft.workspace} onChange={(event) => setDraft({ ...draft, workspace: event.target.value })} /></Form.Item>
         {allowIdChange && <Form.Item label={t("groups.f.idLabel")} extra={t("groups.f.idEditExtra")}><Input disabled={active || group.builtin} value={draft.id} aria-label={t("groups.f.idLabel")} onChange={(event) => setDraft({ ...draft, id: event.target.value })} /></Form.Item>}
@@ -58,6 +66,6 @@ export function GroupSettingsDialog({ group, profiles, onClose, onSaved, allowId
         <fieldset className="settings-edit-fields" disabled={saving}><ModelRoutingEditor value={draft.routing} onChange={(routing) => setDraft({ ...draft, routing })} profiles={profiles} group /></fieldset> },
       { key: "behavior", label: t("ux.groupBehavior"), description: t("ux.groupBehaviorDescription"), icon: <ControlOutlined />, content:
         <div className="settings-toggle-row"><div><strong>{t("groups.selfOptLabel")}</strong><p>{t("groups.selfOptHint")}</p>{group.builtin && <p>{t("groups.selfOptBuiltinHint")}</p>}</div>
-          <Switch aria-label={t("groups.selfOptLabel")} checked={draft.selfOptimize} onChange={(selfOptimize) => setDraft({ ...draft, selfOptimize })} /></div> },
+          <Switch aria-label={t("groups.selfOptLabel")} disabled={kind === "peer"} checked={draft.selfOptimize} onChange={(selfOptimize) => setDraft({ ...draft, selfOptimize })} /></div> },
     ]} />;
 }

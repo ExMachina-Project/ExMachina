@@ -48,11 +48,17 @@ jobs:
       # Lint 门禁：警告清零是基线纪律（一笔 56 条警告的欠账曾无人拦），新警告进 PR 即红
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Test
+      # 来源协调器保留同根关闭闩，进程累计最多256根。仅--test-threads=1不隔离
+      # 临时根；每个用例独立进程，同时让用例内的故障/ABA/容量链完整共用宿主。
+      - name: Install pinned process-isolated Rust test runner
+        run: cargo install cargo-nextest --version 0.9.96 --locked --no-default-features --features default-no-update
+      - name: Test in isolated serial hosts
         env:
           EXM_OPENAPI_CONTRACT_EXCHANGES: ${{ runner.temp }}/openapi-exchanges.json
-        # 共享进程/浏览器故障夹具串行执行；包含 CLI、网关交付、队列及跨新进程恢复验收。
-        run: cargo test --workspace --locked -- --test-threads=1
+        # 串行包含 CLI、网关交付、队列及跨新进程恢复；不提高生产容量或清除关闩。
+        run: cargo nextest run --workspace --locked --test-threads=1 --retries=0 --no-fail-fast --no-tests=fail
+      - name: Rust documentation tests
+        run: cargo test --workspace --doc --locked
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -61,6 +67,8 @@ jobs:
           python -m pip install -r scripts/requirements-openapi.txt
           cargo run -p exm-cli --bin exm --locked -- openapi --out "$RUNNER_TEMP/openapi.json"
           python scripts/check-openapi.py "$RUNNER_TEMP/openapi.json" --exchanges "$RUNNER_TEMP/openapi-exchanges.json"
+      - name: Isolated connection reference protocol oracles
+        run: python -B -m unittest discover -s scripts -p 'test_connection_reference_*.py'
       # 端到端验收（README 的验证入口）：REST 全端点 + 事件流 + 任务图 + 证据/三账/记忆/档案。
       # 它是 example，cargo test 不会跑 —— 曾长期无人执行而悄悄腐烂（编成目录迁移后 36 项飘红）。
       # 端点/档案/记忆开关在进程内覆盖；写入仅落在独立临时目录。
@@ -91,10 +99,26 @@ jobs:
           install -d -m 700 /tmp/opencode
           npm run test:operation-context
           npm run test:artifact-output
+          npm run test:ui-runner
+          npm run test:visible-polling
+          npm run test:model-compaction
+          npm run test:model-profile-api
+          npm run test:peer-contract
+          npm run test:context-pruning-contract
+          npm run test:instruction-memory-contract
+          npm run test:device-contract
+          npm run test:device-examples
+          npm run test:media-contract
+          npm run test:super-agent
+          npm run test:session-history
+          npm run test:desktop-navigation
+          npm run test:desktop-maintenance
       # 取词函数的参数类型放宽了动态 key，拼错的静态 key 编译期抓不到；
       # 未收录的 key 会静默返回原文（界面直接显示 approvals.xxx）。此处兜底拦截。
       - name: i18n keys
-        run: npm run check:i18n
+        run: |
+          npm run test:i18n-check
+          npm run check:i18n
       - name: Install Chromium for browser regressions
         run: npx playwright-core install --with-deps chromium
       - name: WebUI and desktop browser regressions
@@ -107,10 +131,10 @@ jobs:
         run: npm run test:connection-directory
 
   # 独立于前端和宿主 Rust 测试。只构建一次性候选镜像，不推送、不接触部署栈。
-  # 缺共享源码/构建资源或容器验收失败均保持红灯，不用宿主测试或 skipped 冒充容器通过。
+  # 锁定依赖不可获取/构建资源不足或容器验收失败均保持红灯，不用宿主测试或 skipped 冒充容器通过。
   workbench:
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: read
     env:
@@ -133,17 +157,44 @@ jobs:
           if available < minimum:
               raise SystemExit(f"工作台构建未执行：可用磁盘 {available} bytes，至少需要 {minimum} bytes；不会清理未知缓存")
           PY
+      - name: Require pinned shared crate dependency
+        run: |
+          python -B scripts/workbench_source.py --project .
       - name: Build disposable browser workbench
-        run: timeout --kill-after=30s 30m docker build --target workbench --tag exmachina-workbench:acceptance .
+        run: >-
+          timeout --kill-after=30s 30m docker build --target workbench
+          --tag exmachina-workbench:acceptance .
       - name: Native browser container acceptance
         run: python scripts/workbench_browser_acceptance.py --image exmachina-workbench:acceptance --timeout-seconds 360
+      - name: Node code repair container acceptance
+        run: python -B scripts/workbench_code_acceptance.py --image exmachina-workbench:acceptance --language node
+      - name: Development service identity and rebuild acceptance
+        run: python -B scripts/workbench_service_acceptance.py --image exmachina-workbench:acceptance
+      - name: Build disposable Rust extension
+        run: >-
+          timeout --kill-after=30s 20m docker build --target rust-workbench
+          --tag exmachina-rust-workbench:acceptance .
+      - name: Rust code repair container acceptance
+        run: python -B scripts/workbench_code_acceptance.py --image exmachina-rust-workbench:acceptance --language rust
+      - name: Build disposable document extension
+        run: >-
+          timeout --kill-after=30s 10m docker build --target data-workbench
+          --tag exmachina-data-workbench:acceptance .
+      - name: Document roundtrip and missing dependency container acceptance
+        run: >-
+          python -B scripts/workbench_document_acceptance.py --image exmachina-data-workbench:acceptance
+          --without-dependencies-image exmachina-workbench:acceptance
       # 回收证据不改变上一条验收的失败状态，目录始终在 Git 工作区之外。
       - name: Preserve isolated fixture evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: workbench-browser-evidence
-          path: /tmp/opencode/workbench-browser-acceptance-*/
+          name: workbench-container-evidence
+          path: |
+            /tmp/opencode/workbench-browser-acceptance-*/
+            /tmp/opencode/workbench-code-*/
+            /tmp/opencode/workbench-service-*/
+            /tmp/opencode/workbench-document-*/
           if-no-files-found: warn
           retention-days: 3
 

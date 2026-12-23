@@ -152,6 +152,10 @@ async fn 任务队列_收束钩子出队执行() {
         auto_msgs.len()
     );
     assert!(auto_msgs[0].statements[0].text.contains("排队任务甲"));
+    let first = core.store.list_turn_snapshots(sid).unwrap();
+    assert_eq!(first.len(), 2, "主任务和真正出队的任务须各自确认快照");
+    assert_eq!(first[1].message_count, msgs.len());
+    assert_eq!(msgs[first[0].message_count].id, auto_msgs[0].id);
 
     // 断言：下一轮输入的收束钩子继续出队任务乙
     core.chat(sid, "再看看还有什么要做的")
@@ -172,6 +176,10 @@ async fn 任务队列_收束钩子出队执行() {
         .filter(|m| m.agent_id.as_deref() == Some("queue:auto"))
         .count();
     assert_eq!(auto_n, 2, "两条排队任务都应各自出队执行过");
+    let turns = core.store.list_turn_snapshots(sid).unwrap();
+    assert_eq!(turns.len(), 4);
+    assert_eq!(turns[3].message_count, msgs.len());
+    assert_eq!(turns[1].id, first[1].id);
 
     // 断言：防递归——出队轮次的收束不再触发钩子（否则入队 2 条会在第一轮连环跑完）
     // （上面 items 全 done 且 auto_n == 2 已隐含验证：每轮出队恰好一条）

@@ -4,10 +4,7 @@
 #   3) 运行时镜像：仅二进制 + 静态资源 + 数据卷
 # 部署语言：EXM_LANG=zh（默认）| en —— en 时指挥体提示词装载 exmachina-orchestrator.en.md
 
-# 相邻共享 crate 通过显式构建上下文提供：
-#   --build-context exm-agent-core=../ExM-Core
-# 未提供时保留空 stage 并在 COPY 处失败，不从同名远程镜像静默取源码。
-FROM scratch AS exm-agent-core
+# 共享 crate 由 Cargo.toml 的 Git rev 和 Cargo.lock 固定；无需相邻源码或额外构建上下文。
 
 # ---------- 1) WebUI ----------
 FROM node:22-bookworm-slim AS webui-builder
@@ -28,16 +25,24 @@ ENV RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
 # apt 源同样换国内（deb.debian.org 为 Fastly CDN，该网络下不可达）
 RUN sed -i 's|deb.debian.org|mirrors.ustc.edu.cn|g' /etc/apt/sources.list.d/debian.sources
 # libxdo-dev：enigo 键鼠控制链接 libxdo（dbus 已 vendored，无需系统包）
-RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libxdo-dev && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libxdo-dev git ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+# 只复制公共配置；不把开发者的 local.toml 路径覆盖带入镜像。
+COPY .cargo/config.toml .cargo/config.toml
 COPY crates ./crates
 # vendor 的时区依赖（chrono-tz 等，路径依赖，必须随源码进构建上下文）
 COPY third_party ./third_party
-COPY --from=exm-agent-core /Cargo.toml /ExM-Core/Cargo.toml
-COPY --from=exm-agent-core /src /ExM-Core/src
-# Cargo 使用官方 crates.io；不强制改写为额外的第三方下载镜像。
+# Cargo 从 HTTPS 获取锁定的共享库提交；不可达即失败，不回落宿主源码或浮动分支。
+# Registry 依赖使用官方 crates.io，不强制改写为额外的第三方下载镜像。
 # 使用基础镜像已安装的版本，避免仓库的 stable 配置触发不确定的远程工具链更新。
 RUN RUSTUP_TOOLCHAIN=1.92.0 cargo build --locked --release -j 1 -p exm-cli -p exm-gateway
+
+# 导出真正的工具链二进制及相对 sysroot，不把依赖全局 RUSTUP_HOME 的 rustup
+# 代理带入净化执行环境。仅 rust-workbench 消费此阶段；轻量镜像不增加工具链。
+FROM rust-builder AS rust-toolchain-export
+RUN toolchain_root="$(dirname "$(dirname "$(RUSTUP_TOOLCHAIN=1.92.0 rustup which rustc)")")" \
+    && test -x "$toolchain_root/bin/cargo" \
+    && cp -a "$toolchain_root" /opt/exm-rust
 
 # ---------- 3) 编成数据（生成器需要 node；此处直接 COPY 源仓数据） ----------
 FROM debian:bookworm-slim AS runtime
@@ -116,11 +121,11 @@ FROM workbench AS rust-workbench
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential pkg-config libxdo-dev \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=rust-builder /usr/local/rustup /usr/local/rustup
-COPY --from=rust-builder /usr/local/cargo/bin /usr/local/cargo/bin
-ENV CARGO_HOME=/usr/local/cargo
-ENV RUSTUP_HOME=/usr/local/rustup
-ENV PATH=/usr/local/cargo/bin:${PATH}
+COPY --from=rust-toolchain-export /opt/exm-rust /opt/exm-rust
+RUN install -d -o exm -g exm /home/exm/.cargo
+# ProcessPolicy 继续把 HOME/CARGO_HOME/RUSTUP_HOME 绑定到实际执行身份，
+# 真实 cargo/rustc 从自身安装路径找 sysroot，不要求放宽环境净化或读取网关私有目录。
+ENV PATH=/opt/exm-rust/bin:${PATH}
 ENV EXM_RUST_WORKBENCH=1
 ENV EXM_RUST_TOOLCHAIN=1.92-bookworm
 LABEL org.exmachina.rust-workbench="rustc-cargo-1.92-bookworm-build-essential"

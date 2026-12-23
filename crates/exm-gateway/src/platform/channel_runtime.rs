@@ -1378,6 +1378,8 @@ where
     M: Fn(MediaItem) -> MFut + Send + 'static,
     MFut: std::future::Future<Output = bool> + Send,
 {
+    // 未装配的旧实现也不得因将来重新接线恢复事件驱动的自动上传旁路。
+    drop(send_media);
     let run = run.clone();
     tokio::spawn(async move {
         let mut rx = rx;
@@ -1393,47 +1395,11 @@ where
             if evt.session_id != run.session_id {
                 continue;
             }
-            // 产物投递（组 6.2/6.3）：能力矩阵判定直发或降级并注
+            // 事件仅提示登记；真实读取、确认和外发统一回原会话媒体owner。
             let mut media_notes: Vec<String> = Vec::new();
             if let Some(list) = evt.payload.get("artifacts").and_then(|v| v.as_array()) {
-                for a in list {
-                    let kind = a
-                        .get("kind")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("file")
-                        .to_string();
-                    let rel = a
-                        .get("path")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if rel.is_empty() {
-                        continue;
-                    }
-                    let caption = a
-                        .get("caption")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let abs = run.core.config().workspace_root.join(&rel);
-                    let item = MediaItem {
-                        kind: kind.clone(),
-                        path: abs,
-                        caption,
-                    };
-                    match media_fallback(&run.kind, &kind) {
-                        MediaFallback::Native => {
-                            if !send_media(item.clone()).await {
-                                media_notes.push(format!(
-                                    "📎 {}：{rel}（直发失败，可在工作区查看）",
-                                    item.caption
-                                ));
-                            }
-                        }
-                        MediaFallback::LinkNote => {
-                            media_notes.push(format!("📎 {}：{rel}（工作区内）", item.caption));
-                        }
-                    }
+                if !list.is_empty() {
+                    media_notes.push("📎 已登记产物；请在原会话媒体面板核对字节、目标与本任务确认，未自动读取或上传。".into());
                 }
             }
             if let Some(text) = run.take_reply(&evt, max_chars) {
@@ -1478,59 +1444,17 @@ where
 /// 入站媒体：下载保存到 `.exmachina/inbox/{通道id}/`，返回（绝对路径, 文件名）
 pub(crate) async fn save_inbound_media(
     core: &exm_core::Core,
-    ch: &Channel,
+    destination: Option<&super::channel::InboundMediaDestination>,
     name: &str,
     bytes: Vec<u8>,
 ) -> Option<String> {
-    let dir = core
-        .config()
-        .workspace_root
-        .join(".exmachina")
-        .join("inbox")
-        .join(&ch.id);
-    tokio::fs::create_dir_all(&dir).await.ok()?;
-    let safe: String = name
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || "._-".contains(c) {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let file = dir.join(format!("{}-{safe}", exm_core::types::now_ms()));
-    tokio::fs::write(&file, &bytes).await.ok()?;
-    Some(file.display().to_string())
+    super::channel::save_inbound_media(core, destination, name, bytes).await
 }
 
-/// 通用下载（入站媒体用）：带超时；失败 None
-pub(crate) async fn download_bytes(url: &str) -> Option<Vec<u8>> {
-    reqwest::Client::new()
-        .get(url)
-        .timeout(std::time::Duration::from_secs(60))
-        .send()
-        .await
-        .ok()?
-        .bytes()
-        .await
-        .ok()
-        .map(|b| b.to_vec())
-}
-
-/// 带鉴权下载（slack url_private 等）：Bearer token
-pub(crate) async fn download_bytes_auth(url: &str, token: &str) -> Option<Vec<u8>> {
-    reqwest::Client::new()
-        .get(url)
-        .bearer_auth(token)
-        .timeout(std::time::Duration::from_secs(60))
-        .send()
-        .await
-        .ok()?
-        .bytes()
-        .await
-        .ok()
-        .map(|b| b.to_vec())
+/// 旧模块若重新装配也必须携原会话下载预算，不能恢复无绑定下载入口。
+pub(crate) async fn download_bound_inbound(core: &exm_core::Core,
+    destination: Option<&super::channel::InboundMediaDestination>, url: &str, token: Option<&str>) -> Option<Vec<u8>> {
+    super::channel::download_bound_inbound(core, destination, url, token).await
 }
 
 /// 入站媒体注入会话：图片走多模态暂存（data URL），文件/语音注入路径说明。
@@ -1542,43 +1466,5 @@ pub(crate) fn stage_inbound_media(
     session_id: &str,
     saved: &[(String, String, String)], // (kind, 绝对路径, 文件名)
 ) -> String {
-    let mut notes = String::new();
-    let mut rels: Vec<exm_core::types::InboundAttachment> = Vec::new();
-    for (kind, path, name) in saved {
-        // 绝对路径 → 工作区相对路径（展示层经 /api/asset 预览；strip 失败保留原样兜底）
-        let rel = std::path::Path::new(path)
-            .strip_prefix(&core.config().workspace_root)
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| path.clone());
-        rels.push(exm_core::types::InboundAttachment {
-            kind: kind.clone(),
-            path: rel,
-            name: name.clone(),
-        });
-        match kind.as_str() {
-            "image" => {
-                if let Ok(bytes) = std::fs::read(path) {
-                    use base64::Engine as _;
-                    let data = format!(
-                        "data:image/png;base64,{}",
-                        base64::engine::general_purpose::STANDARD.encode(bytes)
-                    );
-                    exm_core::image_stash::stage(session_id, vec![data]);
-                    notes.push_str(&format!("\n（图片附件 {name} 已注入，可直接描述画面内容）"));
-                } else {
-                    notes.push_str(&format!("\n（图片附件 {name} 读取失败）"));
-                }
-            }
-            "voice" => {
-                notes.push_str(&format!("\n（语音附件 {name} 已保存：{path}，可按需处理）"));
-            }
-            _ => {
-                notes.push_str(&format!("\n（文件附件 {name} 已保存：{path}）"));
-            }
-        }
-    }
-    if !rels.is_empty() {
-        exm_core::inbox_stash::stage(session_id, rels);
-    }
-    notes
+    super::channel::stage_inbound_media(core, session_id, saved)
 }

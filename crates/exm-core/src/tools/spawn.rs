@@ -413,9 +413,10 @@ impl ToolGateway {
             self.chart_ready(),
             self.memory_deep(),
         );
-        // Keep experimental-only built-ins out of delegated calls; recursive and desktop
-        // execution are prohibited separately below.
-        let builtin_specs = ToolGateway::tool_specs_experiments(builtin_specs, false, false, false);
+        // 不继承父视图/人工裁决权；被显式委派的片段工具只读子执行独立scope。
+        // 旧全量压缩与meta管理仍不进入委派，递归和桌面操作另行禁止。
+        let pruning = self.context_experiments().is_some_and(|experiments| experiments.context_pruning);
+        let builtin_specs = ToolGateway::tool_specs_experiments(builtin_specs, false, false, false, pruning);
         let available_builtins: std::collections::HashSet<String> =
             builtin_specs.iter().map(|spec| spec.name.clone()).collect();
         let forbidden_builtin = |tool: ToolName| {
@@ -663,6 +664,9 @@ impl ToolGateway {
         session_id: &str,
         args: &serde_json::Value,
     ) -> ToolResult {
+        if !self.context_experiments().is_some_and(|experiments| experiments.dynamic_compaction && !experiments.sliding_context_window && !experiments.context_pruning) {
+            return ToolResult::err("context_compact仅在旧动态压缩开启且滑动/剔除模式关闭时可执行");
+        }
         let fallback = self.compactor.read().clone();
         let (provider, model) = match self
             .agent_aux_model(

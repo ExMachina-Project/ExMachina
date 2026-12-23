@@ -1,9 +1,8 @@
 //! tools/speech.rs —— 语音回复工具（assistant-parity T2）
 //!
 //! 链路：文本 → TTS 合成（orchestrator speak_audio 能力槽位链）→ mp3 落盘
-//! `.exmachina/outbox/` → outbox 登记 `voice` artifact → 收束时经平台直发
-//! （telegram sendVoice / napcat record / matrix audio；discord 无语音条目形态
-//! 降级链接注记）或 WebUI 语音卡片。
+//! `.exmachina/outbox/` → outbox登记原会话 `voice` 产物，供明确预览。
+//! 平台外发须本任务确认和独立执行/材料/预算owner，不能在收束时自动上传。
 //!
 //! 定位：模型显式调用（「用语音回复我」「把这段念出来」），不做收束自动 TTS——
 //! 既保文本回复主形态零变更，也让语音产出可被模型按需编排。
@@ -65,7 +64,7 @@ impl ToolGateway {
             return ToolResult::err(format!("发件箱登记失败：{e}"));
         }
         ToolResult::ok(format!(
-            "语音已合成并登记投递（{kib:.0} KB，收束时随回复送达）：{caption}",
+            "语音已合成并登记原会话预览（{kib:.0} KB）；未播放、上传或发送，外发须本任务确认与独立授权：{caption}",
             kib = mp3.len() as f64 / 1024.0
         ))
     }

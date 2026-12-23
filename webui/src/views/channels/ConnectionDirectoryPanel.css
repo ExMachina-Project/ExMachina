@@ -4,6 +4,12 @@
 .connection-directory-boundary,
 .connection-directory-error,
 .connection-directory-issues-alert { margin-bottom: 10px; }
+.connection-directory-support { margin-bottom: 10px; font-size: 13px; }
+.connection-directory-support summary { cursor: pointer; padding: 4px 0; width: fit-content; max-width: 100%; }
+.connection-directory-support summary:focus-visible { outline: 2px solid var(--accent); }
+.connection-directory-support dl { display: grid; grid-template-columns: minmax(100px, 0.3fr) 1fr; gap: 8px; margin: 8px 0; }
+.connection-directory-support dt { color: var(--text-hi); font-weight: 600; }
+.connection-directory-support dd { margin: 0; }
 .connection-directory-filters {
   display: flex;
   flex-wrap: wrap;
@@ -63,6 +69,8 @@
 .connection-directory-auth-note { display: flex; margin-top: 10px; }
 
 @media (max-width: 520px) {
+  .connection-directory-support dl { grid-template-columns: 1fr; gap: 3px; }
+  .connection-directory-support dd { margin-bottom: 6px; }
   .connection-directory-filters { align-items: stretch; }
   .connection-directory-search,
   .connection-directory-filter,
@@ -71,4 +79,22 @@
   .connection-directory-actions .ant-btn { flex: 1 1 auto; }
   .connection-directory-section dl { grid-template-columns: minmax(84px, 0.36fr) minmax(0, 1fr); gap: 4px 7px; }
   .connection-directory-pagination .ant-btn { flex: 1 1 100px; }
+}
+.connection-relation-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.connection-relation-form code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 140px;
+  overflow: auto;
+}
+
+.connection-relation-form .ant-select {
+  width: 100%;
+  min-width: 0;
 }

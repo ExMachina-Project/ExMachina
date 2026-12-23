@@ -1,6 +1,6 @@
 //! config 域分文件：LLM 配置（ModelEntry/LlmProfile/LlmConfig）。
 
-use super::ClientIdentity;
+use super::{ClientIdentity, CompactionTrigger};
 use serde::{Deserialize, Serialize};
 
 /// 提供商下的模型条目：能力开关让平台知道该模型支持哪些多模态输入。
@@ -29,15 +29,26 @@ pub struct ModelEntry {
     /// Automatic model allocation is opt-in; existing catalogs do not add spending choices.
     #[serde(default)]
     pub auto_eligible: bool,
+    /// 例行压缩条件；缺省继承旧策略，与模型窗口的硬保护相互独立。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::compaction_trigger::deserialize_stored_compaction_trigger"
+    )]
+    pub compaction_trigger: Option<CompactionTrigger>,
 }
 
 /// 厂商模型档案：一条 OpenAI 兼容端点（OpenAI/DeepSeek/通义/Kimi/智谱/Ollama/vLLM …）。
 /// 多档案可并存，`active_profile` 决定当前生效者；切换即热生效（apply_config 重建运行时）。
 /// 档案描述「端点 + 密钥 + 模型清单」；指挥体 / 子个体不在此区分——编成本身已按角色分配模型。
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmProfile {
     pub id: String,
+    /// 进程内不可复用的读取版本；仅Core签发，不从配置文件或请求正文恢复。
+    /// 重启换代使旧编辑票据失效，加载旧配置不为此回写。
+    #[serde(skip)]
+    pub revision: String,
     pub name: String,
     pub base_url: String,
     #[serde(default)]
@@ -60,6 +71,32 @@ pub struct LlmProfile {
     /// 失败回退：下一个档案 id（请求失败且未发出内容时切换；成环自动截断）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
+}
+
+impl LlmProfile {
+    fn same_definition(&self, other: &Self) -> bool {
+        let mut left = self.clone();
+        let mut right = other.clone();
+        left.revision.clear();
+        right.revision.clear();
+        left == right
+    }
+}
+
+impl super::ExmConfig {
+    /// 在配置owner锁内、首次副作用前准备版本。外部传入的revision始终无效。
+    pub(crate) fn renew_llm_profile_revisions(&mut self, previous: Option<&Self>) {
+        for profile in &mut self.llm_profiles {
+            let old = previous
+                .and_then(|config| config.llm_profiles.iter().find(|old| old.id == profile.id));
+            profile.revision = match old {
+                Some(old) if !old.revision.is_empty() && profile.same_definition(old) => {
+                    old.revision.clone()
+                }
+                _ => uuid::Uuid::new_v4().to_string(),
+            };
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

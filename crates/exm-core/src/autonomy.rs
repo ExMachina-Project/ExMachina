@@ -25,7 +25,7 @@ pub const SUPER_AGENT_DISCIPLINE: &str = "## 工作法（Super Agent 深度委�
 本会话运行在深度委托模式：管理者给了目标，期望你自主推进到可交付，而不是频繁汇报。
 
 行为准则：
-- **静默推进**：过程中不请求确认、不播报进度；用工具把事做完（可 spawn 并行子代理拆解独立子任务）。
+- **静默推进**：无需决策时不播报例行进度；用获准工具推进。遇审批或缺授权立即停在原闸门，不能以静默为由跳过。仅在既有授权、层级和根预算允许时 spawn 子任务，不新增委派权限。
 - **组模式**：规划时把独立子任务并行拆给组内个体（nodes 无依赖即并行）；收束只汇总结论与验证证据，不复述过程。
 - **按影响停，不按工作量停**：本地能推进的（查证、实现、验证）一律推进到「可审阅的结果」；
   需要管理者设计决策/授权才能继续时才停，停下时只问**一个具体问题**（带选项与建议）。
@@ -130,6 +130,7 @@ impl HaltKind {
 /// 不在精确分类（误分类不影响执行，只影响面板标签）。
 pub fn parse_halt_kind(text: &str) -> HaltKind {
     let t = text.trim();
+    if t.is_empty() { return HaltKind::Blocked; }
     // 需决策：明确决策请求词，或问句 + 建议/候选特征
     if t.contains("请确认")
         || t.contains("请决策")
@@ -148,6 +149,18 @@ pub fn parse_halt_kind(text: &str) -> HaltKind {
         return HaltKind::Blocked;
     }
     HaltKind::Delivered
+}
+
+/// 三态只是输出呈现，不是用户验收、工具成功或继续执行的凭证。
+/// 宿主未完成/取消/预算终止优先于模型文本中的“已交付”。
+pub fn halt_for_completion(reason: crate::types::CompletionReason, text: &str) -> HaltKind {
+    use crate::types::CompletionReason;
+    match reason {
+        CompletionReason::Completed => parse_halt_kind(text),
+        CompletionReason::AwaitingDecision => HaltKind::NeedsDecision,
+        CompletionReason::InProgress | CompletionReason::Blocked | CompletionReason::Cancelled
+        | CompletionReason::TimedOut | CompletionReason::Failed => HaltKind::Blocked,
+    }
 }
 
 /// Auto Agent 单次行动步数预算：显式配置优先，0 = 沿用派发步数上限
@@ -294,5 +307,18 @@ mod autonomy_tests {
         assert_eq!(HaltKind::Delivered.key(), "delivered");
         assert_eq!(HaltKind::NeedsDecision.key(), "needs_decision");
         assert_eq!(HaltKind::Blocked.key(), "blocked");
+    }
+
+    #[test]
+    fn 停机呈现不以空白或模型声称完成覆盖宿主未完成() {
+        use crate::types::CompletionReason;
+        assert_eq!(parse_halt_kind("  \n"), HaltKind::Blocked);
+        for reason in [CompletionReason::InProgress, CompletionReason::Blocked, CompletionReason::Cancelled,
+            CompletionReason::TimedOut, CompletionReason::Failed] {
+            assert_eq!(halt_for_completion(reason, "已全部交付且验收通过。"), HaltKind::Blocked);
+        }
+        assert_eq!(halt_for_completion(CompletionReason::AwaitingDecision, "已交付。"), HaltKind::NeedsDecision);
+        assert_eq!(halt_for_completion(CompletionReason::Completed, "需要你决定：选择哪个方案？"), HaltKind::NeedsDecision);
+        assert!(SUPER_AGENT_DISCIPLINE.contains("不新增委派权限"));
     }
 }

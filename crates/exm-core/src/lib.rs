@@ -16,6 +16,8 @@ pub mod command;
 mod command_extensions;
 pub mod command_service;
 pub mod compaction;
+pub mod context_pruning;
+pub mod instruction_memory;
 pub mod computer;
 pub mod config;
 pub mod config_schema;
@@ -24,6 +26,7 @@ pub mod context_files;
 pub mod cron;
 pub mod device;
 pub mod exec_backend;
+pub mod media_delivery;
 pub mod execution_actions;
 pub mod execution_context;
 pub mod fsdb;
@@ -52,6 +55,7 @@ pub mod runtime;
 pub mod session_origin;
 pub(crate) mod skill_selection;
 pub mod store;
+pub mod peer;
 pub mod store_sqlite;
 pub mod task;
 pub mod task_queue;
@@ -145,6 +149,10 @@ pub struct Core {
     pub events: broadcast::Sender<CoreEvent>,
     /// 实验性物理设备注册表与运行态服务；与远程 Nexus links 分离。
     pub device_service: Arc<crate::device::DeviceService>,
+    pub(crate) execution_backend_ledger: Arc<crate::exec_backend::ledger::BackendJobLedger>,
+    /// 当前写宿主的独立后端验证登记；不从配置、远端Ready或旧作业账本恢复。
+    pub(crate) execution_backend_registrations: crate::exec_backend::HostBackendRegistrations,
+    pub media_delivery: Arc<crate::media_delivery::MediaDeliveryService>,
     /// 统一连接层的本地登记与不透明凭据引用；不包含来源配置或执行授权。
     pub connection_registrations:
         Arc<crate::connections::registration_store::ConnectionRegistrationStore>,
@@ -152,8 +160,6 @@ pub struct Core {
     /// Auto Agent 运行态（实验性 experiments.autoAgent）：空转计数 + 上次 tick 分钟
     auto_state: parking_lot::RwLock<AutoAgentState>,
     meta_state: parking_lot::RwLock<MetaAgentState>,
-    /// 会话级运行串行：同一会话的并发输入排队（followup），不互踩编排图
-    run_locks: parking_lot::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Accepted in-process collaboration turns. Durable history is stored separately.
     collaboration_runs: Mutex<std::collections::HashMap<String, String>>,
     /// 聊天流未读计数（流粒度，内存态）：智能体在流绑定会话产出回复且用户未打开
@@ -168,10 +174,6 @@ pub struct Core {
     /// 命令只执行一次。锁条目不清理（审批单量有限，内存开销可忽略）。
     approval_locks:
         parking_lot::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// 流级互斥（竞态 P1-3）：flow_id → 锁。同 chat_key 并发消息的
-    /// 「查绑定→建会话→回写绑定」与「touch 预览」各自临界区——否则双建会话
-    /// （孤儿+绑定互抹）或 touch 读改写覆盖他方 bind（上下文永久分裂）。
-    flow_locks: Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
     /// 会话级审批授权（approval-ergonomics）：会话 → {命令前缀 → ()}。
     /// 「本会话允许」档批准时写入；内存态（重启即清）、随会话删除清理。
     /// 红线：[root] 提权单与破坏性命令永不入表（写入侧校验）。
@@ -203,7 +205,17 @@ pub struct Core {
     gateway_dynamic_rebinder: parking_lot::RwLock<Option<GatewayDynamicRebinder>>,
     orchestrator: RwLock<Arc<Orchestrator>>,
     config: Arc<RwLock<Arc<ExmConfig>>>,
+    /// 热更新串行准入；不能让正在关闭连接的更新被另一份旧配置抢先重新开启。
+    config_apply_lock: tokio::sync::Mutex<()>,
 }
+
+/// 本机读改写配置的原快照已失效；拒绝发生在首次保存/撤权前，不重基旧授权。
+#[derive(Debug, thiserror::Error)]
+#[error("config_revision_conflict：配置或设备授权已变化；请显式重读并重新确认，不重放旧保存")]
+pub struct ConfigRevisionConflict;
+
+#[cfg(test)]
+mod profile_commit_tests;
 
 /// 跨会话投递执行器工厂：闭包持 Weak<Core>，避免 tools ↔ orchestrator ↔ Core 成环。
 fn session_send_exec(weak: std::sync::Weak<Core>) -> crate::tools::SessionSendExec {
@@ -313,9 +325,15 @@ impl Core {
         Self::with_config(ExmConfig::load(workspace_root))
     }
 
-    pub fn with_config(cfg: ExmConfig) -> anyhow::Result<Self> {
+    pub fn with_config(mut cfg: ExmConfig) -> anyhow::Result<Self> {
+        cfg.require_model_compaction_runtime()?;
+        cfg.experiments.validate_context_policy()?;
         cfg.experiments.connection_fabric.validate()?;
+        cfg.renew_llm_profile_revisions(None);
         let store = Arc::new(Store::open(&cfg.data_dir)?);
+        let execution_backend_ledger = Arc::new(crate::exec_backend::ledger::BackendJobLedger::open(store.clone()));
+        let media_delivery = Arc::new(crate::media_delivery::MediaDeliveryService::open(store.clone()));
+        crate::instruction_memory::InstructionStore::open(&store)?.configure(cfg.experiments.instruction_memory)?;
         let memory = Arc::new(MemoryStore::open(&cfg.data_dir)?);
         let knowledge = Arc::new(crate::knowledge::KnowledgeStore::open(&cfg.data_dir)?);
         let cron = Arc::new(CronStore::open(&cfg.data_dir)?);
@@ -333,6 +351,8 @@ impl Core {
             cfg.nexus.devices.clone(),
             events.clone(),
         )?);
+        device_service.bind_audit_store(store.clone());
+        device_service.restore_wifi_adapters()?;
         // 注册无副作用的宿主探测入口；真正的发现只有显式请求且实验开关开启后才会触发。
         device_service
             .register_adapter(Arc::new(crate::device::BluetoothAdapter::host_default()))?;
@@ -362,6 +382,7 @@ impl Core {
         )?);
         // All auxiliary tools resolve the executing agent's model policy. Weak references avoid cycles.
         orchestrator.bind_model_tools();
+        orchestrator.tools.bind_device_service(device_service.clone());
         // 回接：插件声明式工具并入工具网关（custom 执行链全套复用）。
         // ToolGateway 构建在 build_orchestrator 内，此处经 orchestrator.tools 追加。
         {
@@ -388,18 +409,19 @@ impl Core {
             knowledge,
             events,
             device_service,
+            execution_backend_ledger,
+            execution_backend_registrations: crate::exec_backend::HostBackendRegistrations::new(),
+            media_delivery,
             connection_registrations,
             cron,
             auto_state,
             meta_state: parking_lot::RwLock::new(MetaAgentState {
                 last_tick_minute: 0,
             }),
-            run_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
             collaboration_runs: Mutex::default(),
             flow_unread: parking_lot::Mutex::new(std::collections::HashMap::new()),
             once_flags: parking_lot::Mutex::new(std::collections::HashSet::new()),
             approval_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
-            flow_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
             session_grants: parking_lot::Mutex::new(std::collections::HashMap::new()),
             self_weak: parking_lot::RwLock::new(None),
             mcp: mcp_handle.clone(),
@@ -409,6 +431,7 @@ impl Core {
             video_act_executor: parking_lot::RwLock::new(None),
             dynamic_tool_bindings: parking_lot::RwLock::new(std::collections::BTreeMap::new()),
             gateway_dynamic_rebinder: parking_lot::RwLock::new(None),
+            config_apply_lock: tokio::sync::Mutex::new(()),
             orchestrator: RwLock::new(orchestrator),
             config: config_shared,
         })
@@ -449,16 +472,149 @@ impl Core {
             ));
     }
 
-    /// 配置热更新（设置页）：重建 Provider / Runtime / Orchestrator
+    /// 同步配置兼容入口；需要物理连接回收的变更必须改用显式异步 owner。
+    /// 拒绝发生在首次耐久写入/撤权之前，不在 setter 内 spawn 或阻塞等待适配器。
     pub fn apply_config(&self, cfg: ExmConfig) -> anyhow::Result<()> {
+        let expected = self.config();
+        self.apply_config_if_current(&expected, cfg)
+    }
+
+    /// read→merge→save入口必须传读取时的同一Arc；锁内核对，不能在此重新签发基线。
+    pub fn apply_config_if_current(&self, expected: &Arc<ExmConfig>, cfg: ExmConfig) -> anyhow::Result<()> {
+        self.apply_config_snapshot_if_current(expected, cfg).map(|_| ())
+    }
+
+    /// 返回本次实际发布的不可变配置，不能在释放锁后再读取最新配置冒充保存回执。
+    pub fn apply_config_snapshot_if_current(&self, expected: &Arc<ExmConfig>, cfg: ExmConfig) -> anyhow::Result<Arc<ExmConfig>> {
+        let _apply = self.try_config_apply()?;
+        self.check_config_revision(expected)?;
+        let devices_changed = self.validate_config_change(&cfg)?;
+        let _device_management = if devices_changed {
+            Some(self.device_service.management.try_lock().map_err(|_| anyhow::anyhow!("设备管理进行中，请显式重读配置"))?)
+        } else { None };
+        anyhow::ensure!(!devices_changed || !self.device_service.config().enabled
+            || (cfg.experiments.device_connectivity.enabled && self.device_service.records().iter().all(|old| cfg.nexus.devices.contains(old))),
+            "device_config_requires_async_owner：本次变更需要确认旧设备物理断开；未修改配置，请由异步配置入口显式执行");
+        let context = crate::device::DeviceRequestContext::new("core.config", None);
+        let _request = self.device_service.guard_request(&context.request_id);
+        let result = self.publish_config_locked(cfg, devices_changed, &context).and_then(|committed| {
+            if devices_changed { self.device_service.complete_config_commit(&context)?; }
+            Ok(committed)
+        });
+        self.config_commit_result(&context, devices_changed, result)
+    }
+
+    /// 配置与设备生命周期由同一 owner 串行持有至有界回收完成。取消此 future
+    /// 保留耐久未知预留；不能以后台任务、换句柄或再次保存冒充已断开。
+    pub async fn apply_config_async(&self, cfg: ExmConfig) -> anyhow::Result<()> {
+        let expected = self.config();
+        self.apply_config_async_if_current(&expected, cfg).await
+    }
+
+    /// 异步配置owner沿用入站读到的原快照；并发Revoke后不能带回旧devices授权。
+    pub async fn apply_config_async_if_current(&self, expected: &Arc<ExmConfig>, cfg: ExmConfig) -> anyhow::Result<()> {
+        let _apply = self.try_config_apply()?;
+        self.check_config_revision(expected)?;
+        let devices_changed = self.validate_config_change(&cfg)?;
+        let _device_management = if devices_changed {
+            Some(self.device_service.management.try_lock().map_err(|_| anyhow::anyhow!("设备管理进行中，请显式重读配置"))?)
+        } else { None };
+        let context = crate::device::DeviceRequestContext::new("core.config", None);
+        let _request = self.device_service.guard_request(&context.request_id);
+        let result = async {
+            self.publish_config_locked(cfg, devices_changed, &context)?;
+            if devices_changed {
+                self.device_service.reclaim_config_connections(&context).await?;
+                self.device_service.complete_config_commit(&context)?;
+            }
+            Ok(())
+        }.await;
+        self.config_commit_result(&context, devices_changed, result)
+    }
+
+    fn try_config_apply(&self) -> anyhow::Result<tokio::sync::MutexGuard<'_, ()>> {
+        match self.config_apply_lock.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(_) => {
+                // 原owner可能已保存/撤权，正等待物理停止；锁竞争也不能遮掉其未知屏障。
+                self.check_device_config_commit()?;
+                Err(ConfigRevisionConflict.into())
+            }
+        }
+    }
+
+    fn check_device_config_commit(&self) -> anyhow::Result<()> {
+        if self.device_service.has_pending_connection_reclaims()
+            || (self.device_service.is_closed() && self.store.pending_devices().map_or(true, |pending| !pending.is_empty())) {
+            return Err(crate::device::DeviceError::new(crate::device::DeviceErrorCategory::CommitUnconfirmed,
+                "旧设备配置或连接回收待离线核验；不能通过旧快照保存、重启或重放解除").into());
+        }
+        Ok(())
+    }
+
+    fn check_config_revision(&self, expected: &Arc<ExmConfig>) -> anyhow::Result<()> {
+        // 提交/回收未知优先于过期基线；不能把已存在的未知屏障包装成普通409。
+        self.check_device_config_commit()?;
+        anyhow::ensure!(Arc::ptr_eq(&self.config(), expected), ConfigRevisionConflict);
+        Ok(())
+    }
+
+    /// 只读预检优先保留提交未知屏障；它不是写许可，实际提交仍在owner锁内重验。
+    pub fn preflight_config_snapshot(&self, expected: &Arc<ExmConfig>) -> anyhow::Result<()> {
+        self.check_config_revision(expected)
+    }
+
+    fn validate_config_change(&self, cfg: &ExmConfig) -> anyhow::Result<bool> {
+        cfg.require_model_compaction_runtime()?;
+        cfg.experiments.validate_context_policy()?;
+        cfg.experiments.device_connectivity.validate()?;
         crate::device::DeviceService::validate_records(&cfg.nexus.devices)?;
-        cfg.save()?;
-        let device_context = crate::device::DeviceRequestContext::new("core.config", None);
-        self.device_service.apply_config(
-            &device_context,
-            cfg.experiments.device_connectivity.clone(),
-            cfg.nexus.devices.clone(),
-        )?;
+        cfg.experiments.connection_fabric.validate()?;
+        // data_dir 的登记、账本、Store 和安装身份由 Core 初始化绑定，不支持热迁移。
+        anyhow::ensure!(cfg.data_dir.canonicalize()? == self.connection_registrations.data_root(),
+            "不能通过配置热更新切换连接存储目录");
+        let current = self.config();
+        let devices_changed = cfg.experiments.device_connectivity != current.experiments.device_connectivity
+            || cfg.nexus.devices != current.nexus.devices;
+        self.check_device_config_commit()?;
+        Ok(devices_changed)
+    }
+
+    fn config_commit_result<T>(&self, context: &crate::device::DeviceRequestContext, changed: bool,
+        result: anyhow::Result<T>) -> anyhow::Result<T> {
+        if result.is_err() && changed && self.store.pending_devices().map_or(true, |pending| pending.contains(&context.request_id)) {
+            let mut error = crate::device::DeviceError::new(crate::device::DeviceErrorCategory::CommitUnconfirmed,
+                "设备配置可能已保存或撤权，但完整发布/物理回收未确认；准入关闭，禁止自动重试，须离线核验");
+            error.request_id = Some(context.request_id.clone());
+            return Err(error.into());
+        }
+        result
+    }
+
+    /// 调用方持配置锁、需要时另持设备管理锁及同一请求 guard；不在此清除提交预留。
+    fn publish_config_locked(&self, mut cfg: ExmConfig, devices_changed: bool,
+        device_context: &crate::device::DeviceRequestContext) -> anyhow::Result<Arc<ExmConfig>> {
+        cfg.renew_llm_profile_revisions(Some(&self.config()));
+        self.execution_backend_registrations.retire();
+        if devices_changed {
+            self.device_service.begin_config_commit(device_context)?;
+            // 先退休旧授权/发送取消，保存未知亦不可继续沿用旧策略。
+            self.device_service.apply_config(device_context, cfg.experiments.device_connectivity.clone(), cfg.nexus.devices.clone())?;
+        }
+        let saved = if devices_changed { cfg.save_durable() } else { cfg.save() };
+        if self.config().experiments.context_pruning || cfg.experiments.context_pruning
+            || self.config().experiments.instruction_memory || cfg.experiments.instruction_memory {
+            // 保存也可能结果未知；先退休旧策略，后续重建失败亦不允许旧运行继续发送。
+            self.orchestrator().tools.retire_context_policy();
+        }
+        crate::instruction_memory::InstructionStore::open(&self.store)?.configure(cfg.experiments.instruction_memory)?;
+        if !cfg.experiments.connection_fabric.enabled {
+            // 即使配置写盘或后续重建失败，本进程也必须先关闭准入、通知监督器。
+            // 关闭不恢复为 enabled，也不冒充远端取消、本地回收或费用已结清。
+            self.disable_connection_operations()?;
+        }
+        saved?;
+        if devices_changed { self.device_service.restore_wifi_adapters()?; }
         self.mcp.configure(&cfg.mcp_servers);
         // 插件状态热更新：重扫目录并应用启停覆盖（进程插件重启在桥接层处理）
         self.plugins.read().load_all(&cfg.plugins.state);
@@ -489,12 +645,13 @@ impl Core {
         )?;
         let orch = Arc::new(orch);
         orch.bind_model_tools();
-        *self.config.write() = Arc::new(cfg);
+        let committed = Arc::new(cfg);
+        *self.config.write() = committed.clone();
         // Install before rebinding so gateway-owned reconcilers target the new
         // ToolGateway rather than the retired one.
         *self.orchestrator.write() = orch.clone();
         self.rebind_plugin_tools(&orch);
-        Ok(())
+        Ok(committed)
     }
 
     // ---------------- 插件安装/更新（plugin-ecosystem；CLI 与 REST 共用面） ----------------
@@ -586,21 +743,6 @@ impl Core {
 
     // ---------------- 聊天流（chat flow）：外部通道的对话单元与会话绑定 ----------------
 
-    /// 流级锁的 Arc（竞态 P1-3）：同 flow 的「查绑定→建会话→回写绑定」/
-    /// 「touch 预览」临界区互斥。锁粒度 = flow_id（不同流互不影响）；
-    /// parking_lot::Mutex（锁迁移 5.18：持锁 panic 不中毒）——临界区内全是同步
-    /// fs 操作，持锁不跨 await。
-    /// 用法：`let lock = self.flow_lock_arc(ch, key); let _g = lock.lock();`
-    /// （先 clone Arc 再 lock，guard 借局部 Arc，安全）
-    fn flow_lock_arc(&self, channel_id: &str, chat_key: &str) -> Arc<Mutex<()>> {
-        let id = Self::flow_id(channel_id, chat_key);
-        let mut locks = self.flow_locks.lock();
-        locks
-            .entry(id)
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
-    }
-
     /// 供网关在执行前拒绝时发运行错误事件（配额 / 治理类短路，走既有回帖通路）
     pub fn emit_run_error(&self, session_id: &str, message: &str) {
         crate::types::broadcast_core_event(
@@ -634,6 +776,19 @@ impl Core {
         let _ = self.store.append_event(&env);
     }
 
+    /// Only media/backend preparation notices use this fail-closed projection;
+    /// existing ordinary events retain their compatibility behavior.
+    pub(crate) fn emit_publication_notice(&self, session_id: &str, kind: &str, payload: serde_json::Value) -> anyhow::Result<()> {
+        let event = crate::tools::redact_core_event(crate::types::CoreEvent {
+            kind: kind.into(), session_id: session_id.into(), payload,
+        });
+        let envelope = crate::types::Envelope::new(format!("session.{session_id}.events"), "core", "broadcast", "event",
+            session_id.to_owned(), serde_json::to_value(&event)?);
+        self.store.append_publication_event(&envelope, kind)?;
+        crate::types::broadcast_core_event(&self.events, event);
+        Ok(())
+    }
+
     /// 入站消毒审计事件（inbound-sanitization）：广播 + 落事件库（事件页可查）。
     /// payload 只记模式摘要（通道/账号/模式/处置），MUST NOT 含原文全文。
     pub fn emit_sanitize_finding(&self, payload: serde_json::Value) {
@@ -646,30 +801,25 @@ impl Core {
 
     /// 会话运行锁句柄（外部历史操作先 try_lock：处理中一律拒绝）
     fn run_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.run_locks
-            .lock()
-            .entry(session_id.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    }
-
-    /// 快照定位：turn 的消息游标（turn <= 0 = 空，即回退到会话起点）
-    fn cursor_at_turn(&self, session_id: &str, turn: usize) -> anyhow::Result<usize> {
-        if turn == 0 {
-            return Ok(0);
-        }
-        let snaps = self.store.list_turn_snapshots(session_id)?;
-        snaps
-            .iter()
-            .find(|s| s.turn == turn)
-            .map(|s| s.message_count)
-            .ok_or_else(|| anyhow::anyhow!("轮次快照不存在: turn {turn}（该轮未落快照或已被裁剪）"))
+        self.store.session_run_lock(session_id)
     }
 
     pub async fn chat(&self, session_id: &str, text: &str) -> anyhow::Result<()> {
         // 默认能力边界：完整工具面 + Computer（WebUI / CLI / 定时任务的既有行为）
         self.chat_scoped(session_id, text, crate::types::ToolScope::Computer)
             .await
+    }
+
+    /// 用户入口显式选择本次roster/汇报者；模型协作工具不能调用。
+    pub async fn chat_peer_scoped(&self, session_id: &str, text: &str, scope: ToolScope,
+        options: crate::peer::PeerStartOptions) -> anyhow::Result<()> {
+        let session = self.store.get_session(session_id)?.ok_or_else(|| anyhow::anyhow!("会话不存在"))?;
+        anyhow::ensure!(session.group_type == GroupType::Peer, "本次对象不是平级组");
+        crate::peer::START_OPTIONS.scope(options, self.chat_scoped(session_id, text, scope)).await
+    }
+
+    pub fn convert_group_type(&self, gid: &str, expected: GroupType, kind: GroupType, primary: Option<String>) -> anyhow::Result<GroupMeta> {
+        self.registry.convert_group_type(gid, expected, kind, primary, |meta| self.store.freeze_group_session_semantics(meta))
     }
 
     /// 带能力边界执行一轮：外部通道据此限制「只聊天 / 工具调用 / 电脑操控」。
@@ -770,15 +920,39 @@ impl Core {
         scope: crate::types::ToolScope,
         authorized_by: &str,
     ) -> anyhow::Result<crate::task_queue::QueueBatch> {
+        self.start_task_queue_batch_guarded(session_id, scope, authorized_by, Arc::new(|| Ok(()))).await
+    }
+
+    /// 检查贯穿会话锁等待和批次各项边界，不把一次命令接纳当作永久执行权。
+    pub async fn start_task_queue_batch_guarded(&self, session_id: &str, scope: crate::types::ToolScope,
+        authorized_by: &str, check: Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>)
+        -> anyhow::Result<crate::task_queue::QueueBatch> {
+        check()?;
+        let original = self.store.get_session(session_id)?.ok_or_else(|| anyhow::anyhow!("原队列会话不存在"))?;
+        self.store.check_channel_session(&original)?;
+        let lineage = self.store.history_lineage(session_id)?;
         let batch = self.authorize_task_queue_batch(session_id, scope, authorized_by)?;
         let batch_id = batch.batch_id.clone();
         let run_scope = batch.tool_scope;
         let run_lock = self.run_lock(session_id);
         let orchestrator = self.orchestrator.read().clone();
         let sid = session_id.to_string();
+        let media_delivery = self.media_delivery.clone();
+        let store = self.store.clone(); let registry = self.registry.clone();
         tokio::spawn(async move {
             let _run_lock = run_lock.lock().await;
             if !crate::task_queue::batch_is_authorized_for(&sid, &batch_id) {
+                return;
+            }
+            let validate = || -> anyhow::Result<()> {
+                store.check_channel_session(&original)?;
+                anyhow::ensure!(store.history_lineage(&sid)? == lineage, "排队期间会话历史已回退，须重新核对批次");
+                store.check_run_history(&original)?;
+                check()
+            };
+            if let Err(error) = validate() {
+                crate::task_queue::block_batch(&sid, &error.to_string());
+                orchestrator.emit_task_queue_snapshot(&sid, "blocked");
                 return;
             }
             if crate::round_trace::is_running(&sid) {
@@ -792,9 +966,22 @@ impl Core {
                 .clone()
                 .scoped_session_tool_scope(&sid, run_scope);
             let _round = crate::round_trace::RoundGuard::begin(&sid);
-            let result = orchestrator
-                .run_authorized_queue(&sid, run_scope, &batch_id)
-                .await;
+            if let Some(task) = crate::round_trace::execution_id(&sid) { media_delivery.begin_task(&sid, &task); }
+            // spawn不继承task-local。后台批次必须显式冻结原对象/组类型、项目
+            // 和模型调用者；不能借执行时的侧栏默认选择其他个体或工作区。
+            let result: anyhow::Result<()> = async {
+                let _group_run = registry.begin_group_run(&original.group_id, original.group_type, original.group_snapshot.as_ref())?;
+                let context = crate::core::sessions::parse_session_scope(&registry, &original.group_id)
+                    .ok_or_else(|| anyhow::anyhow!("原队列对象已不存在；不回退当前侧栏"))?;
+                let workspace = original.workspace.as_deref().map(crate::workspace::pinned).transpose()?;
+                crate::workspace::scope(workspace,
+                    crate::registry::round_scope_decl::ROUND_SCOPE.scope(Some(context),
+                        crate::registry::round_scope_decl::ROUND_GROUP_META.scope(original.group_snapshot.clone(), async {
+                            let caller = crate::model_routing::ModelCaller { agent_id: orchestrator.orch_id(), session_id: sid.clone() };
+                            crate::model_routing::MODEL_CALLER.scope(caller,
+                                orchestrator.run_authorized_queue(&sid, run_scope, &batch_id, &validate)).await
+                        }))).await
+            }.await;
             if let Err(error) = result {
                 crate::task_queue::block_batch(&sid, &error.to_string());
                 orchestrator.emit_task_queue_snapshot(&sid, "blocked");
@@ -849,11 +1036,14 @@ impl Core {
             .store
             .get_session(session_id)?
             .ok_or_else(|| anyhow::anyhow!("会话不存在: {session_id}"))?;
+        anyhow::ensure!(session.id == session_id && session.archived_at.is_none(), "会话已归档或身份不符");
+        self.store.check_run_history(&session)?;
         anyhow::ensure!(
             session.collaboration_id.is_none(),
             "请从协作群聊向该成员发消息"
         );
         let _round = crate::round_trace::RoundGuard::begin(session_id);
+        if let Some(task) = crate::round_trace::execution_id(session_id) { self.media_delivery.begin_task(session_id, &task); }
         // 在共享轮次边界装箱，避免公开入口和调用方的 async 包装层各自
         // 内嵌完整对话状态机；默认线程栈仍保持不变。
         let result = Box::pin(self.execute_chat_round(&session, text, scope, origin, agent)).await;
@@ -884,6 +1074,7 @@ impl Core {
         agent: Option<&str>,
     ) -> anyhow::Result<()> {
         let session_id = session.id.as_str();
+        let _group_run = self.registry.begin_group_run(&session.group_id, session.group_type, session.group_snapshot.as_ref())?;
         // 预算闸门：估算口径超限即拒绝新轮次（0 = 不限）
         let budget = self.config().max_session_tokens;
         if budget > 0 {
@@ -912,8 +1103,16 @@ impl Core {
         );
         crate::workspace::scope(
             workspace,
-            crate::registry::round_scope_decl::ROUND_SCOPE.scope(ctx, async {
+            crate::registry::round_scope_decl::ROUND_SCOPE.scope(ctx, crate::registry::round_scope_decl::ROUND_GROUP_META.scope(session.group_snapshot.clone(), async {
                 let orch = self.orchestrator();
+                // 必须先分流：peer没有primary，也不能用定向成员路径逃逸根任务板。
+                if session.group_type == GroupType::Peer {
+                    anyhow::ensure!(agent.is_none(), "平级组请使用本根实例任务板，不能绕过协作身份定向执行");
+                    anyhow::ensure!(session.parent_session.is_none() || session.parent_upto.is_some(), "平级证据会话仅供观察；不能另作根任务执行或重置实例授权");
+                    orch.emit(session_id, "run.progress", serde_json::json!({"stage":"preparing", "message":preparation_message(text),
+                        "announce":should_announce_preparation(text), "groupType":"peer"}));
+                    return orch.handle_peer_message(session, text, scope, origin).await;
+                }
                 let caller_id = agent.map(str::to_string).unwrap_or_else(|| orch.orch_id());
                 let progress_agent_id = caller_id.clone();
                 let caller = crate::model_routing::ModelCaller {
@@ -933,17 +1132,19 @@ impl Core {
                             }),
                         );
                         if let Some(agent) = agent {
-                            let result = orch
-                                .unit_direct_round_origin_outcome(session_id, agent, text, origin)
-                                .await;
-                            orch.finalize_round(session_id, result, scope).await
+                            crate::store::completed_exchange::scope(&self.store, session_id, async {
+                                let result = orch
+                                    .unit_direct_round_origin_outcome(session_id, agent, text, origin)
+                                    .await;
+                                orch.finalize_round(session_id, result, scope).await
+                            }).await
                         } else {
                             orch.handle_user_message_scoped(session_id, text, scope, origin)
                                 .await
                         }
                     })
                     .await
-            }),
+            })),
         )
         .await
     }
@@ -967,8 +1168,7 @@ impl Core {
 
     /// 注入远程执行器（工作者池）并热重建 Orchestrator 启用远程路由
     pub fn set_remote(&self, remote: Arc<dyn crate::remote::RemoteExecutor>) -> anyhow::Result<()> {
-        *self.remote.write() = Some(remote);
-        self.rebuild_orchestrator()
+        self.rebuild_orchestrator(Some(remote))
     }
 
     /// Register a gateway-owned dynamic tool in the current gateway and retain
@@ -1033,6 +1233,7 @@ impl Core {
             let lock = self.run_lock(&s.id);
             let _run_lock = lock.lock().await;
             let _round = crate::round_trace::RoundGuard::begin(&s.id);
+            if let Some(task) = crate::round_trace::execution_id(&s.id) { self.media_delivery.begin_task(&s.id, &task); }
             let actions = match self.store.recover_tool_actions(&s.id) {
                 Ok(actions) => actions,
                 Err(error) => {
@@ -1207,6 +1408,7 @@ impl Core {
             Some(orch.orch_id().as_str()),
             statements.clone(),
         )?;
+        let (artifacts, artifact_source_status) = self.store.outbox_event_snapshot(session_id);
         crate::types::broadcast_core_event(
             &self.events,
             crate::types::CoreEvent {
@@ -1218,7 +1420,8 @@ impl Core {
                     "graph": model.to_graph(),
                     "statements": statements,
                     "reports": final_reports,
-                    "artifacts": self.store.outbox_drain_with_children(session_id).unwrap_or_default(),
+                    "artifacts": artifacts,
+                    "artifactSourceStatus": artifact_source_status,
                     "resumed": true,
                 }),
             },
@@ -1226,7 +1429,11 @@ impl Core {
         Ok(())
     }
 
-    fn rebuild_orchestrator(&self) -> anyhow::Result<()> {
+    fn rebuild_orchestrator(&self, remote: Option<Arc<dyn crate::remote::RemoteExecutor>>) -> anyhow::Result<()> {
+        let _configuration = self.config_apply_lock.try_lock()
+            .map_err(|_| anyhow::anyhow!("配置/工具宿主换代在途，不能并发重建或登记旧后端"))?;
+        self.execution_backend_registrations.retire();
+        if let Some(remote) = remote { *self.remote.write() = Some(remote); }
         let cfg = self.config();
         let orch = build_orchestrator(
             &cfg,
@@ -1250,6 +1457,7 @@ impl Core {
     /// 所有换 orchestrator 的路径（apply_config / set_remote 等）重建后必调——
     /// 否则进程工具的会话面注册随旧 ToolGateway 一起丢失。
     fn rebind_plugin_tools(&self, orch: &Orchestrator) {
+        orch.tools.bind_device_service(self.device_service.clone());
         bind_plugin_credentials(&orch.tools, &self.config);
         let pm = self.plugins.read().clone();
         // T1：声明式内联工具
@@ -1660,6 +1868,7 @@ pub fn build_orchestrator(
     remote: Option<Arc<dyn crate::remote::RemoteExecutor>>,
     cron: Option<Arc<CronStore>>,
 ) -> anyhow::Result<Orchestrator> {
+    cfg.require_model_compaction_runtime()?;
     // 启动期推理治理（anti-runaway-thinking 部署固化）：进程级 effort / token cap
     // 经环境变量 EXM_REASONING_EFFORT / EXM_REASONING_TOKEN_CAP 注入——否则容器
     // 重启即回端点默认，「响应太慢」随每次部署复发（effort 是进程内存态）。

@@ -26,6 +26,7 @@ pub(super) fn describe(ep: Endpoint) -> Endpoint {
             "active": "primary", "mock": false,
             "profiles": [{
                 "id": "primary", "name": "Primary", "baseUrl": "https://example.invalid/v1",
+                "revision": "synthetic-profile-read-version",
                 "apiFormat": "openai", "apiKey": "***已配置***", "apiKeys": [],
                 "model": "example-model", "models": [model_example()], "fallback": null,
                 "clientIdentity": identity_example(),
@@ -38,7 +39,8 @@ pub(super) fn describe(ep: Endpoint) -> Endpoint {
                 "model": "example-model", "models": [model_example()],
                 "clientIdentity": identity_example(),
             }))
-            .json_response("LlmProfileSaved", json!({ "ok": true, "id": "primary", "mock": false })),
+            .json_response("LlmProfileSaved", json!({ "ok": true, "id": "primary", "mock": false,
+                "revision":"synthetic-profile-read-version" })),
         ("delete", "/api/llm/profiles/:id") => ep
             .json_response("LlmProfileDeleted", json!({ "ok": true, "active": "primary" })),
         ("put", "/api/llm/active") => ep
@@ -156,14 +158,24 @@ pub(super) fn schemas() -> Value {
             "headers":{"type":"object","additionalProperties":{"type":"string"}},"metadata":{"type":"boolean"},"nativeCompatible":{"type":"boolean"},"upstreamVerified":{"const":false}
         }},
         "LlmIdentityInput":{"type":"object","properties":{"id":optional_string,"baseUrl":optional_string,"apiFormat":nullable(format.clone()),"model":optional_string,"clientIdentity":nullable(reference("ClientIdentity"))}},
+        "CompactionTrigger": {
+            "description":"模型级例行条件。省略保留，显式inherit清除，null/混合字段拒绝。当前未声明运行时支持，显式覆盖在保存前以501拒绝；不能据此推断已生效。",
+            "oneOf":[
+                {"type":"object","additionalProperties":false,"required":["mode"],"properties":{"mode":{"const":"inherit"}}},
+                {"type":"object","additionalProperties":false,"required":["mode","ratio"],"properties":{"mode":{"const":"context"},"ratio":{"type":"number","minimum":0.10,"maximum":0.95}}},
+                {"type":"object","additionalProperties":false,"required":["mode","every"],"properties":{"mode":{"const":"turns"},"every":{"type":"integer","minimum":1,"maximum":exm_core::config::MAX_COMPACTION_TURNS}}}
+            ],
+            "examples":[{"mode":"inherit"},{"mode":"context","ratio":0.65},{"mode":"turns","every":8}]
+        },
         "ProfileModelInput": {
             "type": "object", "required": ["model"],
             "properties": {
-                "model": string, "vision": { "type": "boolean", "default": false },
-                "audio": { "type": "boolean", "default": false },
+                "model": string, "vision": { "type": ["boolean","null"], "description":"省略或null保留同身份旧值；新项默认为false。" },
+                "audio": { "type": ["boolean","null"], "description":"省略或null保留同身份旧值；新项默认为false。" },
                 "contextWindow": { "type": ["integer", "null"], "minimum": 0, "maximum": u64::MAX },
                 "purposes": {"type":["array","null"],"maxItems":11,"items":reference("ModelPurpose")},
                 "cost":nullable(reference("ModelCost")),"usageNotes":{"type":["string","null"],"maxLength":2000},"autoEligible":{"type":["boolean","null"]},
+                "compactionTrigger":reference("CompactionTrigger"),
             },
         },
         "ProfileModel": {
@@ -172,13 +184,15 @@ pub(super) fn schemas() -> Value {
                 "model": string, "vision": { "type": "boolean" }, "audio": { "type": "boolean" },
                 "contextWindow": { "type": "integer", "minimum": 0, "maximum": u64::MAX },
                 "purposes":{"type":"array","items":reference("ModelPurpose")},"cost":reference("ModelCost"),"usageNotes":{"type":"string","maxLength":2000},"autoEligible":{"type":"boolean"},
+                "compactionTrigger":reference("CompactionTrigger"),
             },
         },
         "LlmProfileInput": {
             "type": "object",
-            "description": "部分更新；缺省/null 沿用旧值。新档案需非空 baseUrl；id 省略时自动生成。",
+            "description": "部分更新；档案级缺省/null沿用旧值，但models[].compactionTrigger只允许省略保留或显式inherit清除，null拒绝。新档案需非空baseUrl；id省略时自动生成。",
             "properties": {
                 "id": optional_string, "name": optional_string, "baseUrl": optional_string,
+                "expectedRevision":{"type":["string","null"],"description":"读到的档案revision；存在则须匹配。已有档案显式更新compactionTrigger（含inherit）必须提交原版本，过时/缺失以409拒绝，不自动重放。"},
                 "apiFormat": nullable(format.clone()),
                 "apiKey": { "type": ["string", "null"], "writeOnly": true,
                     "description": "空/null/掩码 ***已配置*** 沿用；__CLEAR__ 清除；其他字符串替换主密钥。" },
@@ -189,15 +203,17 @@ pub(super) fn schemas() -> Value {
                     ] } },
                 "clearKeys": { "type": "boolean", "default": false, "description": "true 清空主密钥和密钥池，优先于沿用引用。" },
                 "model": optional_string,
-                "models": { "type": ["array", "null"], "items": reference("ProfileModelInput") },
+                "models": { "type": ["array", "null"], "items": reference("ProfileModelInput"),
+                    "description":"省略/null沿用完整目录；提供数组替换目录，不是逐行追加。保留行按完整身份合并省略的元数据与策略，独立修改策略须带读取版本及原完整目录。" },
                 "fallback": { "type": ["string", "null"], "description": "缺省/null 沿用；空串清除。" },
                 "clientIdentity": nullable(reference("ClientIdentity")),
             },
         },
         "LlmProfile": {
-            "type": "object", "required": ["id", "name", "baseUrl", "apiFormat", "apiKey", "apiKeys", "model", "models", "fallback", "clientIdentity"],
+            "type": "object", "required": ["id", "revision", "name", "baseUrl", "apiFormat", "apiKey", "apiKeys", "model", "models", "fallback", "clientIdentity"],
             "properties": {
                 "id": string, "name": string, "baseUrl": string, "apiFormat": format,
+                "revision":{"type":"string","readOnly":true,"description":"Core签发的不可复用读取版本；重启后失效，不是授权凭据。"},
                 "apiKey": { "type": "string", "enum": ["", "***已配置***"] },
                 "apiKeys": { "type": "array", "items": { "type": "string", "enum": ["", "***已配置***"] } },
                 "model": string, "models": { "type": "array", "items": reference("ProfileModel") },"effectiveApiFormat":format.clone(),
@@ -209,8 +225,9 @@ pub(super) fn schemas() -> Value {
             "properties": { "active": string, "mock": { "type": "boolean" }, "profiles": { "type": "array", "items": reference("LlmProfile") } },
         },
         "LlmProfileSelection": { "type": "object", "required": ["id"], "properties": { "id": string } },
-        "LlmProfileSaved": { "type": "object", "required": ["ok", "id", "mock"], "properties": {
+        "LlmProfileSaved": { "type": "object", "required": ["ok", "id", "mock", "revision"], "properties": {
             "ok": { "const": true }, "id": string, "mock": { "type": "boolean" },
+            "revision":{"type":"string","description":"绑定本次实际发布的不可变配置快照，不是事后读取的最新版本。"},
         } },
         "LlmProfileActivated": { "type": "object", "required": ["ok", "active", "mock"], "properties": {
             "ok": { "const": true }, "active": string, "mock": { "type": "boolean" },

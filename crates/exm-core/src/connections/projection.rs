@@ -1213,11 +1213,13 @@ mod tests {
     fn device(status: DeviceStatus) -> DeviceSnapshot {
         DeviceSnapshot {
             record: DeviceRecord {
+                adapter_id: None,
                 id: "speaker-1".into(),
                 name: "模拟音响".into(),
                 kind: DeviceKind::Speaker,
                 transport: DeviceTransport::Bluetooth,
                 endpoint: Some(SECRET.into()),
+                approved_addresses: BTreeSet::new(),
                 capabilities: BTreeSet::from([DeviceCapability::AudioOutput]),
                 grants: Vec::new(),
                 enabled: true,

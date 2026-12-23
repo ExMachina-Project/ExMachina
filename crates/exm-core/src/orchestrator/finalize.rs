@@ -11,6 +11,7 @@ impl Orchestrator {
         reports: &Reports,
         graph: &TaskGraphModel,
     ) -> anyhow::Result<String> {
+        let request_fence = crate::round_trace::ModelRequestFence::capture(session_id);
         // 组感知：收束提示取组内主智能体的职责提示词
         let primary = self
             .registry
@@ -60,7 +61,11 @@ impl Orchestrator {
         for _ in 0..=32 {
             let text = match self.call_orch_stream(session_id, &messages, true).await {
                 Ok(text) => text,
+                Err(error) if error.is::<crate::tools::ModelUsageCommitUnconfirmed>() => return Err(error),
                 Err(e) => {
+                    // 真实会计未知不能被已有Done节点盖过，停止/换轮也不能再交付降级正文。
+                    // 普通网络失败的既有确定性聚合仅在原轮次仍有权交付时保留。
+                    request_fence.check()?;
                     if !reports
                         .values()
                         .any(|report| matches!(report.status, SyncStatus::Done))
@@ -102,6 +107,10 @@ impl Orchestrator {
         anyhow::bail!("收束期间 steering 输入过于频繁，已达到安全收束上限")
     }
 }
+
+#[cfg(test)]
+#[path = "convergence_receipt_tests.rs"]
+mod receipt_tests;
 
 fn convergence_digest(graph: &TaskGraphModel, reports: &Reports) -> String {
     graph

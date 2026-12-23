@@ -35,7 +35,7 @@
 ```bash
 # 1. 在仓库根安装前端依赖，并构建网关
 npm ci
-cargo build -p exm-gateway --release
+cargo build --locked -p exm-gateway --release
 
 # 2. 放置捆绑网关（桌面使用独立构建产物）
 mkdir -p desktop/src-tauri/binaries

@@ -136,6 +136,25 @@ async fn direct_chat_serializes_with_normal_chat_and_records_history() {
     assert!(!round_trace::is_running(&id));
     assert_eq!(f.core.store.list_turn_snapshots(&id).unwrap().len(), 2);
     assert_eq!(f.core.store.list_messages(&id, 0).unwrap().len(), 4);
+    for snapshot in f.core.store.list_turn_snapshots(&id).unwrap() {
+        let root = std::path::PathBuf::from(f.core.store.root());
+        let path = root
+            .join("turn_snapshots")
+            .join(format!("{}.json", crate::fsdb::sanitize(&snapshot.id)));
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let proof = &record["seal"]["completedExchange"];
+        if cfg!(unix) {
+            assert!(
+                proof.is_object(),
+                "真实Core聊天入口须把输入和最终答复引用封进原快照"
+            );
+            assert_eq!(proof["inputs"].as_array().unwrap().len(), 1);
+            assert!(proof["replyId"].as_str().is_some());
+        } else {
+            assert!(proof.is_null(), "未接耐久来源证明的平台不能合成按轮依据");
+        }
+    }
 }
 
 #[tokio::test]

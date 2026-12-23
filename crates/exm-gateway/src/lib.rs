@@ -27,9 +27,16 @@ pub mod limits;
 pub mod llm_admin;
 pub mod matrix;
 mod model_routing;
+mod memory_graph_api;
+mod peer_api;
+mod context_pruning_api;
+mod instruction_memory_api;
+mod memory_graph_migration;
 pub mod napcat;
 pub mod napcat_tools;
 pub mod nexus_api;
+mod device_api;
+mod media_api;
 pub mod openapi;
 pub mod plan_mode_tools;
 pub mod platform;
@@ -80,6 +87,7 @@ use ws::{ws_auth_guard, ws_handler};
 
 pub mod agents_admin;
 pub mod assets;
+mod auth;
 pub mod auth_setup;
 pub mod checkpoints;
 pub mod config_admin;
@@ -226,7 +234,7 @@ async fn auth_middleware(
         // 口径不降级。
         .or_else(|| {
             let is_asset_get =
-                req.method() == axum::http::Method::GET && path.starts_with("/api/asset");
+                req.method() == axum::http::Method::GET && matches!(path, "/api/asset" | "/api/asset/download");
             if !is_asset_get {
                 return None;
             }
@@ -238,7 +246,7 @@ async fn auth_middleware(
             })
         });
     match provided {
-        Some(k) if k == st.core.config().security.auth_key => {
+        Some(k) if auth::constant_time_eq(&k, &st.core.config().security.auth_key) => {
             // 用量治理：API 维度滑动窗口限流（仅外部入口；组内派发不经 HTTP）
             let limits = st.core.config().limits.clone();
             if limits.enabled && limits.max_requests > 0 {
@@ -257,6 +265,9 @@ async fn auth_middleware(
                 }
             }
             next.run(req).await
+        }
+        _ if path == "/api/nexus/devices" || path.starts_with("/api/nexus/devices/") => {
+            device_api::auth_required()
         }
         _ => (
             StatusCode::UNAUTHORIZED,
@@ -344,6 +355,7 @@ pub fn build_router(core: Arc<Core>) -> Router {
             axum::routing::put(update_group).delete(delete_group),
         )
         .route("/api/groups/:id/activate", post(activate_group))
+        .route("/api/groups/:id/type", put(groups_admin::convert_group_type))
         .route(
             "/api/groups/:id/self-optimize",
             put(set_group_self_optimize),
@@ -368,6 +380,12 @@ pub fn build_router(core: Arc<Core>) -> Router {
         .route("/api/memory/export", get(export_memory))
         .route("/api/memory/search", post(search_memory))
         .route("/api/memory/stats", get(memory_stats))
+        .route("/api/memory/graph", get(memory_admin::memory_graph))
+        .merge(memory_graph_api::routes())
+        .merge(peer_api::routes())
+        .merge(context_pruning_api::routes())
+        .merge(instruction_memory_api::routes())
+        .merge(memory_graph_migration::routes())
         .route("/api/memory/reindex", post(memory_reindex))
         .route("/api/memory/decay", post(memory_decay))
         .route("/api/memory/render", post(memory_render))
@@ -420,6 +438,8 @@ pub fn build_router(core: Arc<Core>) -> Router {
         .merge(worker_hub::routes())
         .merge(triggers::routes())
         .merge(nexus_api::routes())
+        .merge(device_api::routes())
+        .merge(media_api::routes())
         .merge(connections_api::routes())
         .route(
             "/api/groups/:gid/agents/:identifier",
@@ -512,6 +532,12 @@ pub fn build_router(core: Arc<Core>) -> Router {
 /// `host`：默认 `0.0.0.0`（公网可访问，方便本地开发用 `127.0.0.1` 收紧）。
 ///   可通过 `EXM_HOST` 环境变量覆盖；显式传 `None` 时读取环境变量，传 `Some(s)` 时强制使用 `s`。
 pub async fn serve(core: Arc<Core>, port: u16, host: Option<&str>) -> anyhow::Result<()> {
+    serve_with_graph_copy(core, port, host, None).await
+}
+
+/// 副本只能由本地宿主显式传入；默认serve不登记、不复制、不迁移。
+pub async fn serve_with_graph_copy(core: Arc<Core>, port: u16, host: Option<&str>,
+    migration_copy: Option<Arc<exm_core::memory::graph::GraphMigrationCopy>>) -> anyhow::Result<()> {
     core.attach_session_send_executor();
     platform::spawn_cron_scheduler(core.clone());
     // 回收站周期清理（spec: trash-retention；1h 间隔 + 启动错峰，supervisor 同款模式）
@@ -648,7 +674,8 @@ pub async fn serve(core: Arc<Core>, port: u16, host: Option<&str>) -> anyhow::Re
             }
         });
     }
-    let router = build_router(core.clone());
+    let mut router = build_router(core.clone());
+    if let Some(copy) = migration_copy { router = router.layer(axum::Extension(copy)); }
     // 默认监听 0.0.0.0，公网可访问（避免「能跑起来」但远程访问不到的尴尬）。
     // 本地严格隔离可设环境变量 EXM_HOST=127.0.0.1 或显式传 Some("127.0.0.1")。
     let host_str: String = match host {

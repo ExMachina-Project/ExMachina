@@ -853,11 +853,11 @@ mod watch_switch_tests {
             .unwrap_err();
         assert!(error.to_string().contains("主动观看已关闭"), "{error}");
         manual["automatic"] = json!(false);
-        // 无 API 密钥，只验证手动审批能通过 watch 闸门，绝不实际发布。
+        // 手动审批通过watch校验也不能代替统一确认及独立外发owner。
         let error = tools::execute_act_payload(&core, &manual.to_string())
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("apiKey"), "{error}");
+        assert!(error.to_string().contains("media_delivery_owner_missing"), "{error}");
         assert_eq!(
             VideoState::load(&core, "watch-switch-youtube").actions_today,
             0
@@ -873,7 +873,7 @@ mod watch_switch_tests {
         platform::save_channels(&core, std::slice::from_ref(&ch)).unwrap();
         for (title, reason) in [
             (format!("channel:{}:video", ch.id), "主动观看已关闭"),
-            ("手动点播会话".into(), "apiKey"),
+            ("手动点播会话".into(), "media_delivery_owner_missing"),
         ] {
             let session = core.create_session(&title).unwrap();
             let payload = json!({"channelId": ch.id, "videoId": title, "text": "升级前待审短评", "replyTo": null}).to_string();

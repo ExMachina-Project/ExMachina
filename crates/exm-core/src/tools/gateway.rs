@@ -24,7 +24,7 @@ tokio::task_local! {
 
 pub(crate) const MAX_SPAWN_CONCURRENCY: usize = 4;
 
-fn ensure_mcp_image_directory(root: &Path, target: &Path) -> anyhow::Result<()> {
+pub(super) fn ensure_mcp_image_directory(root: &Path, target: &Path) -> anyhow::Result<()> {
     let root = root.canonicalize()?;
     anyhow::ensure!(target.starts_with(&root), "MCP 图像目录越出本会话项目");
     let relative = target.strip_prefix(&root)?;
@@ -97,9 +97,12 @@ pub(crate) struct DelegatedToolGuard {
 }
 
 pub(crate) struct ChildBudgetGuard {
-    roots: Arc<parking_lot::RwLock<std::collections::HashMap<String, String>>>,
+    roots: Arc<parking_lot::RwLock<std::collections::HashMap<String, ChildBudgetBinding>>>,
     session_id: String,
 }
+
+#[derive(Clone)]
+struct ChildBudgetBinding { session: String, execution: Option<String>, sources: Vec<crate::types::LearningSourceScope> }
 
 impl Drop for ChildBudgetGuard {
     fn drop(&mut self) {
@@ -286,8 +289,11 @@ pub fn scope_budget(
 }
 
 pub struct ToolGateway {
+    context_policy_retired: std::sync::atomic::AtomicBool,
     pub(crate) model_router:
         parking_lot::RwLock<std::sync::Weak<crate::orchestrator::Orchestrator>>,
+    /// 独立材料外发/硬费用预算owner；未装配时不执行图模型调用。
+    pub(crate) memory_graph_egress: parking_lot::RwLock<Option<Arc<dyn crate::memory::graph::GraphExtractionEgressOwner>>>,
     pub(crate) workspace_root: PathBuf,
     pub(crate) store: Arc<Store>,
     pub(crate) registry: Arc<LocalRegistry>,
@@ -322,6 +328,7 @@ pub struct ToolGateway {
     /// 槽位语义同 spawn_executor：Core 装配后回接 orchestrator speak_audio
     /// （能力槽位链：组覆盖 → 全局 speech 模型 → tts-1 兜底）。
     pub(crate) speech_synth: parking_lot::RwLock<Option<SpeechSynth>>,
+    pub(crate) device_service: parking_lot::RwLock<Option<Arc<crate::device::DeviceService>>>,
     /// 图像生成执行器（image_gen 工具；未装配时工具不下发、不执行）
     pub(crate) image_gen: parking_lot::RwLock<Option<ImageGen>>,
     /// 图表渲染端点（render_chart 工具；空串 = 关闭不下发）。
@@ -344,7 +351,7 @@ pub struct ToolGateway {
     /// Maps child evidence sessions to the root session whose tool budget they consume.
     /// Child chat loops must not create a fresh budget merely because they have a new
     /// evidence/session id.
-    budget_roots: Arc<parking_lot::RwLock<std::collections::HashMap<String, String>>>,
+    budget_roots: Arc<parking_lot::RwLock<std::collections::HashMap<String, ChildBudgetBinding>>>,
     /// 浏览器配置与按任务会话隔离的进程/profile 管理器
     pub(crate) browser_cfg: crate::config::BrowserConfig,
     pub(crate) browser: Arc<crate::browser::BrowserSessions>,
@@ -454,6 +461,7 @@ impl ToolGateway {
                     .into_iter()
                     .chain(self.mcp().tool_snapshot_for(agent_id))
                     .chain(self.session_tool_specs(session_id))
+                    .chain(self.device_tool_specs(agent_id, session_id, &self.effective_builtin_allowlist(agent_id, session_id)))
                     .map(|spec| spec.name),
             );
         }
@@ -572,9 +580,12 @@ impl ToolGateway {
             session_send_executor: parking_lot::RwLock::new(None),
             session_grant_probe: parking_lot::RwLock::new(None),
             model_router: parking_lot::RwLock::new(std::sync::Weak::new()),
+            context_policy_retired: std::sync::atomic::AtomicBool::new(false),
+            memory_graph_egress: parking_lot::RwLock::new(None),
             compactor: parking_lot::RwLock::new(None),
             research_llm: parking_lot::RwLock::new(None),
             speech_synth: parking_lot::RwLock::new(None),
+            device_service: parking_lot::RwLock::new(None),
             image_gen: parking_lot::RwLock::new(None),
             chart_endpoint: parking_lot::RwLock::new(String::new()),
             spawn_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_SPAWN_CONCURRENCY)),
@@ -704,6 +715,40 @@ impl ToolGateway {
         *self.model_router.write() = router;
     }
 
+    pub(crate) async fn project_context_request(&self, agent: &str, session: &str, messages: &[crate::provider::ChatMessage],
+        tools: &[crate::provider::ToolSpec], chain: &crate::provider::ModelChain) -> anyhow::Result<crate::context_pruning::request::ProjectedRequest> {
+        let router = self.model_router.read().upgrade().ok_or_else(|| anyhow::anyhow!("片段投影模型路由未装配，未发送请求"))?;
+        router.project_wire(agent, session, messages, tools, router.pruning_budget(chain)).await
+    }
+    pub(crate) fn validate_context_request(&self, request: &crate::context_pruning::request::ProjectedRequest) -> anyhow::Result<()> {
+        self.validate_context_policy_current()?; crate::context_pruning::request::validate(&self.store, request)
+    }
+    pub(crate) async fn prepare_instruction_request(&self, agent: &str, session: &str, messages: &[crate::provider::ChatMessage],
+        tools: &[crate::provider::ToolSpec], chain: &crate::provider::ModelChain) -> anyhow::Result<crate::instruction_memory::service::ProtectedRequest> {
+        let router = self.model_router.read().upgrade().ok_or_else(|| anyhow::anyhow!("指令保护路由未装配，未发送缺约束请求"))?;
+        router.prepare_instruction_request(agent, session, messages, tools, chain).await
+    }
+    pub(crate) fn validate_instruction_request(&self, request: &crate::instruction_memory::service::ProtectedRequest) -> anyhow::Result<()> {
+        self.validate_context_policy_current()?; crate::instruction_memory::service::validate_request(&self.store, request)
+    }
+
+    pub(crate) fn context_experiments(&self) -> Option<crate::config::ExperimentsConfig> {
+        if self.context_policy_retired.load(std::sync::atomic::Ordering::Acquire) { return None; }
+        self.model_router.read().upgrade().map(|router| router.context_experiments())
+    }
+    pub(crate) fn retire_context_policy(&self) {
+        self.context_policy_retired.store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub(crate) fn validate_context_policy_current(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.context_policy_retired.load(std::sync::atomic::Ordering::Acquire),
+            "上下文策略或相关配置已更新；旧执行在发送检查点受阻，请显式继续，不回退旧全量压缩"); Ok(())
+    }
+
+    pub(crate) async fn pruning_execution_history(&self, agent: &str, session: &str) -> anyhow::Result<Vec<crate::provider::ChatMessage>> {
+        let router = self.model_router.read().upgrade().ok_or_else(|| anyhow::anyhow!("片段历史路由未装配"))?;
+        router.pruning_execution_history(agent, session).await
+    }
+
     pub(crate) async fn agent_aux_model(
         &self,
         purpose: crate::model_routing::ModelPurpose,
@@ -714,6 +759,17 @@ impl ToolGateway {
         match router {
             Some(router) => router.caller_model(purpose, task).await,
             None => fallback.ok_or_else(|| anyhow::anyhow!("模型路由未装配")),
+        }
+    }
+
+    /// 用量证据保留实际档案，不能把两个档案下的同名模型合并。
+    pub(crate) async fn agent_aux_model_full(&self, purpose: crate::model_routing::ModelPurpose, task: &str,
+        fallback: Option<(Arc<dyn LlmProvider>, String)>) -> anyhow::Result<(String, Arc<dyn LlmProvider>, String)> {
+        let router = self.model_router.read().upgrade();
+        match router {
+            Some(router) => router.caller_model_full(purpose, task).await,
+            None => fallback.map(|(provider, model)| (String::new(), provider, model))
+                .ok_or_else(|| anyhow::anyhow!("模型路由未装配")),
         }
     }
 
@@ -1095,8 +1151,33 @@ impl ToolGateway {
         self.budget_roots
             .read()
             .get(session_id)
-            .cloned()
+            .map(|binding| binding.session.clone())
             .unwrap_or_else(|| session_id.to_string())
+    }
+    pub(crate) fn context_governance_root(&self, session_id: &str) -> Option<(String, String)> {
+        if let Some(context) = crate::peer::current() { return Some((context.root_session, context.run_id)); }
+        if let Some(binding) = self.budget_roots.read().get(session_id).cloned() {
+            // 委派建立时冻结根轮次，不能因父结束/开始下一轮而借用新轮次预算或证明。
+            if binding.sources.iter().any(|source| crate::skill_selection::check_source(&self.store, source).is_err()) { return None; }
+            return binding.execution.map(|execution| (binding.session, execution));
+        }
+        let root = self.budget_root_session(session_id);
+        let execution = crate::execution_actions::CURRENT_NODE.try_with(|node|
+            (node.session_id == root).then(|| node.execution_id.clone())).ok().flatten()
+            .or_else(|| crate::round_trace::execution_id(&root))?;
+        Some((root, execution))
+    }
+
+    fn action_root(&self, session_id: &str) -> anyhow::Result<Option<(String, String)>> {
+        if let Some(binding) = self.budget_roots.read().get(session_id).cloned() {
+            for source in &binding.sources { crate::skill_selection::check_source(&self.store, source)?; }
+        }
+        // 节点执行身份与共同费用根是两个轴。peer的费用根是runId，动作仍属于
+        // 宿主签发的member.execution_id；不能为了共用预算把节点动作改签成runId。
+        if let Ok(node) = crate::execution_actions::CURRENT_NODE.try_with(Clone::clone) {
+            return Ok(Some((node.session_id, node.execution_id)));
+        }
+        Ok(self.context_governance_root(session_id))
     }
 
     /// Bind a newly-created child evidence session to its parent's root budget.
@@ -1108,9 +1189,28 @@ impl ToolGateway {
         child_session_id: &str,
     ) -> ChildBudgetGuard {
         let root = self.budget_root_session(parent_session_id);
+        let execution = self.context_governance_root(parent_session_id).filter(|(owner, _)| owner == &root).map(|(_, execution)| execution);
+        let inherited = self.budget_roots.read().get(parent_session_id).cloned();
+        let sources = (|| -> anyhow::Result<Vec<crate::types::LearningSourceScope>> {
+            let mut sources = if let Some(inherited) = inherited {
+                anyhow::ensure!(inherited.session == root && !inherited.sources.is_empty(), "父执行缺少冻结来源链");
+                for source in &inherited.sources { crate::skill_selection::check_source(&self.store, source)?; }
+                inherited.sources
+            } else {
+                let source = self.store.get_session(&root)?.ok_or_else(|| anyhow::anyhow!("原执行根已删除"))?;
+                vec![crate::skill_selection::freeze_source(&self.store, &source)?]
+            };
+            anyhow::ensure!(sources.len() < 32, "派生来源链超过32项，不截断来源或扩大权限");
+            let child = self.store.get_session(child_session_id)?.ok_or_else(|| anyhow::anyhow!("新证据会话不存在"))?;
+            anyhow::ensure!(child.parent_session.as_deref() == Some(parent_session_id) && child.parent_upto.is_none(), "新证据会话不属于原父执行");
+            sources.push(crate::skill_selection::freeze_source(&self.store, &child)?);
+            Ok(sources)
+        })().ok();
+        // 旧来源缺证明可以保持普通预算继承，但不能取得新的执行完成签名。
+        let (execution, sources) = match sources { Some(sources) => (execution, sources), None => (None, Vec::new()) };
         self.budget_roots
             .write()
-            .insert(child_session_id.to_string(), root);
+            .insert(child_session_id.to_string(), ChildBudgetBinding { session: root, execution, sources });
         ChildBudgetGuard {
             roots: self.budget_roots.clone(),
             session_id: child_session_id.to_string(),
@@ -1153,7 +1253,7 @@ impl ToolGateway {
         let mut roots = self.budget_roots.write();
         roots.remove(session_id);
         if root == session_id {
-            roots.retain(|_, mapped_root| mapped_root != session_id);
+            roots.retain(|_, mapped_root| mapped_root.session != session_id);
         }
         drop(roots);
         if root == session_id {
@@ -1210,23 +1310,53 @@ impl ToolGateway {
     /// 超限返回余量说明（调用方以受限结果回灌模型收束）;未超限计数并放行。
     /// scope 取会话快照（通道 capability;缺省 Computer）,档位表 scope_budget。
     pub fn consume_tool_budget(&self, session_id: &str) -> Result<(), String> {
+        self.consume_tool_budget_with_ceiling(session_id, None)
+    }
+
+    /// 连接/外部协调消费同一根会话计数；明确根步数只会收紧原预算，不能新开桶。
+    pub(crate) fn consume_execution_budget(&self, context: &crate::execution_context::ExecutionContext) -> Result<(), String> {
+        context.validate().map_err(|_| "执行预算上下文无效".to_string())?;
+        let ceiling = (!context.budget.unlimited).then_some((context.budget.max_steps as usize, context.budget.consumed_steps as usize));
+        self.consume_tool_budget_with_ceiling(&context.session_id, ceiling)
+    }
+
+    /// 宿主关闭准入后仅为原远端任务的一次回收调用记账。此入口不提供执行许可，
+    /// 必须由连接账本的一次性 cleanup CAS 限制，不能作为业务预算不足时的重试路径。
+    pub(crate) fn account_execution_cleanup(&self, context: &crate::execution_context::ExecutionContext) -> Result<(), String> {
+        context.validate().map_err(|_| "回收预算上下文无效".to_string())?;
+        let root = self.budget_root_session(&context.session_id);
+        let budget = scope_budget(&self.security.tool_call_budget, self.session_scope_of(&context.session_id));
+        let mut counters = self.tool_call_counters.lock();
+        let counter = counters.entry(root).or_default();
+        counter.turn = counter.turn.saturating_add(1);
+        counter.session_total = counter.session_total.saturating_add(1);
+        if budget.per_window > 0 { counter.window_stamps.push_back(crate::types::now_ms()); }
+        Ok(())
+    }
+
+    fn consume_tool_budget_with_ceiling(&self, session_id: &str, ceiling: Option<(usize, usize)>) -> Result<(), String> {
         let root = self.budget_root_session(session_id);
         let scope = self.session_scope_of(session_id);
         let full = self.security.tool_call_budget;
-        if full.disabled() {
-            return Ok(());
-        }
         let b = scope_budget(&full, scope);
         let now = crate::types::now_ms();
         let mut map = self.tool_call_counters.lock();
         let c = map.entry(root).or_default();
-        if b.per_turn > 0 && c.turn >= b.per_turn {
+        let floor = ceiling.map(|(_, consumed)| consumed).unwrap_or_default();
+        let turn_used = c.turn.max(floor);
+        let session_used = c.session_total.max(floor);
+        if let Some((max_steps, already_consumed)) = ceiling {
+            if c.turn.max(already_consumed) >= max_steps {
+                return Err("根执行步数预算已耗尽，连接不能通过新操作或轮询重置".into());
+            }
+        }
+        if b.per_turn > 0 && turn_used >= b.per_turn {
             return Err(format!(
                 "单轮工具调用预算已耗尽（上限 {}，本轮已用 {}）。请基于已有结果收束本轮回复；下轮输入后预算恢复。",
-                b.per_turn, c.turn
+                b.per_turn, turn_used
             ));
         }
-        if b.per_session > 0 && c.session_total >= b.per_session {
+        if b.per_session > 0 && session_used >= b.per_session {
             return Err(format!(
                 "本会话工具调用累计预算已耗尽（上限 {}）。继续操作请开新会话或让管理员调整 security.toolCallBudget。",
                 b.per_session
@@ -1238,8 +1368,10 @@ impl ToolGateway {
                 b.window_secs, b.per_window
             ));
         }
-        c.turn += 1;
-        c.session_total += 1;
+        // 即使旧配置关闭软预算，也保留原计数以便后续更严格的根执行约束求交；
+        // 不改变 disabled 的不设限行为、公开快照或时间窗规则。
+        c.turn = turn_used.saturating_add(1);
+        c.session_total = session_used.saturating_add(1);
         if b.per_window > 0 {
             c.window_stamps.push_back(now);
         }
@@ -1520,15 +1652,23 @@ impl ToolGateway {
         prompt_tokens: u64,
         completion_tokens: u64,
         model: &str,
-    ) {
+    ) -> anyhow::Result<()> {
+        // peer::chat 已统一记录包括自动选择器与汇报者在内的根/实例用量。
+        if crate::peer::current().is_some() { return Ok(()); }
         let scope = if session_id.trim().is_empty() {
             "unattributed"
         } else {
             session_id.trim()
         };
-        let _ = self
-            .store
-            .add_usage(scope, prompt_tokens, completion_tokens, model);
+        self.store.add_usage_durable(scope, prompt_tokens, completion_tokens, model)
+            .map_err(|error| error.context(super::ModelUsageCommitUnconfirmed))
+    }
+
+    /// 每个真实回执独立提交至原证据trace，成功/迟到/空流共用此边界。
+    /// peer已在独立双日志结算，外层不能重复记账。
+    pub(crate) fn record_model_response_usage(&self, session: &str, prompt: u64, completion: u64, model: &str) -> anyhow::Result<()> {
+        let trace = crate::context_pruning::execution::active_trace(session);
+        self.record_usage(trace.as_deref().unwrap_or(session), prompt, completion, model)
     }
 
     /// 运行收束钩子（onRunEnd）：由指挥体在 run 结束时调用
@@ -1568,6 +1708,10 @@ impl ToolGateway {
         self.mcp.clone()
     }
 
+    pub(crate) fn has_effectful_hooks(&self) -> bool {
+        !self.hooks.pre_tool.is_empty() || !self.hooks.post_tool.is_empty()
+    }
+
     /// 执行 MCP 工具（全名 mcp:server:tool）；审计与内置工具一致落库，事件流对用户可见
     pub async fn execute_mcp(
         &self,
@@ -1592,7 +1736,8 @@ impl ToolGateway {
         };
         crate::workspace::scope(
             workspace,
-            self.execute_mcp_scoped(agent_id, session_id, full_name, args),
+            crate::peer::with_tool(self, agent_id, session_id, full_name, args,
+                self.execute_mcp_scoped(agent_id, session_id, full_name, args)),
         )
         .await
     }
@@ -1644,13 +1789,14 @@ impl ToolGateway {
         let mut action = None;
         let result = match blocked {
             Some(result) => result,
-            None => match crate::execution_actions::ActionGuard::begin(
+            None => match self.action_root(session_id).and_then(|root| crate::execution_actions::ActionGuard::begin_rooted(
                 self.store.clone(),
                 session_id,
                 &call_id,
                 full_name,
                 crate::execution_actions::ActionEffect::MayWrite,
-            ) {
+                root,
+            )) {
                 Err(error) => ToolResult::err(format!("动作开始边界保存失败，未执行：{error}")),
                 Ok(guard) => {
                     action = Some(guard);
@@ -1991,7 +2137,7 @@ impl ToolGateway {
                         session_id: session_id.to_string(),
                         allowlist: allowlist.to_vec(),
                     },
-                    self.execute_named_inner(
+                    crate::peer::with_tool(self, agent_id, session_id, name, args, self.execute_named_inner(
                         agent_id,
                         session_id,
                         allowlist,
@@ -1999,7 +2145,7 @@ impl ToolGateway {
                         args,
                         plugin_command,
                         call_id,
-                    ),
+                    )),
                 ),
             ),
         )
@@ -2066,6 +2212,20 @@ impl ToolGateway {
             self.emit_tool_result(session_id, &call_id, agent_id, name, &blocked, &started);
             return blocked;
         }
+        // peer只执行宿主绑定的耐久协调服务；不触发通用执行hooks，避免一次snapshot
+        // 暗中产生未绑定任务/项目lease的副作用。仍消耗相同根工具预算。
+        if name == "peer" && crate::peer::current().is_some() {
+            let result = match self.session_tool(session_id, name) {
+                Some((_, exec)) => {
+                    let output = exec(agent_id, session_id, args.clone()).await;
+                    if output.ok { ToolResult::ok(output.text) } else { ToolResult::err(output.text) }
+                }
+                None => ToolResult::err("协作工具未绑定到本实例"),
+            };
+            let result = result_redactor.result(result);
+            self.emit_tool_result(session_id, &call_id, agent_id, name, &result, &started);
+            return result;
+        }
         // 计划模式拦截（spec: plan-mode）：写类工具不执行，转为计划条目累积清单。
         // 读取类工具放行（read/grep/glob/web/截屏/git 只读等）
         if let Some(tool) = ToolName::parse(name) {
@@ -2125,13 +2285,14 @@ impl ToolGateway {
         } else {
             crate::execution_actions::ActionEffect::MayWrite
         };
-        let mut action = match crate::execution_actions::ActionGuard::begin(
+        let mut action = match self.action_root(session_id).and_then(|root| crate::execution_actions::ActionGuard::begin_rooted(
             self.store.clone(),
             session_id,
             &call_id,
             name,
             effect,
-        ) {
+            root,
+        )) {
             Ok(action) => action,
             Err(error) => {
                 let blocked = result_redactor.result(ToolResult::err(format!(
@@ -2204,6 +2365,9 @@ impl ToolGateway {
                     ToolResult::err("agent_manage 仅限激活组主智能体使用")
                 } else if tool == ToolName::Computer {
                     self.tool_computer(agent_id, session_id, args).await
+                } else if tool == ToolName::Terminal {
+                    self.with_terminal_request_evidence(session_id, &call_id, args,
+                        self.tool_terminal(agent_id, session_id, args)).await
                 } else if tool == ToolName::Programmatic {
                     // 有界程序化组合（5.2）：需要 allowlist 做子调用授权面
                     // （dispatch 无该参数——在此前置路由）
@@ -2217,6 +2381,14 @@ impl ToolGateway {
                     // 实验性动态压缩：豁免 allowlist（能力面由 schema 下发门控控制——
                     // 未开实验开关时模型根本看不到该工具 schema，不会有调用进来）
                     self.tool_context_compact(agent_id, session_id, args).await
+                } else if matches!(tool, ToolName::ContextView | ToolName::ContextPrune) {
+                    if !self.context_experiments().is_some_and(|experiments| experiments.context_pruning) {
+                        ToolResult::err("contextPruning未开启或原路由未装配")
+                    } else {
+                        match crate::context_pruning::execution::tool(&self.store, agent_id, session_id, name, args) {
+                            Ok(value) => ToolResult::ok(value.to_string()), Err(error) => ToolResult::err(error.to_string()),
+                        }
+                    }
                 } else if matches!(tool, ToolName::WebSearch | ToolName::WebFetch) {
                     let call = super::research_evidence::WebCall::new(session_id, &call_id, tool);
                     let result = if tool == ToolName::WebSearch {
@@ -2582,14 +2754,15 @@ impl ToolGateway {
             ToolName::Browser => self.tool_browser(session_id, args).await,
             ToolName::Computer => self.tool_computer(agent_id, session_id, args).await,
             ToolName::MemoryRead => self.tool_memory_read(agent_id, session_id, args),
-            ToolName::MemoryWrite => self.tool_memory_write(agent_id, session_id, args),
+            ToolName::MemoryWrite => self.tool_memory_write_with_graph(agent_id, session_id, args).await,
             ToolName::MemoryLink => self.tool_memory_link(agent_id, session_id, args),
             ToolName::Git => self.tool_git(agent_id, session_id, args).await,
             ToolName::Sessions => self.tool_sessions(agent_id, session_id, args).await,
-            ToolName::SkillManage => self.tool_skill_manage(session_id, args),
+            ToolName::SkillManage => self.tool_skill_manage(agent_id, session_id, args),
             ToolName::SkillRead => self.tool_skill_read(agent_id, session_id, args),
             ToolName::Todo => self.tool_todo(session_id, args),
             ToolName::Speech => self.tool_speech(session_id, args).await,
+            ToolName::DeviceAudioPlay | ToolName::DeviceCameraCapture => self.tool_device(agent_id, session_id, tool, args).await,
             ToolName::ImageGen => self.tool_image_gen(session_id, args).await,
             ToolName::Programmatic => {
                 // allowlist 在 execute_named_inner 层传入（dispatch 无该参数）；
@@ -2609,6 +2782,7 @@ impl ToolGateway {
                 self.tool_meta(agent_id, session_id, tool, args).await
             }
             ToolName::ContextCompact => unreachable!("context_compact 在 execute_named 预分发"),
+            ToolName::ContextView | ToolName::ContextPrune => unreachable!("片段工具在execute_named预分发"),
         }
     }
 

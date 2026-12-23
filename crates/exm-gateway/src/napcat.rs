@@ -7,9 +7,9 @@
 //! 避免长运行期间无法应答 WS 层 Ping 被服务端断开。
 
 use crate::ambient_media;
-use crate::channel_util::{builtin_command, first_seen, media_placeholder};
+use crate::channel_util::{builtin_command_inbound as builtin_command, first_seen, media_placeholder};
 use crate::platform::{
-    admit, report_status, spawn_reply, Channel, ChannelRun, GateDecision, InboundCtx, MediaItem,
+    admit_inbound, report_status, spawn_reply, Channel, ChannelRun, GateDecision, InboundCtx, MediaItem,
 };
 use exm_core::Core;
 use futures_util::{SinkExt, StreamExt};
@@ -28,6 +28,61 @@ struct Conn {
     fingerprint: String,
 }
 
+/// 本机发送队列项，不序列化guard；入队不是发送成功，过期或失权不重放。
+struct OutboundAction {
+    wire: serde_json::Value,
+    guard: Option<crate::platform::ReplySendGuard>,
+    deadline: tokio::time::Instant,
+    accepted: Option<tokio::sync::oneshot::Sender<bool>>,
+}
+
+impl OutboundAction {
+    fn observation(wire: serde_json::Value) -> Self {
+        Self { wire, guard: None, deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(8), accepted: None }
+    }
+    fn current(&self) -> bool {
+        tokio::time::Instant::now() < self.deadline
+            && self.accepted.as_ref().is_none_or(|receipt| !receipt.is_closed()) && match &self.guard {
+            Some(guard) => guard(),
+            None => self.wire.get("action").and_then(|action| action.as_str()) == Some("get_login_info"),
+        }
+    }
+}
+
+struct AbortTask(JoinHandle<()>);
+impl Drop for AbortTask { fn drop(&mut self) { self.0.abort(); } }
+
+async fn dispatch_action<S>(write: &mut S, mut action: OutboundAction) -> bool
+where S: futures_util::Sink<Message> + Unpin {
+    if !action.current() {
+        if let Some(accepted) = action.accepted.take() { let _ = accepted.send(false); }
+        return true;
+    }
+    // 等到sink真正可领取帧后再核权，避免在mpsc或WS背压期间沿用旧检查。
+    let ready = tokio::time::timeout_at(action.deadline,
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *write).poll_ready(cx))).await;
+    let Ok(Ok(())) = ready else { return false; };
+    if !action.current() {
+        if let Some(accepted) = action.accepted.take() { let _ = accepted.send(false); }
+        return true;
+    }
+    if std::pin::Pin::new(&mut *write).start_send(Message::text(action.wire.to_string())).is_err() { return false; }
+    // start_send之后即可能有外部效果；flush失败/超时不换连接重试这一帧。
+    let flushed = matches!(tokio::time::timeout_at(action.deadline, write.flush()).await, Ok(Ok(())));
+    if let Some(accepted) = action.accepted.take() { let _ = accepted.send(flushed); }
+    flushed
+}
+
+async fn enqueue_action(tx: &mpsc::UnboundedSender<OutboundAction>, wire: serde_json::Value,
+    guard: crate::platform::ReplySendGuard) -> bool {
+    if !guard() { return false; }
+    let (accepted, receipt) = tokio::sync::oneshot::channel();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    if tx.send(OutboundAction { wire, guard: Some(guard), deadline, accepted: Some(accepted) }).is_err() { return false; }
+    // 等待的是有界的本机传输回执，不把入队当OneBot远端确认或媒体交付证明。
+    matches!(tokio::time::timeout_at(deadline, receipt).await, Ok(Ok(true)))
+}
+
 fn conns() -> &'static Mutex<HashMap<String, Conn>> {
     static CONNS: OnceLock<Mutex<HashMap<String, Conn>>> = OnceLock::new();
     CONNS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -40,10 +95,19 @@ fn conns() -> &'static Mutex<HashMap<String, Conn>> {
 
 /// 每连接的 API 回包等待表：echo → 回包投递口。写入方是 WS 读循环
 ///（on_text 识别带 echo 的回包），读取方是 api_call 的调用任务。
-fn api_waiters() -> &'static Mutex<HashMap<String, mpsc::UnboundedSender<serde_json::Value>>> {
-    static W: OnceLock<Mutex<HashMap<String, mpsc::UnboundedSender<serde_json::Value>>>> =
+struct ApiWaiter { channel: String, result: mpsc::UnboundedSender<serde_json::Value> }
+fn api_waiters() -> &'static Mutex<HashMap<String, ApiWaiter>> {
+    static W: OnceLock<Mutex<HashMap<String, ApiWaiter>>> =
         OnceLock::new();
     W.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct ApiWaiterLease { echo: String, live: Arc<std::sync::atomic::AtomicBool> }
+impl Drop for ApiWaiterLease {
+    fn drop(&mut self) {
+        self.live.store(false, std::sync::atomic::Ordering::Release);
+        api_waiters().lock().remove(&self.echo);
+    }
 }
 
 /// echo 序号（api_call 生成唯一 echo，避免并发调用互串）
@@ -54,17 +118,23 @@ fn api_echo_seq() -> &'static std::sync::atomic::AtomicU64 {
 
 /// 向指定连接发一条 OneBot API 并等待回包（超时 None）。
 /// 连接不在线 / 发送失败同样 None——调用方按「能力不可用」降级，不阻塞消息主链。
-pub(crate) async fn api_call(
+pub(crate) async fn api_call_checked(
     ch_id: &str,
     action: &str,
     params: serde_json::Value,
+    guard: crate::platform::ReplySendGuard,
 ) -> Option<serde_json::Value> {
+    if !guard() || !matches!(action, "get_msg" | "get_group_member_info" | "get_group_file_url" | "get_group_root_files" | "get_group_files_by_folder") { return None; }
     let echo = format!(
         "exm-api-{}",
         api_echo_seq().fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
     let (tx, mut rx) = mpsc::unbounded_channel();
-    api_waiters().lock().insert(echo.clone(), tx);
+    api_waiters().lock().insert(echo.clone(), ApiWaiter { channel: ch_id.into(), result: tx });
+    let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let _waiter = ApiWaiterLease { echo: echo.clone(), live: live.clone() };
+    let guard: crate::platform::ReplySendGuard = Arc::new(move || live.load(std::sync::atomic::Ordering::Acquire) && guard());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
     let sent = {
         let guards = conns().lock();
         guards.get(ch_id).map(|_| ()).is_some()
@@ -74,11 +144,11 @@ pub(crate) async fn api_call(
     let ok = if sent {
         action_tx(ch_id)
             .and_then(|tx| {
-                tx.send(serde_json::json!({
+                tx.send(OutboundAction { wire: serde_json::json!({
                     "action": action,
                     "params": params,
                     "echo": echo,
-                }))
+                }), guard: Some(guard.clone()), deadline, accepted: None })
                 .ok()
             })
             .is_some()
@@ -89,27 +159,38 @@ pub(crate) async fn api_call(
         api_waiters().lock().remove(&echo);
         return None;
     }
-    let resp = tokio::time::timeout(std::time::Duration::from_secs(8), rx.recv()).await;
+    let resp = tokio::time::timeout_at(deadline, rx.recv()).await;
     api_waiters().lock().remove(&echo);
     match resp {
         Ok(Some(v)) => {
             // OneBot 回包：retcode == 1 常见于「异步执行」；0 = 同步成功。其余视为失败。
             let code = v.get("retcode").and_then(|x| x.as_i64()).unwrap_or(-1);
-            (code == 0).then_some(v)
+            (code == 0 && guard()).then_some(v)
         }
         _ => None,
     }
 }
 
 /// 每连接的动作发送端（api_call 投递用）：连接建立时登记，断开时清除。
-fn action_tx(ch_id: &str) -> Option<mpsc::UnboundedSender<serde_json::Value>> {
+fn action_tx(ch_id: &str) -> Option<mpsc::UnboundedSender<OutboundAction>> {
     action_txs().lock().get(ch_id).cloned()
 }
 
-fn action_txs() -> &'static Mutex<HashMap<String, mpsc::UnboundedSender<serde_json::Value>>> {
-    static T: OnceLock<Mutex<HashMap<String, mpsc::UnboundedSender<serde_json::Value>>>> =
+fn action_txs() -> &'static Mutex<HashMap<String, mpsc::UnboundedSender<OutboundAction>>> {
+    static T: OnceLock<Mutex<HashMap<String, mpsc::UnboundedSender<OutboundAction>>>> =
         OnceLock::new();
     T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 父连接任务被abort时也撤掉旧writer入口；旧任务不能删除后来连接的新sender。
+struct ActionRegistration { channel: String, sender: mpsc::UnboundedSender<OutboundAction> }
+impl Drop for ActionRegistration {
+    fn drop(&mut self) {
+        let mut senders = action_txs().lock();
+        if senders.get(&self.channel).is_some_and(|sender| sender.same_channel(&self.sender)) {
+            senders.remove(&self.channel);
+        }
+    }
 }
 
 // ---------------- 事件管道自检（spec: agent-terminal-tools D6） ----------------
@@ -388,38 +469,48 @@ async fn connect_loop(core: Arc<Core>, ch: Channel) {
 
         let (mut write, mut read) = ws.split();
         // 动作通道：事件处理任务 → 专职写任务（保持读循环常开，WS 层 Ping 及时应答）
-        let (tx, mut rx) = mpsc::unbounded_channel::<serde_json::Value>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<OutboundAction>();
         // api_call 投递端登记（连接存活期内有效；断开清除——悬挂调用走超时降级）
         action_txs().lock().insert(ch.id.clone(), tx.clone());
-        let writer = tokio::spawn(async move {
+        let registration = ActionRegistration { channel: ch.id.clone(), sender: tx.clone() };
+        let mut writer = AbortTask(tokio::spawn(async move {
             while let Some(v) = rx.recv().await {
-                if write.send(Message::text(v.to_string())).await.is_err() {
+                if !dispatch_action(&mut write, v).await {
                     break;
                 }
             }
-        });
+        }));
         // 自检：拿机器人身份（回包在读取循环里识别）
-        let _ = tx.send(serde_json::json!({ "action": "get_login_info", "echo": "exm-login" }));
+        let _ = tx.send(OutboundAction::observation(serde_json::json!({ "action": "get_login_info", "echo": "exm-login" })));
 
         // 登录态周期探测（5.4）：每 5min 重发 get_login_info——登录打点 10min 过期，
         // 不续发则「在线但无人说话」的超窗检查拿不到在线证据，误报重启建议
         let probe_tx = tx.clone();
-        let probe = tokio::spawn(async move {
+        let probe = AbortTask(tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             tick.tick().await; // 首拍立即（interval 首拍是 now）——已被上面的首发覆盖，跳过
             loop {
                 tick.tick().await;
                 if probe_tx
-                    .send(serde_json::json!({ "action": "get_login_info", "echo": "exm-login" }))
+                    .send(OutboundAction::observation(serde_json::json!({ "action": "get_login_info", "echo": "exm-login" })))
                     .is_err()
                 {
                     break; // 连接已断（写任务退出）：探测随之收场
                 }
             }
-        });
+        }));
 
-        while let Some(msg) = read.next().await {
+        let mut writer_joined = false;
+        loop {
+            let msg = tokio::select! {
+                _ = &mut writer.0 => {
+                    writer_joined = true;
+                    report_status(&ch.id, "error", "发送任务已退出；原连接未确认的消息不重放");
+                    break;
+                }
+                msg = read.next() => match msg { Some(msg) => msg, None => break },
+            };
             match msg {
                 Ok(Message::Text(s)) => on_text(&core, &ch, &tx, &s).await,
                 Ok(Message::Close(c)) => {
@@ -436,12 +527,14 @@ async fn connect_loop(core: Arc<Core>, ch: Channel) {
                 }
             }
         }
-        probe.abort();
+        drop(probe);
+        // 全局表和在途处理任务仍持有tx，不能靠drop局部tx等待writer自然退出。
+        drop(registration);
+        writer.0.abort();
         drop(tx);
-        let _ = writer.await;
+        if !writer_joined { let _ = (&mut writer.0).await; }
         // 断开即清除本连接的 api_call 投递端与未决等待（防悬挂 8s 超时）
-        action_txs().lock().remove(&ch.id);
-        api_waiters().lock().retain(|_, tx| !tx.is_closed());
+        api_waiters().lock().retain(|_, waiter| waiter.channel != ch.id && !waiter.result.is_closed());
         // 断线退避：指数递增（连接成功时已复位）
         let wait = std::time::Duration::from_secs((5u64 << fail_streak.min(7)).min(300));
         fail_streak = fail_streak.saturating_add(1);
@@ -452,7 +545,7 @@ async fn connect_loop(core: Arc<Core>, ch: Channel) {
 async fn on_text(
     core: &Arc<Core>,
     ch: &Channel,
-    tx: &mpsc::UnboundedSender<serde_json::Value>,
+    tx: &mpsc::UnboundedSender<OutboundAction>,
     s: &str,
 ) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else {
@@ -474,8 +567,9 @@ async fn on_text(
             .lock()
             .insert(ch.id.clone(), exm_core::types::now_ms());
         if echo.starts_with("exm-api-") {
-            if let Some(tx) = api_waiters().lock().remove(echo) {
-                let _ = tx.send(v);
+            let mut waiters = api_waiters().lock();
+            if waiters.get(echo).is_some_and(|waiter| waiter.channel == ch.id) {
+                if let Some(waiter) = waiters.remove(echo) { let _ = waiter.result.send(v); }
             }
             return;
         }
@@ -533,7 +627,7 @@ async fn on_text(
 async fn process_message(
     core: Arc<Core>,
     ch: Channel,
-    tx: mpsc::UnboundedSender<serde_json::Value>,
+    tx: mpsc::UnboundedSender<OutboundAction>,
     raw: serde_json::Value,
 ) {
     let v = &raw;
@@ -551,12 +645,22 @@ async fn process_message(
         return;
     }
     let mut text = extract_text(v.get("message").unwrap_or(&serde_json::Value::Null));
+    let Some(actor_guard) = crate::platform::inbound_actor_guard(&core, &ch, peer.as_deref().unwrap_or(""),
+        &user_id.map(|id| id.to_string()).unwrap_or_default()) else { return; };
+    let destination = crate::platform::freeze_inbound_input(&core, &ch, peer.as_deref().unwrap_or(""), &text);
+    let command = is_reply_command(&text).then(|| text.clone());
+    let prepare_material = command.is_none() && crate::platform::inbound_identity_allowed(&core, &ch, &user_id.map(|id| id.to_string()).unwrap_or_default());
+    let binding_guard = destination.as_ref().and_then(|input| input.control_reply_send_guard(&core, &text, "")).map(|binding| {
+        let actor = actor_guard.clone();
+        Arc::new(move || actor() && binding()) as crate::platform::ReplySendGuard
+    });
     // @ 名字回查（流显示可读性）：extract_text 是纯同步转换，at 段缺
     // data.name 时只能落 `@QQ号` 占位——群名片/昵称回查是异步 API 调用
     // （get_group_member_info），在拿到文本后补：把 `@数字` 换回真名。
     // 失败静默保留占位（名字是增益不是义务）。
-    text = resolve_at_names(&ch.id, group_id, v, &text).await;
-    let command = is_reply_command(&text).then(|| text.clone());
+    if prepare_material {
+        if let Some(guard) = &binding_guard { text = resolve_at_names(&ch.id, group_id, v, &text, guard).await; }
+    }
     // 引用消息回查（get_msg）：reply 段的 id 换回原文——「回复图片：这是什么」
     // 若不带原文，模型只看到「这是什么」三个字，引用语义整个丢失。
     // 注记拼在正文头（【回复 某人：…】），引用附件复用当前消息的媒体处理链。
@@ -565,8 +669,9 @@ async fn process_message(
     // 机器人本体（判提及）一并提取——尽力而为，回查失败不阻塞主链。
     let mut reply_hits = false;
     let mut media = collect_media(v.get("message").unwrap_or(&serde_json::Value::Null));
-    if !reply_ids.is_empty() {
-        let quote = reply_quote_note(&ch.id, &reply_ids, v_self_id(v)).await;
+    if prepare_material && !reply_ids.is_empty() {
+        let Some(guard) = &binding_guard else { return; };
+        let quote = reply_quote_note(&ch.id, &reply_ids, v_self_id(v), guard).await;
         text = format!("{}{text}", quote.text);
         reply_hits = quote.hits_self;
         media.extend(quote.media);
@@ -588,6 +693,7 @@ async fn process_message(
     // 回填只挂本条消息自带的媒体，不再读窗口快照（曾致每条旁听消息复读
     // 窗口内全部近期图片）。
     let will_be_ambient = group_id.is_some()
+        && prepare_material
         && !media.is_empty()
         && !reply_hits
         && !is_mentioned(
@@ -596,23 +702,28 @@ async fn process_message(
         );
     let mut prewindowed: Vec<(String, String, String)> = Vec::new();
     if will_be_ambient {
-        for (kind, src) in &media {
+        for (kind, src) in media.iter().take(16) {
+            if !actor_guard() { return; }
             if kind != "image" {
                 continue;
             }
             let name = format!("napcat-{}.png", exm_core::types::now_ms());
-            let bytes = if let Some(local) = src.strip_prefix("file://") {
-                std::fs::read(local).ok()
-            } else {
-                crate::platform::download_bytes(src).await
-            };
-            if let Some(b) = bytes {
-                if let Some(p) = crate::platform::save_inbound_media(&core, &ch, &name, b).await {
-                    prewindowed.push((kind.clone(), p, name));
-                }
+            if destination.is_none() {
+                prewindowed.push(crate::platform::unavailable_inbound_media(&name)); continue;
             }
+            // 平台载荷的file://不是宿主文件读取授权；仅接有界HTTP下载。
+            let bytes = crate::platform::download_bound_inbound(&core, destination.as_ref(), src, None).await;
+            if !actor_guard() { return; }
+            if let Some(b) = bytes {
+                if let Some(p) = crate::platform::save_inbound_media(&core, destination.as_ref(), &name, b).await {
+                    prewindowed.push((kind.clone(), p, name));
+                } else { prewindowed.push(crate::platform::unavailable_inbound_media(&name)); }
+            } else { prewindowed.push(crate::platform::unavailable_inbound_media(&name)); }
         }
-        ambient_media::push(&ch.id, peer.as_deref().unwrap_or(""), prewindowed.clone());
+        if !actor_guard() { return; }
+        if let Some(scope) = destination.as_ref().and_then(|input| input.ambient_scope(&core)) {
+            ambient_media::push(&scope, prewindowed.iter().filter(|(kind, _, _)| kind != "unavailable").cloned().collect());
+        }
     }
     // 流展示名：群聊取事件 group_name，私聊取对端昵称。
     let flow_name: Option<String> = raw
@@ -636,6 +747,8 @@ async fn process_message(
         command.as_deref().unwrap_or(&text),
         &prewindowed,
         reply_hits,
+        destination.as_ref(),
+        &actor_guard,
     )
     .await
     else {
@@ -648,36 +761,38 @@ async fn process_message(
         .map(|g| g.to_string())
         .or_else(|| user_id.map(|u| u.to_string()))
         .unwrap_or_default();
-    if let Some(reply) = builtin_command(&core, &ch, &peer, &text).await {
-        send_text(&tx, group_id, user_id, &reply);
+    if let Some(reply) = builtin_command(&core, &ch, &peer, &text, destination.as_ref()).await {
+        if let Some(guard) = destination.as_ref().and_then(|input| input.control_reply_send_guard(&core, &text, &reply)) {
+            send_text(&tx, group_id, user_id, &reply, guard).await;
+        }
         return;
     }
     if crate::platform::is_quick_directive(&text) {
-        let sid = core.flow_active_session(&ch.id, &peer);
-        let reply = crate::platform::quick_directive_reply(
+        let reply = crate::platform::quick_directive_inbound(
             &core,
-            sid.as_deref(),
+            &ch, &peer, destination.as_ref(),
             Some(&external_id),
             &text,
         )
         .await
         .unwrap_or_else(|| "【报告】当前无待审批计划或审批单。".into());
-        send_text(&tx, group_id, user_id, &reply);
+        if let Some(guard) = destination.as_ref().and_then(|input| input.control_reply_send_guard(&core, &text, &reply)) {
+            send_text(&tx, group_id, user_id, &reply, guard).await;
+        }
         return;
     }
-    // 入站和引用的媒体共用下载、语音转写及去重逻辑。
-    let mut saved: Vec<(String, String, String)> = ambient_media::take(&ch.id, &peer);
+    // 入站和引用的媒体共用有界保存；命中旧缓存也由保存层比较完整字节。
+    if !destination.as_ref().is_some_and(|destination| destination.matches_input(&core, &ch.id, &peer, None)) {
+        crate::platform::report_status(&ch.id, "error", "入站等待期间原绑定已失效；未消费新流窗口、读取材料或执行");
+        return;
+    }
+    if !actor_guard() { return; }
+    let mut saved: Vec<(String, String, String)> = destination.as_ref().and_then(|input| input.ambient_scope(&core))
+        .map(|scope| ambient_media::take(&scope)).unwrap_or_default();
     let mut transcript_note = String::new();
-    let mut seen_fp: std::collections::HashSet<String> = saved
-        .iter()
-        .map(|(_, p, _)| {
-            std::path::Path::new(p)
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default()
-        })
-        .collect();
-    for (kind, src) in media {
+    if media.len() > 16 { transcript_note.push_str("\n（附件超过16项，超出部分未下载或读取）"); }
+    for (kind, src) in media.into_iter().take(16) {
+        if !actor_guard() { return; }
         let name = format!(
             "napcat-{}.{}",
             exm_core::types::now_ms(),
@@ -689,26 +804,17 @@ async fn process_message(
                 "bin"
             }
         );
-        let bytes = if let Some(local) = src.strip_prefix("file://") {
-            std::fs::read(local).ok()
-        } else {
-            crate::platform::download_bytes(&src).await
-        };
+        if destination.is_none() { saved.push(crate::platform::unavailable_inbound_media(&name)); continue; }
+        let bytes = crate::platform::download_bound_inbound(&core, destination.as_ref(), &src, None).await;
+        if !actor_guard() { return; }
         if let Some(b) = bytes {
-            let fp = crate::platform::media_fingerprint(&b);
-            if !seen_fp.insert(fp) {
-                continue;
-            }
-            if let Some(p) = crate::platform::save_inbound_media(&core, &ch, &name, b.clone()).await
+            if let Some(p) = crate::platform::save_inbound_media(&core, destination.as_ref(), &name, b.clone()).await
             {
+                if saved.iter().any(|(previous_kind, previous_path, _)| previous_kind == &kind && previous_path == &p) { continue; }
                 saved.push((kind.clone(), p, name.clone()));
-            }
-            if kind == "voice" {
-                transcript_note.push_str(
-                    &crate::channel_util::voice_transcript_note(&core, &ch, b, &name).await,
-                );
-            }
-        }
+                if kind == "voice" { transcript_note.push_str(&crate::channel_util::voice_transcript_note(&core, &ch, b, &name).await); }
+            } else { saved.push(crate::platform::unavailable_inbound_media(&name)); }
+        } else { saved.push(crate::platform::unavailable_inbound_media(&name)); }
     }
     let text = if transcript_note.is_empty() {
         text
@@ -723,19 +829,22 @@ async fn process_message(
         user_id,
         &external_id,
         saved,
+        destination.as_ref(),
         &text,
         sender_mark.as_deref(),
         flow_name.as_deref(),
         proactive,
+        actor_guard,
     )
     .await;
 }
 
-fn send_text(
-    tx: &mpsc::UnboundedSender<serde_json::Value>,
+async fn send_text(
+    tx: &mpsc::UnboundedSender<OutboundAction>,
     group_id: Option<i64>,
     user_id: Option<i64>,
     text: &str,
+    guard: crate::platform::ReplySendGuard,
 ) {
     let action = match group_id {
         Some(group_id) => serde_json::json!({
@@ -747,7 +856,7 @@ fn send_text(
             "params": { "user_id": user_id.unwrap_or(0), "message": [{ "type": "text", "data": { "text": text } }] },
         }),
     };
-    let _ = tx.send(action);
+    let _ = enqueue_action(tx, action, guard).await;
 }
 
 /// OneBot 消息体 → 附件段清单 (kind, 来源)：kind ∈ image | file | voice（record 归一为 voice）；
@@ -793,13 +902,15 @@ fn collect_media(m: &serde_json::Value) -> Vec<(String, String)> {
 async fn napcat_gate(
     core: &Core,
     ch: &Channel,
-    tx: &tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+    tx: &tokio::sync::mpsc::UnboundedSender<OutboundAction>,
     group_id: Option<i64>,
     user_id: Option<i64>,
     raw: &serde_json::Value,
     text: &str,
     media: &[(String, String, String)],
     reply_hits: bool,
+    destination: Option<&crate::platform::InboundMediaDestination>,
+    actor_guard: &crate::platform::ReplySendGuard,
 ) -> Option<(String, String, Option<String>, bool)> {
     let is_group = group_id.is_some();
     // 提及归一化：@ 机器人本体才算提及（群内 @ 机器人是主语义）。
@@ -871,21 +982,15 @@ async fn napcat_gate(
             .unwrap_or(""),
         &external_id,
     );
-    match admit(core, ch, &ctx).await {
+    if !actor_guard() { return None; }
+    match admit_inbound(core, ch, &ctx, destination).await {
         GateDecision::Allow(clean, proactive) => Some((external_id, clean, sender_mark, proactive)),
         GateDecision::Ignore => None,
         GateDecision::Deny(reply) => {
-            let action = match group_id {
-                Some(g) => serde_json::json!({
-                    "action": "send_group_msg",
-                    "params": { "group_id": g, "message": [{ "type": "text", "data": { "text": reply } }] },
-                }),
-                None => serde_json::json!({
-                    "action": "send_private_msg",
-                    "params": { "user_id": user_id.unwrap_or(0), "message": [{ "type": "text", "data": { "text": reply } }] },
-                }),
-            };
-            let _ = tx.send(action);
+            let Some(guard) = destination.and_then(|input| input.control_reply_send_guard(core, text, &reply)) else { return None; };
+            let actor = actor_guard.clone();
+            let guard = Arc::new(move || actor() && guard()) as crate::platform::ReplySendGuard;
+            send_text(tx, group_id, user_id, &reply, guard).await;
             None
         }
     }
@@ -940,6 +1045,7 @@ async fn resolve_at_names(
     group_id: Option<i64>,
     raw: &serde_json::Value,
     text: &str,
+    guard: &crate::platform::ReplySendGuard,
 ) -> String {
     use std::collections::HashMap;
     let Some(gid) = group_id else {
@@ -966,10 +1072,11 @@ async fn resolve_at_names(
                 }
             }
         }
-        let Some(resp) = api_call(
+        let Some(resp) = api_call_checked(
             ch_id,
             "get_group_member_info",
             serde_json::json!({ "group_id": gid, "user_id": qq.parse::<i64>().unwrap_or(0), "no_cache": false }),
+            guard.clone(),
         )
         .await
         else {
@@ -1160,17 +1267,18 @@ fn parse_reply_quote(data: &serde_json::Value, self_id: Option<i64>) -> ReplyQuo
 
 /// Resolve a reply once for its text, sender and attachments. Failed lookups
 /// remain explicit in the model context instead of silently losing the quote.
-async fn reply_quote_note(ch_id: &str, msg_ids: &[String], self_id: Option<i64>) -> ReplyQuote {
+async fn reply_quote_note(ch_id: &str, msg_ids: &[String], self_id: Option<i64>, guard: &crate::platform::ReplySendGuard) -> ReplyQuote {
     let mut quote = ReplyQuote::default();
     for id in msg_ids.iter().take(3) {
         let message_id = id
             .parse::<i64>()
             .map(serde_json::Value::from)
             .unwrap_or_else(|_| serde_json::Value::String(id.clone()));
-        let Some(resp) = api_call(
+        let Some(resp) = api_call_checked(
             ch_id,
             "get_msg",
             serde_json::json!({ "message_id": message_id }),
+            guard.clone(),
         )
         .await
         else {
@@ -1265,26 +1373,30 @@ fn strip_cq(s: &str) -> String {
 async fn handle_message(
     core: &Arc<Core>,
     ch: &Channel,
-    tx: &mpsc::UnboundedSender<serde_json::Value>,
+    tx: &mpsc::UnboundedSender<OutboundAction>,
     group_id: Option<i64>,
     user_id: Option<i64>,
     external_id: &str,
     media: Vec<(String, String, String)>,
+    destination: Option<&crate::platform::InboundMediaDestination>,
     text: &str,
     sender_mark: Option<&str>,
     flow_name: Option<&str>,
     proactive: bool,
+    actor_guard: crate::platform::ReplySendGuard,
 ) {
+    if !actor_guard() { return; }
     // 会话键：群聊优先，无群号走私聊
     let peer = group_id
         .map(|g| g.to_string())
         .or(user_id.map(|u| u.to_string()))
         .unwrap_or_default();
     let Some((run, rx)) =
-        ChannelRun::begin_named(core, ch, &peer, flow_name, Some(group_id.is_some())).await
+        ChannelRun::begin_inbound(core, ch, &peer, destination, flow_name, Some(group_id.is_some())).await
     else {
         return;
     };
+    if !actor_guard() { return; }
     core.stamp_session_origin(
         &run.session_id,
         external_id,
@@ -1308,12 +1420,14 @@ async fn handle_message(
     };
     let tx = tx.clone();
     let media_tx = tx.clone();
+    let reply_actor = actor_guard.clone();
     let reply = spawn_reply(
         &run,
         rx,
         3500,
         move |text| {
             let tx = tx.clone();
+            let actor = reply_actor.clone();
             async move {
                 let action = match group_id {
                     Some(g) => serde_json::json!({
@@ -1325,7 +1439,10 @@ async fn handle_message(
                         "params": { "user_id": user_id.unwrap_or(0), "message": [{ "type": "text", "data": { "text": text } }] },
                     }),
                 };
-                let _ = tx.send(action);
+                if let Some(guard) = crate::platform::current_reply_send_guard() {
+                    let guard = Arc::new(move || actor() && guard()) as crate::platform::ReplySendGuard;
+                    let _ = enqueue_action(&tx, action, guard).await;
+                }
             }
         },
         move |item: MediaItem| {
@@ -1367,8 +1484,8 @@ async fn handle_message(
                         "params": { "user_id": user_id.unwrap_or(0), "message": [seg] },
                     }),
                 };
-                let _ = tx.send(action);
-                true
+                let Some(guard) = crate::platform::current_reply_send_guard() else { return false; };
+                enqueue_action(&tx, action, guard).await
             }
         },
     );
@@ -1383,7 +1500,12 @@ async fn handle_message(
     let session_id = run.session_id.clone();
     // steering-only 标志与 run() 共享（run 消费 self，先取 Arc 引用）
     let steering_flag = run.steering_only.clone();
-    run.run(&text).await;
+    if actor_guard() {
+        run.run_guarded(&text, move || {
+            anyhow::ensure!(actor_guard(), "原输入账号、白名单或发送者权限已失效");
+            Ok(())
+        }).await;
+    } else { reply.abort(); }
     let run_was_steering = steering_flag.load(std::sync::atomic::Ordering::Acquire);
     let _ = reply.await;
     // 会话工具组随轮次收束清理（注入键 = 本轮数据库会话 id）。
@@ -1400,6 +1522,76 @@ async fn handle_message(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // 开发回归夹具：只编写，统一验收阶段前不运行。
+    struct BackpressuredSink {
+        frames: Arc<Mutex<Vec<Message>>>, ready: Arc<std::sync::atomic::AtomicBool>,
+        entered: Option<tokio::sync::oneshot::Sender<()>>, wake: Arc<Mutex<Option<std::task::Waker>>>,
+    }
+    impl futures_util::Sink<Message> for BackpressuredSink {
+        type Error = ();
+        fn poll_ready(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), ()>> {
+            if self.ready.load(std::sync::atomic::Ordering::Acquire) { return std::task::Poll::Ready(Ok(())); }
+            *self.wake.lock() = Some(cx.waker().clone());
+            if let Some(entered) = self.entered.take() { let _ = entered.send(()); }
+            std::task::Poll::Pending
+        }
+        fn start_send(self: std::pin::Pin<&mut Self>, item: Message) -> Result<(), ()> { self.frames.lock().push(item); Ok(()) }
+        fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), ()>> { std::task::Poll::Ready(Ok(())) }
+        fn poll_close(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), ()>> { std::task::Poll::Ready(Ok(())) }
+    }
+
+    #[tokio::test]
+    async fn onebot发送须在背压解除后重核原guard_生产者取消也不发送排队帧() {
+        for change in ["revoked", "dropped", "valid"] {
+            let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let ready = Arc::new(std::sync::atomic::AtomicBool::new(false)); let frames = Arc::new(Mutex::new(Vec::new()));
+            let wake = Arc::new(Mutex::new(None::<std::task::Waker>)); let (entered, polled) = tokio::sync::oneshot::channel();
+            let sink = BackpressuredSink { frames: frames.clone(), ready: ready.clone(), wake: wake.clone(), entered: Some(entered) };
+            let (accepted, receipt) = tokio::sync::oneshot::channel();
+            let checked = live.clone();
+            let action = OutboundAction { wire: json!({"action":"send_group_msg","params":{"group_id":1,"message":"original reply"}}),
+                guard: Some(Arc::new(move || checked.load(std::sync::atomic::Ordering::Acquire))),
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(2), accepted: Some(accepted) };
+            let task = tokio::spawn(async move { let mut sink = sink; dispatch_action(&mut sink, action).await });
+            tokio::time::timeout(std::time::Duration::from_secs(2), polled).await.unwrap().unwrap();
+            let receipt = if change == "dropped" { drop(receipt); None } else { Some(receipt) };
+            if change == "revoked" { live.store(false, std::sync::atomic::Ordering::Release); }
+            ready.store(true, std::sync::atomic::Ordering::Release); wake.lock().take().unwrap().wake();
+            assert!(task.await.unwrap());
+            assert_eq!(frames.lock().len(), usize::from(change == "valid"), "{change}必须在start_send前判定");
+            if let Some(receipt) = receipt { assert_eq!(receipt.await.unwrap(), change == "valid"); }
+        }
+    }
+
+    #[tokio::test]
+    async fn onebot观察入口不能伪造发送授权_过期及未知API都不出网() {
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(true)); let frames = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = BackpressuredSink { frames: frames.clone(), ready, wake: Default::default(), entered: None };
+        for name in ["send_group_msg", "send_private_msg", "upload_group_file", "get_msg", "unknown"] {
+            assert!(dispatch_action(&mut sink, OutboundAction::observation(json!({"action":name}))).await);
+        }
+        let mut expired = OutboundAction::observation(json!({"action":"get_login_info"}));
+        expired.deadline = tokio::time::Instant::now(); assert!(dispatch_action(&mut sink, expired).await);
+        assert!(frames.lock().is_empty());
+        assert!(dispatch_action(&mut sink, OutboundAction::observation(json!({"action":"get_login_info"}))).await);
+        assert_eq!(frames.lock().len(), 1);
+    }
+
+    #[test]
+    fn 旧连接清理不删除新连接入口_API回查Drop后原队列guard关闭() {
+        let channel = format!("native-queue-{}", uuid::Uuid::new_v4());
+        let (old, _) = mpsc::unbounded_channel(); let (new, _) = mpsc::unbounded_channel();
+        action_txs().lock().insert(channel.clone(), old.clone());
+        let old_registration = ActionRegistration { channel: channel.clone(), sender: old };
+        action_txs().lock().insert(channel.clone(), new.clone()); drop(old_registration);
+        assert!(action_tx(&channel).unwrap().same_channel(&new));
+        drop(ActionRegistration { channel: channel.clone(), sender: new }); assert!(action_tx(&channel).is_none());
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true)); let checked = live.clone();
+        let action = OutboundAction { wire: json!({"action":"get_msg"}), guard: Some(Arc::new(move || checked.load(std::sync::atomic::Ordering::Acquire))),
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(2), accepted: None };
+        assert!(action.current()); drop(ApiWaiterLease { echo: "isolated-unused-echo".into(), live }); assert!(!action.current());
+    }
 
     /// 通道配置热刷新（channel-hot-reload）：连接克隆是 spawn 时的快照，
     /// fingerprint 只含凭据——凭据外的字段更新（proactiveReply/admins 等）

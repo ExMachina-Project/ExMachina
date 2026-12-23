@@ -59,9 +59,16 @@ impl CommandTransportContext {
 }
 
 /// 副作用 handler 只接收已经 canonicalize、绑定可信上下文并通过预检的请求。
+pub type CommandCurrentCheck<'a> = dyn Fn() -> Result<(), CommandError> + Send + Sync + 'a;
+
 #[async_trait]
 pub trait CommandHandler: Send + Sync {
     async fn execute(&self, request: &CommandRequest) -> Result<CommandExecution, CommandError>;
+    /// 引用只在本次派发future内存活；不把外部当前权限回调存成可重放票据。
+    /// 有锁等待的handler应在自身同步提交区再次调用，默认实现仅保留兼容。
+    async fn execute_checked(&self, request: &CommandRequest, current: &CommandCurrentCheck<'_>) -> Result<CommandExecution, CommandError> {
+        current()?; self.execute(request).await
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -291,6 +298,11 @@ impl CommandService {
         request: CommandRequest,
         context: &CommandTransportContext,
     ) -> CommandResult {
+        self.dispatch_checked(request, context, &|| Ok(())).await
+    }
+
+    pub async fn dispatch_checked(&self, request: CommandRequest, context: &CommandTransportContext,
+        current: &CommandCurrentCheck<'_>) -> CommandResult {
         if request.protocol_version != COMMAND_PROTOCOL_VERSION {
             return self
                 .reject(
@@ -496,6 +508,10 @@ impl CommandService {
         if bound.mode == CommandExecutionMode::Preview
             && descriptor.side_effect != CommandSideEffect::None
         {
+            if let Err(error) = current() {
+                let mut result = CommandResult::failure(&bound, error.category, error.message, error.details);
+                result.audit = Some(started_receipt); return result;
+            }
             let mut result = CommandResult::success(
                 &bound,
                 CommandStatus::Pending,
@@ -509,7 +525,7 @@ impl CommandService {
             return result;
         };
 
-        let execution = match handler.execute(&bound).await {
+        let execution = match handler.execute_checked(&bound, current).await {
             Ok(execution) => execution,
             Err(error) => {
                 audit.event_id = new_id();
@@ -543,6 +559,19 @@ impl CommandService {
             });
             started_receipt
         });
+        if current().is_err() {
+            let completion_pending = result.events.iter().any(|event| event.kind == "command.audit_completion_pending");
+            result.ok = false; result.status = CommandStatus::Failed; result.data = Value::Null; result.next_action = None;
+            result.events.clear();
+            if completion_pending {
+                result.events.push(CommandEvent { kind:"command.audit_completion_pending".into(), data:json!({"requestId":bound.request_id}) });
+            }
+            let code = if completion_pending { "command_completion_audit_unconfirmed" } else { "command_delivery_unconfirmed" };
+            result.error = Some(CommandError { category: CommandErrorCategory::Unavailable,
+                message: format!("{code}：完整完成审计或当前交付未确认；旧正文未交付，不反转存储事实、不重放"),
+                details: Some(json!({"code":code,"deliveryUnconfirmed":true,"auditUnconfirmed":completion_pending,
+                    "actionMayHaveCompleted":descriptor.side_effect != CommandSideEffect::None,"retryAutomatically":false,"replayAllowed":false})) });
+        }
         result
     }
 
@@ -988,6 +1017,53 @@ mod tests {
         assert_eq!(records[0].phase, CommandAuditPhase::Started);
         assert_eq!(records[1].phase, CommandAuditPhase::Completed);
         assert!(!serde_json::to_string(&records).unwrap().contains("secret"));
+    }
+
+    struct RevokeDuringAudit { active: Arc<std::sync::atomic::AtomicBool>, phase: CommandAuditPhase }
+    #[async_trait]
+    impl CommandAuditSink for RevokeDuringAudit {
+        async fn record(&self, row: CommandAuditRecord) -> anyhow::Result<()> {
+            if row.phase == self.phase { self.active.store(false, Ordering::SeqCst); } Ok(())
+        }
+    }
+
+    /// 仅编写的当前权限回调回归，不执行模型/真实副作用。
+    #[tokio::test]
+    async fn 借用当前权限回调跨审计等待_写前拒绝与写后交付失权分别呈现() {
+        for phase in [CommandAuditPhase::Started, CommandAuditPhase::Completed] {
+            let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let mut service = CommandService::builtin(Arc::new(RevokeDuringAudit { active: active.clone(), phase })).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut execution = CommandExecution::succeeded(json!({"PRIVATE-BODY":"only while authorized"}));
+            execution.events.push(CommandEvent { kind:"PRIVATE-BODY-EVENT".into(), data:json!({"PRIVATE-BODY":"private event text"}) });
+            service.register_handler("model.use", Arc::new(FixtureHandler { calls: calls.clone(),
+                result: execution })).unwrap();
+            let check = || if active.load(Ordering::SeqCst) { Ok(()) } else { Err(CommandError {
+                category: CommandErrorCategory::Forbidden, message: "管理员已撤销，仍为普通成员".into(), details: None }) };
+            let result = service.dispatch_checked(request("model.use", json!({"profileId":"fast"})), &context(), &check).await;
+            assert!(!result.ok); assert!(result.data.is_null());
+            assert!(!serde_json::to_string(&result).unwrap().contains("PRIVATE-BODY"));
+            if phase == CommandAuditPhase::Started {
+                assert_eq!(calls.load(Ordering::SeqCst), 0); assert_eq!(result.error.unwrap().category, CommandErrorCategory::Forbidden);
+            } else {
+                assert_eq!(calls.load(Ordering::SeqCst), 1, "完成后的撤权不反转已执行的领域事实");
+                let details = result.error.unwrap().details.unwrap();
+                assert_eq!(details["code"], "command_delivery_unconfirmed"); assert_eq!(details["deliveryUnconfirmed"], true);
+                assert_eq!(details["retryAutomatically"], false); assert_eq!(details["replayAllowed"], false);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn 预览也复核原当前权限_不能以不调handler绕过审计后撤权() {
+        let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut service = CommandService::builtin(Arc::new(RevokeDuringAudit { active: active.clone(), phase: CommandAuditPhase::Started })).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        service.register_handler("model.use", Arc::new(FixtureHandler { calls: calls.clone(), result: CommandExecution::succeeded(Value::Null) })).unwrap();
+        let mut preview = request("model.use", json!({"profileId":"fast"})); preview.mode = CommandExecutionMode::Preview;
+        let result = service.dispatch_checked(preview, &context(), &|| if active.load(Ordering::SeqCst) { Ok(()) } else { Err(CommandError {
+            category: CommandErrorCategory::Forbidden, message: "原权限已撤销".into(), details: None }) }).await;
+        assert!(!result.ok); assert_eq!(result.error.unwrap().category, CommandErrorCategory::Forbidden); assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

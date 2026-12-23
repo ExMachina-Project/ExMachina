@@ -3,7 +3,7 @@
 //! 监督循环每 5 秒对账：新增账号拉起轮询，删除/停用/token 变更的账号回收任务。
 
 use crate::platform::{
-    admit, caps, report_status, spawn_reply, Channel, ChannelRun, GateDecision, InboundCtx,
+    admit_inbound, caps, report_status, spawn_reply, Channel, ChannelRun, GateDecision, InboundCtx,
     MediaItem,
 };
 use exm_core::Core;
@@ -191,47 +191,14 @@ async fn poll_loop(core: Arc<Core>, ch: Channel) {
                 eprintln!("[telegram:{}] chat {chat_id} 不在白名单，已忽略", ch.id);
                 continue;
             }
-            let text = inbound_text(&u);
-            let mut text = match text {
-                Some(t) => Some(t),
-                None => {
-                    // 语音消息：getFile 下载 ogg → 转写为文本
-                    match u.pointer("/message/voice/file_id").and_then(|v| v.as_str()) {
-                        Some(file_id) => {
-                            let api = format!(
-                                "https://api.telegram.org/bot{}",
-                                ch.token.as_deref().unwrap_or_default()
-                            );
-                            match download_voice(&api, file_id).await {
-                                Ok(bytes) if !bytes.is_empty() => {
-                                    match core
-                                        .transcribe_for_target(
-                                            ch.group.as_deref(),
-                                            &bytes,
-                                            "voice.ogg",
-                                        )
-                                        .await
-                                    {
-                                        Ok(t) if !t.trim().is_empty() => Some(t),
-                                        Ok(_) => None,
-                                        Err(e) => {
-                                            eprintln!("[telegram:{}] 语音转写失败：{e}", ch.id);
-                                            None
-                                        }
-                                    }
-                                }
-                                _ => None,
-                            }
-                        }
-                        None => None,
-                    }
-                }
-            };
+            let mut text = inbound_text(&u);
             // 纯图/纯文件（无文字无语音）：给占位正文让消息继续走——媒体说明由注入注释补上。
             // 曾在这里直接 continue，导致「只发一张图」被整体丢弃（photo 消息永远没有 text 字段）。
             if text.is_none() && has_media(&u) {
                 text = Some(if u.pointer("/message/photo").is_some() {
                     "（用户发来一张图片，见附件注入）".to_string()
+                } else if u.pointer("/message/voice").is_some() {
+                    "（用户发来一段语音，见附件状态）".to_string()
                 } else {
                     "（用户发来一个文件，见附件注入）".to_string()
                 });
@@ -243,6 +210,9 @@ async fn poll_loop(core: Arc<Core>, ch: Channel) {
             let mut text = text;
             // 入站媒体（组 6.4）：photo / document 下载落 inbox，随消息注入
             let mut media: Vec<(String, String, String)> = Vec::new();
+            if let Some(file_id) = u.pointer("/message/voice/file_id").and_then(|value| value.as_str()) {
+                media.push(("voice".into(), file_id.into(), "voice.ogg".into()));
+            }
             if let Some(photos) = u.pointer("/message/photo").and_then(|v| v.as_array()) {
                 // 取最大尺寸那张
                 let best = photos
@@ -264,6 +234,7 @@ async fn poll_loop(core: Arc<Core>, ch: Channel) {
                     media.push(("file".into(), file_id.to_string(), name));
                 }
             }
+            let destination = crate::platform::freeze_inbound_input(&core, &ch, &chat_id.to_string(), &text);
             if !media.is_empty() {
                 let mut saved: Vec<(String, String, String)> = Vec::new();
                 let base = format!(
@@ -271,20 +242,19 @@ async fn poll_loop(core: Arc<Core>, ch: Channel) {
                     ch.token.as_deref().unwrap_or_default()
                 );
                 for (kind, file_id, name) in &media {
-                    match crate::platform::download_bytes(&format!(
-                        "{base}/file/bot{}/{file_id}",
-                        ch.token.as_deref().unwrap_or_default()
-                    ))
-                    .await
-                    {
-                        Some(bytes) if !bytes.is_empty() => {
+                    if destination.is_none() {
+                        saved.push(crate::platform::unavailable_inbound_media(name)); continue;
+                    }
+                    match download_inbound_file(&core, destination.as_ref(), &base, file_id).await {
+                        Ok(bytes) => {
                             if let Some(p) =
-                                crate::platform::save_inbound_media(&core, &ch, name, bytes).await
+                                crate::platform::save_inbound_media(&core, destination.as_ref(), name, bytes).await
                             {
                                 saved.push((kind.clone(), p, name.clone()));
-                            }
+                                if kind == "voice" { text.push_str(&crate::channel_util::voice_transcript_note(&core, &ch, Vec::new(), name).await); }
+                            } else { saved.push(crate::platform::unavailable_inbound_media(name)); }
                         }
-                        _ => {}
+                        Err(_) => saved.push(crate::platform::unavailable_inbound_media(name)),
                     }
                 }
                 if !saved.is_empty() {
@@ -333,7 +303,7 @@ async fn poll_loop(core: Arc<Core>, ch: Channel) {
                 }
             }
             let chat_key = chat_id.to_string();
-            match admit(
+            match admit_inbound(
                 &core,
                 &ch,
                 &InboundCtx {
@@ -346,6 +316,7 @@ async fn poll_loop(core: Arc<Core>, ch: Channel) {
                     flow_name: None,
                     media: &[],
                 },
+                destination.as_ref(),
             )
             .await
             {
@@ -356,25 +327,26 @@ async fn poll_loop(core: Arc<Core>, ch: Channel) {
                         crate::channel_util::sender_origin(is_group, &display, &from_id);
                     // 内置命令（/new /status）：闸门放行后、进入会话执行前拦截——与其他适配器同口径
                     if let Some(reply) =
-                        crate::channel_util::builtin_command(&core, &ch, &chat_key, &text).await
+                        crate::channel_util::builtin_command_inbound(&core, &ch, &chat_key, &text, destination.as_ref()).await
                     {
-                        send_message(ch.token.as_deref().unwrap_or_default(), chat_id, &reply)
-                            .await;
+                        if crate::channel_util::inbound_reply_current(&core, &ch.id, &chat_key, destination.as_ref(), &text, &reply) {
+                            send_message(ch.token.as_deref().unwrap_or_default(), chat_id, &reply).await;
+                        }
                     } else {
                         // 审批/计划快捷指令直裁（approval-ergonomics）：在 begin/回帖任务
                         // 之前处理，避免原轮次审批等待中新建回帖任务造成重复投递与答复丢失
                         if crate::platform::is_quick_directive(&text) {
-                            let sid = core.flow_active_session(&ch.id, &chat_key);
-                            let reply = crate::platform::quick_directive_reply(
+                            let reply = crate::platform::quick_directive_inbound(
                                 &core,
-                                sid.as_deref(),
+                                &ch, &chat_key, destination.as_ref(),
                                 Some(&from_id),
                                 &text,
                             )
                             .await
                             .unwrap_or_else(|| "【报告】当前无待审批计划或审批单。".into());
-                            send_message(ch.token.as_deref().unwrap_or_default(), chat_id, &reply)
-                                .await;
+                            if destination.as_ref().is_some_and(|input| input.matches_input(&core, &ch.id, &chat_key, None)) {
+                                send_message(ch.token.as_deref().unwrap_or_default(), chat_id, &reply).await;
+                            }
                         } else {
                             handle_message(
                                 &core,
@@ -382,6 +354,7 @@ async fn poll_loop(core: Arc<Core>, ch: Channel) {
                                 chat_id,
                                 &from_id,
                                 inbound_media.unwrap_or_default(),
+                                destination.as_ref(),
                                 &text,
                                 sender_mark.as_deref(),
                             )
@@ -391,7 +364,9 @@ async fn poll_loop(core: Arc<Core>, ch: Channel) {
                 }
                 GateDecision::Ignore => {}
                 GateDecision::Deny(reply) => {
-                    send_message(ch.token.as_deref().unwrap_or_default(), chat_id, &reply).await;
+                    if crate::channel_util::inbound_reply_current(&core, &ch.id, &chat_key, destination.as_ref(), &text, &reply) {
+                        send_message(ch.token.as_deref().unwrap_or_default(), chat_id, &reply).await;
+                    }
                 }
             }
         }
@@ -410,10 +385,9 @@ fn inbound_text(u: &serde_json::Value) -> Option<String> {
         })
 }
 
-/// 是否携带会被注入的媒体（photo / document——两者在入站媒体段落盘并随消息注入；
-/// voice 已在上文转写为文本，其余类型未采集故不计入，避免占位正文误导）
+/// 只有真实接收链覆盖的媒体才生成占位正文；语音保留附件，不先转写再决定原会话。
 fn has_media(u: &serde_json::Value) -> bool {
-    ["photo", "document"].iter().any(|k| {
+    ["photo", "document", "voice"].iter().any(|k| {
         u.pointer(&format!("/message/{k}"))
             .map(|v| !v.is_null())
             .unwrap_or(false)
@@ -517,12 +491,14 @@ async fn bot_info(token: &str) -> (String, String) {
 }
 
 /// 一条用户消息：组绑定 → 会话复用 → 订阅回复 → 执行 → sendMessage
+#[allow(clippy::too_many_arguments)] // 平台上下文与下载前冻结目标逐项透传
 async fn handle_message(
     core: &Arc<Core>,
     ch: &Channel,
     chat_id: i64,
     external_id: &str,
     media: Vec<(String, String, String)>,
+    destination: Option<&crate::platform::InboundMediaDestination>,
     text: &str,
     sender_mark: Option<&str>,
 ) {
@@ -530,7 +506,7 @@ async fn handle_message(
     if caps("telegram").typing {
         send_typing(&ch.token.clone().unwrap_or_default(), chat_id).await;
     }
-    let Some((run, rx)) = ChannelRun::begin(core, ch, &chat_id.to_string()).await else {
+    let Some((run, rx)) = ChannelRun::begin_inbound(core, ch, &chat_id.to_string(), destination, None, None).await else {
         return;
     };
     // 入站媒体注入（组 6.4）：图片进多模态暂存（session 维度），文件附路径说明
@@ -580,31 +556,43 @@ async fn handle_message(
     let _ = reply.await;
 }
 
-/// 下载语音文件（getFile → download，ogg/opus 字节）
-async fn download_voice(api: &str, file_id: &str) -> anyhow::Result<Vec<u8>> {
-    let client = reqwest::Client::new();
-    let meta: serde_json::Value = client
+/// 同一Bot API来源的元数据查询与有界文件下载；不把file_id当作路径或泄漏token到回执。
+async fn download_inbound_file(core: &exm_core::Core, destination: Option<&crate::platform::InboundMediaDestination>,
+    api: &str, file_id: &str) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(!file_id.is_empty() && file_id.len() <= 1024, "入站文件标识无效");
+    let permit = crate::platform::begin_inbound_download(core, destination)
+        .ok_or_else(|| anyhow::anyhow!("原会话/冻结项目或本批下载预算不可用"))?;
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never()).build()?;
+    let response = client
         .get(format!("{api}/getFile"))
         .query(&[("file_id", file_id)])
+        .timeout(std::time::Duration::from_secs(15))
         .send()
-        .await?
-        .json()
         .await?;
+    let bytes = crate::platform::read_inbound_response(response, 16 * 1024).await
+        .ok_or_else(|| anyhow::anyhow!("入站文件元数据不可用或超过上限"))?;
+    let meta: serde_json::Value = serde_json::from_slice(&bytes)?;
+    anyhow::ensure!(meta["ok"] == true, "入站文件元数据被平台拒绝");
     let path = meta
         .pointer("/result/file_path")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("getFile 缺少 file_path"))?;
-    let bytes = client
-        .get(format!(
-            "https://api.telegram.org/file/bot{}/{path}",
-            path.trim_start_matches('/')
-        ))
+    anyhow::ensure!(!path.is_empty() && path.len() <= 2048 && path.split('/').all(|part|
+        !part.is_empty() && part != "." && part != ".." && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))),
+        "平台文件路径不是受控相对路径");
+    let mut download = reqwest::Url::parse(api)?;
+    let account = download.path().strip_prefix("/bot").filter(|account| !account.is_empty() && !account.contains('/'))
+        .ok_or_else(|| anyhow::anyhow!("Bot API来源格式无效"))?.to_owned();
+    download.set_path(&format!("/file/bot{account}/{path}")); download.set_query(None); download.set_fragment(None);
+    anyhow::ensure!(permit.check_current(core), "入站文件元数据等待期间原绑定变化；未领取文件下载，不自动重试");
+    let response = client
+        .get(download)
         .timeout(std::time::Duration::from_secs(60))
         .send()
-        .await?
-        .bytes()
         .await?;
-    Ok(bytes.to_vec())
+    permit.read(core, response).await
+        .ok_or_else(|| anyhow::anyhow!("入站文件下载失败、为空或超过硬上限"))
 }
 
 async fn send_message(token: &str, chat_id: i64, text: &str) {

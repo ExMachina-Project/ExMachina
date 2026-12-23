@@ -8,12 +8,411 @@ use crate::types::ApprovalRequest;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
+
+/// 在原terminal_jobs文档中追加宿主启动绑定，不建立可由模型选jobId的第二证据库。
+/// 普通Store读取仍兼容原记录；旧写者丢失此字段只会使学习证据降为unverified。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct BoundTerminalJob {
+    #[serde(flatten)]
+    record: TerminalJobRecord,
+    #[serde(default, rename = "learningExecution", skip_serializing_if = "Option::is_none")]
+    binding: Option<TerminalJobExecution>,
+    /// 只能由持有原runner凭据的真实outcome提交；普通Store写者没有此字段的入口。
+    #[serde(default, rename = "learningCompletion", skip_serializing_if = "Option::is_none")]
+    completion: Option<TerminalCompletionProof>,
+    /// 保留原回执快照，但普通写者改过关键字段后不能靠改回原值复活证明。
+    #[serde(default, rename = "learningCompletionInvalidated", skip_serializing_if = "is_false")]
+    completion_invalidated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TerminalJobExecution {
+    job_id: String,
+    started_at_ms: u64,
+    deadline_at_ms: u64,
+    invocation: crate::round_trace::TerminalExecutionBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TerminalCompletionProof {
+    version: u8,
+    execution: TerminalJobExecution,
+    terminal: TerminalJobRecord,
+    node: Option<crate::execution_actions::NodeActionBinding>,
+    request_tag: Option<String>,
+    digest: String,
+}
+
+fn is_false(value: &bool) -> bool { !*value }
+
+fn completion_digest(execution: &TerminalJobExecution, terminal: &TerminalJobRecord,
+    node: &Option<crate::execution_actions::NodeActionBinding>, request_tag: &Option<String>) -> anyhow::Result<String> {
+    crate::context_pruning::digest(&serde_json::json!([1, execution, terminal, node, request_tag]))
+}
+
+tokio::task_local! {
+    static TERMINAL_REQUEST_TAG: Option<String>;
+}
+
+fn evidence_coordination(root: &Path) -> Arc<Mutex<bool>> {
+    static ROOTS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<bool>>>>> = OnceLock::new();
+    ROOTS.get_or_init(Mutex::default).lock().entry(root.into()).or_insert_with(|| {
+        // 进程首次看到既有绑定，不知道上个owner的目录同步/回执交付是否成功。
+        // 不能把“磁盘可解析”当作已经核验；同进程重开Store则沿用原关闩。
+        // 显式跨进程核验owner尚待共享Store接线，此处绝不自动补签/重放。
+        let closed = crate::fsdb::FsDb::open(root).and_then(|db|
+            db.list_strict_bounded::<BoundTerminalJob>("terminal_jobs", 128 * 1024, 256, 32 * 1024 * 1024))
+            .map(|rows| rows.iter().any(|(_, row)| row.binding.is_some() || row.completion.is_some())).unwrap_or(true);
+        Arc::new(Mutex::new(closed))
+    }).clone()
+}
+
+pub(crate) fn put_terminal_job(store: &Store, record: &TerminalJobRecord) -> anyhow::Result<()> {
+    let data_root = root(store)?;
+    let coordination = evidence_coordination(&data_root); let mut closed = coordination.lock();
+    put_terminal_job_locked(store, record, &mut closed)
+}
+
+fn put_terminal_job_locked(store: &Store, record: &TerminalJobRecord, closed: &mut bool) -> anyhow::Result<()> {
+    let data_root = root(store)?;
+    let db = crate::fsdb::FsDb::open(&data_root)?;
+    let previous = db.get_bounded::<BoundTerminalJob>("terminal_jobs", &record.id, 128 * 1024)?;
+    let creating = previous.is_none();
+    let row = match previous {
+        Some(mut previous) => {
+            require_same_launch(&previous.record, record)?;
+            anyhow::ensure!(previous.record.effect_state != "unknown" || record.effect_state == "unknown",
+                "原job结果已未知，迟到结果不能清除核验闸门");
+            anyhow::ensure!(previous.record.status == "running" || record.status != "running",
+                "迟到的running快照不能覆盖已有终态");
+            previous.completion_invalidated |= previous.record != *record
+                && (previous.completion.is_some() || previous.binding.is_some() && previous.record.action_phase != "prepared");
+            previous.record = record.clone();
+            previous // 旧记录不补发绑定/完成证明，原完成快照永不因普通写回改签。
+        }
+        None => {
+            let binding = crate::round_trace::terminal_execution().filter(|binding| binding.store_root == data_root
+            && binding.session_id == record.session_id && binding.workspace == Path::new(&record.workspace)
+            && record.status == "running" && record.action_phase == "prepared" && record.effect_state == "none"
+            && record.finished_at_ms.is_none() && record.exit_code.is_none() && record.action_started_at_ms.is_none()
+            && record.action_finished_at_ms.is_none() && record.receipt_recorded_at_ms.is_none() && record.error.is_none()
+            && record.verification_action.is_none()
+            && binding.command_tag == crate::round_trace::TerminalExecutionBinding::command_tag(&record.command))
+            .map(|invocation| TerminalJobExecution { job_id: record.id.clone(), started_at_ms: record.started_at_ms,
+                deadline_at_ms: record.deadline_at_ms, invocation });
+            BoundTerminalJob { record: record.clone(), binding, completion: None, completion_invalidated: false }
+        }
+    };
+    persist_job_locked(&db, row, creating, closed)
+}
+
+fn require_same_launch(original: &TerminalJobRecord, record: &TerminalJobRecord) -> anyhow::Result<()> {
+    anyhow::ensure!(original.id == record.id && original.session_id == record.session_id
+        && original.workspace == record.workspace && original.command == record.command
+        && original.started_at_ms == record.started_at_ms && original.deadline_at_ms == record.deadline_at_ms,
+        "终端回执原启动身份已变化，不覆盖证据");
+    Ok(())
+}
+
+/// 调用者已持有同canonical数据根证据锁。此函数不取得registry/record/persist锁。
+fn persist_job_locked(db: &crate::fsdb::FsDb, row: BoundTerminalJob, creating: bool, closed: &mut bool) -> anyhow::Result<()> {
+    if row.binding.is_none() && row.completion.is_none() && !row.completion_invalidated {
+        return db.put("terminal_jobs", &row.record.id, &row.record);
+    }
+    if let Some(original) = &row.binding {
+        anyhow::ensure!(original.job_id == row.record.id && original.started_at_ms == row.record.started_at_ms
+            && original.deadline_at_ms == row.record.deadline_at_ms, "原job启动绑定不符，不覆盖回执");
+    }
+    anyhow::ensure!(!*closed, "终端证据提交未知，不能补票或伪造确认");
+    if creating {
+        anyhow::ensure!(db.list_strict_bounded::<BoundTerminalJob>("terminal_jobs", 128 * 1024, 256, 32 * 1024 * 1024)?.len() < 256,
+            "终端证据已满，不删除原测试回执腾空间");
+    }
+    anyhow::ensure!(serde_json::to_vec(&row)?.len() <= 128 * 1024, "终端完成证明超过严格读取上限，不发布不可核验快照");
+    if let Err(error) = db.put_durable("terminal_jobs", &row.record.id, &row) {
+        *closed = true;
+        return Err(error.context("终端耐久回执未确认；不重放命令或补发测试通过证明"));
+    }
+    Ok(())
+}
+
+/// 私有、不可复制的runner准入凭据。普通Store API既不返回也不接受此类型。
+struct TerminalRunnerProof {
+    started: TerminalJobRecord,
+    binding: Option<TerminalJobExecution>,
+    node: Option<crate::execution_actions::NodeActionBinding>,
+    request_tag: Option<String>,
+}
+
+impl TerminalRunnerProof {
+    fn capture_locked(store: &Store, started: &TerminalJobRecord, closed: &bool) -> anyhow::Result<Self> {
+        let data_root = root(store)?;
+        let db = crate::fsdb::FsDb::open(&data_root)?;
+        let row = db.get_bounded::<BoundTerminalJob>("terminal_jobs", &started.id, 128 * 1024)?
+            .ok_or_else(|| anyhow::anyhow!("runner原启动行丢失，不能补签"))?;
+        anyhow::ensure!(row.record == *started && started.status == "running" && started.action_phase == "started"
+            && row.completion.is_none() && !row.completion_invalidated, "runner原准入已变化，不签发凭据");
+        let node = if let Some(execution) = &row.binding {
+            anyhow::ensure!(!*closed, "终端证据owner关闭，不为旧作业补签");
+            let binding = &execution.invocation;
+            let actions = store.bounded_tool_actions(&binding.root_session_id)?;
+            let mut matches = actions.iter().filter(|action| action.call_id == binding.call_id
+                && action.evidence_session_id == binding.session_id);
+            let action = matches.next().ok_or_else(|| anyhow::anyhow!("runner缺少原动作"))?;
+            anyhow::ensure!(matches.next().is_none() && action.id == binding.action_id && action.execution_id == binding.execution_id
+                && action.session_id == binding.root_session_id && action.tool == "terminal"
+                && action.node == crate::execution_actions::CURRENT_NODE.try_with(Clone::clone).ok()
+                && action.effect == crate::execution_actions::ActionEffect::MayWrite
+                && action.state == crate::execution_actions::ActionState::Started && action.finished_at.is_none()
+                && action.receipt_recorded_at.is_none() && action.result_ok.is_none(), "runner原动作归属不符");
+            action.node.clone()
+        } else { None };
+        Ok(Self { started: started.clone(), binding: row.binding, node,
+            request_tag: TERMINAL_REQUEST_TAG.try_with(Clone::clone).ok().flatten() })
+    }
+
+    /// 仅Foreground.finish / Capture.finish_outcome调用；不从普通快照或public输出恢复。
+    fn commit_locked(self, store: &Store, terminal: &TerminalJobRecord, closed: &mut bool) -> anyhow::Result<()> {
+        self.finish_locked(store, terminal, closed, true)
+    }
+
+    fn finish_unverified_locked(self, store: &Store, terminal: &TerminalJobRecord, closed: &mut bool) -> anyhow::Result<()> {
+        self.finish_locked(store, terminal, closed, false)
+    }
+
+    fn finish_locked(self, store: &Store, terminal: &TerminalJobRecord, closed: &mut bool, completed: bool) -> anyhow::Result<()> {
+        let data_root = root(store)?;
+        let db = crate::fsdb::FsDb::open(&data_root)?;
+        let mut row = db.get_bounded::<BoundTerminalJob>("terminal_jobs", &terminal.id, 128 * 1024)?
+            .ok_or_else(|| anyhow::anyhow!("原runner启动行丢失，不补签终态"))?;
+        require_same_launch(&self.started, terminal)?;
+        anyhow::ensure!(row.record == self.started && row.binding == self.binding && row.completion.is_none()
+            && !row.completion_invalidated, "原runner耐久准入被改写，不覆盖或补发完成证明");
+        if let Some(execution) = self.binding.filter(|_| completed) {
+            let digest = completion_digest(&execution, terminal, &self.node, &self.request_tag)?;
+            row.completion = Some(TerminalCompletionProof { version: 1, execution, terminal: terminal.clone(),
+                node: self.node, request_tag: self.request_tag, digest });
+        }
+        row.completion_invalidated = !completed;
+        row.record = terminal.clone();
+        persist_job_locked(&db, row, false, closed)
+    }
+}
+
+fn may_evict_terminal_job(store: &Store, id: &str) -> bool {
+    crate::fsdb::FsDb::open(store.root()).and_then(|db| db.get_bounded::<BoundTerminalJob>("terminal_jobs", id, 128 * 1024))
+        .is_ok_and(|row| row.is_some_and(|row| row.binding.is_none() && row.completion.is_none() && !row.completion_invalidated))
+}
+
+/// 前台也先保留原job身份；只有同一runner持有此凭据，才能提交真实JobOutcome。
+/// 不能在调用结束后凭ToolResult.ok或旧输出重新创建一个“成功job”。
+pub(super) struct ForegroundTerminalEvidence {
+    store: Arc<Store>,
+    record: TerminalJobRecord,
+    finished: bool,
+    runner: Option<TerminalRunnerProof>,
+    _registration: ForegroundRegistration,
+}
+
+struct ForegroundRegistration(JobKey);
+
+fn foreground_jobs() -> &'static Mutex<HashSet<JobKey>> {
+    static JOBS: OnceLock<Mutex<HashSet<JobKey>>> = OnceLock::new();
+    JOBS.get_or_init(Mutex::default)
+}
+
+impl Drop for ForegroundRegistration {
+    fn drop(&mut self) { foreground_jobs().lock().remove(&self.0); }
+}
+
+impl ForegroundTerminalEvidence {
+    pub(super) fn finish(mut self, outcome: &super::managed_process::JobOutcome) -> anyhow::Result<()> {
+        let data_root = root(&self.store)?;
+        let coordination = evidence_coordination(&data_root); let mut closed = coordination.lock();
+        self.record.finished_at_ms = Some(now_ms());
+        self.record.status = match &outcome.end {
+            JobEnd::Exited(_) => "exited", JobEnd::Cancelled => "cancelled",
+            JobEnd::TimedOut => "timedOut", JobEnd::Failed(_) => "failed",
+        }.into();
+        self.record.exit_code = match &outcome.end { JobEnd::Exited(status) => status.code(), _ => None };
+        self.record.error = outcome.cleanup_error.clone().or_else(|| match &outcome.end {
+            JobEnd::Failed(error) => Some(error.clone()), _ => None,
+        });
+        let effect = if self.record.status == "exited" && self.record.exit_code == Some(0) && self.record.error.is_none() {
+            "possible"
+        } else { "unknown" };
+        mark_action_completed(&mut self.record, effect);
+        self.finished = true; // 写入失败也不由Drop补发回执或再次提交。
+        self.runner.take().ok_or_else(|| anyhow::anyhow!("原前台runner凭据已消费"))?.commit_locked(&self.store, &self.record, &mut closed)
+    }
+}
+
+impl Drop for ForegroundTerminalEvidence {
+    fn drop(&mut self) {
+        if self.finished { return; }
+        self.record.status = "interrupted".into();
+        self.record.exit_code = None;
+        self.record.finished_at_ms = Some(now_ms());
+        self.record.error = Some("前台runner未交付原终态；不恢复PID或重跑命令".into());
+        mark_action_unknown(&mut self.record);
+        if let Err(error) = put_terminal_job(&self.store, &self.record) {
+            eprintln!("[terminal] 前台中断证据未确认：{}", super::redact_str(&error.to_string()));
+        }
+    }
+}
+
+impl ToolGateway {
+    /// gateway只需把原完整args传到这个新增wrapper；旧command-only API不补造request证明。
+    pub(crate) async fn with_terminal_request_evidence<F: std::future::Future>(&self, session: &str,
+        call_id: &str, args: &serde_json::Value, future: F) -> F::Output {
+        let tag = crate::context_pruning::digest(&super::redact::redact_json(args)).ok();
+        let command = args.get("command").and_then(serde_json::Value::as_str).unwrap_or("");
+        let binding = self.context_governance_root(session).and_then(|(owner, execution)|
+            crate::round_trace::TerminalExecutionBinding::capture(&self.store, session, call_id, command, &owner, &execution).ok());
+        TERMINAL_REQUEST_TAG.scope(tag, crate::round_trace::with_terminal_execution(binding, future)).await
+    }
+
+    /// 兼容旧command-only宿主调用；绑定原动作但不猜完整request，也不继承外层请求摘要。
+    /// 学习test_result要求with_terminal_request_evidence；缺项目/根/请求时仍未验证。
+    #[cfg(test)]
+    pub(crate) async fn with_terminal_execution_evidence<F: std::future::Future>(&self, session: &str,
+        call_id: &str, command: &str, future: F) -> F::Output {
+        let binding = self.context_governance_root(session).and_then(|(owner, execution)|
+            crate::round_trace::TerminalExecutionBinding::capture(&self.store, session, call_id, command, &owner, &execution).ok());
+        TERMINAL_REQUEST_TAG.scope(None, crate::round_trace::with_terminal_execution(binding, future)).await
+    }
+
+    /// 在前台实际spawn前调用，之后把同一runner的真实JobOutcome交给凭据.finish。
+    /// 缺scope/完成回执一律unverified，不从旧输出补证。
+    pub(super) fn begin_foreground_terminal_evidence(&self, session: &str, workspace: &Path, command: &str,
+        timeout_secs: u64) -> anyhow::Result<Option<ForegroundTerminalEvidence>> {
+        let Some(binding) = crate::round_trace::terminal_execution() else { return Ok(None); };
+        anyhow::ensure!(binding.store_root == root(&self.store)? && binding.session_id == session && binding.workspace == workspace
+            && binding.command_tag == crate::round_trace::TerminalExecutionBinding::command_tag(command), "前台runner不是原终端调用");
+        // 脱敏后丢失精确参数的调用不能从摘要反推出宿主命令。
+        if super::redact_str(command.trim()) != command.trim() { return Ok(None); }
+        let data_root = root(&self.store)?;
+        let coordination = evidence_coordination(&data_root); let mut closed = coordination.lock();
+        let started_at_ms = now_ms();
+        let mut record = TerminalJobRecord {
+            id: format!("fg-{}", crate::types::new_id()), session_id: session.into(), workspace: workspace.to_string_lossy().into_owned(),
+            command: super::redact_str(command.trim()), started_at_ms,
+            deadline_at_ms: started_at_ms.checked_add(timeout_secs.checked_mul(1000)
+                .ok_or_else(|| anyhow::anyhow!("前台期限溢出"))?).ok_or_else(|| anyhow::anyhow!("前台期限溢出"))?,
+            finished_at_ms: None, status: "running".into(), exit_code: None,
+            output_bytes: 0, log_bytes: 0, output_chunks: 0, output_truncated: false, output_end_byte: Some(0), output_preview: String::new(),
+            error: None, action_phase: "prepared".into(), action_started_at_ms: None, action_finished_at_ms: None,
+            effect_state: "none".into(), receipt_recorded_at_ms: None, verification_action: None,
+        };
+        let key = (root(&self.store)?, record.id.clone());
+        foreground_jobs().lock().insert(key.clone());
+        let registration = ForegroundRegistration(key);
+        put_terminal_job_locked(&self.store, &record, &mut closed)?;
+        mark_action_started(&mut record);
+        put_terminal_job_locked(&self.store, &record, &mut closed)?;
+        let runner = Some(TerminalRunnerProof::capture_locked(&self.store, &record, &closed)?);
+        Ok(Some(ForegroundTerminalEvidence { store: self.store.clone(), record, finished: false, runner, _registration: registration }))
+    }
+
+    /// 只读原宿主绑定和已耐久终态；不轮询/恢复PID，不从public输出或模型taskId猜归属。
+    /// exit=0只证明该测试命令正常结束，不把外部效果possible写成已验收。
+    pub(crate) fn confirmed_terminal_test_receipt(store: &Store, session: &str, workspace: &Path,
+        receipt: &crate::round_trace::ToolCallRecord) -> anyhow::Result<bool> {
+        use crate::execution_actions::{ActionEffect, ActionState};
+        if !cfg!(unix) { return Ok(false); }
+        let data_root = root(store)?;
+        let coordination = evidence_coordination(&data_root); let closed = coordination.lock();
+        anyhow::ensure!(!*closed, "终端证据提交未知");
+        let workspace = workspace.canonicalize()?;
+        let source = store.get_session(session)?.ok_or_else(|| anyhow::anyhow!("原终端证据会话不存在"))?;
+        store.check_learning_session(&source)?;
+        anyhow::ensure!(source.workspace.as_deref().map(crate::workspace::pinned).transpose()?.as_ref() == Some(&workspace),
+            "终端证据项目不是原会话项目");
+        let command = receipt.args.get("command").and_then(serde_json::Value::as_str).unwrap_or("");
+        if receipt.tool != "terminal" || !receipt.ok || command.trim().is_empty()
+            || receipt.args.get("op").is_some_and(|op| op.as_str() != Some("run")) { return Ok(false); }
+        let db = crate::fsdb::FsDb::open(&data_root)?;
+        let records = db.list_strict_bounded::<BoundTerminalJob>("terminal_jobs", 128 * 1024, 256, 32 * 1024 * 1024)?;
+        let mut matched = None;
+        for (id, row) in &records {
+            anyhow::ensure!(id == &row.record.id, "终端回执文件键与原job不符");
+            if row.binding.as_ref().is_some_and(|binding| binding.invocation.call_id == receipt.call_id
+                && binding.invocation.session_id == session) {
+                anyhow::ensure!(matched.is_none(), "启动callId对应多个job，不选择局部成功回执");
+                matched = Some(row);
+            }
+        }
+        let Some(row) = matched else { return Ok(false); };
+        let job_binding = row.binding.as_ref().expect("匹配需要原宿主绑定");
+        let binding = &job_binding.invocation;
+        let record = &row.record;
+        let Some(completion) = row.completion.as_ref().filter(|_| !row.completion_invalidated) else { return Ok(false); };
+        let request_tag = crate::context_pruning::digest(&super::redact::redact_json(&receipt.args))?;
+        if completion.version != 1 || completion.execution != *job_binding || completion.terminal != *record
+            || completion.request_tag.as_deref() != Some(request_tag.as_str())
+            || completion.digest != completion_digest(job_binding, record, &completion.node, &completion.request_tag)? { return Ok(false); }
+        let background = match receipt.args.get("background") { None => false, Some(value) => match value.as_bool() {
+            Some(value) => value, None => return Ok(false),
+        } };
+        let interactive = match receipt.args.get("interactive") { None => false, Some(value) => match value.as_bool() {
+            Some(value) => value, None => return Ok(false),
+        } };
+        if !(if interactive { background && record.id.starts_with("pty-") }
+            else if background { record.id.starts_with("bg-") } else { record.id.starts_with("fg-") }) { return Ok(false); }
+        let job_uuid = record.id.strip_prefix("bg-").or_else(|| record.id.strip_prefix("pty-")).or_else(|| record.id.strip_prefix("fg-"))
+            .and_then(|id| uuid::Uuid::parse_str(id).ok());
+        if !job_uuid.is_some_and(|id| !id.is_nil() && record.id.ends_with(&id.to_string())) { return Ok(false); }
+        let owner = store.get_session(&binding.root_session_id)?.ok_or_else(|| anyhow::anyhow!("原根会话不存在"))?;
+        let source_scope = crate::skill_selection::freeze_source(store, &source)?;
+        let root_scope = crate::skill_selection::freeze_source(store, &owner)?;
+        let actions = store.bounded_tool_actions(&binding.root_session_id)?;
+        let mut actions = actions.iter().filter(|action| action.call_id == receipt.call_id && action.evidence_session_id == session);
+        let Some(action) = actions.next() else { return Ok(false); };
+        anyhow::ensure!(actions.next().is_none(), "终端启动callId的原动作不唯一");
+        let confirmed = binding.version == 1 && binding.store_root == data_root && binding.session_created_at == source.created_at
+            && binding.root_session_created_at == owner.created_at && binding.workspace == workspace
+            && binding.session_domain == source_scope.domain && binding.root_session_domain == root_scope.domain
+            && crate::round_trace::TerminalExecutionBinding::valid_generation(&binding.source_generation)
+            && crate::round_trace::TerminalExecutionBinding::valid_generation(&binding.root_source_generation)
+            && source_scope.source_generation.as_deref() == Some(binding.source_generation.as_str())
+            && root_scope.source_generation.as_deref() == Some(binding.root_source_generation.as_str())
+            && job_binding.job_id == record.id && job_binding.started_at_ms == record.started_at_ms
+            && job_binding.deadline_at_ms == record.deadline_at_ms
+            && !binding.root_execution_id.is_empty() && !binding.execution_id.is_empty()
+            && owner.workspace.as_deref().map(crate::workspace::pinned).transpose()?.as_ref() == Some(&workspace)
+            && binding.command_tag == crate::round_trace::TerminalExecutionBinding::command_tag(command)
+            && record.command == super::redact_str(command.trim()) && record.session_id == session
+            && Path::new(&record.workspace) == workspace && action.id == binding.action_id
+            && action.execution_id == binding.execution_id && action.session_id == binding.root_session_id
+            && action.node == completion.node
+            && action.tool == "terminal" && action.effect == ActionEffect::MayWrite && action.state == ActionState::Returned
+            && action.result_ok == Some(true) && action.finished_at.is_some() && action.receipt_recorded_at.is_some()
+            && !action.requires_verification && action.verification_action.is_none()
+            && record.status == "exited" && record.exit_code == Some(0) && record.error.is_none()
+            && record.action_phase == "completed" && record.effect_state == "possible" && record.verification_action.is_none()
+            && record.started_at_ms > 0 && record.deadline_at_ms > record.started_at_ms
+            && record.action_started_at_ms.is_some_and(|start| start >= record.started_at_ms)
+            && record.finished_at_ms.is_some_and(|finished| finished >= record.action_started_at_ms.unwrap_or(u64::MAX))
+            && record.action_finished_at_ms.is_some_and(|finished| finished >= record.finished_at_ms.unwrap_or(u64::MAX))
+            && record.receipt_recorded_at_ms.is_some_and(|at| at >= record.action_finished_at_ms.unwrap_or(u64::MAX));
+        if confirmed {
+            crate::skill_selection::check_source(store, &source_scope)?;
+            crate::skill_selection::check_source(store, &root_scope)?;
+        }
+        Ok(confirmed)
+    }
+}
 
 /// Public, bounded metadata for a console; never exposes process control handles.
 #[derive(Debug, Clone, Serialize)]
@@ -303,7 +702,11 @@ impl ToolGateway {
         } else {
             timeout
         };
-        super::execute_shell_for_session(&workspace, &command, timeout, &opts, session_id).await
+        let evidence = match self.begin_foreground_terminal_evidence(session_id, &workspace, &command, timeout) {
+            Ok(evidence) => evidence,
+            Err(_) => return ToolResult::err("终端执行证据准入未确认；本次runner尚未启动，不自动重放或丢弃原证据"),
+        };
+        super::sandbox::execute_shell_for_session_evidenced(&workspace, &command, timeout, &opts, session_id, evidence).await
     }
 
     /// 仅供 Core 审批决定调用：校验持久化动作后复用前台/后台同一 runner。
@@ -356,15 +759,239 @@ struct LiveJob {
 /// The PTY handles are deliberately kept out of the persisted record.  A
 /// live gateway may use them, but after restart the ordinary recovery path
 /// marks the record interrupted instead of trying to reconstruct a PTY.
+#[cfg(unix)]
+const PTY_MAX_INPUT_BYTES: usize = 32 * 1024;
+#[cfg(unix)]
+const PTY_INPUT_TIMEOUT: Duration = Duration::from_millis(250);
+#[cfg(unix)]
+const PTY_IO_TICK: Duration = Duration::from_millis(10);
+#[cfg(unix)]
+const PTY_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(unix)]
+const PTY_REAP_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(unix)]
+const PTY_DRAIN_BYTES: usize = 1024 * 1024;
+
+/// 只从本次native openpty的master复制所有权；没有任意raw-fd/public接口。
+/// 不调用portable-pty的reader/writer：其writer析构会隐式写EOF，不能用于有界取消。
+#[cfg(unix)]
+struct PtyIo(OwnedFd);
+
+#[cfg(unix)]
+impl PtyIo {
+    fn from_master(master: &dyn portable_pty::MasterPty) -> anyhow::Result<Self> {
+        let fd = master.as_raw_fd().ok_or_else(|| anyhow::anyhow!("PTY后端未提供可中断的原master，交互任务未启动"))?;
+        // SAFETY: fd在borrowed master存活期间有效；新所有权只交给一个OwnedFd。
+        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if copy < 0 { return Err(io::Error::last_os_error().into()); }
+        let owned = unsafe { OwnedFd::from_raw_fd(copy) };
+        let flags = unsafe { libc::fcntl(copy, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(copy, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(Self(owned))
+    }
+
+    fn read(&self, bytes: &mut [u8]) -> io::Result<usize> {
+        // SAFETY: OwnedFd始终存活，slice是有效可写缓冲；原open-file-description已设O_NONBLOCK。
+        let size = unsafe { libc::read(self.0.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len()) };
+        if size < 0 { Err(io::Error::last_os_error()) } else { Ok(size as usize) }
+    }
+
+    fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        // SAFETY: 同一原master的有效OwnedFd及slice；系统调用不越过slice长度。
+        let size = unsafe { libc::write(self.0.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+        if size < 0 { Err(io::Error::last_os_error()) } else { Ok(size as usize) }
+    }
+
+    fn writable(&self, remaining: Duration) -> io::Result<()> {
+        let mut fd = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+        let millis = remaining.min(PTY_IO_TICK).as_millis() as libc::c_int;
+        if unsafe { libc::poll(&mut fd, 1, millis) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+        }
+        Ok(())
+    }
+
+    fn canonical_eof(&self) -> anyhow::Result<u8> {
+        let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+        if unsafe { libc::tcgetattr(self.0.as_raw_fd(), settings.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let settings = unsafe { settings.assume_init() };
+        let eof = settings.c_cc[libc::VEOF];
+        anyhow::ensure!(settings.c_lflag & libc::ICANON != 0 && eof != 0 && eof != 255,
+            "当前PTY为raw/禁用EOF模式，不能伪报已关闭输入；请显式终止任务");
+        Ok(eof)
+    }
+}
+
+#[cfg(unix)]
+struct PtyWriteFailure { sent: usize, total: usize, reason: String }
+
+#[cfg(unix)]
+impl std::fmt::Display for PtyWriteFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "PTY输入未完整提交：已写入 {}/{} 字节；{}；不得自动重发已发送前缀", self.sent, self.total, self.reason)
+    }
+}
+
+/// write只能是原O_NONBLOCK fd的单次系统调用；不创建线程、队列，也不重放已发送前缀。
+#[cfg(unix)]
+fn write_pty_bounded(bytes: &[u8], mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+    mut writable: impl FnMut(Duration) -> io::Result<()>, mut remaining: impl FnMut() -> Result<Duration, String>)
+    -> Result<usize, PtyWriteFailure> {
+    let mut sent = 0;
+    let failure = |sent, reason| PtyWriteFailure { sent, total: bytes.len(), reason };
+    if bytes.len() > PTY_MAX_INPUT_BYTES { return Err(failure(0, "单次输入超过32KB上限，未发送任何字节".into())); }
+    loop {
+        let left = remaining().map_err(|reason| failure(sent, reason))?;
+        if left.is_zero() { return Err(failure(sent, "输入等待已到时限".into())); }
+        if sent == bytes.len() { return Ok(sent); }
+        match write(&bytes[sent..]) {
+            Ok(0) => return Err(failure(sent, "PTY不再接受输入".into())),
+            Ok(size) if size <= bytes.len() - sent => sent += size,
+            Ok(_) => return Err(failure(sent, "PTY写入长度异常".into())),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                writable(left.min(PTY_IO_TICK)).map_err(|error| failure(sent, error.to_string()))?;
+            }
+            Err(error) => return Err(failure(sent, error.to_string())),
+        }
+    }
+}
+
+/// 子进程探测/终止与输入互不持锁。先WNOWAIT钉住原child，再杀原进程组，最后try_wait；
+/// 不在reap后重用PID，不使用portable-pty内含sleep/HUP的killer实现。
+#[cfg(unix)]
+struct PtyChild {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    pid: Option<libc::pid_t>,
+    signalled: bool,
+    status: Option<portable_pty::ExitStatus>,
+    identity_lost: bool,
+    signal_error: Option<String>,
+}
+
+#[cfg(unix)]
+impl PtyChild {
+    fn require_wait_backend() -> anyhow::Result<()> {
+        // 自己不可能是自己的child：用ECHILD确认内核接受WNOHANG|WNOWAIT，而不探测/消费别的作业。
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe { libc::waitid(libc::P_PID, libc::getpid() as libc::id_t, &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+        let error = io::Error::last_os_error();
+        anyhow::ensure!(result < 0 && error.raw_os_error() == Some(libc::ECHILD),
+            "当前Unix后端不能保证非阻塞原child核验/回收，PTY未启动：{error}");
+        Ok(())
+    }
+
+    fn new(child: Box<dyn portable_pty::Child + Send + Sync>) -> Self {
+        let pid = child.process_id().and_then(|pid| i32::try_from(pid).ok()).filter(|pid| *pid > 0);
+        Self { child, pid, signalled: false, status: None, identity_lost: false, signal_error: None }
+    }
+
+    fn exited(&mut self) -> io::Result<bool> {
+        if self.status.is_some() { return Ok(true); }
+        if self.identity_lost { return Err(io::Error::other("原PTY child归属丢失，禁止操作旧PID")); }
+        let pid = self.pid.ok_or_else(|| io::Error::other("原PTY child没有可核验的Unix身份"))?;
+        // SAFETY: 同受管runner的waitid协议；WNOHANG不阻塞，WNOWAIT不释放原child身份。
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ECHILD) { self.identity_lost = true; }
+            return Err(error);
+        }
+        Ok(unsafe { info.si_pid() } != 0)
+    }
+
+    fn signal(&mut self) -> io::Result<()> {
+        let result = self.signal_once();
+        if let Err(error) = &result { self.signal_error.get_or_insert_with(|| format!("原PTY进程组终止曾失败：{error}")); }
+        result
+    }
+
+    fn signal_once(&mut self) -> io::Result<()> {
+        if self.status.is_some() || self.signalled { return Ok(()); }
+        let exited = self.exited()?; // 即使仍在运行，也核验这是尚未reap的原child。
+        let pid = self.pid.expect("exited已核验原child身份");
+        if unsafe { libc::kill(-pid, libc::SIGKILL) } < 0 {
+            let error = io::Error::last_os_error();
+            if exited && error.raw_os_error() == Some(libc::ESRCH) { self.signalled = true; return Ok(()); }
+            // 子进程若改变了原组也不能让原child逃过停止；归属仍由未reap的waitid核验。
+            unsafe { libc::kill(pid, libc::SIGKILL); }
+            return Err(error);
+        }
+        self.signalled = true;
+        Ok(())
+    }
+
+    fn try_reap(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
+        if self.status.is_none() {
+            // signal失败也不能阻止原child的非阻塞回收；但上层必须保留cleanup unknown。
+            self.status = self.child.try_wait()?;
+        }
+        Ok(self.status.clone())
+    }
+}
+
+/// 授权clone后释放evidence/registry/record/persist再进入这些独立锁。
+/// input只允许try_lock（不排队）；child只做WNOHANG/kill，绝不等待input或输出EOF；resize另锁。
 struct InteractiveControl {
-    master: Box<dyn portable_pty::MasterPty + Send>,
-    writer: Option<Box<dyn Write + Send>>,
-    killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+    master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
+    #[cfg(unix)]
+    io: PtyIo,
+    #[cfg(unix)]
+    child: Mutex<PtyChild>,
+    #[cfg(unix)]
+    input: Mutex<()>,
+    input_closed: AtomicBool,
+    #[cfg(unix)]
+    input_error: Mutex<Option<String>>,
+    #[cfg(unix)]
+    deadline: std::time::Instant,
+    #[cfg(unix)]
+    cancellation: Option<watch::Receiver<bool>>,
+}
+
+impl InteractiveControl {
+    #[cfg(unix)]
+    fn write(&self, stop: &watch::Sender<bool>, bytes: &[u8], eof: bool) -> anyhow::Result<usize> {
+        anyhow::ensure!(bytes.len() <= PTY_MAX_INPUT_BYTES, "单次PTY输入超过32KB上限，未发送任何字节");
+        let _input = self.input.try_lock().ok_or_else(|| anyhow::anyhow!("另一PTY输入正在提交，本次未发送任何字节"))?;
+        anyhow::ensure!(!self.input_closed.load(Ordering::Acquire), "交互终端输入已关闭，本次未发送任何字节");
+        let until = std::time::Instant::now() + PTY_INPUT_TIMEOUT;
+        let result = write_pty_bounded(bytes, |part| self.io.write(part), |left| self.io.writable(left), || {
+            if *stop.borrow() || self.input_closed.load(Ordering::Acquire)
+                || self.cancellation.as_ref().is_some_and(|cancel| *cancel.borrow()) {
+                return Err("输入已取消/终端已停止".into());
+            }
+            Ok(until.min(self.deadline).saturating_duration_since(std::time::Instant::now()))
+        });
+        match result {
+            Ok(size) => {
+                if eof { self.input_closed.store(true, Ordering::Release); }
+                Ok(size)
+            }
+            Err(error) => {
+                let message = error.to_string();
+                *self.input_error.lock() = Some(message.clone());
+                self.input_closed.store(true, Ordering::Release);
+                stop.send_replace(true);
+                // child锁不与input锁共用；单次非阻塞系统调用，不等待reader/EOF。
+                let _ = self.child.lock().signal();
+                anyhow::bail!(message)
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
 struct LiveInteractiveJob {
-    control: Arc<Mutex<InteractiveControl>>,
+    #[cfg(unix)]
+    key: JobKey,
+    control: Arc<InteractiveControl>,
     stop: watch::Sender<bool>,
     worker: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     record: Arc<Mutex<TerminalJobRecord>>,
@@ -399,6 +1026,7 @@ pub(super) fn background_admission(store: &Store) -> Arc<AtomicBool> {
         return Arc::new(AtomicBool::new(false));
     };
     let active = live_jobs().lock();
+    let interactive = interactive_jobs().lock();
     let mut registered = admissions().lock();
     registered.retain(|_, values| {
         values.retain(|value| value.strong_count() != 0);
@@ -407,6 +1035,7 @@ pub(super) fn background_admission(store: &Store) -> Arc<AtomicBool> {
     let mut closed = shutdown_roots().lock();
     closed.retain(|root| {
         registered.contains_key(root) || active.keys().any(|(other, _)| other == root)
+            || interactive.keys().any(|(other, _)| other == root)
     });
     let accepting = !closed.contains(&root);
     let values = registered.entry(root).or_default();
@@ -416,25 +1045,49 @@ pub(super) fn background_admission(store: &Store) -> Arc<AtomicBool> {
 }
 
 pub(super) fn recover_records(store: &Store) -> anyhow::Result<()> {
-    let root = root(store)?;
+    recover_records_after_snapshot(store, || {})
+}
+
+fn recover_records_after_snapshot(store: &Store, prepared: impl FnOnce()) -> anyhow::Result<()> {
+    let mut records = store.list_terminal_jobs()?;
+    prepared();
+    let data_root = root(store)?;
+    let coordination = evidence_coordination(&data_root); let mut closed = coordination.lock();
+    let foreground = foreground_jobs().lock();
     let active = live_jobs().lock();
-    for mut record in store.list_terminal_jobs()? {
-        if record.status == "running"
-            && !active.contains_key(&(root.clone(), record.id.clone()))
-            && !interactive_jobs()
-                .lock()
-                .contains_key(&(root.clone(), record.id.clone()))
-        {
-            recover_interrupted(store, &mut record)?;
+    let interactive = interactive_jobs().lock();
+    recover_candidates_locked(store, &mut records, &mut closed, |id| {
+        let key = (data_root.clone(), id.to_owned());
+        foreground.contains(&key) || active.contains_key(&key) || interactive.contains_key(&key)
+    })
+}
+
+/// 启动前两条保留记录扫描与重开扫描共用同一耐久重读边界。
+fn recover_candidates_locked(store: &Store, records: &mut [TerminalJobRecord], closed: &mut bool,
+    registered: impl Fn(&str) -> bool) -> anyhow::Result<()> {
+    for record in records {
+        if record.status == "running" {
+            let active = registered(&record.id);
+            recover_interrupted_locked(store, record, active, closed)?;
         }
     }
     Ok(())
 }
 
-struct InteractiveRegistration(JobKey);
+#[cfg(unix)]
+struct InteractiveRegistration { key: JobKey, reaped: bool }
+#[cfg(unix)]
 impl Drop for InteractiveRegistration {
     fn drop(&mut self) {
-        interactive_jobs().lock().remove(&self.0);
+        // 未reap不能丢原child/冒称停止。保留隔离handle并占用原并发槽；没有脱缰线程。
+        if self.reaped {
+            let removed = interactive_jobs().lock().remove(&self.key);
+            drop(removed); // 最后一个PTY handle的close也在registry锁外。
+        }
+        else {
+            let live = interactive_jobs().lock().get(&self.key).cloned();
+            if let Some(live) = live { request_interactive_stop(&live.control, &live.stop); }
+        }
     }
 }
 
@@ -501,18 +1154,43 @@ fn mark_receipt_persist_failed(record: &mut TerminalJobRecord, error: &str) {
 }
 
 fn recover_interrupted(store: &Store, record: &mut TerminalJobRecord) -> anyhow::Result<()> {
-    let log_error = OutputLog::reconcile(store, record).err();
-    record.status = "interrupted".into();
-    record.exit_code = None;
-    record.finished_at_ms = Some(now_ms());
-    mark_action_unknown(record);
+    let data_root = root(store)?;
+    let coordination = evidence_coordination(&data_root); let mut closed = coordination.lock();
+    let foreground = foreground_jobs().lock();
+    let active = live_jobs().lock();
+    let interactive = interactive_jobs().lock();
+    let key = (data_root, record.id.clone());
+    recover_interrupted_locked(store, record, foreground.contains(&key) || active.contains_key(&key)
+        || interactive.contains_key(&key), &mut closed)
+}
+
+/// 锁序：canonical根evidence → foreground → live → interactive → record → persist。
+/// 扫描快照只是候选；持锁重读包含binding/completion的完整耐久行再决定，绝不盲写旧running。
+fn recover_interrupted_locked(store: &Store, record: &mut TerminalJobRecord, registered: bool, closed: &mut bool) -> anyhow::Result<()> {
+    let db = crate::fsdb::FsDb::open(store.root())?;
+    let mut current = db.get_bounded::<BoundTerminalJob>("terminal_jobs", &record.id, 128 * 1024)?
+        .ok_or_else(|| anyhow::anyhow!("恢复候选原job已不存在；不从旧快照重建"))?;
+    require_same_launch(&current.record, record)?;
+    if registered || current.record.status != "running" || current.completion.is_some() {
+        *record = current.record;
+        return Ok(());
+    }
+    let recovered = &mut current.record;
+    let log_error = OutputLog::reconcile(store, recovered).err();
+    recovered.status = "interrupted".into();
+    recovered.exit_code = None;
+    recovered.finished_at_ms = Some(now_ms());
+    mark_action_unknown(recovered);
     let mut message =
         "运行句柄已丢失，可能因重启或执行器异常中断；未恢复旧 PID，也未重放命令".to_string();
     if let Some(error) = log_error {
         message.push_str(&format!("；保留输出无法确认：{error}"));
     }
-    record.error = Some(message);
-    store.put_terminal_job(record)
+    recovered.error = Some(message);
+    let recovered = recovered.clone();
+    persist_job_locked(&db, current, false, closed)?;
+    *record = recovered;
+    Ok(())
 }
 
 struct Capture {
@@ -525,9 +1203,93 @@ struct Capture {
     persist: Arc<Mutex<bool>>,
     events: tokio::sync::broadcast::Sender<crate::types::CoreEvent>,
     published_at: Mutex<Option<std::time::Instant>>,
+    runner: Mutex<Option<TerminalRunnerProof>>,
+}
+
+#[cfg(unix)]
+enum InteractiveEnd {
+    Exited(portable_pty::ExitStatus),
+    Cancelled,
+    TimedOut,
+    Failed(String),
+}
+
+#[cfg(unix)]
+struct InteractiveOutcome {
+    end: InteractiveEnd,
+    /// wait、drain或输入未确认时，只落unknown，不签发learningCompletion。
+    cleanup_error: Option<String>,
+}
+
+enum CapturedOutcome<'a> {
+    Process(&'a super::managed_process::JobOutcome),
+    #[cfg(unix)]
+    Interactive(InteractiveOutcome),
 }
 
 impl Capture {
+    /// 只在原process.run / PTY wait交付真实outcome后消费原runner凭据。
+    /// 不接受ToolResult、公开快照或从持久化status拼出来的“结果”。
+    fn finish_outcome(&self, outcome: CapturedOutcome<'_>) {
+        let Ok(data_root) = root(&self.store) else { return; };
+        let coordination = evidence_coordination(&data_root); let mut closed = coordination.lock();
+        let mut record = self.record.lock();
+        let persistent = self.persist.lock();
+        #[cfg(unix)]
+        let output_unconfirmed = record.error.is_some();
+        record.finished_at_ms = Some(now_ms());
+        #[cfg(unix)]
+        let mut completed = true;
+        #[cfg(not(unix))]
+        let completed = true;
+        match outcome {
+            CapturedOutcome::Process(outcome) => {
+                record.status = match &outcome.end {
+                    JobEnd::Exited(_) => "exited", JobEnd::Cancelled => "cancelled",
+                    JobEnd::TimedOut => "timedOut", JobEnd::Failed(_) => "failed",
+                }.into();
+                record.exit_code = match &outcome.end { JobEnd::Exited(exit) => exit.code(), _ => None };
+                if let JobEnd::Failed(error) = &outcome.end { record.error = Some(error.clone()); }
+                if let Some(error) = &outcome.cleanup_error { record.error = Some(error.clone()); }
+            }
+            #[cfg(unix)]
+            CapturedOutcome::Interactive(outcome) => {
+                completed = !output_unconfirmed;
+                record.exit_code = None;
+                match outcome.end {
+                    InteractiveEnd::Exited(status) => {
+                        record.status = "exited".into();
+                        record.exit_code = Some(status.exit_code() as i32);
+                        if !status.success() { record.error = Some(status.to_string()); }
+                    }
+                    InteractiveEnd::Cancelled => record.status = "cancelled".into(),
+                    InteractiveEnd::TimedOut => record.status = "timedOut".into(),
+                    InteractiveEnd::Failed(error) => { record.status = "failed".into(); record.error = Some(error); }
+                }
+                if let Some(error) = outcome.cleanup_error {
+                    record.error = Some(match record.error.take() { Some(previous) => format!("{previous}；{error}"), None => error });
+                    completed = false;
+                }
+            },
+        }
+        if record.error.is_some() { record.status = "failed".into(); }
+        let effect = if record.status == "exited" && record.exit_code == Some(0) { "possible" } else { "unknown" };
+        if completed { mark_action_completed(&mut record, effect); }
+        else {
+            record.status = "interrupted".into(); record.exit_code = None;
+            mark_action_unknown(&mut record);
+        }
+        let runner = self.runner.lock().take();
+        if *persistent {
+            let result = runner.ok_or_else(|| anyhow::anyhow!("原后台runner凭据已消费"))
+                .and_then(|runner| if completed { runner.commit_locked(&self.store, &record, &mut closed) }
+                    else { runner.finish_unverified_locked(&self.store, &record, &mut closed) });
+            if let Err(error) = result { mark_receipt_persist_failed(&mut record, &error.to_string()); }
+            self.publish("terminal.finished", &record);
+        }
+        self.progress.send_replace(());
+    }
+
     fn publish(&self, kind: &str, record: &TerminalJobRecord) {
         let event = crate::tools::redact_core_event(crate::types::CoreEvent {
             kind: kind.to_string(),
@@ -558,7 +1320,7 @@ impl Capture {
         let text = super::redact_str(&text);
         let mut record = self.record.lock();
         let persistent = self.persist.lock();
-        if !*persistent || record.error.is_some() {
+        if !*persistent || record.status != "running" || record.error.is_some() {
             return;
         }
         if let Err(error) = output.append(&self.store, &mut record, stream, &text, self.limit) {
@@ -591,6 +1353,7 @@ impl ToolGateway {
     /// Linux uid/gid path uses the system `setpriv` wrapper when the ordinary
     /// runner would apply a configured execution identity.  Bubblewrap keeps
     /// its own uid/gid arguments and therefore does not take this branch.
+    #[cfg(unix)]
     fn pty_command(
         &self,
         cmd: &str,
@@ -624,17 +1387,7 @@ impl ToolGateway {
         if let Some((uid, gid)) = opts.uid_gid {
             #[cfg(target_os = "linux")]
             {
-                let available = std::process::Command::new("setpriv")
-                    .arg("--version")
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .is_ok();
-                anyhow::ensure!(
-                    available,
-                    "当前平台缺少 setpriv，无法以配置的执行身份建立 PTY"
-                );
+                // 不为探测可用性另起进程；缺setpriv由同一原spawn明确失败，不降级身份。
                 let original_program = std::mem::take(&mut program);
                 let original_args = std::mem::take(&mut args);
                 program = "setpriv".into();
@@ -678,9 +1431,15 @@ impl ToolGateway {
         cwd: PathBuf,
         elevated: bool,
     ) -> ToolResult {
-        #[cfg(any(unix, windows))]
+        #[cfg(unix)]
         {
             self.start_interactive_at_supported(cmd, session, requested_timeout, cwd, elevated)
+        }
+
+        #[cfg(windows)]
+        {
+            let _ = (cmd, session, requested_timeout, cwd, elevated);
+            ToolResult::err("当前Windows PTY后端缺少可中断I/O和有界回收保证，交互任务未启动；未切换到其他runner")
         }
 
         #[cfg(not(any(unix, windows)))]
@@ -690,7 +1449,7 @@ impl ToolGateway {
         }
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     fn start_interactive_at_supported(
         &self,
         cmd: &str,
@@ -699,6 +1458,13 @@ impl ToolGateway {
         cwd: PathBuf,
         elevated: bool,
     ) -> ToolResult {
+        self.start_interactive_after_check(cmd, session, requested_timeout, cwd, elevated, || {})
+    }
+
+    /// hook只标定首次准入检查后的静态屏障；真实准入仍以持有全部registries后的检查为准。
+    #[cfg(unix)]
+    fn start_interactive_after_check(&self, cmd: &str, session: &str, requested_timeout: Option<u64>,
+        cwd: PathBuf, elevated: bool, checked: impl FnOnce()) -> ToolResult {
         let started = || -> anyhow::Result<String> {
             anyhow::ensure!(
                 self.background_accepting.load(Ordering::Acquire),
@@ -706,10 +1472,22 @@ impl ToolGateway {
             );
             anyhow::ensure!(cmd.len() <= 32 * 1024, "后台命令超过 32KB 上限");
             let limits = self.background_limits;
+            // 所有可失败的PTY I/O设置在child spawn前完成，避免spawn后clone失败遗失原child。
+            PtyChild::require_wait_backend()?;
+            let command = self.pty_command(cmd, &cwd, elevated)?;
+            let pair = portable_pty::native_pty_system().openpty(portable_pty::PtySize {
+                rows: 24, cols: 80, pixel_width: 0, pixel_height: 0,
+            })?;
+            let io = PtyIo::from_master(pair.master.as_ref())?;
+            checked();
             let root = root(&self.store)?;
+            let coordination = evidence_coordination(&root); let mut closed = coordination.lock();
+            let foreground = foreground_jobs().lock();
             let active = live_jobs().lock();
-            let interactive_active = interactive_jobs()
-                .lock()
+            let mut interactive = interactive_jobs().lock();
+            // shutdown可在首次检查后关闭并扫空；原owner标记只关闭，绝不因迟到启动复活。
+            anyhow::ensure!(self.background_accepting.load(Ordering::Acquire), "后台执行器已关闭，交互命令未启动");
+            let interactive_active = interactive
                 .keys()
                 .filter(|(other, _)| *other == root)
                 .count();
@@ -721,26 +1499,18 @@ impl ToolGateway {
                 limits.max_running
             );
             let mut records = self.store.list_terminal_jobs()?;
-            for record in &mut records {
-                if record.status == "running"
-                    && !active.contains_key(&(root.clone(), record.id.clone()))
-                    && !interactive_jobs()
-                        .lock()
-                        .contains_key(&(root.clone(), record.id.clone()))
-                {
-                    recover_interrupted(&self.store, record)?;
-                }
-            }
+            recover_candidates_locked(&self.store, &mut records, &mut closed, |id| {
+                let key = (root.clone(), id.to_owned());
+                foreground.contains(&key) || active.contains_key(&key) || interactive.contains_key(&key)
+            })?;
             records.sort_by_key(|job| job.finished_at_ms.unwrap_or(job.started_at_ms));
             while records.len() >= limits.max_retained {
                 let at = records
                     .iter()
                     .position(|job| {
-                        job.status != "running"
+                        job.status != "running" && may_evict_terminal_job(&self.store, &job.id)
                             && !active.contains_key(&(root.clone(), job.id.clone()))
-                            && !interactive_jobs()
-                                .lock()
-                                .contains_key(&(root.clone(), job.id.clone()))
+                            && !interactive.contains_key(&(root.clone(), job.id.clone()))
                     })
                     .ok_or_else(|| anyhow::anyhow!("后台记录已达上限，命令未启动"))?;
                 self.store.delete_terminal_job(&records.remove(at).id)?;
@@ -756,6 +1526,9 @@ impl ToolGateway {
                 .unwrap_or(limits.timeout_secs)
                 .clamp(1, limits.timeout_secs);
             let started_at_ms = now_ms();
+            // 原准入时刻即开始计时，耐久写入/spawn耗时不得延长获准期限。
+            let input_deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
             let mut record = TerminalJobRecord {
                 id: id.clone(),
                 session_id: session.into(),
@@ -780,17 +1553,10 @@ impl ToolGateway {
                 receipt_recorded_at_ms: None,
                 verification_action: None,
             };
-            let command = self.pty_command(cmd, &cwd, elevated)?;
-            self.store.put_terminal_job(&record)?;
+            put_terminal_job_locked(&self.store, &record, &mut closed)?;
             mark_action_started(&mut record);
-            self.store.put_terminal_job(&record)?;
-            let pty = portable_pty::native_pty_system();
-            let pair = pty.openpty(portable_pty::PtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            })?;
+            put_terminal_job_locked(&self.store, &record, &mut closed)?;
+            let runner = TerminalRunnerProof::capture_locked(&self.store, &record, &closed)?;
             let child = match pair.slave.spawn_command(command) {
                 Ok(child) => child,
                 Err(error) => {
@@ -798,25 +1564,23 @@ impl ToolGateway {
                     record.error = Some(error.to_string());
                     record.finished_at_ms = Some(now_ms());
                     mark_action_completed(&mut record, "none");
-                    self.store.put_terminal_job(&record)?;
+                    put_terminal_job_locked(&self.store, &record, &mut closed)?;
                     anyhow::bail!("交互终端启动失败: {error}");
                 }
             };
             drop(pair.slave);
-            let reader = pair.master.try_clone_reader()?;
-            let writer = pair.master.take_writer()?;
-            let killer = child.clone_killer();
-            let control = Arc::new(Mutex::new(InteractiveControl {
-                master: pair.master,
-                writer: Some(writer),
-                killer,
-            }));
+            let control = Arc::new(InteractiveControl {
+                master: Mutex::new(pair.master), io, child: Mutex::new(PtyChild::new(child)),
+                input: Mutex::new(()), input_closed: AtomicBool::new(false), input_error: Mutex::new(None),
+                deadline: input_deadline, cancellation,
+            });
             let record = Arc::new(Mutex::new(record));
             let output = Arc::new(Mutex::default());
             let persist = Arc::new(Mutex::new(true));
             let (stop, _) = watch::channel(false);
             let progress = watch::channel(()).0;
             let live = LiveInteractiveJob {
+                key: (root.clone(), id.clone()),
                 control: control.clone(),
                 stop: stop.clone(),
                 worker: Arc::new(tokio::sync::Mutex::new(None)),
@@ -835,23 +1599,18 @@ impl ToolGateway {
                 persist: persist.clone(),
                 events: self.events.clone(),
                 published_at: Mutex::new(None),
+                runner: Mutex::new(Some(runner)),
             });
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
-            let registration = InteractiveRegistration((root.clone(), id.clone()));
+            let registration = InteractiveRegistration { key: (root.clone(), id.clone()), reaped: false };
             // Register before spawning: a short-lived command may finish
             // before tokio gets to its first poll, and recovery must never
             // observe a persisted running row without its live PTY handle.
-            interactive_jobs()
-                .lock()
-                .insert((root, id.clone()), live.clone());
+            interactive.insert((root, id.clone()), live.clone());
             capture.publish("terminal.started", &capture.record.lock());
             let worker = tokio::spawn(run_interactive_job(
                 registration,
-                child,
-                reader,
                 capture.clone(),
                 control,
-                cancellation,
                 deadline,
             ));
             *live.worker.try_lock().expect("new PTY worker slot") = Some(worker);
@@ -881,6 +1640,8 @@ impl ToolGateway {
             anyhow::ensure!(cmd.len() <= 32 * 1024, "后台命令超过 32KB 上限");
             let limits = self.background_limits;
             let root = root(&self.store)?;
+            let coordination = evidence_coordination(&root); let mut closed = coordination.lock();
+            let foreground = foreground_jobs().lock();
             let mut active = live_jobs().lock();
             let interactive = interactive_jobs().lock();
             anyhow::ensure!(
@@ -898,20 +1659,16 @@ impl ToolGateway {
                 limits.max_running
             );
             let mut records = self.store.list_terminal_jobs()?;
-            for record in &mut records {
-                if record.status == "running"
-                    && !active.contains_key(&(root.clone(), record.id.clone()))
-                    && !interactive.contains_key(&(root.clone(), record.id.clone()))
-                {
-                    recover_interrupted(&self.store, record)?;
-                }
-            }
+            recover_candidates_locked(&self.store, &mut records, &mut closed, |id| {
+                let key = (root.clone(), id.to_owned());
+                foreground.contains(&key) || active.contains_key(&key) || interactive.contains_key(&key)
+            })?;
             records.sort_by_key(|job| job.finished_at_ms.unwrap_or(job.started_at_ms));
             while records.len() >= limits.max_retained {
                 let at = records
                     .iter()
                     .position(|job| {
-                        job.status != "running"
+                        job.status != "running" && may_evict_terminal_job(&self.store, &job.id)
                             && !active.contains_key(&(root.clone(), job.id.clone()))
                             && !interactive.contains_key(&(root.clone(), job.id.clone()))
                     })
@@ -954,9 +1711,10 @@ impl ToolGateway {
                 receipt_recorded_at_ms: None,
                 verification_action: None,
             };
-            self.store.put_terminal_job(&record)?;
+            put_terminal_job_locked(&self.store, &record, &mut closed)?;
             mark_action_started(&mut record);
-            self.store.put_terminal_job(&record)?;
+            put_terminal_job_locked(&self.store, &record, &mut closed)?;
+            let runner = TerminalRunnerProof::capture_locked(&self.store, &record, &closed)?;
             let opts = if elevated {
                 super::ShellOpts::plain()
             } else {
@@ -969,7 +1727,7 @@ impl ToolGateway {
                     record.error = Some(error.clone());
                     record.finished_at_ms = Some(now_ms());
                     mark_action_completed(&mut record, "none");
-                    self.store.put_terminal_job(&record)?;
+                    put_terminal_job_locked(&self.store, &record, &mut closed)?;
                     anyhow::bail!("后台任务启动失败: {error}");
                 }
             };
@@ -997,6 +1755,7 @@ impl ToolGateway {
                 persist: persist.clone(),
                 events: self.events.clone(),
                 published_at: Mutex::new(None),
+                runner: Mutex::new(Some(runner)),
             };
             // Publish only after the live registry owns this job. Otherwise a fast
             // reconnect can observe the persisted `running` row without its live
@@ -1020,45 +1779,7 @@ impl ToolGateway {
                 for stream in [Stream::Stdout, Stream::Stderr] {
                     capture.push(stream, &[], true);
                 }
-                let mut record = capture.record.lock();
-                record.finished_at_ms = Some(now_ms());
-                let status = match outcome.end {
-                    JobEnd::Exited(exit) => {
-                        record.exit_code = exit.code();
-                        "exited"
-                    }
-                    JobEnd::Cancelled => "cancelled",
-                    JobEnd::TimedOut => "timedOut",
-                    JobEnd::Failed(error) => {
-                        record.error = Some(error);
-                        "failed"
-                    }
-                };
-                if let Some(error) = outcome.cleanup_error {
-                    record.error = Some(error);
-                }
-                if record.error.is_some() {
-                    record.status = "failed".into();
-                } else {
-                    record.status = status.into();
-                }
-                let effect_state = if record.status == "exited" && record.exit_code == Some(0) {
-                    // Exit 0 is a durable runner receipt, not proof that the
-                    // user's external acceptance condition was met.
-                    "possible"
-                } else {
-                    "unknown"
-                };
-                mark_action_completed(&mut record, effect_state);
-                let persistent = persist.lock();
-                if *persistent {
-                    if let Err(error) = capture.store.put_terminal_job(&record) {
-                        eprintln!("[terminal] 后台任务终态持久化失败 {}: {error}", record.id);
-                        mark_receipt_persist_failed(&mut record, &error.to_string());
-                    }
-                    capture.publish("terminal.finished", &record);
-                }
-                capture.progress.send_replace(());
+                capture.finish_outcome(CapturedOutcome::Process(&outcome));
             });
             *worker.try_lock().expect("new worker slot") = Some(handle);
             Ok(format!("后台任务已启动：taskId={id}\n命令：{cmd}\n截止：{seconds}s；用 terminal(op=\"poll\", taskId=\"{id}\") 查看输出；op=\"kill\" 终止。"))
@@ -1118,6 +1839,7 @@ impl ToolGateway {
         let mut record = self.stored_interactive(session, id, &workspace)?;
         if record.status == "running" {
             recover_interrupted(&self.store, &mut record)?;
+            require_owner(&record, session, &workspace, id)?;
         }
         let log = OutputLog::read(&self.store, id)?;
         log.validate(&record)?;
@@ -1146,29 +1868,33 @@ impl ToolGateway {
 
     pub(super) fn write_interactive(&self, session: &str, id: &str, data: &str) -> ToolResult {
         let write = || -> anyhow::Result<String> {
-            let (key, workspace) = self.interactive_key(session, id)?;
-            let jobs = interactive_jobs().lock();
-            let live = jobs
-                .get(&key)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("后台任务不存在或不属于当前会话"))?;
-            let record = live.record.lock();
-            require_owner(&record, session, &workspace, id)?;
-            anyhow::ensure!(record.status == "running", "交互终端已结束，不能再写入");
-            drop(record);
-            let mut control = live.control.lock();
-            let writer = control
-                .writer
-                .as_mut()
-                .ok_or_else(|| anyhow::anyhow!("交互终端输入已关闭"))?;
-            writer.write_all(data.as_bytes())?;
-            writer.flush()?;
-            Ok(format!("已向交互终端写入 {} 字节。", data.len()))
+            let live = self.authorized_interactive(session, id, true)?;
+            #[cfg(unix)]
+            {
+                let size = live.control.write(&live.stop, data.as_bytes(), false)?;
+                Ok(format!("已向交互终端写入 {size} 字节（不代表程序已处理）。"))
+            }
+            #[cfg(not(unix))]
+            { let _ = (live, data); anyhow::bail!("当前平台没有可中断的PTY输入实现"); }
         };
         match write() {
             Ok(output) => ToolResult::ok(output),
             Err(error) => ToolResult::err(error.to_string()),
         }
+    }
+
+    /// 授权时只取内存快照；返回前释放registry/record/persist，所有PTY I/O在其后进行。
+    fn authorized_interactive(&self, session: &str, id: &str, running: bool) -> anyhow::Result<LiveInteractiveJob> {
+        let (key, workspace) = self.interactive_key(session, id)?;
+        let live = interactive_jobs().lock().get(&key).cloned()
+            .ok_or_else(|| anyhow::anyhow!("后台任务不存在或不属于当前会话"))?;
+        {
+            let record = live.record.lock(); let persistent = live.persist.lock();
+            require_owner(&record, session, &workspace, id)?;
+            anyhow::ensure!(*persistent, "后台任务不存在或不属于当前会话");
+            anyhow::ensure!(!running || record.status == "running", "交互终端已结束，不能再操作输入/尺寸");
+        }
+        Ok(live)
     }
 
     pub(super) fn resize_interactive(
@@ -1181,17 +1907,10 @@ impl ToolGateway {
         let resize = || -> anyhow::Result<String> {
             anyhow::ensure!((1..=500).contains(&cols), "cols 必须为 1..500");
             anyhow::ensure!((1..=200).contains(&rows), "rows 必须为 1..200");
-            let (key, workspace) = self.interactive_key(session, id)?;
-            let jobs = interactive_jobs().lock();
-            let live = jobs
-                .get(&key)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("后台任务不存在或不属于当前会话"))?;
-            let record = live.record.lock();
-            require_owner(&record, session, &workspace, id)?;
-            anyhow::ensure!(record.status == "running", "交互终端已结束，不能调整尺寸");
-            drop(record);
-            live.control.lock().master.resize(portable_pty::PtySize {
+            let live = self.authorized_interactive(session, id, true)?;
+            anyhow::ensure!(!*live.stop.borrow(), "交互终端正在收束，不能调整尺寸");
+            let master = live.control.master.try_lock().ok_or_else(|| anyhow::anyhow!("PTY尺寸操作忙，请稍后读取状态"))?;
+            master.resize(portable_pty::PtySize {
                 rows: rows as u16,
                 cols: cols as u16,
                 pixel_width: 0,
@@ -1207,17 +1926,16 @@ impl ToolGateway {
 
     pub(super) fn eof_interactive(&self, session: &str, id: &str) -> ToolResult {
         let close = || -> anyhow::Result<String> {
-            let (key, workspace) = self.interactive_key(session, id)?;
-            let jobs = interactive_jobs().lock();
-            let live = jobs
-                .get(&key)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("后台任务不存在或不属于当前会话"))?;
-            let record = live.record.lock();
-            require_owner(&record, session, &workspace, id)?;
-            drop(record);
-            live.control.lock().writer.take();
-            Ok("交互终端输入已关闭（EOF）。".into())
+            let live = self.authorized_interactive(session, id, true)?;
+            #[cfg(unix)]
+            {
+                let eof = live.control.io.canonical_eof()?;
+                // canonical行纪律才有EOF语义；不隐式补换行，raw模式明确拒绝。
+                live.control.write(&live.stop, &[eof, eof], true)?;
+                Ok("已发送canonical EOF并关闭本任务输入（不代表程序已退出）。".into())
+            }
+            #[cfg(not(unix))]
+            { let _ = live; anyhow::bail!("当前平台没有可中断的PTY EOF实现"); }
         };
         match close() {
             Ok(output) => ToolResult::ok(output),
@@ -1289,18 +2007,7 @@ impl ToolGateway {
     }
 
     pub(super) async fn kill_interactive(&self, session: &str, id: &str) -> ToolResult {
-        let lookup = || -> anyhow::Result<LiveInteractiveJob> {
-            let (key, workspace) = self.interactive_key(session, id)?;
-            let jobs = interactive_jobs().lock();
-            let live = jobs
-                .get(&key)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("后台任务不存在或不属于当前会话"))?;
-            require_owner(&live.record.lock(), session, &workspace, id)?;
-            anyhow::ensure!(*live.persist.lock(), "后台任务不存在或不属于当前会话");
-            Ok(live)
-        };
-        match lookup() {
+        match self.authorized_interactive(session, id, false) {
             Err(error) => ToolResult::err(error.to_string()),
             Ok(live) => match stop_interactive_and_wait(live).await {
                 Ok(()) => self.poll_interactive(session, id),
@@ -1312,23 +2019,24 @@ impl ToolGateway {
     fn visible_background_records(&self, session: &str) -> anyhow::Result<Vec<TerminalJobRecord>> {
         let root = root(&self.store)?;
         let workspace = self.workspace_for_session(session).canonicalize()?;
+        let coordination = evidence_coordination(&root); let mut closed = coordination.lock();
+        let foreground = foreground_jobs().lock();
         let active = live_jobs().lock();
+        let interactive = interactive_jobs().lock();
         let mut records = self.store.list_terminal_jobs()?;
         records.retain(|record| {
             record.session_id == session
+                && (record.id.starts_with("bg-") || record.id.starts_with("pty-"))
                 && std::path::Path::new(&record.workspace) == workspace.as_path()
         });
         for record in &mut records {
             if let Some(live) = active.get(&(root.clone(), record.id.clone())) {
                 *record = live.record.lock().clone();
-            } else if let Some(live) = interactive_jobs()
-                .lock()
-                .get(&(root.clone(), record.id.clone()))
-                .cloned()
+            } else if let Some(live) = interactive.get(&(root.clone(), record.id.clone()))
             {
                 *record = live.record.lock().clone();
             } else if record.status == "running" {
-                recover_interrupted(&self.store, record)?;
+                recover_interrupted_locked(&self.store, record, foreground.contains(&(root.clone(), record.id.clone())), &mut closed)?;
             }
         }
         records.sort_by_key(|record| std::cmp::Reverse(record.started_at_ms));
@@ -1376,7 +2084,7 @@ impl ToolGateway {
     }
 
     /// 读取已授权任务及同一状态快照的日志。活作业读时持有该作业记录锁，
-    /// 终态读时保留注册锁，避免轮转、淘汰或会话删除混淆游标。
+    /// 终态恢复由同根证据锁重读/CAS；进入恢复前必须先释放注册锁。
     fn read_background<T>(
         &self,
         session: &str,
@@ -1397,9 +2105,11 @@ impl ToolGateway {
             drop(output);
             return read(&record, &log);
         }
+        drop(jobs);
         let mut record = self.stored_background(session, id, &workspace)?;
         if record.status == "running" {
             recover_interrupted(&self.store, &mut record)?;
+            require_owner(&record, session, &workspace, id)?;
         }
         let log = OutputLog::read(&self.store, id)?;
         log.validate(&record)?;
@@ -1557,10 +2267,11 @@ impl ToolGateway {
                     live.stop.send_replace(true);
                 }
             }
-            for ((other, _), live) in interactive_jobs().lock().iter() {
-                if *other == root && live.record.lock().session_id == session {
-                    request_interactive_stop(&live.control, &live.stop);
-                }
+            let interactive: Vec<_> = interactive_jobs().lock().iter()
+                .filter(|((other, _), live)| *other == root && live.record.lock().session_id == session)
+                .map(|(_, live)| live.clone()).collect();
+            for live in interactive {
+                request_interactive_stop(&live.control, &live.stop);
             }
         }
     }
@@ -1576,13 +2287,19 @@ impl ToolGateway {
             }
         }
         let interactive = interactive_jobs().lock();
+        let mut stopped = Vec::new();
         for ((other, _), live) in interactive.iter() {
             if *other == root && live.record.lock().session_id == session {
                 *live.persist.lock() = false;
-                request_interactive_stop(&live.control, &live.stop);
+                live.control.input_closed.store(true, Ordering::Release);
+                live.stop.send_replace(true);
+                stopped.push(live.clone());
             }
         }
-        self.store.delete_session(session)
+        let deleted = self.store.delete_session(session);
+        drop(interactive); drop(jobs);
+        for live in stopped { request_interactive_stop(&live.control, &live.stop); }
+        deleted
     }
 
     pub(crate) fn stop_owned_background(&self) {
@@ -1611,48 +2328,34 @@ impl ToolGateway {
         }
     }
 
-    /// 关闭准入并等待此数据根的全部活动后台终端；不重放或操作任何旧 PID。
-    pub async fn shutdown_background(&self) -> anyhow::Result<()> {
+    /// 与启动方同用live→interactive边界：关闭全部原owner后才扫描，不存在扫空后迟到spawn。
+    fn close_background_admission(&self) -> anyhow::Result<(Vec<LiveJob>, Vec<LiveInteractiveJob>)> {
         self.background_accepting.store(false, Ordering::Release);
         let root = root(&self.store)?;
-        let jobs: Vec<_> = {
-            let active = live_jobs().lock();
-            // 原子关闭同数据根的旧/新网关准入，配置重建不能绕过退出清理。
-            let registered = admissions().lock();
-            shutdown_roots().lock().insert(root.clone());
-            if let Some(values) = registered.get(&root) {
-                for value in values.iter().filter_map(Weak::upgrade) {
-                    value.store(false, Ordering::Release);
-                }
+        let active = live_jobs().lock();
+        let interactive = interactive_jobs().lock();
+        let registered = admissions().lock();
+        shutdown_roots().lock().insert(root.clone());
+        if let Some(values) = registered.get(&root) {
+            for value in values.iter().filter_map(Weak::upgrade) {
+                value.store(false, Ordering::Release);
             }
-            active
-                .iter()
-                .filter(|((other, _), _)| *other == root)
-                .map(|(_, live)| live.clone())
-                .collect()
-        };
-        for live in &jobs {
-            live.stop.send_replace(true);
         }
-        let results = futures_util::future::join_all(jobs.into_iter().map(stop_and_wait)).await;
-        for result in results {
-            result?;
-        }
-        let interactive: Vec<_> = interactive_jobs()
-            .lock()
-            .iter()
-            .filter(|((other, _), _)| *other == root)
-            .map(|(_, live)| live.clone())
-            .collect();
-        for live in &interactive {
-            request_interactive_stop(&live.control, &live.stop);
-        }
-        let results =
-            futures_util::future::join_all(interactive.into_iter().map(stop_interactive_and_wait))
-                .await;
-        for result in results {
-            result?;
-        }
+        Ok((active.iter().filter(|((other, _), _)| *other == root).map(|(_, live)| live.clone()).collect(),
+            interactive.iter().filter(|((other, _), _)| *other == root).map(|(_, live)| live.clone()).collect()))
+    }
+
+    /// 关闭准入并等待此数据根的全部活动后台终端；不重放或操作任何旧 PID。
+    pub async fn shutdown_background(&self) -> anyhow::Result<()> {
+        let (jobs, interactive) = self.close_background_admission()?;
+        for live in &jobs { live.stop.send_replace(true); }
+        for live in &interactive { request_interactive_stop(&live.control, &live.stop); }
+        // 两类都先发停止、都收束；一种失败不能跳过另一种清理。
+        let (ordinary, pty) = tokio::join!(
+            futures_util::future::join_all(jobs.into_iter().map(stop_and_wait)),
+            futures_util::future::join_all(interactive.into_iter().map(stop_interactive_and_wait)));
+        let failures: Vec<_> = ordinary.into_iter().chain(pty).filter_map(Result::err).map(|error| error.to_string()).collect();
+        anyhow::ensure!(failures.is_empty(), "后台清理未全部确认：{}", failures.join("；"));
         Ok(())
     }
 }
@@ -1697,25 +2400,13 @@ impl Drop for ToolGateway {
     }
 }
 
-fn request_interactive_stop(control: &Arc<Mutex<InteractiveControl>>, stop: &watch::Sender<bool>) {
+fn request_interactive_stop(control: &Arc<InteractiveControl>, stop: &watch::Sender<bool>) {
     stop.send_replace(true);
-    let mut control = control.lock();
-    if let Err(error) = control.killer.kill() {
-        #[cfg(unix)]
-        let already_exited = error.raw_os_error() == Some(libc::ESRCH);
-        #[cfg(not(unix))]
-        let already_exited = false;
-        if !already_exited {
-            eprintln!("[terminal] PTY 终止请求失败: {error}");
-        }
+    control.input_closed.store(true, Ordering::Release);
+    #[cfg(unix)]
+    if let Err(error) = control.child.lock().signal() {
+        eprintln!("[terminal] PTY 原进程组终止请求失败: {error}");
     }
-    // Closing the input side also wakes programs that are waiting for a line
-    // before they inspect the process termination signal.
-    control.writer.take();
-}
-
-async fn wait_for_interactive_stop(mut receiver: watch::Receiver<bool>) {
-    let _ = receiver.wait_for(|stopped| *stopped).await;
 }
 
 async fn stop_interactive_and_wait(live: LiveInteractiveJob) -> anyhow::Result<()> {
@@ -1726,8 +2417,20 @@ async fn stop_interactive_and_wait(live: LiveInteractiveJob) -> anyhow::Result<(
             handle.await?;
             worker.take();
         }
+        #[cfg(unix)]
+        {
+            // cleanup到时仍未reap的任务保留原handle/并发槽；后续显式stop只再做非阻塞回收。
+            let reaped = live.control.child.lock().try_reap()?.is_some();
+            anyhow::ensure!(reaped, "原PTY child尚未回收；保留隔离handle和并发槽，不能宣称已停止");
+            let mut jobs = interactive_jobs().lock();
+            if jobs.get(&live.key).is_some_and(|current| Arc::ptr_eq(&current.control, &live.control)) {
+                jobs.remove(&live.key);
+            }
+        }
         let record = live.record.lock().clone();
         anyhow::ensure!(record.status != "running", "交互终端终止尚未确认");
+        anyhow::ensure!(record.action_phase == "completed" && record.receipt_recorded_at_ms.is_some(),
+            "PTY清理或耐久回执未确认：{}", record.error.as_deref().unwrap_or("unknown"));
         Ok::<_, anyhow::Error>(())
     })
     .await
@@ -1735,131 +2438,115 @@ async fn stop_interactive_and_wait(live: LiveInteractiveJob) -> anyhow::Result<(
     Ok(())
 }
 
-async fn run_interactive_job(
-    _registration: InteractiveRegistration,
-    mut child: Box<dyn portable_pty::Child + Send + Sync>,
-    reader: Box<dyn Read + Send>,
-    capture: Arc<Capture>,
-    control: Arc<Mutex<InteractiveControl>>,
-    cancellation: Option<watch::Receiver<bool>>,
-    deadline: tokio::time::Instant,
-) {
-    let stop = capture.stop.clone();
-    let reader_capture = capture.clone();
-    let blocking = tokio::task::spawn_blocking(move || {
-        let mut reader = reader;
-        let mut bytes = [0u8; 8192];
-        let mut read_error = None;
-        loop {
-            match reader.read(&mut bytes) {
-                Ok(0) => break,
-                Ok(size) => reader_capture.push(Stream::Stdout, &bytes[..size], false),
-                Err(error) => {
-                    // Unix PTYs commonly report EIO rather than EOF after the
-                    // slave exits. It is a normal end-of-stream condition.
-                    #[cfg(unix)]
-                    if error.raw_os_error() == Some(libc::EIO) {
-                        break;
-                    }
-                    read_error = Some(error.to_string());
-                    break;
-                }
-            }
-        }
-        let status = child.wait().map_err(|error| error.to_string());
-        (status, read_error)
-    });
-    tokio::pin!(blocking);
-    let cancelled = crate::round_trace::wait_for_cancel(cancellation);
-    tokio::pin!(cancelled);
-    let stopped = wait_for_interactive_stop(stop.subscribe());
-    tokio::pin!(stopped);
-    let outcome = tokio::select! {
-        result = &mut blocking => match result {
-            Ok((status, read_error)) => Ok((status, read_error)),
-            Err(error) => Err(format!("PTY 工作线程异常退出: {error}")),
-        },
-        _ = &mut cancelled => {
-            request_interactive_stop(&control, &stop);
-            match (&mut blocking).await {
-                Ok((status, read_error)) => Err(format!(
-                    "cancelled:{}:{}",
-                    status.map(|value| value.exit_code()).unwrap_or(1),
-                    read_error.unwrap_or_default()
-                )),
-                Err(error) => Err(format!("cancelled:PTY 工作线程异常退出: {error}")),
-            }
-        },
-        _ = &mut stopped => {
-            request_interactive_stop(&control, &stop);
-            match (&mut blocking).await {
-                Ok((status, read_error)) => Err(format!(
-                    "cancelled:{}:{}",
-                    status.map(|value| value.exit_code()).unwrap_or(1),
-                    read_error.unwrap_or_default()
-                )),
-                Err(error) => Err(format!("cancelled:PTY 工作线程异常退出: {error}")),
-            }
-        },
-        _ = tokio::time::sleep_until(deadline) => {
-            request_interactive_stop(&control, &stop);
-            match (&mut blocking).await {
-                Ok((status, read_error)) => Err(format!(
-                    "timedOut:{}:{}",
-                    status.map(|value| value.exit_code()).unwrap_or(1),
-                    read_error.unwrap_or_default()
-                )),
-                Err(error) => Err(format!("timedOut:PTY 工作线程异常退出: {error}")),
-            }
-        },
-    };
+#[cfg(unix)]
+struct PtyCleanupBudget { drain_until: tokio::time::Instant, reap_until: tokio::time::Instant }
 
-    capture.push(Stream::Stdout, &[], true);
-    let mut record = capture.record.lock();
-    record.finished_at_ms = Some(now_ms());
-    match outcome {
-        Ok((status, read_error)) => {
-            record.exit_code = status.as_ref().ok().map(|value| value.exit_code() as i32);
-            if let Some(error) = read_error {
-                record.status = "failed".into();
-                record.error = Some(format!("PTY 输出读取失败: {error}"));
-            } else if let Ok(status) = status {
-                record.status = "exited".into();
-                if !status.success() {
-                    record.error = Some(status.to_string());
+#[cfg(unix)]
+impl PtyCleanupBudget {
+    fn new(now: tokio::time::Instant) -> Self {
+        Self { drain_until: now + PTY_DRAIN_TIMEOUT, reap_until: now + PTY_REAP_TIMEOUT }
+    }
+
+    fn expired(&self, now: tokio::time::Instant, reaped: bool, drained: bool, input_idle: bool) -> Option<&'static str> {
+        if now >= self.reap_until && !reaped { Some("原PTY child未在回收时限内退出，保留原handle隔离") }
+        else if now >= self.reap_until && !input_idle { Some("原PTY输入尚未收束，不能确认清理") }
+        else if now >= self.drain_until && !drained { Some("PTY slave仍被持有或输出未排空；有界drain到期，清理未知") }
+        else { None }
+    }
+}
+
+/// 同一原fd非阻塞read与原child的WNOWAIT/try_wait轮询相互独立；没有blocking worker可脱缰。
+#[cfg(unix)]
+async fn run_interactive_job(mut registration: InteractiveRegistration, capture: Arc<Capture>,
+    control: Arc<InteractiveControl>, deadline: tokio::time::Instant) {
+    let mut cleanup = None::<PtyCleanupBudget>;
+    let mut end = None;
+    let mut status = None;
+    let mut errors = Vec::new();
+    let mut drained = false;
+    let mut drain_bytes = 0;
+    let mut wait_failed = false;
+    let mut bytes = [0u8; 8192];
+    loop {
+        let now = tokio::time::Instant::now();
+        if end.is_none() {
+            if *capture.stop.borrow() || control.cancellation.as_ref().is_some_and(|cancel| *cancel.borrow()) {
+                end = Some(InteractiveEnd::Cancelled);
+            } else if now >= deadline { end = Some(InteractiveEnd::TimedOut); }
+        }
+        if cleanup.is_none() {
+            let observed = control.child.lock().exited();
+            let exited = match observed {
+                Ok(exited) => exited,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => false,
+                Err(error) => {
+                    errors.push(format!("原PTY child探测失败：{error}"));
+                    end = Some(InteractiveEnd::Failed("原child状态不可确认".into())); true
                 }
-            } else if let Err(error) = status {
-                record.status = "failed".into();
-                record.error = Some(error);
+            };
+            if end.is_some() || exited || !errors.is_empty() {
+                control.input_closed.store(true, Ordering::Release);
+                if let Err(error) = control.child.lock().signal() { errors.push(format!("原PTY进程组终止失败：{error}")); }
+                cleanup = Some(PtyCleanupBudget::new(now));
+                // 运行中一度EIO/EOF不能代替child退出后的最终drain（slave可能被重新打开）。
+                drained = false;
             }
         }
-        Err(error) if error.starts_with("cancelled:") => {
-            record.status = "cancelled".into();
-            record.error = None;
+
+        // 每轮最多64KB，持续输出也不能饿死取消/截止/child探测。
+        if !drained {
+            for _ in 0..8 {
+                let available = if cleanup.is_some() { PTY_DRAIN_BYTES - drain_bytes } else { bytes.len() };
+                if available == 0 {
+                    errors.push("PTY最终输出超过有界drain上限；清理未知".into()); drained = true; break;
+                }
+                let limit = bytes.len().min(available);
+                match control.io.read(&mut bytes[..limit]) {
+                    Ok(0) => { drained = cleanup.is_some(); break; }
+                    Ok(size) => {
+                        if cleanup.is_some() { drain_bytes += size; }
+                        capture.push(Stream::Stdout, &bytes[..size], false);
+                    }
+                    Err(error) if error.raw_os_error() == Some(libc::EIO) => { drained = cleanup.is_some(); break; }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => break,
+                    Err(error) => { errors.push(format!("PTY输出读取失败：{error}")); drained = true; break; }
+                }
+            }
         }
-        Err(error) if error.starts_with("timedOut:") => {
-            record.status = "timedOut".into();
-            record.error = None;
+
+        if let Some(budget) = &cleanup {
+            if status.is_none() && !wait_failed {
+                match control.child.lock().try_reap() {
+                    Ok(observed) => status = observed,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+                    Err(error) => { errors.push(format!("原PTY child回收失败：{error}")); wait_failed = true; }
+                }
+            }
+            let input_idle = control.input.try_lock().is_some();
+            if let Some(error) = budget.expired(tokio::time::Instant::now(), status.is_some(), drained, input_idle) {
+                errors.push(error.into());
+                // drain到期不影响继续回收child；但绝不因root exit=0而补签成功证明。
+                drained = true;
+                if tokio::time::Instant::now() >= budget.reap_until { break; }
+            }
+            if status.is_some() && drained && input_idle { break; }
         }
-        Err(error) => {
-            record.status = "failed".into();
-            record.error = Some(error);
-        }
+        tokio::time::sleep(PTY_IO_TICK).await;
     }
-    let effect_state = if record.status == "exited" && record.exit_code == Some(0) {
-        "possible"
-    } else {
-        "unknown"
-    };
-    mark_action_completed(&mut record, effect_state);
-    let persistent = capture.persist.lock();
-    if *persistent {
-        if let Err(error) = capture.store.put_terminal_job(&record) {
-            mark_receipt_persist_failed(&mut record, &error.to_string());
-        }
-        capture.publish("terminal.finished", &record);
-    }
-    capture.progress.send_replace(());
+
+    control.input_closed.store(true, Ordering::Release);
+    if let Some(error) = control.input_error.lock().clone() { errors.push(error); }
+    if let Some(error) = control.child.lock().signal_error.clone() { errors.push(error); }
+    registration.reaped = status.is_some();
+    let end = end.unwrap_or_else(|| match status {
+        Some(status) => InteractiveEnd::Exited(status),
+        None => InteractiveEnd::Failed("原PTY child回收未确认".into()),
+    });
+    capture.push(Stream::Stdout, &[], true);
+    capture.finish_outcome(CapturedOutcome::Interactive(InteractiveOutcome {
+        end, cleanup_error: (!errors.is_empty()).then(|| errors.join("；")),
+    }));
 }
 
 async fn stop_and_wait(live: LiveJob) -> anyhow::Result<()> {
@@ -1922,6 +2609,14 @@ fn status(record: &TerminalJobRecord) -> String {
         _ => base,
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "../learning_candidates/terminal_receipt_store_tests.rs"]
+mod learning_receipt_store_tests;
+
+#[cfg(all(test, unix))]
+#[path = "terminal_job_proof_tests.rs"]
+mod terminal_job_proof_tests;
 
 #[cfg(test)]
 mod activity_tests {
@@ -2127,3 +2822,7 @@ mod activity_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "terminal_pty_boundary_tests.rs"]
+mod terminal_pty_boundary_tests;

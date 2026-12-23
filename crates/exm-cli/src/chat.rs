@@ -323,7 +323,7 @@ pub async fn run_round(
         }
     });
 
-    core.chat(session_id, text).await?;
+    core.chat_local_user(session_id, text, exm_core::command::CommandEntry::Cli).await?;
     // 等待渲染循环收到 run.finished 并退出
     let _ = tokio::time::timeout(std::time::Duration::from_secs(600), render_task).await;
     Ok(())

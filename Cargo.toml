@@ -14,10 +14,11 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-exm-agent-core = { path = "../ExM-Core" }
+# 公共构建固定共享库提交；本地联调可用未提交的 Cargo patch 覆盖。
+exm-agent-core = { git = "https://github.com/ExMachina-Project/ExM-Core.git", rev = "b6487c6b924c7920d9466dba002f09300cffcbba" }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 anyhow = "1"
 thiserror = "2"

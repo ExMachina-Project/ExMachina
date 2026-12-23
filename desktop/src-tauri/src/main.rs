@@ -35,9 +35,8 @@ use tauri_plugin_notification::NotificationExt;
 /// 应用状态：随应用存活的网关子进程（退出时终止）+ 网关地址与密钥（事件桥 / 深链定位用）
 struct GatewayChild(Mutex<Option<Child>>);
 struct LocalGatewayInfo(Mutex<Option<GatewayInfo>>);
-struct ActiveGatewayInfo(Mutex<GatewayInfo>);
-struct TrayCountsState(Mutex<desktop::TrayCounts>);
-struct TrayEventStreamState(Mutex<bool>);
+// 原生事件桥只由显式项目选择绑定；不与本地进程的所有权/启动地址混用。
+struct ActiveGatewayInfo(Mutex<desktop::EventBridgeState<GatewayInfo>>);
 struct TrayMenuItems {
     workspace: tauri::menu::MenuItem<tauri::Wry>,
     approvals: tauri::menu::MenuItem<tauri::Wry>,
@@ -50,7 +49,7 @@ struct GatewayInfo {
     url: String,
     /// 访问密钥（事件桥 WS 鉴权；远程模式来自 --key）
     key: String,
-    /// 远程模式（true = 壳不托管网关进程，健康监控只看连通性不看重启）
+    /// 此连接是否为远程；本机进程监控由 LocalGatewayInfo 独立归属。
     remote: bool,
     console_url: String,
     lan_enabled: bool,
@@ -76,8 +75,7 @@ fn main() {
     tauri::Builder::default()
         .manage(GatewayChild(Mutex::new(None)))
         .manage(LocalGatewayInfo(Mutex::new(None)))
-        .manage(TrayCountsState(Mutex::new(desktop::TrayCounts::default())))
-        .manage(TrayEventStreamState(Mutex::new(false)))
+        .manage(ActiveGatewayInfo(Mutex::new(desktop::EventBridgeState::default())))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(
@@ -102,6 +100,7 @@ fn main() {
             gateway_restart,
             get_local_gateway,
             set_event_gateway,
+            clear_event_gateway,
             open_console
         ])
         .setup(move |app| {
@@ -112,8 +111,6 @@ fn main() {
             };
             let url = info.url;
             let key_val = info.key;
-            let info = GatewayInfo { url: url.clone(), key: key_val.clone(), remote: remote_mode, console_url: info.console_url, lan_enabled: info.lan_enabled, lan_url: info.lan_url, workspace: None };
-            app.manage(ActiveGatewayInfo(Mutex::new(info.clone())));
 
             // 主界面：独立 React 编程工作区（desktop/dist，经 frontendDist 打进二进制），
             // 网关只做后端（REST/WS）。网关地址与密钥经初始化脚本注入（window.__EXM_GATEWAY__），
@@ -135,6 +132,7 @@ fn main() {
 
             // 系统托盘（11.1）：常驻菜单 + 显隐 + 退出（退出级联终止网关子进程）
             build_tray(app.handle())?;
+            update_tray_visuals(app.handle());
 
             // 全局快捷键（11.3）：注册失败（冲突/被占用）→ 提示并引导改绑
             register_shortcut(app.handle(), &desktop::DesktopConfig::load().shortcut);
@@ -203,9 +201,9 @@ fn build_tray(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> 
             "approvals" => navigate_main_window(app, true),
             "console" => {
                 let active = app.state::<ActiveGatewayInfo>();
-                let info = active.0.lock().map(|info| info.clone());
-                if let Ok(info) = info {
-                    if let Err(error) = open_console(info.url) {
+                let scope = active.0.lock().ok().and_then(|bridge| bridge.current_scope());
+                if let Some(scope) = scope {
+                    if let Err(error) = open_console(scope.gateway.url) {
                         eprintln!("[desktop] 打开实例控制台失败: {error}");
                     }
                 }
@@ -243,6 +241,28 @@ fn navigate_main_window(app: &tauri::AppHandle, approvals: bool) {
     }
 }
 
+fn navigate_main_window_for_scope(app: &tauri::AppHandle, revision: u64) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = handle.state::<ActiveGatewayInfo>();
+        let Ok(mut bridge) = state.0.lock() else { return };
+        if !bridge.is_current(revision) { return; }
+        bridge.clear_unread();
+        drop(bridge); // 聚焦事件可能回调计数处理；调用窗口 API 前释放范围锁。
+        if let Some(window) = handle.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+            let _ = with_event_scope(&handle, revision, |_, _| {
+                if let Err(error) = window.eval(desktop::tray_navigation_script(true)) {
+                    eprintln!("[desktop] 审批通知导航失败: {error}");
+                }
+            });
+        }
+        update_tray_visuals(&handle);
+    });
+}
+
 fn toggle_main_window(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let visible = w.is_visible().unwrap_or(false);
@@ -256,33 +276,64 @@ fn toggle_main_window(app: &tauri::AppHandle) {
 }
 
 fn clear_tray_unread(app: &tauri::AppHandle) {
-    if let Some(state) = app.try_state::<TrayCountsState>() {
-        if let Ok(mut counts) = state.0.lock() {
-            counts.clear_unread();
+    if let Some(state) = app.try_state::<ActiveGatewayInfo>() {
+        if let Ok(mut bridge) = state.0.lock() {
+            bridge.clear_unread();
         }
         update_tray_visuals(app);
     }
 }
 
 fn handle_main_window_focus(app: &tauri::AppHandle, focused: bool) {
-    let stream_connected = app
-        .try_state::<TrayEventStreamState>()
-        .and_then(|state| state.0.lock().ok().map(|connected| *connected))
-        .unwrap_or(false);
-    if let Some(state) = app.try_state::<TrayCountsState>() {
-        if let Ok(mut counts) = state.0.lock() {
-            counts.on_window_focus(focused, stream_connected);
+    if let Some(state) = app.try_state::<ActiveGatewayInfo>() {
+        if let Ok(mut bridge) = state.0.lock() {
+            bridge.on_window_focus(focused);
         }
     }
     update_tray_visuals(app);
 }
 
-fn set_event_stream_connected(app: &tauri::AppHandle, connected: bool) {
-    if let Some(state) = app.try_state::<TrayEventStreamState>() {
-        if let Ok(mut status) = state.0.lock() {
-            *status = connected;
-        }
-    }
+fn with_event_scope<R>(app: &tauri::AppHandle, revision: u64, update: impl FnOnce(&mut desktop::TrayCounts, &mut bool) -> R) -> Option<R> {
+    let state = app.try_state::<ActiveGatewayInfo>()?;
+    let mut bridge = state.0.lock().ok()?;
+    bridge.apply(revision, update)
+}
+
+fn current_event_scope(app: &tauri::AppHandle) -> Option<desktop::EventGatewayScope<GatewayInfo>> {
+    let state = app.try_state::<ActiveGatewayInfo>()?;
+    let bridge = state.0.lock().ok()?;
+    bridge.current_scope()
+}
+
+fn disconnect_event_scope(app: &tauri::AppHandle, revision: u64) {
+    let background = main_window_in_background(app);
+    if with_event_scope(app, revision, |counts, connected| {
+        *connected = false;
+        counts.on_stream_disconnect_in_background(background);
+    }).is_some() { update_tray_visuals(app); }
+}
+
+fn local_event_scope(app: &tauri::AppHandle, local: &GatewayInfo) -> Option<u64> {
+    current_event_scope(app).filter(|scope| is_owned_local_gateway(&scope.gateway, local)).map(|scope| scope.revision)
+}
+
+fn is_owned_local_gateway(active: &GatewayInfo, local: &GatewayInfo) -> bool {
+    !active.remote && !local.remote && active.url == local.url && active.key == local.key
+}
+
+fn interrupt_local_event_scope(app: &tauri::AppHandle, revision: u64) -> Option<u64> {
+    let background = main_window_in_background(app);
+    let state = app.state::<ActiveGatewayInfo>();
+    let next = match state.0.lock() {
+        Ok(mut bridge) => match bridge.interrupt(revision, background) {
+            Ok(true) => bridge.current_scope().map(|scope| scope.revision),
+            Ok(false) => None,
+            Err(error) => { eprintln!("[desktop] {error}"); None },
+        },
+        Err(_) => None,
+    };
+    update_tray_visuals(app);
+    next
 }
 
 fn main_window_in_background(app: &tauri::AppHandle) -> bool {
@@ -294,21 +345,26 @@ fn main_window_in_background(app: &tauri::AppHandle) -> bool {
 }
 
 fn update_tray_visuals(app: &tauri::AppHandle) {
-    let Some(count_state) = app.try_state::<TrayCountsState>() else { return };
-    let Ok(counts) = count_state.0.lock().map(|counts| counts.clone()) else { return };
-    let labels = desktop::tray_menu_labels(&counts);
-    if let Some(menu) = app.try_state::<TrayMenuItems>() {
-        let _ = menu.workspace.set_text(labels.workspace);
-        let _ = menu.approvals.set_text(labels.approvals);
-    }
-    if let Some(tray) = app.tray_by_id("main-tray") {
-        let _ = tray.set_tooltip(Some(labels.tooltip));
-        #[cfg(target_os = "windows")]
-        if let Some(icon) = app.default_window_icon() {
-            let count = counts.badge_count().unwrap_or(0);
-            let _ = tray.set_icon(Some(desktop::render_tray_badge(icon, count)));
+    let handle = app.clone();
+    // 先切主线程再取锁，避免后台持有范围锁等待 UI，而 UI 的 IPC 又等待范围锁。
+    let _ = app.run_on_main_thread(move || {
+        let state = handle.state::<ActiveGatewayInfo>();
+        let Ok(bridge) = state.0.lock() else { return };
+        let counts = bridge.counts();
+        let labels = desktop::tray_menu_labels(counts);
+        if let Some(menu) = handle.try_state::<TrayMenuItems>() {
+            let _ = menu.workspace.set_text(labels.workspace);
+            let _ = menu.approvals.set_text(labels.approvals);
         }
-    }
+        if let Some(tray) = handle.tray_by_id("main-tray") {
+            let _ = tray.set_tooltip(Some(labels.tooltip));
+            #[cfg(target_os = "windows")]
+            if let Some(icon) = handle.default_window_icon() {
+                let count = counts.badge_count().unwrap_or(0);
+                let _ = tray.set_icon(Some(desktop::render_tray_badge(icon, count)));
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------- 全局快捷键（11.3）
@@ -442,24 +498,21 @@ fn spawn_event_bridge(app: tauri::AppHandle) {
         };
         rt.block_on(async move {
             loop {
-                let active = app.state::<ActiveGatewayInfo>();
-                let info = active.0.lock().map(|info| info.clone());
-                let Ok(info) = info else { return };
+                let Some(scope) = current_event_scope(&app) else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                let info = &scope.gateway;
                 let ws_url = event_stream_url(&info.url, &info.key, info.workspace.as_deref());
-                match connect_and_pump(&app, &ws_url, &info).await {
+                match connect_and_pump(&app, &ws_url, &scope).await {
                     Ok(()) => return,
                     Err(e) => {
-                        set_event_stream_connected(&app, false);
                         if e != "active gateway changed" {
-                            if let Some(state) = app.try_state::<TrayCountsState>() {
-                                if let Ok(mut counts) = state.0.lock() {
-                                    counts.on_stream_disconnect_in_background(main_window_in_background(&app));
-                            }
-                            }
-                            update_tray_visuals(&app);
+                            disconnect_event_scope(&app, scope.revision);
                         }
-                        let delay = if e == "active gateway changed" { Duration::from_millis(100) } else { Duration::from_secs(5) };
-                        eprintln!("[desktop] 事件流断开，{delay:?} 后重连: {e}");
+                        // 不记录含 key 的连接错误地址；切换范围不必等待旧范围的五秒退避。
+                        let changed = with_event_scope(&app, scope.revision, |_, _| ()).is_none();
+                        let delay = if changed { Duration::from_millis(100) } else { Duration::from_secs(5) };
                         tokio::time::sleep(delay).await;
                     }
                 }
@@ -468,18 +521,16 @@ fn spawn_event_bridge(app: tauri::AppHandle) {
     });
 }
 
-async fn connect_and_pump(app: &tauri::AppHandle, ws_url: &str, expected: &GatewayInfo) -> Result<(), String> {
+async fn connect_and_pump(app: &tauri::AppHandle, ws_url: &str, expected: &desktop::EventGatewayScope<GatewayInfo>) -> Result<(), String> {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
-    let (mut ws, _resp) = tokio_tungstenite::connect_async(ws_url)
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some(state) = app.try_state::<TrayCountsState>() {
-        if let Ok(mut counts) = state.0.lock() {
-            counts.begin_pending_refresh();
-        }
-    }
-    set_event_stream_connected(app, true);
+    let (mut ws, _resp) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(ws_url))
+        .await.map_err(|_| "事件流连接超时".to_owned())?
+        .map_err(|_| "事件流连接失败".to_owned())?;
+    with_event_scope(app, expected.revision, |counts, connected| {
+        counts.begin_pending_refresh();
+        *connected = true;
+    }).ok_or("active gateway changed")?;
     update_tray_visuals(app);
     let refresh_app = app.clone();
     let refresh_info = expected.clone();
@@ -492,10 +543,7 @@ async fn connect_and_pump(app: &tauri::AppHandle, ws_url: &str, expected: &Gatew
     loop {
         tokio::select! {
             _ = check.tick() => {
-                let active = app.state::<ActiveGatewayInfo>().0.lock().map_err(|e| e.to_string())?.clone();
-                if active.url != expected.url || active.key != expected.key || active.workspace != expected.workspace {
-                    return Err("active gateway changed".into());
-                }
+                with_event_scope(app, expected.revision, |_, _| ()).ok_or("active gateway changed")?;
             }
             _ = approval_refresh.tick() => {
                 let refresh_app = app.clone();
@@ -508,18 +556,12 @@ async fn connect_and_pump(app: &tauri::AppHandle, ws_url: &str, expected: &Gatew
             Some(msg) => match msg {
             Ok(Message::Text(text)) => {
                 let Ok(evt) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
-                let active = app.state::<ActiveGatewayInfo>().0.lock().map_err(|e| e.to_string())?.clone();
-                if active.url != expected.url || active.key != expected.key || active.workspace != expected.workspace {
-                    return Err("active gateway changed".into());
-                }
                 let kind = evt.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 let cfg = desktop::DesktopConfig::load();
                 let payload = evt.get("payload").cloned().unwrap_or(serde_json::Value::Null);
-                let changed = if let Some(state) = app.try_state::<TrayCountsState>() {
-                    state.0.lock().ok().map(|mut counts| {
-                        counts.record_event(kind, &payload, main_window_in_background(app))
-                    }).unwrap_or(false)
-                } else { false };
+                let background = main_window_in_background(app);
+                let changed = with_event_scope(app, expected.revision, |counts, _| counts.record_event(kind, &payload, background))
+                    .ok_or("active gateway changed")?;
                 if changed {
                     update_tray_visuals(app);
                 }
@@ -531,16 +573,15 @@ async fn connect_and_pump(app: &tauri::AppHandle, ws_url: &str, expected: &Gatew
                     });
                 }
                 if let Some(n) = desktop::map_event(kind, &payload, &cfg) {
-                    let _ = app
-                        .notification()
-                        .builder()
-                        .title(n.title)
-                        .body(n.body)
-                        .show();
-                    // 审批请求需要人工立即处理：聚焦主窗口（点击定位的平台兜底口径）
-                    if n.category == "approval" {
-                        navigate_main_window(app, true);
-                    }
+                    let notify_app = app.clone();
+                    let revision = expected.revision;
+                    let approval = n.category == "approval";
+                    let _ = app.run_on_main_thread(move || {
+                        let delivered = with_event_scope(&notify_app, revision, |_, _| {
+                            let _ = notify_app.notification().builder().title(n.title).body(n.body).show();
+                        }).is_some();
+                        if delivered && approval { navigate_main_window_for_scope(&notify_app, revision); }
+                    });
                 }
             }
             Ok(Message::Ping(_)) => {
@@ -561,26 +602,27 @@ struct PendingApprovalSnapshotEntry {
     id: String,
 }
 
-async fn refresh_pending_approvals(app: tauri::AppHandle, expected: GatewayInfo) {
-    let refresh = app.try_state::<TrayCountsState>().and_then(|state| {
-        state.0.lock().ok().map(|mut counts| counts.start_approval_refresh())
-    });
+async fn refresh_pending_approvals(app: tauri::AppHandle, expected: desktop::EventGatewayScope<GatewayInfo>) {
+    let refresh = with_event_scope(&app, expected.revision, |counts, connected| {
+        (*connected).then(|| counts.start_approval_refresh())
+    }).flatten();
     let Some((approval_revision, snapshot_revision)) = refresh else { return };
     update_tray_visuals(&app);
 
     let result = async {
+        let info = &expected.gateway;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
             .build()
             .map_err(|_| "无法创建审批计数请求".to_owned())?;
-        let endpoint = format!("{}/api/approvals", expected.url.trim_end_matches('/'));
+        let endpoint = format!("{}/api/approvals", info.url.trim_end_matches('/'));
         let mut request = client
             .get(endpoint)
             .query(&[("status", "pending"), ("limit", "1000")]);
-        if !expected.key.is_empty() {
-            request = request.header("X-Auth-Key", &expected.key);
+        if !info.key.is_empty() {
+            request = request.header("X-Auth-Key", &info.key);
         }
-        if let Some(workspace) = expected.workspace.as_deref() {
+        if let Some(workspace) = info.workspace.as_deref() {
             let encoded_workspace = percent_encode_query_value(workspace);
             request = request
                 .header("X-Exm-Workspace", encoded_workspace)
@@ -600,32 +642,11 @@ async fn refresh_pending_approvals(app: tauri::AppHandle, expected: GatewayInfo)
     }
     .await;
 
-    let still_active = app
-        .state::<ActiveGatewayInfo>()
-        .0
-        .lock()
-        .map(|active| {
-            active.url == expected.url
-                && active.key == expected.key
-                && active.workspace == expected.workspace
-        })
-        .unwrap_or(false);
-    if !still_active {
-        return;
-    }
-    if let Some(state) = app.try_state::<TrayCountsState>() {
-        if let Ok(mut counts) = state.0.lock() {
-            match result {
-                Ok(ids) => {
-                    counts.finish_approval_refresh(ids, approval_revision, snapshot_revision);
-                }
-                Err(_) => {
-                    counts.fail_approval_refresh(approval_revision, snapshot_revision);
-                }
-            }
-        }
-    }
-    update_tray_visuals(&app);
+    if with_event_scope(&app, expected.revision, |counts, connected| match result {
+        Ok(ids) if *connected => counts.finish_approval_refresh(ids, approval_revision, snapshot_revision),
+        Err(_) if *connected => counts.fail_approval_refresh(approval_revision, snapshot_revision),
+        _ => false,
+    }).is_some() { update_tray_visuals(&app); }
 }
 
 /// Keep reverse-proxy path prefixes, and append authentication after the WS path.
@@ -665,30 +686,36 @@ fn percent_encode_query_value(value: &str) -> String {
 /// 事件到主窗口（UI 呈现状态 + 一键重启）。恢复正常（重启成功）发 `gateway://up`。
 /// 退出检测后停止轮询（进程已死，重启由用户经 UI 触发 gateway_restart 命令）。
 fn spawn_gateway_monitor(app: tauri::AppHandle) {
+    let expected_pid = app.state::<GatewayChild>().0.lock().ok().and_then(|child| child.as_ref().map(Child::id));
+    let Some(expected_pid) = expected_pid else { return };
     std::thread::spawn(move || loop {
-        // 退出判定：子进程已收尸（Some 状态）且槽位被清（重启中/已重启的窗口期不再误报）
-        let exited = {
+        // 进程监控独立于活动项目；选到远程也不能停止本机子进程的退出检测。
+        let local = app.state::<LocalGatewayInfo>().0.lock().ok().and_then(|info| info.clone());
+        let scope_revision = local.as_ref().and_then(|info| local_event_scope(&app, info));
+        {
             let state = app.state::<GatewayChild>();
             let mut guard = match state.0.lock() {
                 Ok(g) => g,
-                Err(_) => return, // 锁中毒：监控线程退出（不应发生；壳层 Mutex 无已知 panic 路径）
+                Err(_) => return,
             };
-            match guard.as_mut() {
-                None => false, // 槽位空 = 正在重启或尚未拉起
-                Some(child) => matches!(child.try_wait(), Ok(Some(_))),
-            }
-        };
-        if exited {
-            // 收尸并清槽（退出码留日志；重启由 UI 触发）
-            if let Ok(mut guard) = app.state::<GatewayChild>().0.lock() {
+            let Some(child) = guard.as_mut().filter(|child| child.id() == expected_pid) else { return };
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                // 检测和清槽在同一 child 锁内，旧监控不能误清重启后的新进程。
                 *guard = None;
+                drop(guard);
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let state = handle.state::<GatewayChild>();
+                    let Ok(child) = state.0.lock() else { return };
+                    // 已完成重启时，旧健康结果不得把新进程 UI 标为 down。
+                    if child.is_some() { return; }
+                    if let Some(revision) = scope_revision { let _ = interrupt_local_event_scope(&handle, revision); }
+                    eprintln!("[desktop] 捆绑网关进程退出，通知 UI（可一键重启）");
+                    use tauri::Emitter;
+                    if let Some(w) = handle.get_webview_window("main") { let _ = w.emit("gateway://down", ()); }
+                });
+                return;
             }
-            eprintln!("[desktop] 捆绑网关进程退出，通知 UI（可一键重启）");
-            use tauri::Emitter;
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.emit("gateway://down", ());
-            }
-            return; // 一次性监控：重启命令会重新拉起监控线程
         }
         std::thread::sleep(Duration::from_secs(2));
     });
@@ -696,11 +723,14 @@ fn spawn_gateway_monitor(app: tauri::AppHandle) {
 
 /// 一键重启捆绑网关（6.3）：复用原端口（UI 与事件桥寻址不变），拉起成功发
 /// `gateway://up` 事件并重启健康监控；失败返回错误文案（UI 呈现原因）。
-/// 远程模式无子进程可重启，直接明示。
+/// 只操作 LocalGatewayInfo 对应的托管进程，不把当前活动远程项目当作本机进程。
 #[tauri::command]
 fn gateway_restart(app: tauri::AppHandle) -> Result<GatewayInfo, String> {
-    let mut info = app.state::<ActiveGatewayInfo>().0.lock().map_err(|e| e.to_string())?.clone();
-    if info.remote { return Err("远程实例在服务器上运行，桌面客户端不能重启它".into()); }
+    // 本地启动/重启互斥。锁序为 local -> child；范围锁从不持有后再取 local/child。
+    let local_state = app.state::<LocalGatewayInfo>();
+    let mut local = local_state.0.lock().map_err(|e| e.to_string())?;
+    let mut info = local.clone().ok_or("尚未启动本机托管实例；远程实例不能由客户端重启")?;
+    let restarting_scope = local_event_scope(&app, &info).and_then(|revision| interrupt_local_event_scope(&app, revision));
     {
         let gateway_child = app.state::<GatewayChild>();
         let mut child = gateway_child.0.lock().map_err(|e| e.to_string())?;
@@ -709,7 +739,7 @@ fn gateway_restart(app: tauri::AppHandle) -> Result<GatewayInfo, String> {
             let _ = running.wait();
         }
     }
-    // 从当前 URL 提取原端口（重启复用——UI/事件桥寻址不变）
+    // 从本机托管描述提取原端口，不读取活动项目的远程地址或凭据。
     let port = desktop::port_of_url(&info.url).ok_or("无法解析网关端口")?;
     let allow_lan = desktop::DesktopConfig::load().allow_lan;
     match spawn_gateway_on_port(&app, port, &info.key, allow_lan) {
@@ -718,19 +748,18 @@ fn gateway_restart(app: tauri::AppHandle) -> Result<GatewayInfo, String> {
             info.lan_enabled = allow_lan;
             info.lan_url = info.lan_enabled.then(|| lan_address(p)).flatten();
             info.console_url = info.lan_url.clone().unwrap_or_default();
-            if let Ok(mut active) = app.state::<ActiveGatewayInfo>().0.lock() { *active = info.clone(); }
-            if let Ok(mut local) = app.state::<LocalGatewayInfo>().0.lock() { *local = Some(info.clone()); }
+            *local = Some(info.clone());
+            // 作废重启窗口内可能连到旧进程的握手；期间选了别的项目则不触碰它。
+            if let Some(revision) = restarting_scope { let _ = interrupt_local_event_scope(&app, revision); }
             use tauri::Emitter;
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.emit("gateway://up", info.url.clone());
             }
             spawn_gateway_monitor(app.clone());
-            Ok(())
+            Ok(info)
         }
         Err(e) => Err(format!("网关重启失败：{e}")),
-    }?;
-    let active = app.state::<ActiveGatewayInfo>();
-    active.0.lock().map(|info| info.clone()).map_err(|e| e.to_string())
+    }
 }
 
 /// 拉起捆绑的 exm-gateway：空闲端口 + 独立数据目录，就绪后返回 UI 地址（REST / WS / WebUI 同端口）
@@ -753,16 +782,7 @@ async fn get_local_gateway(app: tauri::AppHandle) -> Result<GatewayInfo, String>
     tauri::async_runtime::spawn_blocking(move || {
         let was_started = app.state::<LocalGatewayInfo>().0.lock().map_err(|e| e.to_string())?.is_some();
         let info = spawn_local_gateway(&app, desktop::DesktopConfig::load().allow_lan).map_err(|e| e.to_string())?;
-        *app.state::<ActiveGatewayInfo>().0.lock().map_err(|e| e.to_string())? = info.clone();
         if !was_started {
-            let info = info.clone();
-            let handle = app.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Some(window) = handle.get_webview_window("main") {
-                    let script = format!("window.__EXM_GATEWAY__={{url:{},key:{},remote:false}};", serde_json::to_string(&info.url).unwrap(), serde_json::to_string(&info.key).unwrap());
-                    if let Err(e) = window.eval(&script) { eprintln!("[desktop] 本机网关密钥注入失败: {e}"); }
-                }
-            });
             spawn_gateway_monitor(app);
         }
         Ok(info)
@@ -770,23 +790,25 @@ async fn get_local_gateway(app: tauri::AppHandle) -> Result<GatewayInfo, String>
 }
 
 #[tauri::command]
-fn set_event_gateway(app: tauri::AppHandle, url: String, key: String, remote: bool, workspace: Option<String>) -> Result<(), String> {
+fn set_event_gateway(app: tauri::AppHandle, url: String, key: String, remote: bool, workspace: Option<String>, expected_scope_revision: u64) -> Result<(), String> {
     let parsed = tauri::Url::parse(&url).map_err(|e| e.to_string())?;
     if !matches!(parsed.scheme(), "http" | "https") || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("网关地址仅支持 HTTP(S)".into());
     }
     let active = app.state::<ActiveGatewayInfo>();
-    *active.0.lock().map_err(|e| e.to_string())? = GatewayInfo {
+    active.0.lock().map_err(|e| e.to_string())?.bind(expected_scope_revision, GatewayInfo {
         url: url.clone(), key, remote, console_url: url, lan_enabled: false, lan_url: None, workspace,
-    };
-    if let Some(state) = app.try_state::<TrayCountsState>() {
-        if let Ok(mut counts) = state.0.lock() {
-            counts.reset_for_scope();
-        }
-    }
-    set_event_stream_connected(&app, false);
+    })?;
     update_tray_visuals(&app);
     Ok(())
+}
+
+/// 清空本身换代并返回栅栏。旧 set/WS/审批/健康结果均不能恢复被清空的范围。
+#[tauri::command]
+fn clear_event_gateway(app: tauri::AppHandle) -> Result<u64, String> {
+    let revision = app.state::<ActiveGatewayInfo>().0.lock().map_err(|e| e.to_string())?.clear()?;
+    update_tray_visuals(&app);
+    Ok(revision)
 }
 
 #[tauri::command]
@@ -880,5 +902,59 @@ mod query_encoding_tests {
             "key%20with%2B%2F%26%E4%B8%AD%E6%96%87"
         );
         assert_eq!(percent_encode_query_value("safe-._~"), "safe-._~");
+    }
+}
+
+#[cfg(test)]
+mod bridge_ownership_tests {
+    use super::*;
+
+    fn local() -> GatewayInfo {
+        GatewayInfo { url: "http://127.0.0.1:4173".into(), key: "synthetic-only".into(), remote: false,
+            console_url: "".into(), lan_enabled: false, lan_url: None, workspace: None }
+    }
+
+    #[test]
+    fn 本机进程归属不由当前项目或同名远程连接替代() {
+        let local = local();
+        let mut project = local.clone();
+        project.workspace = Some("/project/a".into());
+        assert!(is_owned_local_gateway(&project, &local));
+        project.workspace = Some("/project/b".into());
+        assert!(is_owned_local_gateway(&project, &local), "两个本机项目仍共享同一托管进程");
+        project.remote = true;
+        assert!(!is_owned_local_gateway(&project, &local));
+        project.remote = false;
+        project.key = "other-synthetic-key".into();
+        assert!(!is_owned_local_gateway(&project, &local));
+        project.key = local.key.clone();
+        project.url = "https://remote.invalid".into();
+        assert!(!is_owned_local_gateway(&project, &local));
+    }
+
+    #[test]
+    fn 迟到本机健康结果不覆盖后来选择的远程桥() {
+        let local = local();
+        let mut bridge = desktop::EventBridgeState::default();
+        let fence = bridge.clear().unwrap();
+        let old_local = bridge.bind(fence, local.clone()).unwrap();
+        let fence = bridge.clear().unwrap();
+        let mut remote = local.clone();
+        remote.remote = true;
+        let remote_revision = bridge.bind(fence, remote).unwrap();
+        assert!(!bridge.interrupt(old_local, true).unwrap());
+        assert_eq!(bridge.current_scope().unwrap().revision, remote_revision);
+        assert!(bridge.current_scope().unwrap().gateway.remote);
+    }
+
+    #[test]
+    fn 桥内部代际不混入前端网关连接描述() {
+        let value = serde_json::to_value(local()).unwrap();
+        let fields = value.as_object().unwrap();
+        assert_eq!(fields.len(), 7);
+        for key in ["url", "key", "remote", "consoleUrl", "lanEnabled", "lanUrl", "workspace"] {
+            assert!(fields.contains_key(key));
+        }
+        assert!(!fields.contains_key("scopeRevision"));
     }
 }

@@ -352,6 +352,9 @@ pub struct CapabilitySupport {
     pub task_lifecycle: bool,
     /// 通过宿主仲裁的双向任务/消息协议；不是普通工具调用。
     pub bidirectional_collaboration: bool,
+    /// 固定同步协议能明确证明原动作不再活动；不是完整 HTTP 正文或普通完成文本。
+    #[serde(default)]
+    pub synchronous_completion: bool,
 }
 
 impl Default for CapabilitySupport {
@@ -362,6 +365,7 @@ impl Default for CapabilitySupport {
             metering: MeteringSupport::Unknown,
             task_lifecycle: false,
             bidirectional_collaboration: false,
+            synchronous_completion: false,
         }
     }
 }
@@ -378,10 +382,11 @@ pub enum CapabilityGuarantee {
     EnforcedCostLimit,
     TaskLifecycle,
     BidirectionalCollaboration,
+    SynchronousCompletion,
 }
 
 impl CapabilityGuarantee {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Idempotency,
         Self::CancellationRequest,
         Self::CancellationConfirmation,
@@ -389,6 +394,7 @@ impl CapabilityGuarantee {
         Self::EnforcedCostLimit,
         Self::TaskLifecycle,
         Self::BidirectionalCollaboration,
+        Self::SynchronousCompletion,
     ];
 
     fn is_declared(self, support: &CapabilitySupport) -> bool {
@@ -402,6 +408,7 @@ impl CapabilityGuarantee {
             Self::EnforcedCostLimit => support.metering == MeteringSupport::HardCostLimit,
             Self::TaskLifecycle => support.task_lifecycle,
             Self::BidirectionalCollaboration => support.bidirectional_collaboration,
+            Self::SynchronousCompletion => support.synchronous_completion,
         }
     }
 }
@@ -524,6 +531,9 @@ fn decode_payload(schema: &PayloadSchema, bytes: &[u8], max_bytes: u64) -> Resul
 #[serde(rename_all = "camelCase")]
 pub struct CapabilityEvidenceScope {
     binding_key: String,
+    /// 本机显式握手轮次；相同声明刷新后也不继承旧宿主证据，wire 无法构造。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adapter_generation: Option<String>,
     capability_id: String,
     capability_revision: u64,
     version: CapabilityVersion,
@@ -693,7 +703,7 @@ pub struct CapabilityProjection<'a> {
 
 /// 私有宿主态。构建新快照总是清空宿主事实；不能从远端声明恢复已验证/已授权。
 /// 同一快照中的宿主风险只增不减；更换声明须新建并重新检测、验证、授权。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilitySnapshot {
     descriptor: Arc<CapabilityDescriptor>,
     scope: CapabilityEvidenceScope,
@@ -706,12 +716,33 @@ pub struct CapabilitySnapshot {
 }
 
 impl CapabilitySnapshot {
+    /// 执行路径使用完整登记绑定生成键；目录展示使用的任意键不能冒充执行证据。
+    pub fn from_binding(
+        binding: &super::identity::RegistrationBinding,
+        descriptor: CapabilityDescriptor,
+    ) -> Result<Self> {
+        Self::from_declaration(binding_evidence_key(binding)?, descriptor)
+    }
+
+    pub(super) fn from_adapter_binding(binding: &super::identity::RegistrationBinding,
+        descriptor: CapabilityDescriptor, generation: String) -> Result<Self> {
+        validate_ref(&generation, "adapter observation generation")?;
+        let mut snapshot = Self::from_binding(binding, descriptor)?;
+        snapshot.scope.adapter_generation = Some(generation);
+        Ok(snapshot)
+    }
+
+    pub(crate) fn matches_binding(&self, binding: &super::identity::RegistrationBinding) -> Result<bool> {
+        Ok(self.scope.binding_key == binding_evidence_key(binding)?)
+    }
+
     pub fn from_declaration(binding_key: String, descriptor: CapabilityDescriptor) -> Result<Self> {
         validate_ref(&binding_key, "capability binding key")?;
         descriptor.validate()?;
         let descriptor = Arc::new(descriptor);
         let scope = CapabilityEvidenceScope {
             binding_key,
+            adapter_generation: None,
             capability_id: descriptor.id.clone(),
             capability_revision: descriptor.revision,
             version: descriptor.version,
@@ -816,6 +847,34 @@ impl CapabilitySnapshot {
         self.guarantees
             .get(&guarantee)
             .is_some_and(|e| e.is_current(&self.scope, now_ms))
+    }
+    /// 内部账本留存当前宿主保证的非秘密证据引用，不把声明或过期证据当成证明。
+    pub(super) fn verified_guarantee_reference(&self, guarantee: CapabilityGuarantee, now_ms: u64) -> Option<&str> {
+        self.guarantees.get(&guarantee).filter(|evidence| evidence.is_current(&self.scope, now_ms))
+            .map(|evidence| evidence.reference.as_str())
+    }
+    pub(super) fn verified_guarantee_expires_at_ms(&self, guarantee: CapabilityGuarantee, now_ms: u64) -> Option<u64> {
+        self.guarantees.get(&guarantee).filter(|evidence| evidence.is_current(&self.scope, now_ms))
+            .map(|evidence| evidence.expires_at_ms)
+    }
+
+    /// 当前准入实际依赖的宿主证据窗口；等待锁、解码和必需审计不能延长这些证据。
+    /// 不刷新快照或产生授权，调用者仍须通过 check_admission 和真实来源 owner。
+    pub(super) fn admission_expires_at_ms(&self, request: &CapabilityAdmissionRequest<'_>, now_ms: u64) -> Result<u64> {
+        let mut expires_at_ms = u64::MAX;
+        for evidence in [&self.detection, &self.verification] {
+            let evidence = evidence.as_ref().filter(|evidence| evidence.is_current(&self.scope, now_ms))
+                .context("当前准入缺少有效宿主证据")?;
+            expires_at_ms = expires_at_ms.min(evidence.expires_at_ms);
+        }
+        if let Some(evidence) = self.effects_verification.as_ref().filter(|evidence| evidence.is_current(&self.scope, now_ms)) {
+            expires_at_ms = expires_at_ms.min(evidence.expires_at_ms);
+        }
+        for guarantee in request.required_guarantees.iter().chain(request.role.required_guarantees()) {
+            expires_at_ms = expires_at_ms.min(self.verified_guarantee_expires_at_ms(*guarantee, now_ms)
+                .context("当前准入所需的独立保证已失效")?);
+        }
+        Ok(expires_at_ms)
     }
 
     pub fn effective_effects(&self, now_ms: u64) -> BTreeSet<CapabilityEffect> {
@@ -973,6 +1032,12 @@ impl CapabilitySnapshot {
             effective_effects,
         })
     }
+}
+
+fn binding_evidence_key(binding: &super::identity::RegistrationBinding) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    // 仅非秘密身份的完整指纹；不包含参数、凭据或 grant，不是授权票据。
+    Ok(format!("binding:{:x}", Sha256::digest(serde_json::to_vec(binding)?)))
 }
 
 /// 来自宿主操作服务的预检请求，不是可反序列化的外部执行请求。
@@ -1564,6 +1629,7 @@ mod tests {
             metering: MeteringSupport::HardCostLimit,
             task_lifecycle: false,
             bidirectional_collaboration: false,
+            synchronous_completion: false,
         };
         let mut snapshot =
             CapabilitySnapshot::from_declaration("binding".into(), declaration).unwrap();
@@ -1594,6 +1660,41 @@ mod tests {
             projection["detectionEvidence"]["origin"],
             "isolated_fixture"
         );
+    }
+
+    #[test]
+    fn 同步完成声明和普通验证不能替代独立保证且旧清单缺省不获得保证() {
+        let mut declaration = descriptor(); declaration.support.synchronous_completion = true;
+        let mut snapshot = CapabilitySnapshot::from_declaration("sync-binding".into(), declaration.clone()).unwrap();
+        make_ready(&mut snapshot);
+        assert!(snapshot.verified_guarantee_reference(CapabilityGuarantee::SynchronousCompletion, NOW).is_none());
+        snapshot.record_guarantee(CapabilityGuarantee::SynchronousCompletion,
+            evidence(&snapshot, "sync-completion-proof", CapabilityEvidenceClaim::Guarantee(CapabilityGuarantee::SynchronousCompletion)), NOW).unwrap();
+        assert_eq!(snapshot.verified_guarantee_reference(CapabilityGuarantee::SynchronousCompletion, NOW), Some("sync-completion-proof"));
+        assert!(snapshot.verified_guarantee_reference(CapabilityGuarantee::SynchronousCompletion, EXPIRES).is_none());
+        let mut legacy = serde_json::to_value(declaration).unwrap(); legacy["support"].as_object_mut().unwrap().remove("synchronousCompletion");
+        let legacy: CapabilityDescriptor = serde_json::from_value(legacy).unwrap(); assert!(!legacy.support.synchronous_completion);
+    }
+
+    #[test]
+    fn 本次准入期限只取当前实际依赖的有效证据和必需保证() {
+        let mut declaration = descriptor(); declaration.support.synchronous_completion = true;
+        let mut snapshot = CapabilitySnapshot::from_declaration("window-binding".into(), declaration).unwrap();
+        make_ready(&mut snapshot);
+        snapshot.record_guarantee(CapabilityGuarantee::SynchronousCompletion,
+            HostCapabilityEvidence::new(snapshot.evidence_scope(), "short-completion-proof".into(), EvidenceOrigin::IsolatedFixture,
+                CapabilityEvidenceClaim::Guarantee(CapabilityGuarantee::SynchronousCompletion), NOW, NOW + 10).unwrap(), NOW).unwrap();
+        let input = json!({ "document": "doc-a" });
+        let destination = snapshot.descriptor().data_destinations.first().unwrap().clone();
+        let required = BTreeSet::from([CapabilityGuarantee::SynchronousCompletion]); let optional = BTreeSet::new();
+        let request = CapabilityAdmissionRequest { caller_scope: "window-caller", role: CapabilityRole::ToolProvider,
+            destination: &destination, input: &input, limits: CapabilityLimits::default(), required_guarantees: &required };
+        assert_eq!(snapshot.admission_expires_at_ms(&request, NOW).unwrap(), NOW + 10);
+        assert!(snapshot.admission_expires_at_ms(&request, NOW + 10).is_err());
+        let request = CapabilityAdmissionRequest { required_guarantees: &optional, ..request };
+        assert_eq!(snapshot.admission_expires_at_ms(&request, NOW + 10).unwrap(), EXPIRES,
+            "未用于本次准入的过期可选保证不恢复为有效保证，也不替代其他证据");
+        assert!(snapshot.admission_expires_at_ms(&request, EXPIRES).is_err());
     }
 
     #[test]

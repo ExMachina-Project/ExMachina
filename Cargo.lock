@@ -746,6 +746,7 @@ dependencies = [
 [[package]]
 name = "exm-agent-core"
 version = "0.1.0"
+source = "git+https://github.com/ExMachina-Project/ExM-Core.git?rev=b6487c6b924c7920d9466dba002f09300cffcbba#b6487c6b924c7920d9466dba002f09300cffcbba"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -789,6 +790,7 @@ dependencies = [
  "exm-agent-core",
  "flate2",
  "futures-util",
+ "hmac",
  "ignore",
  "image 0.25.10",
  "libc",

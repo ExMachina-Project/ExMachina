@@ -86,6 +86,10 @@ impl ToolGateway {
                 return None;
             }
         }
+        if let Some(suffix) = relative.strip_prefix(".exmachina/inbox/devices/") {
+            let (owner, _) = suffix.split_once('/')?;
+            if session_id.is_none_or(|session| owner != crate::mcp::image_session_key(session)) { return None; }
+        }
         self.check_exec_home(&canonical).ok()?;
         let p = canonical;
         let ext = p.extension()?.to_str()?.to_ascii_lowercase();

@@ -421,11 +421,17 @@ fn finish_batch_if_complete_locked(state: &mut QueueState) {
 }
 
 pub fn dequeue_next_batch(session_id: &str) -> Option<QueuedTask> {
+    let batch_id = batch(session_id)?.batch_id;
+    dequeue_next_batch_for(session_id, &batch_id)
+}
+
+/// 等锁后的旧runner只能消费原授权批次；检查与出队必须在同一队列锁内。
+pub(crate) fn dequeue_next_batch_for(session_id: &str, expected_batch: &str) -> Option<QueuedTask> {
     let mut q = queues().lock();
     let state = q.get_mut(session_id)?;
     let task_ids = {
         let batch = state.batch.as_ref()?;
-        if !batch_is_active_status(&batch.status) || batch.stop_requested {
+        if batch.batch_id != expected_batch || !batch_is_active_status(&batch.status) || batch.stop_requested {
             return None;
         }
         batch.task_ids.clone()
@@ -555,10 +561,15 @@ pub fn move_to(
 pub fn dequeue_next(session_id: &str) -> Option<QueuedTask> {
     let mut q = queues().lock();
     let state = q.get_mut(session_id)?;
+    // 普通轮次的收束钩子与显式run命令可能并发。它不能抢占专属批次，
+    // 也不能在blocked/stopped之后以旧的单条自动执行口径绕过恢复授权。
+    if state.batch.as_ref().is_some_and(|batch| batch.status != "done") { return None; }
+    let protected = state.batch.as_ref().map(|batch| batch.task_ids.as_slice()).unwrap_or_default();
     let slot = state
         .items
         .iter_mut()
-        .find(|t| t.status == "queued" && t.run_mode == "queued" && t.spawn_id.is_empty())?;
+        .find(|t| t.status == "queued" && t.run_mode == "queued" && t.spawn_id.is_empty()
+            && !protected.iter().any(|id| id == &t.id))?;
     slot.status = "running".into();
     slot.revision += 1;
     Some(slot.clone())
@@ -1353,6 +1364,24 @@ mod tests {
         assert_eq!(batch(sid).unwrap().status, "blocked");
         assert_eq!(get(sid, &second).unwrap().status, "queued");
         assert!(dequeue_next_batch(sid).is_none());
+        enqueue(sid, "授权后新增，仍须单独授权", "queued", "").unwrap();
+        assert!(dequeue_next(sid).is_none(), "普通轮次收束不能绕过阻塞批次的恢复授权");
         clear(sid);
+    }
+
+    #[test]
+    fn 普通轮次不能抢占显式批次_旧批次runner不能消费新批次() {
+        let sid = format!("tq-owned-{}", crate::types::new_id());
+        let task = enqueue(&sid, "只执行原授权批次", "queued", "").unwrap();
+        let old = authorize_batch(&sid, "user:old", crate::types::ToolScope::Chat).unwrap();
+        assert!(dequeue_next(&sid).is_none());
+        request_batch_stop(&sid, "撤销原批次");
+        assert!(dequeue_next(&sid).is_none());
+        let current = authorize_batch(&sid, "user:new", crate::types::ToolScope::Chat).unwrap();
+        assert_ne!(old.batch_id, current.batch_id);
+        assert!(dequeue_next_batch_for(&sid, &old.batch_id).is_none());
+        assert_eq!(get(&sid, &task).unwrap().status, "queued");
+        assert_eq!(dequeue_next_batch_for(&sid, &current.batch_id).unwrap().id, task);
+        clear(&sid);
     }
 }
