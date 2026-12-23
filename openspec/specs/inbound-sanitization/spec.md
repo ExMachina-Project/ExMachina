@@ -1,7 +1,7 @@
 # inbound-sanitization Specification
 
 ## Purpose
-TBD - created by archiving change long-horizon-iteration. Update Purpose after archive.
+规定入站文本消毒、外部内容隔离、配对限速和消息角色边界，使不可信材料保持数据身份，在保留正常语义的同时提供可审计的注入防护。
 
 ## Requirements
 

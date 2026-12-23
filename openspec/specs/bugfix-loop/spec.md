@@ -1,7 +1,7 @@
 # bugfix-loop Specification
 
 ## Purpose
-TBD - created by archiving change long-horizon-iteration. Update Purpose after archive.
+规定审计缺陷的修复与回归闭环，统一审批并发、通道事件丢失、定时任务失败及REST资源错误的处理口径，保持失败可见和重复操作语义一致。
 
 ## Requirements
 

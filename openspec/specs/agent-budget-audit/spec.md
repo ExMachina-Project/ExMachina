@@ -1,7 +1,7 @@
 # agent-budget-audit Specification
 
 ## Purpose
-TBD - created by archiving change long-horizon-iteration. Update Purpose after archive.
+定义工具调用预算、终端命令分档、子代理派发审计与敏感载荷脱敏的共同约束，使执行限制与审计证据可解释、可追踪且不泄露凭据。
 
 ## Requirements
 

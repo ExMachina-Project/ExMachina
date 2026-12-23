@@ -1,7 +1,7 @@
 # experience-iteration Specification
 
 ## Purpose
-TBD - created by archiving change long-horizon-iteration. Update Purpose after archive.
+定义聊天流观察、会话批量管理与导出、桌面托盘及版本和后端健康反馈的交互契约，使会话归属、运行状态与恢复入口清晰可达。
 
 ## Requirements
 

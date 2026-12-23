@@ -1,7 +1,7 @@
 # autonomous-agent Specification
 
 ## Purpose
-TBD - created by archiving change long-horizon-iteration. Update Purpose after archive.
+界定默认关闭的自主记忆摘要、自主行动与深度委托实验，明确开启后的预算、调度、退避、停机状态和审计边界，避免未经启用的后台执行。
 
 ## Requirements
 
