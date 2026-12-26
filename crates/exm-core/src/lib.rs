@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! EXMACHINA 核心运行时（Rust）
 //!
 //! 组成：Store(SQLite) → MessageBus(全连结) → LocalRegistry(个体注册表)

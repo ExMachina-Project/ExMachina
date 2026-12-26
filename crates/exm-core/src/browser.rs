@@ -858,6 +858,7 @@ fn kill_process_tree(child: &mut Child, job: &mut Option<BrowserJob>) -> std::io
     drop(job.take());
     #[cfg(not(windows))]
     let _ = job;
+    #[cfg(unix)]
     let mut group_error = None;
     #[cfg(unix)]
     match browser_child_exited(child) {
@@ -892,6 +893,7 @@ fn kill_process_tree(child: &mut Child, job: &mut Option<BrowserJob>) -> std::io
             Err(error) => return Err(error),
         }
     }
+    #[cfg(unix)]
     if let Some(error) = group_error {
         return Err(std::io::Error::other(format!(
             "无法确认整个浏览器进程组已终止: {error}"

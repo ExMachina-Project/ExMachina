@@ -92,10 +92,10 @@ fn 协调锁等待后重验当前角色_最终rename前再撤权也不发布或�
     let control = UserControl::Pin { fragment_id: catalog.fragments[0].info.fragment_id.clone() };
     let admin = Arc::new(AtomicBool::new(true)); let (ready, observed) = std::sync::mpsc::channel();
     let worker = rig.projection().with_command_lock_for_test(|| {
-        let store = rig.store.clone(); let admin = admin.clone(); let catalog = catalog.clone(); let control = control.clone();
+        let store = rig.store.clone(); let worker_admin = admin.clone(); let catalog = catalog.clone(); let control = control.clone();
         let worker = std::thread::spawn(move || {
-            let precheck = current(&admin); ready.send(()).unwrap(); precheck.map_err(|_| anyhow::anyhow!(AuthorityRevoked))?;
-            ProjectionStore::open(&store)?.control_checked(&catalog, 0, &control, &|| current_authority(&|| current(&admin)))
+            let precheck = current(&worker_admin); ready.send(()).unwrap(); precheck.map_err(|_| anyhow::anyhow!(AuthorityRevoked))?;
+            ProjectionStore::open(&store)?.control_checked(&catalog, 0, &control, &|| current_authority(&|| current(&worker_admin)))
         });
         observed.recv().unwrap(); admin.store(false, Ordering::SeqCst); worker
     });

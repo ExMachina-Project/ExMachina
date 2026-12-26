@@ -401,7 +401,7 @@ pub(crate) fn freeze_session_inbound_media(core: &exm_core::Core, ch: &Channel, 
 }
 
 impl InboundMediaDestination {
-    pub(super) fn original_session(&self) -> Option<exm_core::types::Session> { self.original.clone() }
+    pub(crate) fn original_session(&self) -> Option<exm_core::types::Session> { self.original.clone() }
     pub(super) fn retain_reset_reply(&self, core: &exm_core::Core, expected: &exm_core::types::Session, reply: &str) {
         if core.store.check_channel_control_receipt(expected).is_err() { return; }
         let Ok(Some(flow)) = core.store.get_channel_flow_for(&self.channel, &self.chat_key) else { return; };

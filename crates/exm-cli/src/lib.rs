@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! EXMACHINA CLI —— `exm` 与 `exmachina` 双命令入口（同一实现）
 //!
 //! 命令规范见 docs/07 §2：两个名字互为别名，参数、行为、退出码完全一致。

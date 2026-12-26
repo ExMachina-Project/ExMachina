@@ -48,7 +48,7 @@ pub(crate) fn capability(destination: DataDestination, write: bool, revision: u6
     let output_schema = object(BTreeMap::from([
         ("version".into(), object(BTreeMap::from([("major".into(), PayloadSchema::Integer), ("minor".into(), PayloadSchema::Integer)]), true)),
         ("operationId".into(), text(128)), ("requestId".into(), text(128)), ("remoteInstanceId".into(), text(128)),
-        ("accountRef".into(), text(128)), ("documentId".into(), text(128)), ("activityComplete".into(), PayloadSchema::Bool), ("result".into(), result_schema),
+        ("accountRef".into(), text(128)), ("documentId".into(), text(128)), ("activityComplete".into(), PayloadSchema::Boolean), ("result".into(), result_schema),
     ]), true);
     let descriptor = CapabilityDescriptor { version: CAPABILITY_CONTRACT_VERSION,
         id: if write { WRITE_CAPABILITY } else { READ_CAPABILITY }.into(), revision,

@@ -40,7 +40,10 @@ fn response(result: CommandResult) -> Response {
         Some(CommandErrorCategory::Unavailable | CommandErrorCategory::Internal) => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_REQUEST,
     };
-    (status, Json(json!({"error":result.error,"retryAutomatically":false}))).into_response()
+    let Ok(serialized) = serde_json::to_value(&result) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    (status, Json(json!({"error":serialized["error"],"retryAutomatically":false}))).into_response()
 }
 async fn list(State(st): State<AppState>, headers: HeaderMap, Path(session): Path<String>) -> Response {
     let binding = match context(&st, &headers, &session) { Ok(context) => context, Err(response) => return response };

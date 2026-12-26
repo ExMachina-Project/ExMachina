@@ -584,7 +584,7 @@ mod plan_tests {
         let result = core.plan_approve_guarded(&session.id, &|| {
             anyhow::ensure!(!core.config().workspace_root.join("first.txt").exists(), "原输入已换绑"); Ok(())
         }).await;
-        assert!(result.unwrap_err().to_string().contains("换绑"));
+        assert!(result.err().expect("应拒绝已换绑的输入").to_string().contains("换绑"));
         assert!(core.config().workspace_root.join("first.txt").is_file());
         assert!(!core.config().workspace_root.join("unstarted.txt").exists());
         let remaining = core.plan_list(&session.id); assert_eq!(remaining.len(), 1); assert_eq!(remaining[0].target, "unstarted.txt");

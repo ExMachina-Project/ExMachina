@@ -116,7 +116,7 @@ mod input_tests {
         }).collect();
         let group = core.registry.create_peer_group(Some("cli-peer-input".into()), "CLI peer input", "isolated fixture", members, &Default::default()).unwrap();
         let project = core.config().workspace_root.canonicalize().unwrap().display().to_string();
-        let original = core.store.create_typed_session("CLI peer start", &group.id, Some(project), None, Some(group.clone())).unwrap();
+        let original = core.create_session_for_target_in("CLI peer start", &group.id, Some(project)).unwrap();
         let context = core.local_instruction_context(&original.id, CommandEntry::Cli).unwrap();
         let text = "禁止发布；先保留本次原指令。";
         let result = with_peer_input(&core, &context, text,

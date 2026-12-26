@@ -566,7 +566,7 @@ impl Core {
             RuntimeSource::missing("会话尚无滚动摘要（历史未超过压缩阈值，或尚未发生压缩）")
         };
         // 技能：只读加载，不触发目录迁移、不动使用统计
-        let skills = match crate::skill_selection::skills_for_session(self.registry(), &self.store, Some(&session.id)) {
+        let skills = match crate::skill_selection::skills_for_session(&self.registry(), &self.store, Some(&session.id)) {
             Ok(sk) if !sk.is_empty() => RuntimeSource::ready(),
             Ok(_) => RuntimeSource::missing("技能目录为空（没有可注入的技能）"),
             Err(e) => RuntimeSource::missing(format!("技能目录读取失败：{e}")),
@@ -2149,7 +2149,7 @@ mod tests {
             let core = core();
             let blocker = core.config().data_dir.join("projection-parent-is-file");
             std::fs::write(&blocker, "not a directory").unwrap();
-            let mut config = core.config();
+            let mut config = (*core.config()).clone();
             config.memory_enabled = true;
             config.memory_md_path = blocker.join("memory.md");
             *core.config.write() = std::sync::Arc::new(config);

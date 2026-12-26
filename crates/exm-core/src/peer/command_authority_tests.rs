@@ -82,10 +82,10 @@ fn 等协调锁后及最终rename前都重验角色_拒绝不传播cancel或误�
     let request = PeerControlRequest { expected_revision: before, command: PeerControlCommand::StopRun };
     let admin = Arc::new(AtomicBool::new(true)); let (ready, observed) = std::sync::mpsc::channel();
     let worker = rig.service.with_command_lock_for_test(|| {
-        let service = rig.service.clone(); let session = rig.session.id.clone(); let run = rig.run.id.clone(); let request = request.clone(); let admin = admin.clone();
+        let service = rig.service.clone(); let session = rig.session.id.clone(); let run = rig.run.id.clone(); let request = request.clone(); let worker_admin = admin.clone();
         let worker = std::thread::spawn(move || {
-            let precheck = current(&admin); ready.send(()).unwrap(); precheck.map_err(|_| anyhow::anyhow!(AuthorityRevoked))?;
-            service.control_checked(&session, &run, &request, &|| current_authority(&|| current(&admin)))
+            let precheck = current(&worker_admin); ready.send(()).unwrap(); precheck.map_err(|_| anyhow::anyhow!(AuthorityRevoked))?;
+            service.control_checked(&session, &run, &request, &|| current_authority(&|| current(&worker_admin)))
         });
         observed.recv().unwrap(); admin.store(false, Ordering::SeqCst); worker
     });

@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! 后续任务队列 REST 面（capability-parity 3.3）：
 //! 显式入队有序、CRUD 不重复执行旧文本、空闲会话保留 pending、跨会话拒绝。
 use axum::body::Body;

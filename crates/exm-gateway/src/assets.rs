@@ -85,8 +85,8 @@ pub(crate) async fn health(State(st): State<AppState>) -> impl IntoResponse {
     Json(json!({
         "ok": true,
         "mock": st.core.is_mock(),
-        "features": ["session-workspace-v1", "session-target-v1", "collaboration-v1", "peer-agent-groups-v1", "context-pruning-v1", "instruction-memory-v1", "device-connectivity-v1", "media-delivery-v1", "execution-backend-jobs-v1", "operation-scope-v1", "approval-target-v1", "memory-graph-query-v1", "memory-graph-edit-v1", "memory-graph-reopen-v1", "memory-graph-export-v1", "memory-graph-status-v1", "memory-graph-source-v1", "memory-graph-migration-v1", "memory-graph-scope-repair-v1"]
-            .into_iter().filter(|feature| *feature != "peer-agent-groups-v1" || cfg!(unix)).collect::<Vec<_>>(),
+        "features": (["session-workspace-v1", "session-target-v1", "collaboration-v1", "peer-agent-groups-v1", "context-pruning-v1", "instruction-memory-v1", "device-connectivity-v1", "media-delivery-v1", "execution-backend-jobs-v1", "operation-scope-v1", "approval-target-v1", "memory-graph-query-v1", "memory-graph-edit-v1", "memory-graph-reopen-v1", "memory-graph-export-v1", "memory-graph-status-v1", "memory-graph-source-v1", "memory-graph-migration-v1", "memory-graph-scope-repair-v1"]
+            .into_iter().filter(|feature| *feature != "peer-agent-groups-v1" || cfg!(unix)).collect::<Vec<_>>()),
         "agents": st.core.registry.count(),
         "runningSessions": running_sessions,
         "pendingApprovals": pending_approvals,
