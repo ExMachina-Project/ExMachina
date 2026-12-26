@@ -930,7 +930,7 @@ mod inbound_download_tests {
                 "archive" => core.store.set_session_archived(&original.id, true).unwrap(),
                 _ => {
                     let db = exm_core::fsdb::FsDb::open(core.store.root()).unwrap();
-                    exm_core::media_delivery::sources::retire(&db, &original.id).unwrap();
+                    db.put("session_media_retired", &original.id, &true).unwrap();
                 }
             }
             assert!(crate::ambient_media::take(&old_scope).is_empty(), "{change}后旧消费者无权取窗");
@@ -979,7 +979,7 @@ mod inbound_download_tests {
             match change {
                 "restore" => core.store.set_session_archived(&original.id, false).unwrap(),
                 "partition" => core.store.set_session_memory_partition(&original.id, Some("later-private-boundary")).unwrap(),
-                "retire" => { let db = exm_core::fsdb::FsDb::open(core.store.root()).unwrap(); exm_core::media_delivery::sources::retire(&db, &original.id).unwrap(); }
+                "retire" => { let db = exm_core::fsdb::FsDb::open(core.store.root()).unwrap(); db.put("session_media_retired", &original.id, &true).unwrap(); }
                 _ => { let replacement = core.create_session("later binding").unwrap(); core.bind_flow_session(&channel.id, "original-chat", &replacement.id).unwrap(); }
             }
             assert!(!input.matches_reset_reply(&core, &channel.id, "original-chat", reply), "{change}必须重新关闭回执例外");

@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! 任务队列端到端（task-queue）：入队 → 当前任务收束 → 出队自动执行。
 //! mock LLM 脚本化响应（e2e_dev_flow 同款路由），验证：
 //! ① queued 任务在收束钩子中被出队为 user 消息（queue:auto 标记）

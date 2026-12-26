@@ -163,7 +163,7 @@ async fn 迁移HTTP只操作本地登记的隔离副本且拒绝路径登记过�
     let root=fixture.root.join("isolated-copy");let memory=exm_core::memory::MemoryStore::open(&root).unwrap();
     for index in 0..2{let mut draft=MemoryDraft::new(MemoryKind::Fact,format!("批准{index}"),"独立材料").group(&fixture.group);draft.scope="global".into();memory.remember(&draft).unwrap();}
     let copy=Arc::new(GraphMigrationCopy::open(&fixture.core.config().data_dir,&root).unwrap());
-    fixture.app=fixture.app.layer(axum::Extension(copy.clone()));
+    fixture.app=fixture.app.clone().layer(axum::Extension(copy.clone()));
     let (status,before)=fixture.request("GET",&path,None,Some("graph-fixture-key")).await;
     assert_eq!(status,StatusCode::OK,"{before}");assert_eq!(before["migrationTriggered"],false);assert_eq!(before["workspace"]["revision"],0);
     assert!(!root.join("memory_graph/head.json").exists());

@@ -87,7 +87,7 @@ mod channel_workflow_tests {
         let title = format!("channel:{}:{}", ch.id, key);
         let s = core
             .store
-            .create_session_in(&title, "default", Some(core.workspace_root().to_string_lossy().into_owned()))
+            .create_session_in(&title, "default", Some(core.config().workspace_root.to_string_lossy().into_owned()))
             .expect("建立流会话失败");
         let _ = core.bind_flow_session(&ch.id, key, &s.id);
         s.id

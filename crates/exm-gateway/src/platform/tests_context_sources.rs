@@ -675,7 +675,7 @@ mod context_endpoint_tests {
         c: &exm_core::Core, title: &str, triggers: &[&str], source_goal: &str,
     ) -> exm_core::learning_candidates::LearningCandidate {
         use exm_core::learning_candidates::{CandidateDraft, CandidateEvidenceKind};
-        let ws = c.workspace_root().join(format!("learning-fixture-{}", uuid::Uuid::new_v4()));
+        let ws = c.config().workspace_root.join(format!("learning-fixture-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("ARTIFACT.md"), "artifact").unwrap();
         let session = c
