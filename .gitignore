@@ -26,6 +26,7 @@ entities/active_workspace
 !.github/
 !.githooks/
 !.gitkeep
+!openspec/changes/*/.openspec.yaml
 
 # 可选本地 Cargo 路径覆盖；公共构建只使用提交的 Git rev / Cargo.lock。
 /.cargo/local.toml
@@ -41,9 +42,6 @@ desktop/src-tauri/gen/
 .env
 desktop/target
 desktop/dist/
-
-# OpenSpec 规划工件（本地规划过程，不入库；specs/ 主规格仍入库）
-openspec/changes/
 
 # 私有注册表凭据（docker login 产物，只留在部署目录）
 .docker/config.json
