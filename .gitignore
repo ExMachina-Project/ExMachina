@@ -48,37 +48,6 @@ openspec/changes/
 # 私有注册表凭据（docker login 产物，只留在部署目录）
 .docker/config.json
 
-# docs 仅允许长期维护的开发指导与设计文档；过程产物不得入库。
-/docs/*
-!/docs/README.md
-!/docs/开发规范.md
-!/docs/安装指南.md
-!/docs/架构与设计.md
-!/docs/协议与契约.md
-!/docs/安全模型.md
-!/docs/插件开发指南.md
-!/docs/元智能体.md
-!/docs/客户端兼容身份.md
-!/docs/智能体模型分配.md
-!/docs/设备连接.md
-!/docs/记忆图.md
-!/docs/平级组.md
-!/docs/上下文片段投影.md
-!/docs/会话临时指令.md
-!/docs/桌面对话能力对齐.md
-!/docs/execution-backends.md
-!/docs/媒体预览与交付.md
-!/docs/连接事件订阅.md
-!/docs/连接器参考协议.md
-!/docs/外部任务协议.md
-!/docs/command-directory.md
-!/docs/command-entry-matrix.md
-!/docs/生产环境验证手册.md
-!/docs/prompts/
-!/docs/prompts/README.md
-!/docs/prompts/AGENTS.md
-!/docs/prompts/AGENTS.en.md
-
 # 本地验证产物
 /out/
 /artifacts/
