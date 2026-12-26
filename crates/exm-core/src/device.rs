@@ -499,6 +499,9 @@ impl DeviceActionLease {
 pub struct DeviceService {
     closed: Arc<std::sync::atomic::AtomicBool>,
     audit_store: RwLock<Option<Arc<crate::store::Store>>>,
+    /// Windows 无设备账本后端。只记录首次绑定时从未使用设备的根，不赋予任何设备权限。
+    #[cfg(windows)]
+    unused_device_root: Mutex<Option<std::path::PathBuf>>,
     /// 同数据目录单设备写宿主；不与图或普通会话存储共用锁文件。
     owner_lease: Mutex<Option<Arc<crate::store::ServiceOwnerLease>>>,
     recovery_attempted: std::sync::atomic::AtomicBool,
@@ -553,6 +556,8 @@ impl DeviceService {
         Ok(Self {
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             audit_store: RwLock::new(None),
+            #[cfg(windows)]
+            unused_device_root: Mutex::new(None),
             owner_lease: Mutex::new(None),
             recovery_attempted: std::sync::atomic::AtomicBool::new(false),
             runtime_touched: std::sync::atomic::AtomicBool::new(false),
@@ -642,8 +647,62 @@ impl DeviceService {
         let owns = lease.is_ok();
         *self.owner_lease.lock() = lease.ok();
         let healthy = store.pending_devices().is_ok_and(|pending| pending.is_empty()) && store.device_audits().is_ok();
+        #[cfg(windows)]
+        // 绑定前有活动时不允许例外。绑定后的普通会话停止也会置 runtime_touched，
+        // 此时设备准入始终关闭，停止空会话本身没有提交或回收设备的动作。
+        if !owns && !self.is_closed() && !self.runtime_touched.load(std::sync::atomic::Ordering::SeqCst) {
+            *self.unused_device_root.lock() = self.unused_root(&store);
+        }
         *self.audit_store.write() = Some(store);
+        #[cfg(windows)]
+        if self.unused_device_root.lock().is_some() {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
         if !owns || !healthy { self.close_admission(); }
+    }
+
+    /// 只接受两个设备目录都明确不存在。旧账本、空目录、链接、拒绝访问都须保持未知。
+    #[cfg(windows)]
+    fn unused_root(&self, store: &crate::store::Store) -> Option<std::path::PathBuf> {
+        use std::os::windows::fs::MetadataExt;
+        if self.config.read().enabled || !self.records.read().is_empty() || self.generation() != 0 {
+            return None;
+        }
+        let root = store.root();
+        // Store::root 返回显示字符串，路径若有损转换则不能据此认定目录不存在。
+        if root.contains(char::REPLACEMENT_CHARACTER) { return None; }
+        let metadata = std::fs::symlink_metadata(&root).ok()?;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+        let root = std::fs::canonicalize(root).ok()?;
+        for directory in ["device_admission", "device_audit"] {
+            if !matches!(std::fs::symlink_metadata(root.join(directory)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+                return None;
+            }
+        }
+        Some(root)
+    }
+
+    pub(crate) fn has_unconfirmed_config_commit(&self, store: &crate::store::Store) -> bool {
+        if self.has_pending_connection_reclaims() { return true; }
+        if !self.is_closed() { return false; }
+        #[cfg(windows)]
+        {
+            let mut unused = self.unused_device_root.lock();
+            if let Some(original) = unused.as_ref() {
+                if self.audit_store.read().as_deref().is_some_and(|bound| std::ptr::eq(bound, store))
+                    && self.unused_root(store).as_ref() == Some(original) {
+                    return false;
+                }
+                // 观察到证据或核验失败后，删回原路径也不能恢复本进程的例外。
+                *unused = None;
+            }
+        }
+        store.pending_devices().map_or(true, |pending| !pending.is_empty())
     }
 
     fn journal(&self, request: &str, pending: bool) -> Result<(), DeviceError> {
@@ -661,6 +720,8 @@ impl DeviceService {
     }
 
     pub(crate) fn close_admission(&self) {
+        #[cfg(windows)]
+        self.unused_device_root.lock().take();
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         // 故障可能发生在准入持锁期间，不能重入同一把锁。
         if let Some(active) = self.active.try_lock() {

@@ -123,6 +123,80 @@ fn bad_pending_or_partial_audit_closes_admission_without_repairing_source() {
     drop(service); let _=std::fs::remove_dir_all(root);
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_unused_device_backend_allows_only_unrelated_config_writes() {
+    let root = std::env::temp_dir().join(format!("exm-unused-device-{}", crate::types::new_id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut config = crate::config::ExmConfig::load_readonly(&root);
+    config.data_dir = root.join("data");
+    config.agents_dir = root.join("entities");
+    config.use_mock = true;
+    config.memory_enabled = false;
+    config.experiments.device_connectivity.enabled = false;
+    config.nexus.devices.clear();
+    let core = crate::Core::with_config(config).unwrap();
+    for _ in 0..2 {
+        let original = core.config();
+        let mut next = (*original).clone();
+        next.max_concurrency += 1;
+        core.apply_config_if_current(&original, next).unwrap();
+        core.devices().end_session("unused-device-session");
+    }
+    let original = core.config();
+    assert!(core.devices().is_closed());
+    assert!(core.store.pending_devices().is_err());
+    assert!(!original.data_dir.join("device_admission").exists());
+    assert!(!original.data_dir.join("device_audit").exists());
+    let bytes = std::fs::read(&original.config_path).unwrap();
+    let mut next = (*original).clone();
+    next.experiments.device_connectivity.enabled = true;
+    let error = core.apply_config_if_current(&original, next).unwrap_err();
+    assert_eq!(error.downcast_ref::<DeviceError>().unwrap().category, DeviceErrorCategory::CommitUnconfirmed);
+    assert_eq!(std::fs::read(&original.config_path).unwrap(), bytes);
+    assert!(Arc::ptr_eq(&core.config(), &original));
+    assert!(core.preflight_config_snapshot(&original).is_err());
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_device_evidence_never_becomes_a_clean_disabled_backend() {
+    let root = std::env::temp_dir().join(format!("exm-device-evidence-{}", crate::types::new_id()));
+    let store = Arc::new(crate::store::Store::open(&root).unwrap());
+    let bind = |enabled, records| {
+        let (events, _) = broadcast::channel(16);
+        let config = crate::config::DeviceConnectivityConfig { enabled, ..Default::default() };
+        let service = DeviceService::new(config, records, events).unwrap();
+        service.bind_audit_store(store.clone());
+        service
+    };
+    assert!(bind(true, vec![]).has_unconfirmed_config_commit(&store));
+    let existing = record(DeviceTransport::Bluetooth, DeviceCapability::AudioOutput);
+    assert!(bind(false, vec![existing]).has_unconfirmed_config_commit(&store));
+    let closed = bind(false, vec![]);
+    closed.close_admission();
+    assert!(closed.has_unconfirmed_config_commit(&store));
+    for (directory, file) in [("device_admission", "active.json"), ("device_audit", "events.jsonl")] {
+        let before = bind(false, vec![]);
+        assert!(!before.has_unconfirmed_config_commit(&store));
+        let path = root.join(directory);
+        std::fs::create_dir(&path).unwrap();
+        assert!(bind(false, vec![]).has_unconfirmed_config_commit(&store));
+        std::fs::write(path.join(file), br#"["unconfirmed"]"#).unwrap();
+        let after = bind(false, vec![]);
+        assert!(before.has_unconfirmed_config_commit(&store));
+        assert!(after.has_unconfirmed_config_commit(&store));
+        assert_eq!(std::fs::read(path.join(file)).unwrap(), br#"["unconfirmed"]"#);
+        std::fs::remove_file(path.join(file)).unwrap();
+        std::fs::remove_dir(path).unwrap();
+        assert!(before.has_unconfirmed_config_commit(&store));
+        assert!(after.has_unconfirmed_config_commit(&store));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn missing_pending_on_explicit_reopen_closes_without_recreating_empty_evidence() {

@@ -106,12 +106,24 @@ fn profile_commit_preflight_keeps_unknown_device_commit_ahead_of_stale_revision(
     next.max_concurrency += 1;
     f.core.apply_config_if_current(&stale, next).unwrap();
     let snapshot = f.core.config();
+    #[cfg(not(windows))]
     f.core
         .store
         .device_pending("synthetic-unconfirmed-config", true)
         .unwrap();
+    // Windows 不能取得设备写入租约。直接放置待核验副本，验证预检不会改写它。
+    #[cfg(windows)]
+    let evidence = {
+        let path = snapshot.data_dir.join("device_admission/active.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, br#"["synthetic-unconfirmed-config"]"#).unwrap();
+        path
+    };
     f.core.devices().close_admission();
+    #[cfg(not(windows))]
     let pending = f.core.store.pending_devices().unwrap();
+    #[cfg(windows)]
+    let pending = std::fs::read(&evidence).unwrap();
     let before = std::fs::read(&snapshot.config_path).unwrap();
     let error = f.core.preflight_config_snapshot(&stale).unwrap_err();
     assert_eq!(
@@ -122,6 +134,9 @@ fn profile_commit_preflight_keeps_unknown_device_commit_ahead_of_stale_revision(
         crate::device::DeviceErrorCategory::CommitUnconfirmed
     );
     assert!(!error.is::<crate::ConfigRevisionConflict>());
+    #[cfg(not(windows))]
     assert_eq!(f.core.store.pending_devices().unwrap(), pending);
+    #[cfg(windows)]
+    assert_eq!(std::fs::read(&evidence).unwrap(), pending);
     assert_eq!(std::fs::read(&snapshot.config_path).unwrap(), before);
 }

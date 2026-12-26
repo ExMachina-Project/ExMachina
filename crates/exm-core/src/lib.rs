@@ -497,7 +497,8 @@ impl Core {
             || (cfg.experiments.device_connectivity.enabled && self.device_service.records().iter().all(|old| cfg.nexus.devices.contains(old))),
             "device_config_requires_async_owner：本次变更需要确认旧设备物理断开；未修改配置，请由异步配置入口显式执行");
         let context = crate::device::DeviceRequestContext::new("core.config", None);
-        let _request = self.device_service.guard_request(&context.request_id);
+        // Windows 未启用设备时没有本次预留，不能由 guard 析构时的账本读取制造未知。
+        let _request = (devices_changed || !cfg!(windows)).then(|| self.device_service.guard_request(&context.request_id));
         let result = self.publish_config_locked(cfg, devices_changed, &context).and_then(|committed| {
             if devices_changed { self.device_service.complete_config_commit(&context)?; }
             Ok(committed)
@@ -521,7 +522,7 @@ impl Core {
             Some(self.device_service.management.try_lock().map_err(|_| anyhow::anyhow!("设备管理进行中，请显式重读配置"))?)
         } else { None };
         let context = crate::device::DeviceRequestContext::new("core.config", None);
-        let _request = self.device_service.guard_request(&context.request_id);
+        let _request = (devices_changed || !cfg!(windows)).then(|| self.device_service.guard_request(&context.request_id));
         let result = async {
             self.publish_config_locked(cfg, devices_changed, &context)?;
             if devices_changed {
@@ -545,8 +546,7 @@ impl Core {
     }
 
     fn check_device_config_commit(&self) -> anyhow::Result<()> {
-        if self.device_service.has_pending_connection_reclaims()
-            || (self.device_service.is_closed() && self.store.pending_devices().map_or(true, |pending| !pending.is_empty())) {
+        if self.device_service.has_unconfirmed_config_commit(&self.store) {
             return Err(crate::device::DeviceError::new(crate::device::DeviceErrorCategory::CommitUnconfirmed,
                 "旧设备配置或连接回收待离线核验；不能通过旧快照保存、重启或重放解除").into());
         }
