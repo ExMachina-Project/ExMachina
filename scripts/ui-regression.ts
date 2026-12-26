@@ -27,6 +27,7 @@ import { registerConsoleScopeRegressions } from "./fixtures/console-scope-regres
 import { registerConsoleFinalRegressions } from "./fixtures/console-final-regression";
 import { registerMemoryManagementRegressions } from "./fixtures/memory-management-regression";
 import { registerChannelPerformanceRegressions } from "./fixtures/channel-performance-regression";
+import { registerModelCompactionRegressions } from "./fixtures/model-compaction-regression";
 import { nonAuthenticationWrites } from "./fixtures/request-oracle";
 import { contextPruningFixture, contextPruningOriginal, contextRecoveryFixture } from "./fixtures/context-pruning";
 import { instructionFixture } from "./fixtures/instructions";
@@ -755,6 +756,7 @@ try {
   await registerPeerManagementRegressions({ fixture, test, eventually, storeUrl, selectSession, waitForSession });
   await registerMaintenanceScopeRegressions({ fixture, test, eventually, storeUrl });
   await registerChannelPerformanceRegressions({ fixture, test, eventually, waitForSession });
+  await registerModelCompactionRegressions({ fixture, test });
   await registerConsoleDetailRegressions({ fixture, test, eventually, storeUrl,
     configureBrowsingScopes: (f) => configureBrowsingScopes(f as Awaited<ReturnType<typeof fixture>>), chooseOperationScope });
   await registerConsoleScopeRegressions({ fixture, test, eventually, storeUrl,

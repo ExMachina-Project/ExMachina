@@ -4,6 +4,10 @@ import type { RequestJson } from "./core";
 import type { ClientIdentity, ClientIdentityPreview, LlmCapabilities, LlmProfilesInfo, ProfileModelInput } from "./core";
 export function createModelsApi(req: RequestJson) { return {
   llmProfiles: () => req<LlmProfilesInfo>("/llm/profiles"),
+  supportsModelCompaction: async (signal?: AbortSignal) => {
+    const health = await req<{ features?: unknown }>("/health", { signal, cache: "no-store", redirect: "error" });
+    return Array.isArray(health.features) && health.features.includes("model-compaction-trigger-v1");
+  },
   previewClientIdentity: (body: { id?: string; baseUrl?: string; apiFormat?: string; model?: string; clientIdentity: ClientIdentity }) =>
     req<ClientIdentityPreview>("/llm/identity", { method: "POST", body: JSON.stringify(body) }),
 

@@ -2,12 +2,14 @@
 import { peerZh } from "./i18n/peer";
 import { superAgentZh } from "./i18n/superAgent";
 import { contextPruningZh } from "./i18n/contextPruning";
+import { modelCompactionZh } from "./i18n/modelCompaction";
 import { instructionsZh } from "./i18n/instructions";
 import { mediaZh } from "./i18n/media";
 export const chatZh = {
   ...superAgentZh,
   ...peerZh,
   ...contextPruningZh,
+  ...modelCompactionZh,
   ...instructionsZh,
   ...mediaZh,
   "api.synthFailed": "合成失败 ({status})",

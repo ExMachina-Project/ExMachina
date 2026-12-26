@@ -1,6 +1,7 @@
 /** 中文基准词典：key 全集以本文件为准（TKey 由此导出） */
 import { peerZh } from "../peer";
 import { contextPruningZh } from "../contextPruning";
+import { modelCompactionZh } from "../modelCompaction";
 import { instructionsZh } from "../instructions";
 import { mediaZh } from "../media";
 import { superAgentZh } from "../superAgent";
@@ -10,6 +11,7 @@ export const zh = {
   ...superAgentZh,
   ...peerZh,
   ...contextPruningZh,
+  ...modelCompactionZh,
   ...instructionsZh,
   ...mediaZh,
   "operation.label": "当前操作对象",

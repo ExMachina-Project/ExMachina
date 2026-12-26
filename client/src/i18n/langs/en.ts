@@ -2,6 +2,7 @@
 import type { Dict } from "../core";
 import { peerEn } from "../peer";
 import { contextPruningEn } from "../contextPruning";
+import { modelCompactionEn } from "../modelCompaction";
 import { instructionsEn } from "../instructions";
 import { mediaEn } from "../media";
 import { superAgentEn } from "../superAgent";
@@ -12,6 +13,7 @@ export const en: Partial<Dict> = {
   ...superAgentEn,
   ...peerEn,
   ...contextPruningEn,
+  ...modelCompactionEn,
   ...instructionsEn,
   ...mediaEn,
   "operation.label": "Current target",

@@ -1,7 +1,7 @@
 /** Instance-level connections and capabilities. Agent rules live in agent settings. */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Button, Form, Input, Modal, Select, Spin, Tabs, message,
+  Alert, Button, Form, Input, Modal, Select, Spin, Tabs, message,
 } from "antd";
 import { MaskedPasswordInput } from "../../components/MaskedInput";
 import {
@@ -21,6 +21,9 @@ import { ClientIdentityFields, parseClientIdentity } from "./ClientIdentityField
 import { ProviderCatalogFields } from "./ProviderCatalogFields";
 import { ProviderWorkspace } from "./ProviderWorkspace";
 import { GlobalCapabilityPanel } from "./GlobalCapabilityPanel";
+import { useModelPolicies } from "../../../../client/src/components/ModelCompactionEditor";
+import { policyUpdate } from "../../../../client/src/modelCompactionDraft";
+import { useUnsavedChanges } from "../../settingsNavigation";
 
 export function ModelsView({ active = true }: { active?: boolean } = {}): React.ReactElement {
   const t = useT();
@@ -43,7 +46,16 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
   const watched = Form.useWatch((values) => JSON.stringify(values), { form, preserve: true });
   const [baseline, setBaseline] = useState("");
   const [editorSection, setEditorSection] = useState("connection");
-  const dirty = modal && watched !== baseline;
+  const policies = useModelPolicies(api, editing, modal && active);
+  const [focusIssue, setFocusIssue] = useState<{ index: number }>();
+  const [policyError, setPolicyError] = useState("");
+  const dirty = modal && (watched !== baseline || policies.drafts.size > 0);
+  useUnsavedChanges(false, saving);
+  const editorGeneration = useRef(0);
+  const clearEditor = () => {
+    ++editorGeneration.current;
+    policies.reset(); setFocusIssue(undefined); setPolicyError(""); setPicker(null); setFetchingModels(false);
+  };
   const profiles = useMemo(() => info?.profiles ?? [], [info]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const loadSequence = useRef(0);
@@ -52,9 +64,11 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
   /** 拉取端点可用模型：编辑态按档案 id（沿用已存密钥）；新建态用表单当前端点 + 首行明文密钥。
    *  拉取成功后弹选择窗，勾选的模型才合入表单清单（保留既有行的能力标记，仅补缺）。 */
   const fetchModels = async () => {
+    const generation = editorGeneration.current;
     setFetchingModels(true);
     try {
       await form.validateFields([["clientIdentity", "userAgent"], "clientHeaders"]);
+      if (generation !== editorGeneration.current) return;
       const all = form.getFieldsValue(true) as KeyForm & { baseUrl?: string; apiFormat?: string; clientIdentity?: ClientIdentity; clientHeaders?: string };
       const clientIdentity = parseClientIdentity(all.clientIdentity, all.clientHeaders, t("models.clientHeadersInvalid"));
       const rows = liveRows(all.keys);
@@ -80,6 +94,7 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
         body = { baseUrl: all.baseUrl, apiFormat: all.apiFormat ?? "openai", apiKey: rows[0].value, clientIdentity };
       }
       const r = await api.listProviderModels(body);
+      if (generation !== editorGeneration.current) return;
       if (!r.ok) {
         message.error(t("models.fetchFailed", { err: (r.error ?? `HTTP ${r.status ?? ""}`).slice(0, 140) }));
         return;
@@ -94,17 +109,17 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
       }
       // 已在表单里的模型不出现在选择窗（弹窗只承担「补充哪些」的选择）
       const current: ProfileModel[] = (form.getFieldValue("models") ?? []).filter((m: ProfileModel) => m?.model?.trim());
-      const known = new Set(current.map((m) => m.model));
-      const fresh = r.models.filter((m) => !known.has(m));
+      const known = new Set(current.map((m) => m.model.trim()));
+      const fresh = [...new Set(r.models.map((m) => m.trim()).filter((m) => m && !known.has(m)))];
       if (fresh.length === 0) {
         message.info(t("models.fetchAllKnown"));
         return;
       }
       setPicker({ open: true, models: fresh, selected: [] });
     } catch (e) {
-      message.error(t("models.fetchFailed", { err: String(e).slice(0, 140) }));
+      if (generation === editorGeneration.current) message.error(t("models.fetchFailed", { err: String(e).slice(0, 140) }));
     } finally {
-      setFetchingModels(false);
+      if (generation === editorGeneration.current) setFetchingModels(false);
     }
   };
 
@@ -115,8 +130,8 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
     setPickerSaving(true);
     try {
       if (picked.length > 0) {
-        const current: ProfileModel[] = (form.getFieldValue("models") ?? []).filter((m: ProfileModel) => m?.model?.trim());
-        const known = new Set(current.map((m) => m.model));
+        const current: ProfileModel[] = form.getFieldValue("models") ?? [];
+        const known = new Set(current.map((m) => m.model?.trim()));
         const merged: ProfileModel[] = [
           ...current,
           ...picked.filter((m) => !known.has(m)).map((m) => ({ model: m, vision: false, audio: false })),
@@ -146,10 +161,11 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
 
   useEffect(() => {
     if (active) void load();
-    return () => { ++loadSequence.current; };
+    return () => { ++loadSequence.current; ++editorGeneration.current; };
   }, [load, active]);
 
   const openCreate = () => {
+    clearEditor();
     setEditing(null);
     form.resetFields();
     form.setFieldsValue({ preset: "openai", name: "OpenAI", baseUrl: PRESETS[0].baseUrl, apiFormat: "openai", clientIdentity: { preset: "default", requestMode: "native" }, clientHeaders: "", keys: [{ value: "" }], models: [] });
@@ -159,6 +175,7 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
   };
 
   const openEdit = (p: LlmProfile, section = "connection") => {
+    clearEditor();
     setEditing(p);
     form.resetFields();
     const preset = PRESETS.find((x) => x.baseUrl === p.baseUrl)?.key ?? CUSTOM;
@@ -199,19 +216,28 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
   };
 
   const submit = async () => {
-    if (submitPending.current) return;
+    if (submitPending.current || policyError) { if (policyError) setEditorSection("catalog"); return; }
+    const generation = editorGeneration.current;
     submitPending.current = true;
     // 校验规则用 validateFields；取值用 getFieldsValue(true)——
     // 掩码行的 keep 无控件绑定，validateFields 只返回已注册字段会把它丢掉
     try {
       await form.validateFields();
     } catch (error) {
-      const first = (error as { errorFields?: { name: (string | number)[] }[] }).errorFields?.[0]?.name?.[0];
+      const [first, row] = (error as { errorFields?: { name: (string | number)[] }[] }).errorFields?.[0]?.name ?? [];
+      if (first === "models" && typeof row === "number") setFocusIssue({ index: row });
       setEditorSection(first === "models" || first === "model" ? "catalog" : first === "clientIdentity" || first === "clientHeaders" ? "identity" : first === "fallback" ? "advanced" : "connection");
       submitPending.current = false;
       return;
     }
     const v = form.getFieldsValue(true);
+    const { models, issues } = policies.catalog(v.models ?? []);
+    if (issues.size || generation !== editorGeneration.current) {
+      if (issues.size) { setFocusIssue(issues.values().next().value); setEditorSection("catalog"); }
+      submitPending.current = false;
+      return;
+    }
+    const policyChanged = models.some(m => m.compactionTrigger);
     setSaving(true);
     try {
       const all = form.getFieldsValue(true) as KeyForm & Record<string, unknown>;
@@ -238,8 +264,13 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
         const fresh = rawRows.filter((r) => r.value !== "" && r.value !== KEY_MASK).map((r) => r.value);
         [apiKey = "", ...apiKeys] = fresh;
       }
-      await api.saveLlmProfile({
+      if (policyChanged && (!policies.writable || !(await api.supportsModelCompaction()))) {
+        setPolicyError(t("compact.unsupported")); setEditorSection("catalog"); return;
+      }
+      if (generation !== editorGeneration.current) return;
+      const result = await api.saveLlmProfile(policyChanged && existing && JSON.stringify(v) === baseline ? policyUpdate(existing, models) : {
         id: existing?.id ?? ((v.id ?? "").trim() || undefined),
+        expectedRevision: existing?.revision,
         name: (v.name ?? "").trim() || t("models.unnamed"),
         baseUrl: (v.baseUrl ?? "").trim(),
         apiFormat: v.apiFormat ?? "openai",
@@ -247,16 +278,20 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
         apiKey,
         apiKeys,
         clearKeys,
-        models: ((v.models ?? []) as ProfileModel[])
-          .filter((m) => m.model && m.model.trim())
-          .map((m) => ({ ...m, model: m.model.trim(), vision: !!m.vision, audio: !!m.audio })),
+        models: models.map((m) => ({ ...m, vision: !!m.vision, audio: !!m.audio })),
         model: v.model || undefined,
         fallback: v.fallback ?? "",
       });
+      if (generation !== editorGeneration.current) return;
+      if (result.ok !== true || (existing && result.id !== existing.id) || (policyChanged && !result.revision?.trim())) {
+        setPolicyError(t("compact.unknown")); setEditorSection("catalog"); return;
+      }
       message.success(existing ? t("models.savedName", { name: v.name || existing.name }) : t("models.added", { name: v.name }));
-      setModal(false);
+      clearEditor(); setModal(false);
       await load();
     } catch (e) {
+      if (generation !== editorGeneration.current) return;
+      if (policyChanged) { setPolicyError(t("compact.saveError")); setEditorSection("catalog"); }
       message.error(t("common.saveFailed", { err: String(e) }));
     } finally {
       submitPending.current = false;
@@ -341,7 +376,7 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
         { key: "global", label: t("ux.globalCapabilities"), children: <GlobalCapabilityPanel profiles={profiles} active={active && tab === "global"} /> },
       ]} />
       {modal && <SettingsDialog title={editing ? t("models.editTitle", { name: editing.name }) : t("models.add")} subtitle={editing?.id || t("ux.newConnection")}
-        activeSection={editorSection} onSectionChange={setEditorSection} dirty={dirty} saving={saving} onSave={() => void submit()} onClose={() => setModal(false)}
+        activeSection={editorSection} onSectionChange={setEditorSection} dirty={dirty} saving={saving} onSave={() => void submit()} onClose={() => { clearEditor(); setModal(false); }}
         children={(content) => <Form form={form} layout="vertical" disabled={saving} onFinish={() => void submit()}>{content}</Form>}
         sections={[
           { key: "connection", label: t("ux.connection"), description: t("ux.connectionDescription"), icon: <KeyOutlined />, content: <>
@@ -362,7 +397,10 @@ export function ModelsView({ active = true }: { active?: boolean } = {}): React.
             </>}</Form.List>
             <p className="settings-context-note">{t("models.keysExtra")} {t(editing ? "models.keysExtraEdit" : "models.keysExtraNew")}</p>
           </> },
-          { key: "catalog", label: t("models.modelList"), description: t("ux.catalogDescription"), icon: <ApiOutlined />, content: <ProviderCatalogFields fetching={fetchingModels} onFetch={() => void fetchModels()} /> },
+          { key: "catalog", label: t("models.modelList"), description: t("ux.catalogDescription"), icon: <ApiOutlined />, content: <>
+            {policyError && <Alert type="error" title={policyError} />}
+            <ProviderCatalogFields fetching={fetchingModels} onFetch={() => void fetchModels()} policies={policies} busy={saving} focusIssue={focusIssue} />
+          </> },
           { key: "identity", label: t("models.clientIdentity"), description: t("ux.identityDescription"), icon: <SafetyCertificateOutlined />, content: <ClientIdentityFields profileId={editing?.id} /> },
           { key: "advanced", label: t("models.sectionAdvanced"), description: t("ux.fallbackDescription"), icon: <ControlOutlined />, content:
             <Form.Item name="fallback" label={t("models.fallback")} extra={t("models.fallbackExtra")}><Select allowClear placeholder={t("models.noFallback")} options={fallbackOptions} /></Form.Item> },
