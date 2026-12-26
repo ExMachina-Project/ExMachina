@@ -404,7 +404,9 @@ export async function registerConsoleDetailRegressions(runner: ConsoleRunner): P
       const skill: SkillDef = { id: "skill-a", name: "Original A skill", description: "Fixture only", triggers: [], agents: [], instructions: full,
         createdAt: "2026-12-13T00:00:00Z", version: 3, requiredTools: [], dependencies: [] };
       f.state.overrides.set("/skills", (_, fulfill) => fulfill([skill]));
-      f.state.overrides.set("/skills/skill-a/versions", (_, fulfill) => fulfill({ id: "skill-a", current: 3, versions: [{ ...skill, version: 3, changedAt: "2026-12-13T00:00:00Z" }] }));
+      const versions = Array.from({ length: 11 }, (_, index) => ({ ...skill, version: index + 1,
+        instructions: full + " #" + (index + 1), requiredTools: ["fixture-tool"], dependencies: ["fixture-dependency"] }));
+      f.state.overrides.set("/skills/skill-a/versions", (_, fulfill) => fulfill({ id: "skill-a", current: 11, deleted: false, versions }));
       await f.page.evaluate(() => { location.hash = "#/skills"; }); const card = f.page.locator(".skill-card"); await card.waitFor();
       const details = card.locator("details");
       for (const index of [0, 1]) { const summary = details.nth(index).locator("summary"); await summary.focus(); await summary.press("Enter"); }
@@ -412,12 +414,100 @@ export async function registerConsoleDetailRegressions(runner: ConsoleRunner): P
       assert.equal(await card.locator(".skill-instructions").innerText(), full);
       await chooseVisibleDefault(runner, f.page, "group:scope-b");
       const history = card.getByRole("button", { name: "版本历史", exact: true }); await history.focus(); await history.press("Enter");
-      const modal = f.page.getByRole("dialog"); await modal.getByText("v3", { exact: true }).waitFor();
+      const modal = f.page.getByRole("dialog"); await modal.getByText("v11", { exact: true }).waitFor();
+      assert.equal(await modal.locator(".skill-history-row").count(), 10);
+      await modal.locator(".ant-pagination-next button").press("Enter");
+      await modal.getByText("v1", { exact: true }).waitFor();
+      const oldest = modal.locator(".skill-history-row");
+      for (const summary of await oldest.locator("summary").all()) await summary.press("Enter");
+      await oldest.getByText(/所需工具.*fixture-tool/).waitFor();
+      await oldest.getByText(/运行依赖.*fixture-dependency/).waitFor();
+      assert.equal(await oldest.locator(".skill-instructions").innerText(), versions[0].instructions);
+      assert.equal(await modal.locator(".ant-modal-body").evaluate((body) => body.scrollWidth > body.clientWidth + 1), false);
+      await f.screenshot("console-skill-history-body-390");
       const request = f.state.requests.find((item) => item.path === "/skills/skill-a/versions"); assert.deepEqual(request?.query, {});
       assert.deepEqual(writes(f), []); await f.page.keyboard.press("Escape"); await modal.waitFor({ state: "hidden" });
       assert.equal(await card.locator(".skill-instructions").innerText(), full);
       assert.equal(await f.page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
       await f.screenshot("console-skill-full-body-390");
+    } finally { await f.close(); }
+  });
+
+  await runner.test("WebUI console skill applicability uses the verified roster and searchable declarations without writes 420px", async () => {
+    const f = await runner.fixture(false, { width: 420, height: 480 });
+    try {
+      await runner.configureBrowsingScopes(f);
+      const skills: SkillDef[] = Array.from({ length: 30 }, (_, index) => ({ id: "item-" + index, name: "Skill " + index,
+        description: "Fixture", triggers: [], agents: index === 0 ? [] : [index === 29 ? "unused" : "chief"],
+        requiredTools: ["tool-" + index], dependencies: ["runtime-" + index], instructions: "Body " + index, createdAt: "" }));
+      f.state.overrides.set("/skills", (_, fulfill) => fulfill(skills));
+      await f.page.evaluate(() => { location.hash = "#/skills"; });
+      const pane = f.page.locator(".skills-pane"); const cards = pane.locator(".skill-card");
+      const filter = async (label: string) => {
+        await pane.locator(".operation-filter .ant-select").click();
+        await f.page.locator(".ant-select-dropdown:visible").getByText(label, { exact: true }).click();
+      };
+      await cards.last().getByText("Skill 29", { exact: true }).waitFor();
+      assert.equal(await cards.count(), 30);
+      const lastSummary = cards.last().locator("summary").last();
+      await lastSummary.focus(); await lastSummary.press("Enter");
+      await cards.last().getByText("Body 29", { exact: true }).waitFor();
+      const input = pane.getByRole("textbox", { name: "搜索", exact: true });
+      for (const term of ["TOOL-29", "runtime-29", "unused"]) {
+        await input.fill(term);
+        await runner.eventually(async () => await cards.count() === 1 && await cards.getByText("Skill 29", { exact: true }).isVisible(), "Declarations isolate the matching skill");
+      }
+      await input.fill("missing-fixture"); await pane.getByText(/没有匹配结果/).waitFor(); await input.fill("");
+      await filter("Scope EMPTY · 智能体组 · scope-empty");
+      await pane.getByText(/所选组没有成员/).waitFor(); assert.equal(await cards.count(), 0);
+      await filter("Unused Agent · 独立智能体 · unused");
+      await pane.locator('[data-read-state="failed"]').getByText(/返回的成员清单与所选对象不符/).waitFor();
+      assert.equal(await cards.count(), 0);
+      f.state.overrides.set("/agents", (request, fulfill) => {
+        assert.equal(new URL(request.request().url()).searchParams.get("target"), "single:unused");
+        return fulfill([{ identifier: "unused" }]);
+      });
+      await pane.locator('[data-read-state="failed"]').getByRole("button", { name: "刷新" }).click();
+      await cards.last().getByText("Skill 29", { exact: true }).waitFor(); assert.equal(await cards.count(), 2);
+      await cards.first().getByText("Skill 0", { exact: true }).waitFor();
+      assert.deepEqual(writes(f), []);
+      assert.equal((await currentState(runner, f.page)).id, "chat-a");
+      await f.screenshot("console-skill-roster-420");
+    } finally { await f.close(); }
+  });
+
+  await runner.test("WebUI console skill rollback requires matching history and blocks replay after failed reread", async () => {
+    const f = await runner.fixture();
+    try {
+      await runner.configureBrowsingScopes(f);
+      const original = { id: "removed-a", deletedAt: "2026-12-20T00:00:00Z" };
+      const version = { version: 1, name: "Deleted A", agents: [], instructions: "Original body", triggers: [], requiredTools: [], dependencies: [] };
+      f.state.overrides.set("/skills/deleted", (_, fulfill) => fulfill({ skills: [original] }));
+      const endpoint = "/skills/removed-a/versions";
+      f.state.overrides.set(endpoint, (_, fulfill) => fulfill({ id: "other-id", versions: [version], current: null, deleted: true }));
+      await f.page.evaluate(() => { location.hash = "#/skills"; });
+      await f.page.locator(".skills-pane").getByRole("button", { name: /版本历史/ }).click();
+      const modal = f.page.getByRole("dialog");
+      await modal.locator('[data-read-state="failed"]').getByText(/版本信息与当前技能不符/).waitFor();
+      const rollback = modal.getByRole("button", { name: /回滚到此版本/ });
+      assert.equal(await rollback.count(), 0);
+      f.state.overrides.set(endpoint, (_, fulfill) => fulfill({ id: original.id, versions: [version], current: null, deleted: true }));
+      await modal.locator('[data-read-state="failed"]').getByRole("button", { name: "刷新" }).click();
+      await rollback.press("Enter");
+      const confirm = f.page.locator(".ant-popconfirm:visible");
+      await confirm.getByRole("button", { name: /^取\s*消$/ }).click(); await confirm.waitFor({ state: "hidden" });
+      assert.deepEqual(writes(f), []);
+      f.state.overrides.set("/skills/removed-a/rollback", (_, fulfill) => {
+        f.state.overrides.set(endpoint, (_, reject) => reject({ error: "fixture history reread failed" }, 503));
+        return fulfill({ id: original.id, version: 2, rolledBackTo: 1, by: "console" });
+      });
+      await rollback.press("Enter"); await changeDefault(f.page, "scope-b");
+      await confirm.getByRole("button", { name: /^确\s*定$/ }).click();
+      await modal.locator('[data-read-state="stale"]').getByText(/fixture history reread failed/).waitFor();
+      assert.equal(await rollback.isDisabled(), true);
+      assert.deepEqual(writes(f).map(({ path, method, body }) => ({ path, method, body })), [
+        { path: "/skills/removed-a/rollback", method: "POST", body: { toVersion: 1 } },
+      ]);
     } finally { await f.close(); }
   });
 }

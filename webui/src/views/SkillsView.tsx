@@ -6,10 +6,10 @@ import {
   Form,
   Input,
   Modal,
+  Pagination,
   Popconfirm,
   Space,
   Spin,
-  Table,
   Tag,
   Tooltip,
   message,
@@ -19,7 +19,6 @@ import { HistoryOutlined, PlusOutlined, ReloadOutlined } from "@ant-design/icons
 import {
   api,
   type SkillDef,
-  type SkillHistoryRow,
 } from "../api";
 import { PageHeader } from "../components/PageHeader";
 import { tr, useT } from "../i18n/core";
@@ -27,6 +26,18 @@ import { ReadState, ScopeBadge, PageToolbar } from "../components/PageState";
 import { OperationFilter, useOperationFilter } from "../components/OperationFilter";
 import { useReadResource } from "../hooks/useReadResource";
 import { confirmDiscard, useUnsavedChanges } from "../settingsNavigation";
+
+const HISTORY_PAGE_SIZE = 10;
+
+function SkillDependencies({ requiredTools = [], dependencies = [] }: Pick<SkillDef, "requiredTools" | "dependencies">) {
+  const t = useT();
+  return <details className="skill-details">
+    <summary>{t("skills.dependencies")}</summary>
+    {requiredTools.length > 0 && <div><b>{t("skills.toolsLabel")}</b> {requiredTools.join(" · ")}</div>}
+    {dependencies.length > 0 && <div><b>{t("skills.runtimeLabel")}</b> {dependencies.join(" · ")}</div>}
+    {!requiredTools.length && !dependencies.length && <div className="dim">{t("skills.dependenciesUnknown")}</div>}
+  </details>;
+}
 
 export function SkillsView(): React.ReactElement {
   const t = useT();
@@ -42,16 +53,10 @@ export function SkillsView(): React.ReactElement {
   const [form] = Form.useForm();
   // 版本链（capability-parity 6.5 / 6.6）：删除后技能从列表消失，「回滚恢复」入口靠已删除清单
   const [historyFor, setHistoryFor] = useState<{ id: string; name: string } | null>(null);
-  const [history, setHistory] = useState<SkillHistoryRow[]>([]);
-  const [historyCurrent, setHistoryCurrent] = useState<number | null>(null);
-  const [historyLoading, setHistoryLoading] = useState(false);
-  const [historyError, setHistoryError] = useState<string | null>(null);
-  const [historyHasSnapshot, setHistoryHasSnapshot] = useState(false);
-  const historyId = useRef<string | null>(null);
+  const [historyPage, setHistoryPage] = useState(1);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [dirty, setDirty] = useState(false);
-  const historySequence = useRef(0);
   const submitting = useRef(false);
   const importingRef = useRef(false);
   const mutation = useRef(false);
@@ -66,50 +71,51 @@ export function SkillsView(): React.ReactElement {
   const deleted = resource.data?.deleted ?? [];
   const loading = resource.loading;
   const load = resource.refresh;
-  const members = useReadResource(`skill-applicability:${filter.queryKey}`, () => api.agents(filter.binding ?? ""), filter.enabled && Boolean(filter.binding));
-  const identifiers = filter.binding?.startsWith("single:") ? [filter.binding.slice(7)] : (members.data ?? []).map((agent) => agent.identifier);
-  const shownSkills = skills.filter((skill) => `${skill.name} ${skill.id} ${skill.description} ${skill.triggers.join(" ")}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())
-    && (filter.selection === "all" || (members.hasData && (skill.agents.length === 0 || identifiers.some((id) => skill.agents.includes(id))))));
-
-  const openHistory = async (id: string, name: string) => {
-    const request = ++historySequence.current;
-    setHistoryFor({ id, name });
-    if (historyId.current !== id) { setHistory([]); setHistoryCurrent(null); setHistoryHasSnapshot(false); }
-    historyId.current = id;
-    setHistoryLoading(true);
-    setHistoryError(null);
-    try {
-      const r = await api.skillVersions(id);
-      if (request !== historySequence.current) return;
-      setHistory(r.versions);
-      setHistoryCurrent(r.current);
-      setHistoryHasSnapshot(true);
-      setHistoryFor({ id, name: r.versions.at(-1)?.name ?? name });
-    } catch (e) {
-      if (request !== historySequence.current) return;
-      setHistoryError(String(e));
-    } finally {
-      if (request === historySequence.current) setHistoryLoading(false);
+  const members = useReadResource(`skill-applicability:${filter.queryKey}`, async () => {
+    const roster = await api.agents(filter.binding ?? "");
+    const single = filter.chosen?.kind === "single" ? filter.chosen.id : null;
+    if (!Array.isArray(roster) || roster.some((member) => !member?.identifier?.trim())
+      || (single !== null && (roster.length !== 1 || roster[0].identifier !== single))) {
+      throw new Error(t("skills.invalidRoster"));
     }
+    return new Set(roster.map((member) => member.identifier));
+  }, filter.enabled && Boolean(filter.binding));
+  const keyword = search.trim().toLocaleLowerCase();
+  const shownSkills = skills.filter((skill) => {
+    // 空组没有可命中的成员。侧栏 ID 也不能替代服务端实际回读的成员。
+    if (filter.selection !== "all" && (!members.data?.size || (skill.agents.length && !skill.agents.some((id) => members.data?.has(id))))) return false;
+    return !keyword || [skill.name, skill.id, skill.description, ...skill.triggers, ...skill.agents,
+      ...(skill.requiredTools ?? []), ...(skill.dependencies ?? [])].some((value) => value.toLocaleLowerCase().includes(keyword));
+  });
+
+  const versions = useReadResource(historyFor?.id ?? "", async () => {
+    if (!historyFor) throw new Error(t("skills.invalidHistory"));
+    const snapshot = await api.skillVersions(historyFor.id);
+    if (snapshot.id !== historyFor.id || !Array.isArray(snapshot.versions)) throw new Error(t("skills.invalidHistory"));
+    return snapshot;
+  }, Boolean(historyFor));
+  const history = versions.data?.versions ?? [];
+  const page = Math.min(historyPage, Math.max(1, Math.ceil(history.length / HISTORY_PAGE_SIZE)));
+  const pageEnd = history.length - (page - 1) * HISTORY_PAGE_SIZE;
+  const openHistory = (id: string, name: string) => {
+    setHistoryPage(1);
+    setHistoryFor({ id, name });
   };
 
-  const rollback = async (id: string, to: number) => {
-    if (mutation.current) return;
+  const rollback = async (to: number) => {
+    if (mutation.current || !historyFor || !versions.data || versions.loading || versions.error) return;
     mutation.current = true;
-    const request = historySequence.current;
+    const { id } = historyFor;
     setBusyId(id);
     try {
       const r = await api.rollbackSkill(id, to);
+      if (r.id !== id || r.rolledBackTo !== to) throw new Error(t("skills.invalidHistory"));
       message.success(tr("skills.rollbackDone", { to, v: r.version }));
-      const [h] = await Promise.all([api.skillVersions(id), load()]);
-      if (request === historySequence.current) {
-        setHistory(h.versions);
-        setHistoryCurrent(h.current);
-        setHistoryHasSnapshot(true);
-      }
     } catch (e) {
       message.error(tr("common.opFailed", { err: String(e) }));
     } finally {
+      // 写回执与重新读取分离。即使回执丢失也只重读，读失败保留上次版本并禁用回滚。
+      await Promise.all([versions.refresh(), load()]);
       setBusyId(null);
       mutation.current = false;
     }
@@ -245,7 +251,10 @@ export function SkillsView(): React.ReactElement {
           </>
         }
       />
-      <PageToolbar><OperationFilter filter={filter} /><Input allowClear aria-label={t("common.search")} placeholder={t("common.search")} value={search} onChange={(event) => setSearch(event.target.value)} /></PageToolbar>
+      <PageToolbar>
+        <OperationFilter filter={filter} />
+        <Input allowClear aria-label={t("common.search")} placeholder={t("skills.searchHint")} value={search} onChange={(event) => setSearch(event.target.value)} />
+      </PageToolbar>
       <ScopeBadge source={filter.source} value={filter.binding ?? t(filter.selection === "all" ? "scope.all" : "operation.none")} />
       <ReadState loading={loading} hasData={resource.hasData} error={resource.error} onRetry={() => void load()} />
       {filter.binding && <ReadState loading={members.loading} hasData={members.hasData} error={members.error} onRetry={() => void members.refresh()} />}
@@ -257,7 +266,7 @@ export function SkillsView(): React.ReactElement {
               size="small"
               className="hud skill-card"
               title={
-                    <Space wrap>
+                <Space wrap>
                   <span>{s.name}</span>
                   {/* 照实显示版本号（legacy 技能为 v0）：与 CLI / REST 同一口径，回滚命令里的 --to 才对得上 */}
                   <Tag>{tr("skills.versionTag", { v: s.version ?? 0 })}</Tag>
@@ -265,7 +274,7 @@ export function SkillsView(): React.ReactElement {
                 </Space>
               }
               extra={
-                <Space size={4}>
+                <Space size={4} wrap>
                   <Button size="small" type="text" disabled={busyId === s.id} onClick={() => openEditor(s)}>{t("common.edit")}</Button>
                   <Button size="small" type="text" onClick={() => void exportSkill(s.id)}>{t("skills.export")}</Button>
                   <Tooltip title={t("skills.historyTip")}>
@@ -275,7 +284,7 @@ export function SkillsView(): React.ReactElement {
                       icon={<HistoryOutlined />}
                       aria-label={t("skills.historyTip")}
                       disabled={busyId === s.id}
-                      onClick={() => void openHistory(s.id, s.name)}
+                      onClick={() => openHistory(s.id, s.name)}
                     />
                   </Tooltip>
                   <Popconfirm title={t("skills.deleteConfirm")} onConfirm={() => void remove(s.id)}>
@@ -308,15 +317,14 @@ export function SkillsView(): React.ReactElement {
                 {t("skills.usage", { used: s.useCount ?? 0, ok: s.successCount ?? 0 })}
                 {s.source && s.source !== "manual" ? ` · ${s.source}` : ""}
               </div>
-              <details className="skill-details"><summary>{t("skills.dependencies")}</summary>
-                <div className="page-full-text">{[...(s.requiredTools ?? []), ...(s.dependencies ?? [])].join(" · ") || t("skills.dependenciesUnknown")}</div>
-              </details>
+              <SkillDependencies requiredTools={s.requiredTools} dependencies={s.dependencies} />
               <details className="skill-details"><summary>{t("skills.f.instructions")}</summary><div className="skill-instructions">{s.instructions}</div></details>
             </Card>
           ))}
         </div>
         {!loading && !resource.error && filter.enabled && !members.loading && !members.error && (filter.selection === "all" || members.hasData) && shownSkills.length === 0 && (
-          <BrandEmpty description={search.trim() || filter.selection !== "all" ? t("ux.noResults") : t("skills.empty")} className="pane-empty" />
+          <BrandEmpty description={!skills.length ? t("skills.empty") : filter.selection !== "all" && !members.data?.size
+            ? t("skills.noMembers") : keyword ? t("ux.noResults") : t("skills.noApplicable")} className="pane-empty" />
         )}
       </Spin>
 
@@ -347,7 +355,7 @@ export function SkillsView(): React.ReactElement {
                   type="link"
                   icon={<HistoryOutlined />}
                   disabled={busyId === d.id}
-                  onClick={() => void openHistory(d.id, d.id)}
+                  onClick={() => openHistory(d.id, d.id)}
                 >
                   {t("skills.historyTip")}
                 </Button>
@@ -358,80 +366,49 @@ export function SkillsView(): React.ReactElement {
       </Card>
 
       <Modal
+        className="skill-history"
         open={historyFor !== null}
-        title={
-          historyFor
-            ? tr("skills.historyTitle", { name: historyFor.name })
-            : t("skills.historyTip")
-        }
+        title={historyFor ? t("skills.historyTitle", { name: historyFor.name }) : t("skills.historyTip")}
         footer={null}
         width={760}
-        onCancel={() => { ++historySequence.current; setHistoryFor(null); }}
+        onCancel={() => setHistoryFor(null)}
         destroyOnHidden
       >
-        <PageToolbar><Button aria-label={t("common.refresh")} disabled={historyLoading} onClick={() => { if (historyFor) void openHistory(historyFor.id, historyFor.name); }}>{t("common.refresh")}</Button></PageToolbar>
-        <ReadState loading={historyLoading} hasData={historyHasSnapshot} error={historyError} onRetry={historyFor ? () => void openHistory(historyFor.id, historyFor.name) : undefined} />
-        {history.length === 0 ? (
-          historyHasSnapshot && !historyLoading && !historyError && <BrandEmpty description={t("skills.historyEmpty")} />
-        ) : (
-          <Table<SkillHistoryRow>
-            size="small"
-            rowKey="version"
-            dataSource={history}
-            pagination={false}
-            columns={[
-              {
-                title: t("skills.colVersion"),
-                dataIndex: "version",
-                width: 110,
-                render: (v: number) => (
-                  <Space size={4}>
-                    <Tag color={v === historyCurrent ? "blue" : "default"}>
-                      {tr("skills.versionTag", { v })}
-                    </Tag>
-                    {v === historyCurrent && <Tag color="blue">{t("skills.currentVersion")}</Tag>}
-                  </Space>
-                ),
-              },
-              {
-                title: t("skills.instructionsPreview"),
-                key: "instructions",
-                render: (_, r) => (
-                  <Space orientation="vertical" size={0}>
-                    <span>
-                      <b>{r.name}</b>
-                      {scopeTag(r)}
-                      {r.description && <span className="dim"> · {r.description}</span>}
-                    </span>
-                    {/* 每版写了什么：名字各版相同，光看名字无从选回滚目标 */}
-                    <span className="memory-body">{r.instructions.slice(0, 200)}</span>
-                    <span className="dim">{[...(r.requiredTools ?? []), ...(r.dependencies ?? [])].join(" · ")}</span>
-                  </Space>
-                ),
-              },
-              {
-                key: "ops",
-                width: 160,
-                render: (_, r) =>
-                  r.version === historyCurrent ? null : (
-                    <Popconfirm
-                      title={tr("skills.rollbackConfirm", { to: r.version })}
-                      onConfirm={() => rollback(historyFor?.id ?? "", r.version)}
-                    >
-                      <Button
-                        size="small"
-                        type="link"
-                        icon={<ReloadOutlined />}
-                        disabled={historyLoading || Boolean(historyError) || busyId === historyFor?.id}
-                      >
-                        {t("skills.rollbackTip")}
-                      </Button>
-                    </Popconfirm>
-                  ),
-              },
-            ]}
-          />
-        )}
+        <PageToolbar>
+          <Button aria-label={t("common.refresh")} disabled={versions.loading || busyId === historyFor?.id}
+            onClick={() => void versions.refresh()}>{t("common.refresh")}</Button>
+          {versions.data?.deleted && <Tag color="red">{t("skills.deletedBadge")}</Tag>}
+          <span className="mono dim">{historyFor?.id}</span>
+          <Pagination size="small" simple={{ readOnly: true }} hideOnSinglePage showSizeChanger={false}
+            current={page} pageSize={HISTORY_PAGE_SIZE} total={history.length} onChange={setHistoryPage} />
+        </PageToolbar>
+        <ReadState loading={versions.loading} hasData={versions.hasData} error={versions.error} onRetry={() => void versions.refresh()} />
+        {versions.hasData && !versions.loading && !versions.error && !history.length && <BrandEmpty description={t("skills.historyEmpty")} />}
+        {history.slice(Math.max(0, pageEnd - HISTORY_PAGE_SIZE), pageEnd).reverse().map((row) => (
+          <article key={row.version} className="skill-history-row">
+            <div className="skill-history-header">
+              <Tag color={row.version === versions.data?.current ? "blue" : "default"}>{t("skills.versionTag", { v: row.version })}</Tag>
+              <b>{row.name}</b>
+              {scopeTag(row)}
+              {row.version === versions.data?.current ? <Tag color="blue">{t("skills.currentVersion")}</Tag> : (
+                <Popconfirm title={t("skills.rollbackConfirm", { to: row.version })} onConfirm={() => rollback(row.version)}>
+                  <Button size="small" type="link" icon={<ReloadOutlined />}
+                    disabled={versions.loading || Boolean(versions.error) || busyId !== null}>
+                    {t("skills.rollbackTip")}
+                  </Button>
+                </Popconfirm>
+              )}
+            </div>
+            {row.description && <div className="dim">{row.description}</div>}
+            <div>{t("skills.applyLabel")}{row.agents?.length ? row.agents.join(" · ") : t("skills.allAgents")}</div>
+            {row.triggers?.length > 0 && <div>{t("skills.triggerLabel")}{row.triggers.join(" · ")}</div>}
+            <SkillDependencies requiredTools={row.requiredTools} dependencies={row.dependencies} />
+            <details className="skill-details">
+              <summary>{t("skills.fullInstructions")}</summary>
+              <div className="skill-instructions">{row.instructions}</div>
+            </details>
+          </article>
+        ))}
       </Modal>
 
       <Modal

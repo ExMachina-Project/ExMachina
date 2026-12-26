@@ -41,10 +41,17 @@
 .ledger-evidence { flex: 1 1 160px; min-width: 0; }
 .ledger-evidence-source { flex-basis: 100%; min-width: 0; color: var(--muted); }
 .ledger-evidence-source pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow-y: auto; }
-.skills-pane .skill-card .ant-card-head { flex-wrap: wrap; }
-.skills-pane .skill-card .ant-card-head-title { white-space: normal; overflow-wrap: anywhere; }
-.skills-pane :is(.skill-line, .skill-instructions, .ant-card-head .ant-space) { overflow-wrap: anywhere; }
-.skills-pane .skill-details { max-width: 100%; }
+.skills-pane .skill-card .ant-card-head-wrapper { flex-wrap: wrap; gap: 6px; padding-block: 6px; }
+.skills-pane .skill-card .ant-card-head-title { flex-basis: 140px; min-width: 0; white-space: normal; }
+.skills-pane .skill-card .ant-card-extra { max-width: 100%; margin-inline-start: 0; }
+.skills-pane :is(.skill-card, .skill-line, .ant-space-item), .skill-history { min-width: 0; overflow-wrap: anywhere; }
+.skills-pane :is(.skill-line, .skill-card) .ant-tag { max-width: 100%; white-space: normal; }
+.skill-history .ant-modal-title { padding-inline-end: 26px; }
+.skill-history .page-toolbar { justify-content: space-between; }
+.skill-history-row { padding-block: 12px; border-top: 1px solid var(--line); }
+.skill-history-header { display: flex; gap: 4px 8px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }
+.skill-history-header .ant-btn { margin-inline-start: auto; }
+:is(.skills-pane, .skill-history) .skill-details summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .scope-managed-page :is(.ant-table-cell, .ant-card-head-title) { overflow-wrap: anywhere; }
 .directory-selected { outline: 1px solid var(--accent); outline-offset: 2px; }
 .scope-managed-page details > summary, .ledger-pane details > summary, .graph-node-list > summary { cursor: pointer; }
@@ -101,6 +108,5 @@
   .page-head-scoped .page-actions { justify-content: flex-start; width: 100%; }
   .page-head-scoped .page-actions > :is(.operation-filter, .resource-picker) { flex: 1 1 160px; }
   .ledger-pane .ledger-wrap .ant-card .ant-card-body { max-height: none; overflow-y: visible; }
-  .skills-pane .ant-card-head-wrapper { align-items: flex-start; flex-wrap: wrap; gap: 8px; padding: 8px 0; }
-  .skills-pane .skill-card .ant-card-head-title { flex-basis: 160px; }
+  .skills-pane .ant-card-head-wrapper { align-items: flex-start; }
 }
