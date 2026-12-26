@@ -54,6 +54,10 @@ impl Fixture {
     }
 
     async fn request(&self, method: Method, path: &str, value: Value) -> (StatusCode, Value) {
+        self.raw_request(method, path, value.to_string()).await
+    }
+
+    async fn raw_request(&self, method: Method, path: &str, json: String) -> (StatusCode, Value) {
         let response = self
             .app
             .clone()
@@ -63,13 +67,13 @@ impl Fixture {
                     .uri(path)
                     .header("x-auth-key", "synthetic-compaction-key")
                     .header("content-type", "application/json")
-                    .body(Body::from(value.to_string()))
+                    .body(Body::from(json))
                     .unwrap(),
             )
             .await
             .unwrap();
         let status = response.status();
-        let bytes = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        let bytes = to_bytes(response.into_body(), 5_000_000).await.unwrap();
         let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
             json!({
                 "message":String::from_utf8_lossy(&bytes)
@@ -95,8 +99,12 @@ async fn compaction_api_valid_override_stays_closed_until_runtime_is_ready() {
     let before = f.config_bytes();
     let snapshot = f.core.config();
     for trigger in [
+        json!({"mode":"context","ratio":0.10}),
         json!({"mode":"context","ratio":0.65}),
+        json!({"mode":"context","ratio":0.95}),
+        json!({"mode":"turns","every":1}),
         json!({"mode":"turns","every":8}),
+        json!({"mode":"turns","every":exm_core::config::MAX_COMPACTION_TURNS}),
     ] {
         let (status, body) = f
             .request(
@@ -121,35 +129,21 @@ async fn compaction_api_invalid_shape_identity_and_window_never_publish() {
     let f = Fixture::new();
     let before = f.config_bytes();
     let snapshot = f.core.config();
-    for (models, expected) in [
-        (
-            json!([{"model":"team/chat","compactionTrigger":null}]),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        ),
-        (
-            json!([{"model":"team/chat","compactionTrigger":{"mode":"turns","every":0}}]),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        ),
-        (
-            json!([{"model":"team/chat","compactionTrigger":{"mode":"context","ratio":0.65,"every":8}}]),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        ),
-        (
-            json!([{"model":"team/chat","compactionTrigger":{"mode":"unknown"}}]),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        ),
-        (
-            json!([{"model":"team/chat","contextWindow":0,"compactionTrigger":{"mode":"context","ratio":0.65}}]),
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            json!([{"model":"team/chat"},{"model":" team/chat "}]),
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            json!([{"model":" ","compactionTrigger":{"mode":"inherit"}}]),
-            StatusCode::BAD_REQUEST,
-        ),
+    // 网关 normalize_rejection 将字段提取失败统一映射为 JSON 400。
+    for models in [
+        json!([{"model":"team/chat","compactionTrigger":null}]),
+        json!([{"model":"team/chat","compactionTrigger":["turns",8]}]),
+        json!([{"model":"team/chat","compactionTrigger":{"mode":"context","ratio":0.099}}]),
+        json!([{"model":"team/chat","compactionTrigger":{"mode":"context","ratio":0.951}}]),
+        json!([{"model":"team/chat","compactionTrigger":{"mode":"turns","every":exm_core::config::MAX_COMPACTION_TURNS + 1}}]),
+        json!([{"model":"team/chat","compactionTrigger":{"mode":"turns","every":0}}]),
+        json!([{"model":"team/chat","compactionTrigger":{"mode":"context","ratio":0.65,"every":8}}]),
+        json!([{"model":"team/chat","compactionTrigger":{"mode":"unknown"}}]),
+        json!([{"model":"team/chat","contextWindow":0,"compactionTrigger":{"mode":"context","ratio":0.65}}]),
+        json!([{"model":"team/chat"},{"model":" team/chat "}]),
+        json!([{"model":" ","compactionTrigger":{"mode":"inherit"}}]),
+        json!([{"model":" team/chat ","compactionTrigger":{"mode":"inherit"}}]),
+        json!([{"model":"other/chat","compactionTrigger":{"mode":"context","ratio":0.65}}]),
     ] {
         let (status, body) = f
             .request(
@@ -158,7 +152,22 @@ async fn compaction_api_invalid_shape_identity_and_window_never_publish() {
                 json!({"id":"active","expectedRevision":snapshot.llm_profiles[0].revision,"models":models}),
             )
             .await;
-        assert_eq!(status, expected, "{body}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(Arc::ptr_eq(&snapshot, &f.core.config()));
+        assert_eq!(f.config_bytes(), before);
+    }
+    for trigger in [
+        r#"{"mode":"inherit","mode":"turns","every":8}"#,
+        r#"{"mode":"turns","every":0,"every":8}"#,
+        r#"{"mode":"turns","every":18446744073709551616}"#,
+        r#"{"mode":"context","ratio":1e400}"#,
+    ] {
+        let revision = &snapshot.llm_profiles[0].revision;
+        let raw = format!(
+            r#"{{"id":"active","expectedRevision":"{revision}","models":[{{"model":"team/chat","compactionTrigger":{trigger}}}]}}"#
+        );
+        let (status, body) = f.raw_request(Method::POST, "/api/llm/profiles", raw).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(Arc::ptr_eq(&snapshot, &f.core.config()));
         assert_eq!(f.config_bytes(), before);
     }
@@ -167,7 +176,8 @@ async fn compaction_api_invalid_shape_identity_and_window_never_publish() {
 #[tokio::test]
 async fn compaction_api_inherit_and_legacy_updates_keep_active_profile_and_keys() {
     let f = Fixture::new();
-    let original = f.core.config().llm_profiles[0].clone();
+    let before = f.core.config();
+    let original = before.llm_profiles[0].clone();
     for model in [
         json!({"model":"team/chat"}),
         json!({"model":"team/chat","compactionTrigger":{"mode":"inherit"}}),
@@ -183,6 +193,10 @@ async fn compaction_api_inherit_and_legacy_updates_keep_active_profile_and_keys(
         assert_eq!(status, StatusCode::OK, "{body}");
         let config = f.core.config();
         assert_eq!(config.active_profile, "active");
+        assert_eq!(
+            serde_json::to_value(&config.llm).unwrap(),
+            serde_json::to_value(&before.llm).unwrap()
+        );
         assert_eq!(config.llm_profiles[0].api_key, original.api_key);
         assert_eq!(config.llm_profiles[0].api_keys, original.api_keys);
         assert_eq!(config.llm_profiles[0].models[0].compaction_trigger, None);
@@ -199,6 +213,33 @@ async fn compaction_api_inherit_and_legacy_updates_keep_active_profile_and_keys(
             .get("compactionTrigger")
             .is_none());
     }
+}
+
+#[tokio::test]
+async fn compaction_api_non_active_catalog_keeps_explicit_pool_entries_and_other_profiles() {
+    let f = Fixture::new();
+    let before = f.core.config();
+    let (status, created) = f.request(Method::POST, "/api/llm/profiles", json!({
+        "id":"other", "baseUrl":"http://fixture.invalid", "model":"team/chat",
+        "apiKey":"synthetic-other", "apiKeys":["synthetic-other", "synthetic-spare"],
+        "models":[{"model":"team/chat","contextWindow":20000},{"model":"other/chat","audio":true}]
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let original = f.core.config().llm_profiles[1].clone();
+    assert_eq!(original.api_keys.len(), 2);
+    let (status, saved) = f.request(Method::POST, "/api/llm/profiles", json!({
+        "id":"other", "expectedRevision":created["revision"],
+        "models":[{"model":"team/chat","compactionTrigger":{"mode":"inherit"}},{"model":"other/chat"}]
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let config = f.core.config();
+    assert_eq!(config.active_profile, before.active_profile);
+    assert_eq!(config.llm_profiles[0], before.llm_profiles[0]);
+    assert_eq!(config.llm_profiles[1], original);
+    assert_eq!(saved["revision"], original.revision);
+    let reloaded = ExmConfig::load_readonly(&f.root);
+    assert_eq!(reloaded.llm_profiles[1].api_keys, original.api_keys);
+    assert_eq!(reloaded.llm_profiles[1].models, original.models);
 }
 
 #[tokio::test]
@@ -225,7 +266,9 @@ async fn compaction_api_openapi_declares_closed_parameters_and_unavailable_respo
     let responses = &api["paths"]["/api/llm/profiles"]["post"]["responses"];
     assert!(responses.get("409").is_some());
     assert!(responses.get("501").is_some());
-    assert!(responses.get("422").is_some());
+    assert!(responses.get("503").is_some());
+    assert!(responses.get("400").is_some());
+    assert!(responses.get("422").is_none());
     for name in ["LlmProfile", "LlmProfileSaved"] {
         assert!(schemas[name]["required"]
             .as_array()

@@ -159,7 +159,7 @@ pub(super) fn schemas() -> Value {
         }},
         "LlmIdentityInput":{"type":"object","properties":{"id":optional_string,"baseUrl":optional_string,"apiFormat":nullable(format.clone()),"model":optional_string,"clientIdentity":nullable(reference("ClientIdentity"))}},
         "CompactionTrigger": {
-            "description":"模型级例行条件。省略保留，显式inherit清除，null/混合字段拒绝。当前未声明运行时支持，显式覆盖在保存前以501拒绝；不能据此推断已生效。",
+            "description":"模型级例行条件。省略保留，显式inherit清除，null/混合字段拒绝。写入覆盖需 /api/health 的 features 包含 model-compaction-trigger-v1，当前未声明，显式覆盖在保存前以501拒绝。",
             "oneOf":[
                 {"type":"object","additionalProperties":false,"required":["mode"],"properties":{"mode":{"const":"inherit"}}},
                 {"type":"object","additionalProperties":false,"required":["mode","ratio"],"properties":{"mode":{"const":"context"},"ratio":{"type":"number","minimum":0.10,"maximum":0.95}}},
@@ -169,6 +169,9 @@ pub(super) fn schemas() -> Value {
         },
         "ProfileModelInput": {
             "type": "object", "required": ["model"],
+            "description":"显式策略要求非空且无首尾空白的完整模型名。按上下文压缩时，合并同档案同模型的旧值后 contextWindow 必须为正。",
+            "if":{"required":["compactionTrigger"],"properties":{"compactionTrigger":{"properties":{"mode":{"const":"context"}}}}},
+            "then":{"properties":{"contextWindow":{"minimum":1}}},
             "properties": {
                 "model": string, "vision": { "type": ["boolean","null"], "description":"省略或null保留同身份旧值；新项默认为false。" },
                 "audio": { "type": ["boolean","null"], "description":"省略或null保留同身份旧值；新项默认为false。" },

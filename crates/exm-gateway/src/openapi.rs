@@ -323,7 +323,7 @@ pub fn endpoints() -> Vec<Endpoint> {
         Endpoint::new("post", "/api/memory/graph/edits", "冻结对象与版本CAS的图纠错（不改来源正文，不调用模型）"),
         Endpoint::new("get", "/api/memory/graph/export", "显式管理范围内的完整引用闭包图备份（不同于旧来源JSONL）"),
         Endpoint::new("get", "/api/memory/graph/status", "冻结管理范围的当前来源待处理/领取/完成/失败计数；只读零提取"),
-        Endpoint::new("get", "/api/memory/graph/source/{id}", "冻结管理范围核对当前来源权限后读取明确原版本；只读零提取"),
+        Endpoint::new("get", "/api/memory/graph/source/:id", "冻结管理范围核对当前来源权限后读取明确原版本；只读零提取"),
         Endpoint::new("get", "/api/memory/graph/migration", "本地已登记隔离副本的只读预检与checkpoint；不接收文件路径"),
         Endpoint::new("post", "/api/memory/graph/migration", "明确副本ID/对象/版本/摘要的单批接纳、暂停、继续或显式重开；零模型调用"),
         Endpoint::new("post", "/api/memory/graph/reopen", "显式重开核验图提交状态（不重放变更或模型请求）"),
@@ -585,8 +585,9 @@ pub fn generate() -> Value {
         }
         if (ep.method, ep.path) == ("post", "/api/llm/profiles") {
             op["responses"]["409"] = error_response("读取版本缺失、过期或保存并发冲突；拒绝覆盖新配置，须显式重读，不自动重放");
-            op["responses"]["422"] = json!({"description":"JSON字段类型、空值或逐模型策略的闭合参数无效；未写入配置"});
+            op["responses"]["400"] = error_response("请求体、模型身份、窗口或逐模型策略参数无效，未写入配置");
             op["responses"]["501"] = error_response("逐模型触发运行时未就绪；显式覆盖未保存");
+            op["responses"]["503"] = error_response("设备配置或连接回收待核验，优先于版本冲突，禁止自动重放");
         }
         if let Some(req) = ep.request {
             op["requestBody"] = req;

@@ -145,10 +145,10 @@ fn profile_revision_matches(existing: Option<&LlmProfile>, body: &LlmProfileBody
 }
 
 fn validate_model_input(models: Option<&[ModelEntryBody]>) -> Result<(), &'static str> {
-    if models.is_some_and(|models| models.iter().any(|model| {
-        model.model.trim().is_empty() && model.compaction_trigger.is_some()
-    })) {
-        return Err("压缩策略必须绑定非空的完整模型身份");
+    for model in models.unwrap_or_default() {
+        if model.compaction_trigger.is_some() {
+            exm_core::config::validate_compaction_identity(&model.model)?;
+        }
     }
     Ok(())
 }
@@ -237,7 +237,11 @@ fn resolve_profile_input(existing: Option<&LlmProfile>, v: &LlmProfileBody) -> L
     // 重复首键收敛（Key 变两把修复）：污染数据形态是「主 Key == 池[0] 且来自 keep/掩码沿用」。
     // 仅当首键经沿用再现（非明文输入）且与主 Key 同串时剔除——用户明文输入与主 Key 同串
     // 是显式行为（比如故意放两把做热备），保留。
-    if !first_key_from_plain && api_keys.first().is_some_and(|k| *k == key) {
+    // 局部更新未提交密钥时完整保留旧池，包括用户显式录入的同值首键。
+    if (pool_intent_given || v.api_key.is_some())
+        && !first_key_from_plain
+        && api_keys.first().is_some_and(|k| *k == key)
+    {
         api_keys.remove(0);
     }
     // 模型清单：缺省沿用旧清单；提交时空值模型名剔除。默认模型若不在清单中自动补入（能力未标记）。
@@ -381,12 +385,21 @@ pub async fn save_profile(
     {
         return (StatusCode::BAD_REQUEST,Json(json!({"error":"模型目录最多 1000 项，模型名最多 256 字节，适用场景最多 2000 字符，用途最多 11 项"}))).into_response();
     }
+    // 仅修改目录时保留运行中生效的环境覆盖、默认模型和密钥池。
+    let connection_changed = existing.is_none_or(|old| {
+        old.base_url != profile.base_url
+            || old.api_key != profile.api_key
+            || old.api_keys != profile.api_keys
+            || old.api_format != profile.api_format
+            || old.client_identity != profile.client_identity
+            || old.model != profile.model
+    });
     if let Some(slot) = cfg.llm_profiles.iter_mut().find(|p| p.id == profile.id) {
         *slot = profile.clone();
     } else {
         cfg.llm_profiles.push(profile.clone());
     }
-    if cfg.active_profile == profile.id {
+    if cfg.active_profile == profile.id && connection_changed {
         // 与 activate_profile 同口径：清空键剔除 + 主 Key 补位 + 与主 Key 同串去重
         let mut keys: Vec<String> = profile
             .api_keys

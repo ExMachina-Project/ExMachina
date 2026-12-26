@@ -200,7 +200,7 @@ struct ConfigFile {
     computer: Option<ComputerUseConfig>,
     #[serde(default)]
     automation: Option<AutomationFile>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "compaction_trigger::deserialize_stored_profiles")]
     llm_profiles: Option<Vec<LlmProfileFile>>,
     #[serde(default)]
     active_profile: Option<String>,
@@ -829,7 +829,8 @@ impl ExmConfig {
     }
 
     fn save_with_durability(&self, durable: bool) -> anyhow::Result<()> {
-        self.validate_model_compaction()?;
+        // CLI 等直接保存入口也不能将未接线策略写入下一次无法启动的配置。
+        self.require_model_compaction_runtime()?;
         self.experiments.validate_context_policy()?;
         self.experiments.connection_fabric.validate()?;
         self.llm.client_identity.request_headers()?;

@@ -59,7 +59,24 @@ impl CompactionTrigger {
 
 impl<'de> Deserialize<'de> for CompactionTrigger {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = match TriggerInput::deserialize(deserializer)? {
+        // serde 的内部标签枚举也接受位置数组（例如 ["turns", 8]）。
+        // 两端契约只允许具名对象；直接转交 MapAccess，保留重复键校验。
+        struct TriggerObject;
+        impl<'de> serde::de::Visitor<'de> for TriggerObject {
+            type Value = TriggerInput;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("compactionTrigger 必须是对象")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                TriggerInput::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        let value = match deserializer.deserialize_map(TriggerObject)? {
             TriggerInput::Inherit {} => Self::Inherit,
             TriggerInput::Context { ratio } => Self::Context { ratio },
             TriggerInput::Turns { every } => Self::Turns { every },
@@ -86,38 +103,75 @@ pub(super) fn deserialize_stored_compaction_trigger<'de, D: Deserializer<'de>>(
     ))
 }
 
-/// 单条模型类型错误也不能使历史 infallible loader 丢失其余配置与鉴权。
-pub(super) fn deserialize_stored_models<'de, D: Deserializer<'de>>(
+/// 各行独立解码。某行字段重复或类型错误时仍保留其他档案、模型和鉴权，
+/// 同时留下不能用于启动、迁移或保存的拒绝标记。直接解码原文以保留重复键。
+fn stored_rows<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
     deserializer: D,
-) -> Result<Option<Vec<super::ModelEntry>>, D::Error> {
-    let value = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    invalid: fn() -> T,
+) -> Result<Option<Vec<T>>, D::Error> {
+    use serde_json::value::RawValue;
+    let value = Box::<RawValue>::deserialize(deserializer)?;
     if value.get() == "null" {
         return Ok(None);
     }
-    Ok(Some(serde_json::from_str(value.get()).unwrap_or_else(
-        |_| {
-            vec![super::ModelEntry {
-                compaction_trigger: Some(CompactionTrigger::Invalid),
-                ..Default::default()
-            }]
-        },
-    )))
+    let rows = match serde_json::from_str::<Vec<&RawValue>>(value.get()) {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|row| {
+                if row.get().starts_with('{') {
+                    serde_json::from_str(row.get()).unwrap_or_else(|_| invalid())
+                } else {
+                    invalid()
+                }
+            })
+            .collect(),
+        Err(_) => vec![invalid()],
+    };
+    Ok(Some(rows))
+}
+
+fn invalid_model() -> super::ModelEntry {
+    super::ModelEntry {
+        compaction_trigger: Some(CompactionTrigger::Invalid),
+        ..Default::default()
+    }
+}
+
+pub(super) fn deserialize_stored_models<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<super::ModelEntry>>, D::Error> {
+    stored_rows(deserializer, invalid_model)
+}
+
+pub(super) fn deserialize_stored_profiles<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<super::LlmProfileFile>>, D::Error> {
+    stored_rows(deserializer, || super::LlmProfileFile {
+        models: Some(vec![invalid_model()]),
+        ..Default::default()
+    })
+}
+
+/// 显式策略必须在清理空行、去掉空白之前核验完整模型名，避免绑定到另一行。
+pub fn validate_compaction_identity(model: &str) -> Result<(), &'static str> {
+    if model.trim().is_empty() {
+        return Err("压缩策略必须绑定非空的完整模型身份");
+    }
+    if model != model.trim() {
+        return Err("压缩策略的模型身份不能包含首尾空白");
+    }
+    Ok(())
 }
 
 /// 完整模型名在一个档案内唯一；不同档案可有同名模型，不能跨档案继承。
 pub fn validate_compaction_models(models: &[super::ModelEntry]) -> Result<(), &'static str> {
     let mut names = std::collections::HashSet::new();
     for model in models {
-        if model.model.trim().is_empty() && model.compaction_trigger.is_some() {
-            return Err("压缩策略必须绑定非空的完整模型身份");
-        }
-        if model.compaction_trigger.is_some() && model.model != model.model.trim() {
-            return Err("压缩策略的模型身份不能包含首尾空白");
-        }
         if !names.insert(model.model.trim()) {
             return Err("模型目录含重复模型身份");
         }
         if let Some(trigger) = model.compaction_trigger {
+            validate_compaction_identity(&model.model)?;
             trigger.validate_for_window(model.context_window)?;
         }
     }
@@ -241,6 +295,9 @@ mod tests {
         for value in [
             json!(null),
             json!({}),
+            json!(["inherit"]),
+            json!(["context", 0.65]),
+            json!(["turns", 8]),
             json!({"mode":"other"}),
             json!({"mode":"inherit","ratio":0.6}),
             json!({"mode":"context","ratio":0.6,"every":8}),
@@ -369,6 +426,42 @@ mod tests {
     }
 
     #[test]
+    fn compaction_trigger_invalid_rows_preserve_other_profiles_and_block_rewrite() {
+        let root = TempRoot::new();
+        let directory = root.path().join(".exmachina");
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("config.json");
+        let original = r#"{
+            "configVersion":3, "maxConcurrency":7,
+            "security":{"authKey":"synthetic-config-auth"},
+            "llmProfiles":[
+                {"id":"first","models":[{"model":"team/chat"},{"model":"broken","model":"same"}]},
+                {"id":"second","models":[],"models":[{"model":"team/chat"}]},
+                {"id":"third","models":[{"model":"team/chat","vision":true}]}
+            ]
+        }"#;
+        std::fs::write(&path, original).unwrap();
+        let decoded: super::super::ConfigFile = serde_json::from_str(original).unwrap();
+        assert_eq!(
+            decoded.security.unwrap().auth_key.as_deref(),
+            Some("synthetic-config-auth")
+        );
+        let config = ExmConfig::load(root.path());
+        assert_eq!(config.max_concurrency, 7);
+        assert_eq!(config.llm_profiles.len(), 3);
+        let first = &config.llm_profiles[0].models;
+        assert_eq!(first[0].model, "team/chat");
+        assert_eq!(
+            first[1].compaction_trigger,
+            Some(CompactionTrigger::Invalid)
+        );
+        assert!(validate_compaction_models(&config.llm_profiles[1].models).is_err());
+        assert!(config.llm_profiles[2].models[0].vision);
+        assert!(config.save().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
     fn compaction_trigger_duplicate_identity_is_local_to_a_profile() {
         let models = |name: &str| {
             vec![ModelEntry {
@@ -405,6 +498,11 @@ mod tests {
         let data = config.data_dir.clone();
         let file = config.config_path.clone();
         assert!(!data.exists() && !file.exists());
+        assert!(config
+            .save()
+            .unwrap_err()
+            .to_string()
+            .contains("compaction_trigger_unavailable"));
         let error = match crate::Core::with_config(config) {
             Ok(_) => panic!("unavailable trigger was accepted"),
             Err(error) => error,
