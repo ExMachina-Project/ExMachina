@@ -12,6 +12,7 @@ use crate::store::Store;
 use crate::types::{ChatMessage, MessageRole, Session};
 use std::sync::Arc;
 
+pub mod progress;
 pub mod trigger;
 
 /// LLM 协议消息（provider 层）：压缩调用使用

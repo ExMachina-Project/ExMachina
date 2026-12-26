@@ -1,4 +1,7 @@
 //! 全部夹具使用一次性数据根；不打开真实会话、不调用模型或改进度复选框。
+#[path = "history_tests.rs"]
+mod history_tests;
+
 use super::*;
 use crate::types::{Session, SpeechTag, Statement};
 use serde_json::{json, Value};

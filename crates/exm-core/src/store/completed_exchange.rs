@@ -47,6 +47,38 @@ pub(super) struct CompletedExchange {
     prior_history: Option<String>,
 }
 
+/// 一次完整读取只建立一份引用索引，历史视图不按每份快照反复扫描整段原文。
+pub(super) struct EvidenceRows<'a> {
+    session: &'a str,
+    rows: &'a [ChatMessage],
+    positions: BTreeMap<&'a str, usize>,
+}
+
+impl<'a> EvidenceRows<'a> {
+    pub(super) fn new(session: &'a str, rows: &'a [ChatMessage]) -> Result<Self> {
+        let mut positions = BTreeMap::new();
+        for (index, row) in rows.iter().enumerate() {
+            ensure!(
+                row.session_id == session && positions.insert(row.id.as_str(), index).is_none(),
+                "完整问答原文跨会话或消息身份重复"
+            );
+        }
+        Ok(Self {
+            session,
+            rows,
+            positions,
+        })
+    }
+
+    fn position(&self, id: &str, before: usize) -> Result<usize> {
+        self.positions
+            .get(id)
+            .copied()
+            .filter(|index| *index < before)
+            .context("完整问答原消息不在该快照前缀内")
+    }
+}
+
 impl CompletedExchange {
     pub(super) fn attempt_id(&self) -> &str {
         &self.attempt_id
@@ -93,22 +125,24 @@ impl CompletedExchange {
     }
 
     pub(super) fn verify_rows(&self, snapshot: &TurnSnapshot, rows: &[ChatMessage]) -> Result<()> {
-        self.validate(snapshot)?;
         let rows = rows
             .get(..snapshot.message_count)
             .context("完整问答所需的原文前缀缺失")?;
-        let mut positions = BTreeMap::new();
-        for (index, row) in rows.iter().enumerate() {
-            ensure!(
-                row.session_id == snapshot.session_id
-                    && positions.insert(row.id.as_str(), index).is_none(),
-                "完整问答原文跨会话或消息身份重复"
-            );
-        }
-        let reply = *positions
-            .get(self.reply_id.as_str())
-            .context("最终答复原文缺失")?;
-        let message = &rows[reply];
+        self.verify_index(snapshot, &EvidenceRows::new(&snapshot.session_id, rows)?)
+    }
+
+    pub(super) fn verify_index(
+        &self,
+        snapshot: &TurnSnapshot,
+        index: &EvidenceRows<'_>,
+    ) -> Result<()> {
+        self.validate(snapshot)?;
+        ensure!(
+            index.session == snapshot.session_id && snapshot.message_count <= index.rows.len(),
+            "完整问答索引与快照原会话或消息前缀不符"
+        );
+        let reply = index.position(&self.reply_id, snapshot.message_count)?;
+        let message = &index.rows[reply];
         ensure!(
             reply >= self.before
                 && matches!(message.role, MessageRole::Orchestrator | MessageRole::Unit)
@@ -117,12 +151,12 @@ impl CompletedExchange {
         );
         let mut previous_input = None;
         for input in &self.inputs {
-            let index = *positions.get(input.id.as_str()).context("原用户输入缺失")?;
-            let message = &rows[index];
+            let position = index.position(&input.id, snapshot.message_count)?;
+            let message = &index.rows[position];
             ensure!(
-                index >= self.before
-                    && previous_input.is_none_or(|previous| index > previous)
-                    && index < reply
+                position >= self.before
+                    && previous_input.is_none_or(|previous| position > previous)
+                    && position < reply
                     && input.kind.accepts(message)
                     && (!message.attachments.is_empty()
                         || message
@@ -131,7 +165,7 @@ impl CompletedExchange {
                             .any(|statement| !statement.text.trim().is_empty())),
                 "输入不是本次答复之前的有效用户或实际出队消息"
             );
-            previous_input = Some(index);
+            previous_input = Some(position);
         }
         Ok(())
     }

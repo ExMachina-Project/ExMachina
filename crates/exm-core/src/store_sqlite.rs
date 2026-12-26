@@ -111,6 +111,10 @@ pub struct SqliteStore {
     flow_locks: crate::store::channel_flow::FlowLocks,
 }
 
+#[cfg(test)]
+#[path = "store_sqlite/completion_history_tests.rs"]
+mod completion_history_tests;
+
 /// 旧库平滑升级：列不存在时补建（CREATE TABLE IF NOT EXISTS 不覆盖已存表结构）
 fn add_column_if_missing(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
     let exists: bool = conn
@@ -196,8 +200,13 @@ impl SqliteStore {
         let mut connection = self.conn.lock();
         let conn = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let migrated: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE k='migrated' AND v='1')", [], |r| r.get(0))?;
-        if migrated { return Ok(0); }
         let legacy = &self.fsdb;
+        // 已标migrated的库也不能忽略同根后来出现的受管周期后自动降级。
+        for collection in ["compaction_cycles", "compaction_cycle_receipts", "compaction_cycle_archives"] {
+            anyhow::ensure!(legacy.list_strict_bounded::<serde_json::Value>(collection, 16 * 1024, 1, 16 * 1024)?.is_empty(),
+                "SQLite尚不支持导入受管压缩周期；保留原存储并核验隔离副本");
+        }
+        if migrated { return Ok(0); }
         // 新轮次头、退休证据和待核验标记都不能按无证明的旧快照导入。
         for collection in ["turn_heads", "turn_head_receipts", "turn_retired_ids", "turn_recovery"] {
             anyhow::ensure!(legacy.list_strict_bounded::<serde_json::Value>(collection, 4096, 1, 4096)?.is_empty(),
@@ -1474,6 +1483,27 @@ impl SqliteStore {
 
     pub fn latest_turn_snapshot(&self, session_id: &str) -> Result<Option<TurnSnapshot>> {
         Ok(self.list_turn_snapshots(session_id)?.pop())
+    }
+
+    /// SQLite尚未持有完成问答的受管依据；不借FsDb视图、旧done或轮号推算。
+    /// 后续实现须在SQLite自身事务中绑定快照、来源和周期，当前明确失败关闭。
+    pub fn completed_exchange_history(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::compaction::progress::CompletionHistory> {
+        crate::store::ensure_history_ready(&self.fsdb, session_id)?;
+        Err(crate::compaction::progress::CompletionHistoryUnavailable::Backend.into())
+    }
+
+    pub fn initialize_compaction_cycle(&self, expected: &crate::compaction::progress::CompletionHistory)
+        -> Result<crate::compaction::progress::CompactionCycleProgress> {
+        crate::store::ensure_history_ready(&self.fsdb, expected.session_id())?;
+        Err(crate::compaction::progress::CompletionHistoryUnavailable::Backend.into())
+    }
+
+    pub fn compaction_cycle_progress(&self, session: &str) -> Result<crate::compaction::progress::CompactionCycleProgress> {
+        crate::store::ensure_history_ready(&self.fsdb, session)?;
+        Err(crate::compaction::progress::CompletionHistoryUnavailable::Backend.into())
     }
 
     pub fn prune_turn_snapshots_after(&self, session_id: &str, upto_turn: usize) -> Result<()> {

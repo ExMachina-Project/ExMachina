@@ -1,8 +1,13 @@
 //! 轮次文档最后发布。恢复时同一次严格枚举定位消息前缀、两个实验账本和文件检查点。
 //! 单写进程内锁序：投影 → 指令 → 消息 → 会话 → 用量；跨文件提交未确认时保留耐久屏障。
-use super::completed_exchange::{self, CompletedExchange, ExchangeStart, Observation};
+use super::completed_exchange::{
+    self, CompletedExchange, EvidenceRows, ExchangeStart, Observation,
+};
 use super::{session_source, Store};
 use crate::{
+    compaction::progress::{
+        CompletedSnapshot, CompletionHistory, CompletionHistoryUnavailable, CompletionScope,
+    },
     context_pruning::{digest, reference, ProjectionStore},
     fsdb::{sanitize, FsDb},
     instruction_memory::InstructionStore,
@@ -23,6 +28,8 @@ const HEAD_RECEIPTS: &str = "turn_head_receipts";
 const RECOVERY: &str = "turn_recovery";
 const RETIRED: &str = "turn_retired_ids";
 const MAX_TURN_BYTES: usize = 4 * 1024 * 1024;
+
+mod cycle;
 
 #[derive(Default)]
 pub(super) struct HistoryLocks {
@@ -85,6 +92,8 @@ struct TurnHead {
     base: Option<BranchBase>,
     manifest: String,
     retired: RetiredUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compaction_cycle: Option<String>,
 }
 
 impl TurnHead {
@@ -97,7 +106,17 @@ impl TurnHead {
             .into_iter()
             .map(|r| (&r.snapshot, &r.commit))
             .collect();
-        digest(&(session, entries, self.retired, &self.lineage, &self.base))
+        match &self.compaction_cycle {
+            Some(cycle) => digest(&(
+                session,
+                entries,
+                self.retired,
+                &self.lineage,
+                &self.base,
+                cycle,
+            )),
+            None => digest(&(session, entries, self.retired, &self.lineage, &self.base)),
+        }
     }
 
     fn empty() -> Self {
@@ -106,6 +125,7 @@ impl TurnHead {
             base: None,
             manifest: String::new(),
             retired: RetiredUsage::default(),
+            compaction_cycle: None,
         }
     }
 
@@ -121,6 +141,7 @@ impl TurnHead {
             Some(expected) => self.manifest(session, records)? == expected,
             None => {
                 self.lineage.is_none()
+                    && self.compaction_cycle.is_none()
                     && self.base.is_none()
                     && self.retired.prompt == 0
                     && self.retired.completion == 0
@@ -185,6 +206,8 @@ pub(crate) struct CheckpointSeal {
     summary_cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     completed_exchange: Option<CompletedExchange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compaction_cycle: Option<cycle::CycleState>,
 }
 
 /// 两个领域共享先预检、后发布的顺序；不以同一 ID 覆盖曾经保存的状态。
@@ -462,6 +485,9 @@ impl Store {
                 if let Some(completed) = &seal.completed_exchange {
                     completed.validate(snap)?;
                 }
+                if let Some(state) = &seal.compaction_cycle {
+                    state.validate(session)?;
+                }
             }
             records.push(record);
         }
@@ -538,6 +564,10 @@ impl Store {
         rows: &[crate::types::ChatMessage],
     ) -> Result<()> {
         let (records, head) = self.stored_turns(&source.id)?;
+        if let Some(state) = cycle::load(self, &source.id, &records)? {
+            state.verify_source(self, source, &head)?;
+            state.verify_summary(source)?;
+        }
         if head.base.is_some() || records.last().is_some_and(|record| record.seal.is_some()) {
             let domain = if cfg!(unix) {
                 self.registered_generation(source)?
@@ -618,6 +648,86 @@ impl Store {
 
     pub fn latest_turn_snapshot(&self, session: &str) -> Result<Option<TurnSnapshot>> {
         Ok(self.list_turn_snapshots(session)?.pop())
+    }
+
+    /// 只读核验显式完成问答。它不迁移旧历史、不发布周期或摘要、不授予执行权限。
+    /// 读取未知来源/未接分支时拒绝，不用旧done、轮号或消息数制造零进度。
+    pub fn completed_exchange_history(&self, session: &str) -> Result<CompletionHistory> {
+        let _messages = self.message_lock.lock();
+        let _ledger = self.ledger_lock.lock();
+        self.completed_exchange_history_locked(session)
+    }
+
+    fn completed_exchange_history_locked(&self, session: &str) -> Result<CompletionHistory> {
+        let source = self.get_session(session)?.context("完整问答原会话不存在")?;
+        self.check_session_binding(&source)?;
+        ensure!(
+            source.id == session
+                && source.archived_at.is_none()
+                && source.collaboration_id.is_none()
+                && (source.parent_session.is_none() || source.parent_upto.is_some()),
+            "归档或内部会话不是完整问答进度来源"
+        );
+        ensure!(cfg!(unix), CompletionHistoryUnavailable::Backend);
+        let (source_generation, domain) = self
+            .registered_generation(&source)?
+            .context(CompletionHistoryUnavailable::Source)?;
+        let (records, head) = self.stored_turns(session)?;
+        ensure!(
+            head.base.is_none() && source.parent_session.is_none(),
+            CompletionHistoryUnavailable::Inherited
+        );
+        let rows = self.context_source_messages(session)?;
+        head.verify_prefix(&records, &source, Some(&domain), &rows)?;
+        // 已发布head绑定最后完整前缀与每份seal的commit；各问答引用复用同一原文索引。
+        let index = EvidenceRows::new(session, &rows)?;
+        let binding = session_source::binding(&source)?;
+        let mut completed = Vec::new();
+        for record in &records {
+            if let Some(proof) = record
+                .seal
+                .as_ref()
+                .and_then(|seal| seal.completed_exchange.as_ref())
+            {
+                let seal = record.seal.as_ref().context("完整问答缺少原快照seal")?;
+                ensure!(
+                    seal.binding == binding && seal.history_domain.as_ref() == Some(&domain),
+                    "完整问答原来源或历史域不符"
+                );
+                proof.verify_index(&record.snapshot, &index)?;
+                completed.push(CompletedSnapshot {
+                    snapshot_id: record.snapshot.id.clone(),
+                    attempt_id: proof.attempt_id().into(),
+                    message_count: record.snapshot.message_count,
+                });
+            }
+        }
+        let history_version = self.history_version(session)?;
+        ensure!(
+            history_version.as_deref()
+                == (!head.manifest.is_empty()).then_some(head.manifest.as_str()),
+            "读取完成问答期间历史版本变化"
+        );
+        self.check_session_binding(&source)?;
+        ensure!(
+            self.registered_generation(&source)?
+                == Some((source_generation.clone(), domain.clone())),
+            "读取完成问答期间来源已换代"
+        );
+        CompletionHistory::verified(
+            CompletionScope {
+                storage_root: self.db.root().canonicalize()?,
+                session_id: session.into(),
+                source_generation,
+                history_domain: domain,
+                lineage: head.lineage,
+            },
+            history_version,
+            digest(&rows)?,
+            cycle::summary_version(&source)?,
+            completed,
+            records.is_empty() && rows.is_empty(),
+        )
     }
 
     pub(super) fn pending_checkpoint_refs(&self, session: &str) -> Result<Vec<String>> {
@@ -784,6 +894,7 @@ impl Store {
                 .as_mut()
                 .map_err(|_| anyhow::anyhow!("指令存储不可用"))?;
             let (previous, mut head) = self.stored_turns(session)?;
+            let cycle_state = cycle::load(self, session, &previous)?;
             self.require_active_media_source(session)?;
             let rows = self.context_source_messages(session)?;
             let snap = build(&previous, rows.len(), head.retired)?;
@@ -812,7 +923,8 @@ impl Store {
                             && snap.status == existing.snapshot.status
                             && snap.prompt_tokens == 0
                             && snap.completion_tokens == 0
-                            && snap.checkpoint_ids.is_empty(),
+                            && snap.checkpoint_ids.is_empty()
+                            && seal.compaction_cycle == cycle_state,
                         "问答尝试已经收束，不能改绑新答复或重复推进历史"
                     );
                     existing.verify_prefix(
@@ -854,7 +966,8 @@ impl Store {
             );
             ensure!(
                 sealed
-                    || (head.base.is_none()
+                    || (cycle_state.is_none()
+                        && head.base.is_none()
                         && previous.last().is_none_or(|last| last.seal.is_none())),
                 "已受管的历史不能追加无证明的旧轮次"
             );
@@ -899,6 +1012,10 @@ impl Store {
             let projections = projection.prepare_checkpoint(session, &snap.id)?;
             let seal = if sealed {
                 let source = source.context("原会话不存在")?;
+                if let Some(state) = &cycle_state {
+                    state.verify_source(self, &source, &head)?;
+                    state.verify_summary(&source)?;
+                }
                 let history_domain = if cfg!(unix) {
                     self.registered_generation(&source)?
                         .map(|(_, history)| history)
@@ -921,6 +1038,7 @@ impl Store {
                     summary_upto: source.summary_upto,
                     summary_cursor: source.summary_cursor,
                     completed_exchange: completed,
+                    compaction_cycle: cycle_state,
                 })
             } else {
                 None
@@ -1016,13 +1134,19 @@ impl Store {
 
     pub fn prune_turn_snapshots_after(&self, session: &str, turn: usize) -> Result<()> {
         let _messages = self.message_lock.lock();
+        let _ledger = self.ledger_lock.lock();
         let (mut records, head) = self.stored_turns(session)?;
+        let current_cycle = cycle::load(self, session, &records)?;
         if turn >= records.len() {
             return Ok(());
         }
         let later: Vec<_> = records.drain(turn..).rev().map(|r| r.snapshot).collect();
-        let head = Self::trimmed_head(session, &records, &later, head)?;
+        let mut head = Self::trimmed_head(session, &records, &later, head)?;
+        let cycle = cycle::prepare_trim(current_cycle, &head)?;
+        cycle::bind_head(&mut head, cycle.as_ref())?;
+        head.manifest = head.manifest(session, &records)?;
         let trim = || {
+            cycle::publish(self, cycle.as_ref())?;
             self.remove_turns(&later)?;
             head.save(&self.db, session)
         };
@@ -1107,11 +1231,17 @@ impl Store {
             ensure!(
                 self.context_source_messages(&target)?.is_empty()
                     && self.stored_turns(&target)?.0.is_empty()
-                    && self.history_version(&target)?.is_none(),
+                    && self.history_version(&target)?.is_none()
+                    && cycle::load(self, &target, &[])?.is_none(),
                 "分支目标已有历史，不可覆盖"
             );
         }
         let (mut records, head) = self.stored_turns(session)?;
+        let current_cycle = cycle::load(self, session, &records)?;
+        if let Some(state) = &current_cycle {
+            state.verify_source(self, &current, &head)?;
+            state.verify_summary(&current)?;
+        }
         let selected = if turn == 0 {
             None
         } else {
@@ -1153,6 +1283,9 @@ impl Store {
             }
         }
         let is_fork = fork.is_some();
+        let restored_cycle = seal
+            .and_then(|seal| seal.compaction_cycle.as_ref())
+            .cloned();
         let restored = match fork {
             Some(branch) => branch,
             None => &mut current,
@@ -1192,12 +1325,31 @@ impl Store {
                     prefix,
                     domain,
                 });
+                // 尚未核验继承完成依据的分支保留显式未知状态，不借用父会话可消费周期。
+                let cycle = cycle::fork_unknown(
+                    self,
+                    restored,
+                    &head,
+                    current_cycle.as_ref(),
+                    restored_cycle.as_ref(),
+                )?;
+                cycle::publish(self, cycle.as_ref())?;
+                cycle::bind_head(&mut head, cycle.as_ref())?;
                 head.manifest = head.manifest(&target, &[])?;
                 head.save(&self.db, &target)
             })?;
             0
         } else {
-            let head = Self::trimmed_head(session, &records, &later, head)?;
+            let mut head = Self::trimmed_head(session, &records, &later, head)?;
+            let cycle = cycle::prepare_restore(
+                restored,
+                &head,
+                &records,
+                current_cycle.as_ref(),
+                restored_cycle.as_ref(),
+            )?;
+            cycle::bind_head(&mut head, cycle.as_ref())?;
+            head.manifest = head.manifest(session, &records)?;
             Self::turn_usage_delta(
                 self.active_turn_usage(session, head.retired)?,
                 records.iter().map(|r| &r.snapshot),
@@ -1206,6 +1358,7 @@ impl Store {
                 let archived = self.truncate_locked(session, messages, cursor, archive)?;
                 instruction.publish(instructions)?;
                 projection.publish(projections)?;
+                cycle::publish(self, cycle.as_ref())?;
                 self.remove_turns(&later)?;
                 head.save(&self.db, session)?;
                 self.put_session_with_source_generation(restored, true)?;

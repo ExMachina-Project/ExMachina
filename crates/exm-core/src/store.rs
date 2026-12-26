@@ -933,6 +933,7 @@ impl Store {
         cursor: Option<&str>,
     ) -> Result<()> {
         let _guard = self.ledger_lock.lock();
+        self.require_legacy_compaction(session_id)?;
         let mut session = match self.get_session(session_id)? {
             Some(s) => s,
             None => anyhow::bail!("会话不存在: {session_id}"),
