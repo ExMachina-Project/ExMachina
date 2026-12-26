@@ -764,7 +764,7 @@ mod tests {
         let uri = format!("/api/connections/{}/relations", software.connection_id());
         let before = tree_snapshot(&fixture.root);
         let registration = fixture.core.connection_registrations.snapshot();
-        let config = serde_json::to_value(fixture.core.config().as_ref()).unwrap();
+        let config = fixture.core.config();
         let request = json!({"connection":software,"action":"upsert","relation":relation,"expectedRevision":0});
         let (status, receipt) = fixture.put_relation(&uri, Some("relation-fixture-key"), request.clone(), &[]).await;
         assert_eq!(status, StatusCode::OK, "{receipt}");
@@ -795,7 +795,7 @@ mod tests {
         let (_, page) = fixture.get("/api/connections?limit=200", Some("relation-fixture-key")).await;
         assert!(page["records"].as_array().unwrap().iter().all(|row| row["relationsTotal"] == 0));
         assert_eq!(fixture.core.connection_registrations.snapshot(), registration);
-        assert_eq!(serde_json::to_value(fixture.core.config().as_ref()).unwrap(), config);
+        assert!(std::sync::Arc::ptr_eq(&fixture.core.config(), &config), "关系编辑不能发布新的配置快照");
         let unrelated = |files: Vec<(std::path::PathBuf, Vec<u8>)>| files.into_iter().filter(|(path, _)| {
             !path.starts_with("data/connection_relations") && !path.starts_with("data/dispatch_audit")
         }).collect::<Vec<_>>();
