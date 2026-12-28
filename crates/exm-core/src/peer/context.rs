@@ -224,6 +224,7 @@ impl PeerContext {
 }
 
 /// 包含自动模型分配/协调/执行/汇报，领取后任何错误或Drop都不退调用次数。
+#[cfg(all(test, unix))]
 pub(crate) async fn chat(provider: &dyn LlmProvider, request: ChatRequest) -> Result<ChatResponse> {
     chat_checked(provider, request, || Ok(())).await
 }

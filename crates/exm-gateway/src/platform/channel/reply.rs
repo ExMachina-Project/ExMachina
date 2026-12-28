@@ -959,7 +959,7 @@ mod inbound_download_tests {
             let (core, channel, destination, _dirs) = rig();
             let permit = begin_inbound_download(&core, Some(&destination)).unwrap();
             match mode {
-                "drop" => drop(permit),
+                "drop" => {}
                 "failure" => {
                     let wire = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
                     assert!(permit.read(&core, response(wire).await).await.is_none());
@@ -1399,7 +1399,7 @@ mod inbound_download_tests {
     }
 
     #[test]
-    fn 重置换绑CAS拒绝迟到旧绑定与流损坏_不覆盖后来会话() {
+    fn 重置换绑_cas拒绝迟到旧绑定与流损坏_不覆盖后来会话() {
         let (core, channel, input, _dirs) = rig();
         let original = input.original_session().unwrap();
         let replacement = core.create_session("later binding").unwrap();
@@ -1981,7 +1981,7 @@ mod inbound_download_tests {
     }
 
     #[test]
-    fn 入站分区同步是原快照CAS_改归属归档与后来分区都不可被覆盖() {
+    fn 入站分区同步是原快照_cas_改归属归档与后来分区都不可被覆盖() {
         for change in ["partition", "workspace", "group", "archive"] {
             let (core, channel, destination, _dirs) = rig();
             let original = destination.original_session().unwrap();

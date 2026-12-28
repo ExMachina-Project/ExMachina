@@ -15,6 +15,10 @@ use exm_core::memory::graph::{
     SourceDocument,
 };
 
+#[allow(
+    clippy::result_large_err,
+    reason = "Boundary validation returns the complete Axum rejection response to its handler."
+)]
 pub(crate) fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     require_admin_credential(state, headers)?;
     if [
@@ -35,6 +39,10 @@ pub(crate) fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(),
     Ok(())
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "Boundary validation returns the complete Axum rejection response to its handler."
+)]
 fn require_admin_credential(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     let cfg = state.core.config();
     if cfg.security.auth_key.trim().is_empty() {
@@ -155,6 +163,10 @@ fn repair_delivery_unconfirmed(committed: bool) -> Response {
 }
 
 /// 仅专用端点接收显式 workspace；普通管理读取、edit 和 TUI 不因此获得项目权限。
+#[allow(
+    clippy::result_large_err,
+    reason = "Boundary validation returns the complete Axum rejection response to its handler."
+)]
 fn repair_workspace(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
     require_admin_credential(state, headers).map_err(|response| {
         repair_rejection(

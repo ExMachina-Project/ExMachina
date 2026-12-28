@@ -393,7 +393,7 @@ fn recover和项目写核验均在最终发布前重验_不清真实未决写屏
 }
 
 #[tokio::test]
-async fn 无guard聊天拒绝_跨session_project_flow和exact_CAS不弱化_只读正文也须当前role() {
+async fn 无guard聊天拒绝_跨session_project_flow和exact_c_as不弱化_只读正文也须当前role() {
     let rig = Rig::new();
     let request = rig.control_request();
     assert_eq!(
@@ -480,7 +480,7 @@ fn unknown优先于嵌套撤权_不能误报肯定拒绝或可replay() {
 }
 
 #[tokio::test]
-async fn 未启用指令记忆时原来源ABA也拒绝旧平级派发_耐久stop不反转或续签source() {
+async fn 未启用指令记忆时原来源_aba也拒绝旧平级派发_耐久stop不反转或续签source() {
     for (phase, action, mode) in [
         (
             CommandAuditPhase::Started,

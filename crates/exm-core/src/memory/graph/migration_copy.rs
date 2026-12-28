@@ -72,6 +72,7 @@ impl GraphMigrationCopyCommand {
 impl GraphMigrationCopy {
     /// 此参数就是本地宿主的副本声明，不从管理登录或配置开启推导。不会替操作员
     /// 复制生产库；原数据目录、父子目录及链接集合均拒绝，持有独占副本进程lease。
+    #[cfg(unix)]
     pub fn open(active: &Path, copy: &Path) -> Result<Self> {
         let active = active.canonicalize()?;
         let root = copy
@@ -89,7 +90,6 @@ impl GraphMigrationCopy {
         );
         check_collections(&root, &active)?;
         ensure!(root.join("memory").is_dir(), "副本缺少旧memory集合");
-        #[cfg(unix)]
         let lease = {
             use std::os::{
                 fd::AsRawFd,
@@ -114,8 +114,6 @@ impl GraphMigrationCopy {
             }
             lease
         };
-        #[cfg(not(unix))]
-        let lease: std::fs::File = anyhow::bail!("当前平台没有隔离副本独占lease后端");
         let memory = MemoryStore::open(&root)?;
         Ok(Self {
             id: format!("copy-{}", uuid::Uuid::new_v4()),
@@ -128,6 +126,11 @@ impl GraphMigrationCopy {
             _lease: lease,
         })
     }
+    #[cfg(not(unix))]
+    pub fn open(_active: &Path, _copy: &Path) -> Result<Self> {
+        anyhow::bail!("当前平台没有隔离副本独占lease后端");
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }

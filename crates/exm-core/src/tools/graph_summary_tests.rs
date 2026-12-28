@@ -258,19 +258,20 @@ async fn 图summary完整回执仅在用量耐久后结算_未知与缺失计数
         assert!(result.ok, "原材料写入不回滚: {:?}", result.error);
         assert_eq!(f.probe.calls.load(Ordering::SeqCst), 1);
         assert_eq!(f.probe.reservations.load(Ordering::SeqCst), 1);
-        let finished = f.probe.finished.lock();
-        assert_eq!(finished.len(), 1);
-        assert_eq!(finished[0].is_some(), known);
-        if known {
-            assert_eq!(
-                finished[0],
-                Some(("summary/model".into(), Some(7), Some(3)))
-            );
+        {
+            let finished = f.probe.finished.lock();
+            assert_eq!(finished.len(), 1);
+            assert_eq!(finished[0].is_some(), known);
+            if known {
+                assert_eq!(
+                    finished[0],
+                    Some(("summary/model".into(), Some(7), Some(3)))
+                );
+            }
+            if block_ledger {
+                assert!(result.output.contains("用量提交待核验"));
+            }
         }
-        if block_ledger {
-            assert!(result.output.contains("用量提交待核验"));
-        }
-        drop(finished);
         assert_eq!(f.probe.drops.load(Ordering::SeqCst), 1);
         let counts = f.core.memory.graph_processing_counts(&ReadAll).unwrap();
         assert_eq!(counts.complete, usize::from(known));

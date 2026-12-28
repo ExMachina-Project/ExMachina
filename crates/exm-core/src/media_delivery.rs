@@ -21,7 +21,7 @@ pub use service::{
 pub const MEDIA_DELIVERY_VERSION: u16 = 1;
 pub const MAX_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,13 +188,17 @@ fn inspect_with_source(
         return Err(invalid());
     }
     // Dot/control directories are not an implicit materials-read grant.
+    let allowed_control_directory = [
+        ".exmachina/outbox/",
+        ".exmachina/screenshots/",
+        ".exmachina/mcp-images/",
+        ".exmachina/inbox/devices/",
+    ]
+    .iter()
+    .any(|prefix| path.starts_with(prefix))
+        || (inbound && path.starts_with(".exmachina/inbox/"));
     if parts.iter().skip(1).any(|name| name.starts_with('.'))
-        || (parts[0].starts_with('.')
-            && !path.starts_with(".exmachina/outbox/")
-            && !path.starts_with(".exmachina/screenshots/")
-            && !path.starts_with(".exmachina/mcp-images/")
-            && !path.starts_with(".exmachina/inbox/devices/")
-            && !(inbound && path.starts_with(".exmachina/inbox/")))
+        || (parts[0].starts_with('.') && !allowed_control_directory)
     {
         return Err(invalid());
     }

@@ -60,11 +60,14 @@ pub(crate) use custom::{
     interpolate, json_path, placeholder_names, shape_response, shape_truncate, urlencode,
 };
 #[allow(unused_imports)]
+#[cfg(unix)]
+pub(crate) use sandbox::bwrap_available;
+#[allow(unused_imports)]
 pub(crate) use sandbox::execute_shell_for_session;
 #[allow(unused_imports)]
-pub(crate) use sandbox::{build_shell_command, resolve_execution_cwd};
+pub(crate) use sandbox::ENV_ALLOW;
 #[allow(unused_imports)]
-pub(crate) use sandbox::{bwrap_available, ENV_ALLOW};
+pub(crate) use sandbox::{build_shell_command, resolve_execution_cwd};
 pub(crate) use terminal_jobs::put_terminal_job as persist_terminal_job;
 #[allow(unused_imports)]
 pub(crate) use web::strip_html;

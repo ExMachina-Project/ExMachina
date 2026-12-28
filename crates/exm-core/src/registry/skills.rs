@@ -42,8 +42,7 @@ impl LocalRegistry {
             coordination.commit(|| {
                 std::fs::rename(&old, &new)?;
                 #[cfg(test)]
-                coordination
-                    .barrier(super::skill_commit::SkillCommitBarrier::AfterDirectoryMove)?;
+                coordination.barrier(super::skill_commit::SkillCommitBarrier::DirectoryMove)?;
                 coordination.sync_directory(&parent.join("entities"))
             })?;
             return Ok(new);
@@ -803,11 +802,11 @@ impl LocalRegistry {
             &|| Ok(()),
             || {
                 #[cfg(test)]
-                coordination.barrier(super::skill_commit::SkillCommitBarrier::AfterMarker)?;
+                coordination.barrier(super::skill_commit::SkillCommitBarrier::Marker)?;
                 remove_skill_file_if_present(&legacy)?;
                 std::fs::remove_file(skill_dir.join("SKILL.md"))?;
                 #[cfg(test)]
-                coordination.barrier(super::skill_commit::SkillCommitBarrier::AfterLiveRemoval)?;
+                coordination.barrier(super::skill_commit::SkillCommitBarrier::LiveRemoval)?;
                 coordination.sync_directory(&skill_dir)
             },
         )?;
@@ -902,10 +901,10 @@ fn read_current_skill(dir: &Path, id: &str) -> anyhow::Result<Option<crate::type
                 {
                     return Ok(None)
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             }
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error),
     };
     anyhow::ensure!(skill.id == id, "原技能存储身份不符；不覆盖");
     Ok(Some(skill))
@@ -1628,7 +1627,7 @@ mod skills_dir_tests {
     }
 
     #[test]
-    fn 旧目录迁移不能只搬JSON_私域定义历史删除标记一并保留() {
+    fn 旧目录迁移不能只搬_json_私域定义历史删除标记一并保留() {
         let (reg, root) = mk_registry("migrate-whole-directory");
         let old = root.join("skills");
         mk_skill(&old, "legacy");
@@ -2002,7 +2001,7 @@ mod versioned_write_tests {
     }
 
     #[test]
-    fn 损坏或删除的标准技能不回退同id旧全局JSON_存储身份不允许冒充() {
+    fn 损坏或删除的标准技能不回退同id旧全局_json_存储身份不允许冒充() {
         let (reg, _root) = mk_registry("scope-no-fallback");
         let old = skill("same-id", "旧的全局正文不得复活。");
         let dir = reg.skills_dir().unwrap();

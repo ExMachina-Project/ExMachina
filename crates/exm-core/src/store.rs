@@ -27,9 +27,11 @@ mod service_owner;
 mod session_source;
 mod turn_history;
 pub(crate) use session_source::binding as session_binding;
+#[cfg(all(test, unix))]
+pub(crate) use turn_history::CheckpointSeal;
 pub use turn_history::TurnCommitUnconfirmed;
 pub(crate) use turn_history::{
-    check_snapshot_ref, ensure_history_ready, publish_history, validate_snapshot, CheckpointSeal,
+    check_snapshot_ref, ensure_history_ready, publish_history, validate_snapshot,
     PreparedCheckpoint,
 };
 pub(crate) use turn_history::{cycle, BranchBase};
@@ -291,7 +293,7 @@ impl Store {
                 Ok(size + serde_json::to_vec(row)?.len() + 1)
             })?;
         anyhow::ensure!(
-            size + serde_json::to_vec(record)?.len() + 1 <= 16 * 1024 * 1024,
+            size + serde_json::to_vec(record)?.len() < 16 * 1024 * 1024,
             "媒体耐久审计已达上限，不删除原证据继续外发"
         );
         self.db
@@ -344,7 +346,7 @@ impl Store {
                 Ok(size + serde_json::to_vec(event)?.len() + 1)
             })?;
         anyhow::ensure!(
-            size + serde_json::to_vec(event)?.len() + 1 <= 16 * 1024 * 1024,
+            size + serde_json::to_vec(event)?.len() < 16 * 1024 * 1024,
             "设备耐久审计已达上限，停止准入而非丢弃旧证据"
         );
         self.db
@@ -377,7 +379,7 @@ impl Store {
                 Ok(size + serde_json::to_vec(event)?.len() + 1)
             })?;
         anyhow::ensure!(
-            size + serde_json::to_vec(evidence)?.len() + 1 <= 16 * 1024 * 1024,
+            size + serde_json::to_vec(evidence)?.len() < 16 * 1024 * 1024,
             "审计日志已满；保留原始证据，不自动截断或修复"
         );
         // 先保存核验凭据，最后清除已逐项核实的完整集合；不逐条清零以免局部提交。
@@ -1380,6 +1382,7 @@ impl Store {
 
     /// 调用方已持指令协调锁；只持久这条人工原文，不重新进入指令接纳。
     /// 与普通追加、附件/过程回填、归档共用消息锁，防止完整重写吞掉修订来源。
+    #[cfg(test)]
     pub(crate) fn append_instruction_revision(
         &self,
         message: &ChatMessage,
@@ -2481,6 +2484,7 @@ impl Store {
     }
 
     /// 来源先于排空耐久留存；事件仅提供原会话显式所有权的兼容补充。
+    #[cfg(test)]
     pub(crate) fn media_artifact_sources(
         &self,
         session_id: &str,

@@ -6,14 +6,18 @@
 //! grant 与状态账本分开保存；授权锁内的同步准入回调只供操作服务登记发送边界，
 //! 不允许跨 await 持有锁。适配器真正发送/回调仍须消费撤销和取消（后续服务负责）。
 
+#[cfg(all(test, unix))]
 use super::capability::{
-    CapabilityAdmission, CapabilityAdmissionRequest, CapabilityDescriptor, CapabilityEffect,
-    CapabilityEvidenceClaim, CapabilityRole, CapabilitySnapshot, DataDestination, EvidenceOrigin,
-    HostCapabilityAuthorization, HostCapabilityEvidence,
+    CapabilityAdmission, CapabilityAdmissionRequest, CapabilityEvidenceClaim, CapabilitySnapshot,
+    EvidenceOrigin, HostCapabilityAuthorization, HostCapabilityEvidence,
 };
+use super::capability::{CapabilityDescriptor, CapabilityEffect, CapabilityRole, DataDestination};
 use super::identity::RegistrationBinding;
-use super::operation_state::{OperationAssociation, OperationIdentity};
+use super::operation_state::OperationAssociation;
+#[cfg(all(test, unix))]
+use super::operation_state::OperationIdentity;
 use super::registration_store::ConnectionRegistrationStore;
+#[cfg(all(test, unix))]
 use crate::execution_context::{ContextSource, ExecutionContext, ExecutionKind};
 use crate::fsdb::FsDb;
 use anyhow::{ensure, Context, Result};
@@ -98,6 +102,7 @@ impl ConnectionOperationOwner {
             && self.evidence_session_id == association.evidence_session_id
     }
 
+    #[cfg(all(test, unix))]
     fn check_context(&self, context: &ExecutionContext, tool: &str) -> Result<()> {
         self.validate()?;
         context.validate()?;
@@ -123,6 +128,7 @@ impl ConnectionOperationOwner {
 
 /// 由实际来源/会话/项目权限 owner 实现。每次 issue、观察和准入都调用，缺省没有
 /// 放行实现；必须验证当前成员归属及项目/会话访问，不能只测试管理员目录可见。
+#[cfg(all(test, unix))]
 pub(crate) trait ConnectionPermissionSource: Send + Sync {
     /// 历史观察的当前归属 ACL，与能否继续执行该能力分开。
     fn check_owner_access(
@@ -272,6 +278,7 @@ struct GrantState {
     unavailable: bool,
 }
 struct GrantInner {
+    #[cfg(all(test, unix))]
     db: FsDb,
     state: Mutex<GrantState>,
     registrations: ConnectionRegistrationStore,
@@ -283,6 +290,7 @@ pub struct ConnectionGrantStore {
     inner: Arc<GrantInner>,
 }
 impl ConnectionGrantStore {
+    #[cfg(all(test, unix))]
     pub(super) fn registrations(&self) -> &ConnectionRegistrationStore {
         &self.inner.registrations
     }
@@ -343,6 +351,7 @@ impl ConnectionGrantStore {
             ensure!(ids.insert(&grant.id), "grant ID 重复");
         }
         let inner = Arc::new(GrantInner {
+            #[cfg(all(test, unix))]
             db: FsDb::open(&root)?,
             registrations,
             state: Mutex::new(GrantState {
@@ -355,6 +364,7 @@ impl ConnectionGrantStore {
     }
 
     /// 仅供已认证管理服务使用；wire 不能选择权限检查器。当前没有 HTTP/工具入口。
+    #[cfg(all(test, unix))]
     pub(crate) fn issue(
         &self,
         request: ConnectionGrantRequest,
@@ -394,6 +404,7 @@ impl ConnectionGrantStore {
     }
 
     /// 撤销/读取仍按原精确 owner 鉴权；不能把知道 grant ID 当成权限。
+    #[cfg(all(test, unix))]
     pub(crate) fn revoke(
         &self,
         id: &str,
@@ -440,6 +451,7 @@ impl ConnectionGrantStore {
         Ok(view)
     }
 
+    #[cfg(all(test, unix))]
     pub(crate) fn observe(
         &self,
         id: &str,
@@ -495,6 +507,7 @@ impl ConnectionGrantStore {
 
     /// 不返回可缓存 bearer 票据。同步回调处于 grant 锁内，与撤销严格排序；
     /// 回调只能登记本次准入，不能绕过后续审批、出站材料、真实预算与设备确认。
+    #[cfg(all(test, unix))]
     pub(crate) fn with_admission<'a, T>(
         &self,
         request: &ConnectionGrantAdmission<'a>,
@@ -505,6 +518,7 @@ impl ConnectionGrantStore {
     }
 
     /// 外层 None 用于非传输检查；Some(None) 精确要求无凭据，不能跳过轮换检查。
+    #[cfg(all(test, unix))]
     pub(super) fn with_admission_credential<'a, T>(
         &self,
         request: &ConnectionGrantAdmission<'a>,
@@ -606,6 +620,7 @@ impl ConnectionGrantStore {
         }
     }
 
+    #[cfg(all(test, unix))]
     fn commit(&self, state: &mut GrantState, document: GrantDocument) -> Result<()> {
         ensure!(
             serde_json::to_vec(&document)?.len() <= MAX_DOCUMENT_BYTES,
@@ -631,6 +646,7 @@ impl ConnectionGrantStore {
 }
 
 /// 调用方均为受信操作服务；不能由模型/回调自报 owner、context 或来源权限。
+#[cfg(all(test, unix))]
 pub(crate) struct ConnectionGrantAdmission<'a> {
     pub grant_id: &'a str,
     pub owner: &'a ConnectionOperationOwner,
@@ -645,11 +661,13 @@ pub(crate) struct ConnectionGrantAdmission<'a> {
 /// 当前一次同步准入的单调窗口，不是可缓存授权或整个异步任务的新业务截止。
 /// 起点在等待 grant/登记/账本锁之前取得；旧墙钟上下文不能忽略这段耗时。
 #[derive(Clone)]
+#[cfg(all(test, unix))]
 pub(super) struct ConnectionAdmissionWindow {
     checked_at: tokio::time::Instant,
     now_ms: u64,
     deadline: tokio::time::Instant,
 }
+#[cfg(all(test, unix))]
 impl ConnectionAdmissionWindow {
     pub fn new(
         request: &ConnectionGrantAdmission<'_>,

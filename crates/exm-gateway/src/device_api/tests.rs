@@ -84,8 +84,11 @@ struct Fixture {
     session: exm_core::types::Session,
     app: Router,
     adapter: Arc<SimulatedAdapter>,
+    #[cfg(unix)]
     hold: Arc<AudioHold>,
+    #[cfg(unix)]
     camera: Arc<SimulatedAdapter>,
+    #[cfg(unix)]
     image: Vec<u8>,
 }
 impl Fixture {
@@ -228,8 +231,11 @@ impl Fixture {
             session,
             app,
             adapter,
+            #[cfg(unix)]
             hold,
+            #[cfg(unix)]
             camera,
+            #[cfg(unix)]
             image,
         }
     }
@@ -292,12 +298,14 @@ impl Fixture {
         assert_eq!(status, StatusCode::OK, "{value}");
         assert!(value["requestId"].is_string());
     }
+    #[cfg(unix)]
     async fn pair_camera(&self) {
         let(status,value)=self.call("POST","/discover",json!({"request":{"transport":"wifi_http_jpeg","scope":"http://192.168.1.20/snapshot.jpg","durationSecs":1,"maxResults":1},"confirmed":true})).await;
         assert_eq!(status, StatusCode::OK, "{value}");
         let(status,value)=self.call("POST","/camera/pair",json!({"agentId":"device-agent","sessionId":self.session.id,"capabilities":["image_capture"],"confirmed":true})).await;
         assert_eq!(status, StatusCode::OK, "{value}");
     }
+    #[cfg(unix)]
     fn asset(&self) -> String {
         let asset = ".exmachina/outbox/device-fixture.wav";
         let mut bytes = b"RIFF".to_vec();
@@ -325,6 +333,7 @@ impl Fixture {
             .unwrap();
         asset.into()
     }
+    #[cfg(unix)]
     fn no_bodies_or_model_calls(&self, responses: &Value) {
         use base64::Engine;
         let evidence = serde_json::to_string(&(

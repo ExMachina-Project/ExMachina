@@ -168,6 +168,7 @@ impl Coordination {
         self.verify(db)
     }
 
+    #[cfg(unix)]
     fn prepare_directories(&mut self, db: &FsDb) -> Result<()> {
         self.pin_existing(db)?;
         for (name, pinned) in [
@@ -453,6 +454,7 @@ fn check(db: &FsDb, state: &Coordination, id: &str, expected: &Expected) -> Resu
     state.verify(db)
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Checkpoint {
     AfterGeneration,
@@ -460,6 +462,7 @@ enum Checkpoint {
     Finish,
 }
 
+#[cfg(unix)]
 fn put(
     store: &Store,
     session: &Session,

@@ -254,6 +254,7 @@ impl ConnectionRegistrationStore {
 
     /// 传输同步段内同时检查当前完整登记及凭据引用；None 也须精确匹配“无凭据”。
     /// 不解析秘密，不返回可缓存的执行许可；回调不能重入登记服务。
+    #[cfg(all(test, unix))]
     pub(crate) fn with_current_credential<T>(
         &self,
         binding: &RegistrationBinding,

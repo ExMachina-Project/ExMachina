@@ -55,6 +55,7 @@ impl McpProcessPolicy {
         // 在创建任何环境目录前验证策略；strict 不可用时不先产生文件副作用。
         let policy = ProcessPolicy {
             root: &root,
+            #[cfg(unix)]
             security: &self.security,
             sandbox: &self.sandbox,
             create_env_dirs: false,

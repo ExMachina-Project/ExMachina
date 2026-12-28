@@ -92,6 +92,7 @@ impl LocalRegistry {
     }
 
     /// 读/接纳也先取得同根学习协调锁；登记定义与代际不能在两次独立读之间拼接。
+    #[cfg(test)]
     pub(super) fn learning_registration(
         &self,
         group: &str,
@@ -122,6 +123,7 @@ impl LocalRegistry {
     }
 
     /// 先失效学习代际，再删除/替换登记。失败不继续改定义。
+    #[cfg(test)]
     pub(super) fn retire_learning_registration(
         &self,
         group: &str,

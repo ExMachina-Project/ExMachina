@@ -1251,21 +1251,20 @@ async fn record_ambient_checked(
                 })
             })
             .collect();
-        if !rels.is_empty() {
-            if core
+        if !rels.is_empty()
+            && core
                 .store
                 .attach_inbound_checked(&sid, &m.id, rels)
                 .is_err()
-            {
-                core.emit_session_event(
-                    &sid,
-                    "media.inbound.unavailable",
-                    serde_json::json!({
-                        "sourceSession":sid,"messageId":m.id,"retryAutomatically":false,
-                        "reason":"original_user_source_not_durable","modelDispatched":false,
-                    }),
-                );
-            }
+        {
+            core.emit_session_event(
+                &sid,
+                "media.inbound.unavailable",
+                serde_json::json!({
+                    "sourceSession":sid,"messageId":m.id,"retryAutomatically":false,
+                    "reason":"original_user_source_not_durable","modelDispatched":false,
+                }),
+            );
         }
     }
     // 流预览跟随最新群消息（控制台流列表展示「群里刚说了什么」）
@@ -1493,64 +1492,6 @@ fn render_learning_promotion(
         if promotion.ok { "：" } else { "，但" },
         learning_promotion_summary(promotion)
     )
-}
-
-#[cfg(test)]
-mod learning_receipt_render_tests {
-    use super::*;
-
-    #[test]
-    fn 提交未知和旧稳定错误码均提示核验_不能渲染为已写入() {
-        let mut promotion = exm_core::learning_candidates::Promotion {
-            ok: false,
-            commit_unconfirmed: true,
-            ref_id: String::new(),
-            version: None,
-            at: "fixture-time".into(),
-            error: Some("需要核验".into()),
-        };
-        for code in [
-            None,
-            Some("memory_commit_unconfirmed"),
-            Some("skill_commit_unconfirmed"),
-            Some("learning_commit_unconfirmed"),
-        ] {
-            if let Some(code) = code {
-                promotion.commit_unconfirmed = false;
-                promotion.error = Some(format!("{code}：需要核验"));
-            }
-            let line = render_learning_promotion("经验", "candidate-fixture", "批准", &promotion);
-            assert!(
-                line.contains("已批准") && line.contains("待核验") && line.contains("禁止重复提交")
-            );
-            assert!(!line.contains("已写入") && !line.contains("转正失败"));
-            let listed = learning_promotion_summary(&promotion);
-            assert!(listed.contains("待核验") && listed.contains("禁止重复提交"));
-            assert!(!listed.contains("已写入") && !listed.contains("转正失败"));
-        }
-        promotion.error = Some("格式校验拒绝".into());
-        assert!(
-            render_learning_promotion("经验", "candidate-fixture", "批准", &promotion)
-                .contains("转正失败")
-        );
-    }
-
-    #[test]
-    fn 已提交后交付边界失效不用普通失败文案_不回显外层上下文材料() {
-        let error = anyhow::Error::new(exm_core::learning_candidates::LearningDeliveryUnconfirmed)
-            .context("PRIVATE-DELIVERY-CONTEXT");
-        let line = render_learning_decision_error("批准", &error);
-        assert!(line.contains("回执交付待核验") && line.contains("禁止重复提交"));
-        assert!(
-            !line.contains("候选失败")
-                && !line.contains("PRIVATE-DELIVERY-CONTEXT")
-                && !line.contains("账本提交待核验")
-        );
-        assert!(
-            render_learning_decision_error("批准", &anyhow::anyhow!("明确写前拒绝"))
-                .contains("批准候选失败")
-        );
-    }
 }
 
 /// 层级的通道可读名称。API/事件里是 snake_case 外显名（project / user），照搬到
@@ -1939,4 +1880,62 @@ pub(crate) fn is_silence(text: &str) -> bool {
         || t.contains("＜沉默/＞")
         || t.contains("＜沉默 ／＞")
         || t.contains("〈沉默/〉")
+}
+
+#[cfg(test)]
+mod learning_receipt_render_tests {
+    use super::*;
+
+    #[test]
+    fn 提交未知和旧稳定错误码均提示核验_不能渲染为已写入() {
+        let mut promotion = exm_core::learning_candidates::Promotion {
+            ok: false,
+            commit_unconfirmed: true,
+            ref_id: String::new(),
+            version: None,
+            at: "fixture-time".into(),
+            error: Some("需要核验".into()),
+        };
+        for code in [
+            None,
+            Some("memory_commit_unconfirmed"),
+            Some("skill_commit_unconfirmed"),
+            Some("learning_commit_unconfirmed"),
+        ] {
+            if let Some(code) = code {
+                promotion.commit_unconfirmed = false;
+                promotion.error = Some(format!("{code}：需要核验"));
+            }
+            let line = render_learning_promotion("经验", "candidate-fixture", "批准", &promotion);
+            assert!(
+                line.contains("已批准") && line.contains("待核验") && line.contains("禁止重复提交")
+            );
+            assert!(!line.contains("已写入") && !line.contains("转正失败"));
+            let listed = learning_promotion_summary(&promotion);
+            assert!(listed.contains("待核验") && listed.contains("禁止重复提交"));
+            assert!(!listed.contains("已写入") && !listed.contains("转正失败"));
+        }
+        promotion.error = Some("格式校验拒绝".into());
+        assert!(
+            render_learning_promotion("经验", "candidate-fixture", "批准", &promotion)
+                .contains("转正失败")
+        );
+    }
+
+    #[test]
+    fn 已提交后交付边界失效不用普通失败文案_不回显外层上下文材料() {
+        let error = anyhow::Error::new(exm_core::learning_candidates::LearningDeliveryUnconfirmed)
+            .context("PRIVATE-DELIVERY-CONTEXT");
+        let line = render_learning_decision_error("批准", &error);
+        assert!(line.contains("回执交付待核验") && line.contains("禁止重复提交"));
+        assert!(
+            !line.contains("候选失败")
+                && !line.contains("PRIVATE-DELIVERY-CONTEXT")
+                && !line.contains("账本提交待核验")
+        );
+        assert!(
+            render_learning_decision_error("批准", &anyhow::anyhow!("明确写前拒绝"))
+                .contains("批准候选失败")
+        );
+    }
 }

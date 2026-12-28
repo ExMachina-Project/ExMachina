@@ -1188,11 +1188,8 @@ async fn napcat_gate(
         GateDecision::Allow(clean, proactive) => Some((external_id, clean, sender_mark, proactive)),
         GateDecision::Ignore => None,
         GateDecision::Deny(reply) => {
-            let Some(guard) =
-                destination.and_then(|input| input.control_reply_send_guard(core, text, &reply))
-            else {
-                return None;
-            };
+            let guard =
+                destination.and_then(|input| input.control_reply_send_guard(core, text, &reply))?;
             let actor = actor_guard.clone();
             let guard = Arc::new(move || actor() && guard()) as crate::platform::ReplySendGuard;
             send_text(tx, group_id, user_id, &reply, guard).await;
@@ -1846,7 +1843,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn onebot观察入口不能伪造发送授权_过期及未知API都不出网() {
+    async fn onebot观察入口不能伪造发送授权_过期及未知_api都不出网() {
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let frames = Arc::new(Mutex::new(Vec::new()));
         let mut sink = BackpressuredSink {
@@ -1885,7 +1882,7 @@ mod tests {
     }
 
     #[test]
-    fn 旧连接清理不删除新连接入口_API回查Drop后原队列guard关闭() {
+    fn 旧连接清理不删除新连接入口_api回查_drop后原队列guard关闭() {
         let channel = format!("native-queue-{}", uuid::Uuid::new_v4());
         let (old, _) = mpsc::unbounded_channel();
         let (new, _) = mpsc::unbounded_channel();

@@ -107,7 +107,7 @@ impl Orchestrator {
         let reserved = serde_json::to_vec(&request.messages)?.len() as u64
             + 1024
             + u64::from(limits.max_output_tokens);
-        if window.is_none_or(|window| reserved > u64::from(window)) {
+        if window.is_none_or(|window| reserved > window) {
             pending_reason("maintenance_window_unavailable");
             return Ok(());
         }

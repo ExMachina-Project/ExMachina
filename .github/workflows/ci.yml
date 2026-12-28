@@ -77,7 +77,8 @@ jobs:
 
   webui:
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    # 完整浏览器矩阵之后还要运行独立的连接目录回归。
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

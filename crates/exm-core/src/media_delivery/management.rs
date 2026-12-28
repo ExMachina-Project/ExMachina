@@ -577,18 +577,17 @@ impl crate::Core {
         // lease and unknown guard were held; only the later ledger CAS makes
         // it Published. A failed error-audit must not lose an existing unknown
         // request id or replace it with a generic storage error.
-        if !publication || outcome.is_err() {
-            if self
+        if (!publication || outcome.is_err())
+            && self
                 .media_delivery
                 .audit(&session.id, &audit("result", details))
                 .is_err()
-            {
-                return Err(match outcome {
-                    Err(error) if error.commit_unconfirmed => error,
-                    Err(error) => MediaError::unknown(error.request_id.as_deref()),
-                    Ok(record) => MediaError::unknown(Some(&record.request_id)),
-                });
-            }
+        {
+            return Err(match outcome {
+                Err(error) if error.commit_unconfirmed => error,
+                Err(error) => MediaError::unknown(error.request_id.as_deref()),
+                Ok(record) => MediaError::unknown(Some(&record.request_id)),
+            });
         }
         let result = outcome?;
         if !publication {

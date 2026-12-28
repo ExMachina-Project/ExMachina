@@ -355,15 +355,18 @@ enum ChangeData {
     },
 }
 impl HostChange {
+    #[cfg(test)]
     pub(crate) fn bind(remote: RemoteCorrelation) -> Self {
         Self(ChangeData::Bind { remote })
     }
     /// 受信宿主在调用传输前记录“可能已越过发送边界”；不派发、不授权。
     /// 初次发送可能尚无远端任务 ID；绑定远端和排队本身都不表示发送。
+    #[cfg(test)]
     pub(crate) fn dispatch_started() -> Self {
         Self(ChangeData::DispatchStarted {})
     }
     /// 同步协议的实际完整回读；不虚构远端 task ID，也不自动判定效果/验收。
+    #[cfg(test)]
     pub(crate) fn adapter_result(evidence: HostEvidenceRef) -> Self {
         Self(ChangeData::AdapterResult {
             evidence: evidence.0,
@@ -372,6 +375,7 @@ impl HostChange {
     pub(crate) fn transition(execution: ExecutionState) -> Self {
         Self(ChangeData::Transition { execution })
     }
+    #[cfg(test)]
     pub(crate) fn observe(
         remote: RemoteCorrelation,
         report: Observation,
@@ -383,6 +387,7 @@ impl HostChange {
             evidence: evidence.0,
         })
     }
+    #[cfg(test)]
     pub(crate) fn effect(effect: EffectState, evidence: HostEvidenceRef) -> Self {
         Self(ChangeData::Effect {
             effect,
@@ -390,6 +395,7 @@ impl HostChange {
         })
     }
     /// required 必须包含宿主确定的全部必要检查，不是由远端选择的证据子集。
+    #[cfg(test)]
     pub(crate) fn evaluate(
         verdict: AcceptanceState,
         receipt: Option<HostEvidenceRef>,
@@ -865,7 +871,7 @@ mod tests {
         change(op, update)
     }
     #[test]
-    fn capability_revision_is_a_nonzero_number_and_identity_is_not_authorization() {
+    fn capability_revision_is_anonzero_number_and_identity_is_not_authorization() {
         let association = operation().identity().association().clone();
         let mut zero = association.clone();
         zero.capability_revision = 0;
@@ -1017,7 +1023,7 @@ mod tests {
         }
     }
     #[test]
-    fn effects_cannot_make_a_prepared_operation_successful() {
+    fn effects_cannot_make_aprepared_operation_successful() {
         for mut op in [operation(), queued()] {
             let before = op.clone();
             for state in [

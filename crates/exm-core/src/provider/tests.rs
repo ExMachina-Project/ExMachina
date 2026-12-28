@@ -298,7 +298,7 @@ mod transport_tests {
 
     // 编写后留待统一测试：只启动回环HTTP夹具，不接真实模型/生产凭据。
     #[tokio::test]
-    async fn 单次图抽取传输不因限额轮换Key也不在同一额度内重发() {
+    async fn 单次图抽取传输不因限额轮换_key也不在同一额度内重发() {
         let (address, seen, server) = raw_server(Some(http_response(
             "429 Too Many Requests",
             "application/json",
@@ -357,7 +357,7 @@ mod transport_tests {
     }
 
     #[tokio::test]
-    async fn 单次图抽取对JSON及流响应和等待首响应统一有界() {
+    async fn 单次图抽取对_json及流响应和等待首响应统一有界() {
         for body in [
             Some(http_response(
                 "200 OK",

@@ -17,6 +17,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub(crate) type LearningVisibility<'a> = dyn Fn(&MemoryEntry) -> Result<bool> + 'a;
+
 const ENTRIES: &str = "memory/entries";
 const HASH_INDEX: &str = "memory/hash_index";
 const TERMS: &str = "memory/terms";

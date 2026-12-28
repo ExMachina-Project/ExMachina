@@ -1390,12 +1390,12 @@ impl AgentRuntime {
         );
         req.max_tokens = Some(2048);
         let response = if crate::peer::current().is_some() {
-            crate::peer::chat_checked(provider.as_ref(), req, || validate()).await
+            crate::peer::chat_checked(provider.as_ref(), req, validate).await
         } else {
             tokio::select! {
                 biased;
                 _ = crate::round_trace::wait_for_cancel(fence.cancellation()) => anyhow::bail!("原策略检查请求已停止"),
-                response = crate::provider::chat_single_attempt_checked(provider.as_ref(), req, deadline, 1024 * 1024, || validate()) => response,
+                response = crate::provider::chat_single_attempt_checked(provider.as_ref(), req, deadline, 1024 * 1024, validate) => response,
             }
         };
         let out = match response {

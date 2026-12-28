@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug)]
 pub(crate) struct BoundedRoundContext {
     pub messages: Vec<ChatMessage>,
+    #[cfg(test)]
     pub original_chars: usize,
     pub retained_chars: usize,
     pub shortened_messages: usize,
@@ -197,6 +198,7 @@ pub(crate) fn bound_round_context(
     let original_chars = request_chars(messages, tools)?;
     let mut bounded = BoundedRoundContext {
         messages: messages.to_vec(),
+        #[cfg(test)]
         original_chars,
         retained_chars: original_chars,
         shortened_messages: 0,
@@ -216,7 +218,7 @@ pub(crate) fn bound_round_context(
         }
         if message.images.is_empty()
             || message.role != "user"
-            || !last_answer.is_some_and(|answer| index < answer)
+            || last_answer.is_none_or(|answer| index >= answer)
             || !messages[index + 1..]
                 .iter()
                 .any(|m| m.role == "user" && m.images.is_empty())

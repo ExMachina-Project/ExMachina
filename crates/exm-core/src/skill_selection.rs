@@ -227,10 +227,7 @@ pub(crate) fn visible_memory_in_session(
     match &binding.agent {
         Some(agent)
             if agent.identifier == agent_id
-                && entry.agent_id.as_deref() == Some(agent.identifier.as_str()) =>
-        {
-            ()
-        }
+                && entry.agent_id.as_deref() == Some(agent.identifier.as_str()) => {}
         Some(_) => return Ok(false),
         None if entry.agent_id.is_none() => (),
         None => return Ok(false),

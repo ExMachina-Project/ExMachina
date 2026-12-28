@@ -2972,14 +2972,15 @@ fn accepts_new_terminal_receipt(snapshot: &JobSnapshot) -> bool {
 
 fn mark_unknown(snapshot: &mut JobSnapshot, reason: JobEndReason, detail: &str) {
     snapshot.state = JobState::Unknown;
-    if !matches!(
+    let evidence_unconfirmed = matches!(
         snapshot.end_reason,
         Some(JobEndReason::PersistenceUnconfirmed | JobEndReason::InvalidEvidence)
-    ) && !(reason == JobEndReason::BackendDisconnected
+    );
+    let retains_original_reason = reason == JobEndReason::BackendDisconnected
         && snapshot
             .end_reason
-            .is_some_and(|original| original != JobEndReason::BackendDisconnected))
-    {
+            .is_some_and(|original| original != JobEndReason::BackendDisconnected);
+    if !evidence_unconfirmed && !retains_original_reason {
         snapshot.end_reason = Some(reason);
     }
     snapshot.error = Some(

@@ -1,4 +1,5 @@
 //! 仅从夹具自己创建的临时目录核对落盘事实，不为 Gateway 开放 Core 内部账本接口。
+#[cfg(unix)]
 use exm_core::device::DeviceAuditEvent;
 use std::{collections::BTreeSet, fs, io::Read, path::Path};
 
@@ -33,6 +34,7 @@ pub(crate) fn pending(root: &Path) -> BTreeSet<String> {
     ids
 }
 
+#[cfg(unix)]
 pub(crate) fn audits(root: &Path) -> Vec<DeviceAuditEvent> {
     let bytes = read(root, "device_audit", "events.jsonl", 16 * 1024 * 1024);
     assert_eq!(bytes.last(), Some(&b'\n'), "设备审计缺失或末行未完成");
@@ -43,6 +45,7 @@ pub(crate) fn audits(root: &Path) -> Vec<DeviceAuditEvent> {
         .collect()
 }
 
+#[cfg(unix)]
 pub(crate) fn assert_no_usage(root: &Path) {
     // 夹具没有任何模型请求；坏行、半行或其他会话的用量也不能被算作零。
     let data = root.join("data");

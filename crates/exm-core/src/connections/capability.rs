@@ -31,6 +31,7 @@ const MAX_EVENT_BYTES: u64 = 64 * 1024;
 const MAX_SCHEMA_DEPTH: usize = 8;
 const MAX_SCHEMA_NODES: usize = 128;
 const MAX_PAYLOAD_NODES: usize = 16 * 1024;
+#[cfg(test)]
 const MAX_EVIDENCE_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -577,6 +578,7 @@ pub struct HostCapabilityEvidence {
 
 impl HostCapabilityEvidence {
     /// 仅供受信宿主验证服务调用；这不是远端提交验证结果的接口。
+    #[cfg(test)]
     pub(crate) fn new(
         scope: CapabilityEvidenceScope,
         reference: String,
@@ -638,6 +640,7 @@ pub struct HostCapabilityAuthorization {
 
 impl HostCapabilityAuthorization {
     /// 仅在宿主完成该能力/当前调用者的权限交集检查后构建；禁止 wire 直通。
+    #[cfg(test)]
     pub(crate) fn evaluated(
         caller_scope: String,
         authorized: bool,
@@ -724,6 +727,7 @@ impl CapabilitySnapshot {
         Self::from_declaration(binding_evidence_key(binding)?, descriptor)
     }
 
+    #[cfg(test)]
     pub(super) fn from_adapter_binding(
         binding: &super::identity::RegistrationBinding,
         descriptor: CapabilityDescriptor,
@@ -735,6 +739,8 @@ impl CapabilitySnapshot {
         Ok(snapshot)
     }
 
+    #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn matches_binding(
         &self,
         binding: &super::identity::RegistrationBinding,
@@ -775,10 +781,12 @@ impl CapabilitySnapshot {
     }
 
     /// 仅设置宿主来源可用性；不隐式完成检测、验证或授权。
+    #[cfg(test)]
     pub(crate) fn set_availability(&mut self, availability: CapabilityAvailability) {
         self.availability = availability;
     }
 
+    #[cfg(test)]
     fn check_evidence(
         &self,
         evidence: &HostCapabilityEvidence,
@@ -792,6 +800,7 @@ impl CapabilitySnapshot {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn record_detection(
         &mut self,
         evidence: HostCapabilityEvidence,
@@ -803,6 +812,7 @@ impl CapabilitySnapshot {
     }
 
     /// 仅验证能力契约，不因此验证效果、幂等、取消或计量保证。
+    #[cfg(test)]
     pub(crate) fn record_verification(
         &mut self,
         evidence: HostCapabilityEvidence,
@@ -813,6 +823,7 @@ impl CapabilitySnapshot {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn record_effect_verification(
         &mut self,
         effects: BTreeSet<CapabilityEffect>,
@@ -830,6 +841,7 @@ impl CapabilitySnapshot {
     }
 
     /// 每项保证必须分别提供宿主证据；请求取消绝不等于远端已停止。
+    #[cfg(test)]
     pub(crate) fn record_guarantee(
         &mut self,
         guarantee: CapabilityGuarantee,
@@ -855,6 +867,7 @@ impl CapabilitySnapshot {
             .is_some_and(|e| e.is_current(&self.scope, now_ms))
     }
     /// 内部账本留存当前宿主保证的非秘密证据引用，不把声明或过期证据当成证明。
+    #[cfg(test)]
     pub(super) fn verified_guarantee_reference(
         &self,
         guarantee: CapabilityGuarantee,
@@ -865,6 +878,7 @@ impl CapabilitySnapshot {
             .filter(|evidence| evidence.is_current(&self.scope, now_ms))
             .map(|evidence| evidence.reference.as_str())
     }
+    #[cfg(test)]
     pub(super) fn verified_guarantee_expires_at_ms(
         &self,
         guarantee: CapabilityGuarantee,
@@ -878,6 +892,7 @@ impl CapabilitySnapshot {
 
     /// 当前准入实际依赖的宿主证据窗口；等待锁、解码和必需审计不能延长这些证据。
     /// 不刷新快照或产生授权，调用者仍须通过 check_admission 和真实来源 owner。
+    #[cfg(test)]
     pub(super) fn admission_expires_at_ms(
         &self,
         request: &CapabilityAdmissionRequest<'_>,

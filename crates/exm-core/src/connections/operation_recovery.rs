@@ -1,11 +1,14 @@
 //! 重开后的显式只读任务核验。不恢复活动租约，不返回 start/invoke/answer 权限，
 //! 也不把远端“任务不存在”当作未发生副作用或可以新建同名任务的证明。
-use super::operation_state::{Observation, RemoteCorrelation};
+use super::operation_state::Observation;
+#[cfg(all(test, unix))]
+use super::operation_state::RemoteCorrelation;
 use serde::{Deserialize, Serialize};
 
 pub(super) const MAX_RECOVERY_ATTEMPTS: usize = 16;
 
 /// 仅由原适配器消费；无 Clone/Serialize/Deserialize，不能当成 wire 或持久执行票据。
+#[cfg(all(test, unix))]
 pub(crate) struct ConnectionRecoveryPermit {
     pub(super) _ledger: super::operation_ledger::ConnectionOperationLedger,
     pub(super) operation_id: String,
@@ -19,6 +22,7 @@ pub(crate) struct ConnectionRecoveryPermit {
     pub(super) resolved: bool,
 }
 
+#[cfg(all(test, unix))]
 impl Drop for ConnectionRecoveryPermit {
     fn drop(&mut self) {
         if !self.resolved
@@ -35,10 +39,12 @@ impl Drop for ConnectionRecoveryPermit {
 /// 固定状态端点的最小回执；不包含正文、工具请求、URL、路径或新执行意图。
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg(all(test, unix))]
 pub(crate) struct ConnectionRecoveryReply {
     pub remote: RemoteCorrelation,
     pub outcome: ConnectionRecoveryOutcome,
 }
+#[cfg(all(test, unix))]
 impl ConnectionRecoveryPermit {
     pub(crate) fn remote(&self) -> &RemoteCorrelation {
         &self.remote
@@ -104,6 +110,7 @@ impl RecoveryAttempt {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg(all(test, unix))]
 pub(crate) struct ConnectionRecoveryView {
     pub query_ref: String,
     pub operation_revision: u64,
@@ -115,6 +122,7 @@ pub(crate) struct ConnectionRecoveryView {
     // 只读核验记录不成为宿主的成功、无效果、零费用或可再次发送的结论。
     pub provenance: &'static str,
 }
+#[cfg(all(test, unix))]
 impl RecoveryAttempt {
     pub(super) fn view(&self) -> ConnectionRecoveryView {
         ConnectionRecoveryView {

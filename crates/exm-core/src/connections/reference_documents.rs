@@ -1,31 +1,50 @@
 //! loopback 文档软件 v1 的内部协议映射。不是通用 HTTP 工具，不注册生产入口。
+//! 正常构建保留账本校验所需的能力标识，协议实现由单元测试调用。
 //! 每个目标精确绑定软件来源的账户和文档子资源；正文、摘要和回执均不进入普通审计。
 //! 完整回执先提交待核验/拒绝态，显式因果读取另行核验内容；不冒充取消或本地回收。
 //! 仅在当前宿主已验证同步完成保证且原协议明确结束活动时释放业务槽，不清未知费用。
 
+#[cfg(test)]
 use super::adapter_registry::{AdapterAction, AdapterContract};
+#[cfg(all(test, unix))]
 use super::authorization::ConnectionGrantAdmission;
+#[cfg(test)]
 use super::capability::{
     CapabilityDescriptor, CapabilityEffect, CapabilityLimits, CapabilityRole, CapabilitySupport,
     CapabilityVersion, DataDestination, IdempotencySupport, PayloadSchema,
     CAPABILITY_CONTRACT_VERSION,
 };
+#[cfg(test)]
 use super::identity::{ConnectionKind, RegistrationBinding, SourceKind};
+#[cfg(all(test, unix))]
 use super::operation_ledger::{ConnectionOperationLedger, ConnectionOperationServices};
+#[cfg(all(test, unix))]
 use super::operation_results::DocumentResultKind;
-use super::operation_state::{ConnectionOperation, OperationIdentity, OperationRevision};
+#[cfg(test)]
+use super::operation_state::OperationIdentity;
+#[cfg(all(test, unix))]
+use super::operation_state::{ConnectionOperation, OperationRevision};
+#[cfg(all(test, unix))]
 use super::operation_transport::ConnectionHttpResponse;
+#[cfg(test)]
 use anyhow::{ensure, Context, Result};
+#[cfg(test)]
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use serde_json::Value;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+#[cfg(test)]
 pub(crate) const ADAPTER_ID: &str = "reference-documents-v1";
 pub(super) const READ_CAPABILITY: &str = "reference.documents.read";
 pub(super) const WRITE_CAPABILITY: &str = "reference.documents.replace";
+#[cfg(test)]
 const MAX_DOCUMENT_BYTES: u64 = 64 * 1024;
 
+#[cfg(test)]
 pub(crate) fn contract() -> AdapterContract {
     AdapterContract {
         id: ADAPTER_ID.into(),
@@ -38,6 +57,7 @@ pub(crate) fn contract() -> AdapterContract {
 }
 
 /// 本参考协议不创建异步任务、AI 上下文或本地工具回调；支持声明仍不是验证证据。
+#[cfg(test)]
 pub(crate) fn capability(
     destination: DataDestination,
     write: bool,
@@ -127,9 +147,11 @@ pub(crate) fn capability(
     descriptor.validate()?;
     Ok(descriptor)
 }
+#[cfg(test)]
 fn text(max_bytes: u64) -> PayloadSchema {
     PayloadSchema::String { max_bytes }
 }
+#[cfg(test)]
 fn object(fields: BTreeMap<String, PayloadSchema>, all_required: bool) -> PayloadSchema {
     let required = if all_required {
         fields.keys().cloned().collect()
@@ -140,11 +162,13 @@ fn object(fields: BTreeMap<String, PayloadSchema>, all_required: bool) -> Payloa
 }
 
 /// 由受信来源 owner 装配；没有 URL、路径或调用方 client，也不能指向设备或 AI。
+#[cfg(test)]
 pub(crate) struct ReferenceDocumentTarget {
     binding: RegistrationBinding,
     remote_instance_id: String,
     document_id: String,
 }
+#[cfg(test)]
 impl ReferenceDocumentTarget {
     pub(crate) fn new(binding: RegistrationBinding, remote_instance_id: String) -> Result<Self> {
         ensure!(
@@ -200,6 +224,7 @@ impl ReferenceDocumentTarget {
 }
 
 /// 无 Serialize/Debug；仅 input() 明确提供原审批/出站白名单所需的完整有效参数。
+#[cfg(test)]
 pub(crate) struct ReferenceDocumentRequest {
     binding: RegistrationBinding,
     remote_instance_id: String,
@@ -207,6 +232,7 @@ pub(crate) struct ReferenceDocumentRequest {
     document_id: String,
     action: DocumentAction,
 }
+#[cfg(test)]
 enum DocumentAction {
     Read,
     Replace {
@@ -214,6 +240,7 @@ enum DocumentAction {
         content: String,
     },
 }
+#[cfg(test)]
 impl ReferenceDocumentRequest {
     pub(crate) fn input(&self) -> Value {
         match &self.action {
@@ -229,6 +256,7 @@ impl ReferenceDocumentRequest {
     }
 
     /// 只能消费原真实 HTTP 回读，不能把回调自报正文或其他操作的 JSON 当成本次结果。
+    #[cfg(all(test, unix))]
     pub(crate) fn receive(
         &self,
         response: ConnectionHttpResponse,
@@ -338,7 +366,9 @@ impl ReferenceDocumentRequest {
         Ok(ReferenceDocumentObservation {
             identity: identity.clone(),
             data: observation,
+            #[cfg(all(test, unix))]
             record_ref: None,
+            #[cfg(all(test, unix))]
             deadline: None,
         })
     }
@@ -346,6 +376,7 @@ impl ReferenceDocumentRequest {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg(test)]
 struct DocumentEnvelope {
     version: CapabilityVersion,
     operation_id: String,
@@ -358,6 +389,7 @@ struct DocumentEnvelope {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg(test)]
 enum DocumentResult {
     Document {
         revision: u64,
@@ -377,14 +409,18 @@ enum DocumentResult {
 
 /// 不实现 Deserialize/Serialize/Debug，不能从 wire 恢复或直接塞入事件/模型上下文。
 /// Document 正文仍须经原外部文本包装/脱敏和当前 ACL 才可交付。
+#[cfg(test)]
 pub(crate) struct ReferenceDocumentObservation {
     identity: OperationIdentity,
     data: DocumentObservation,
+    #[cfg(all(test, unix))]
     record_ref: Option<String>,
+    #[cfg(all(test, unix))]
     deadline: Option<tokio::time::Instant>,
 }
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg(test)]
 enum DocumentObservation {
     Document {
         remote_instance_id: String,
@@ -403,14 +439,20 @@ enum DocumentObservation {
     NotFound,
 }
 /// 只是两次已准入回读的精确比对，不是任意可反序列化的 verified 票据。
+#[cfg(test)]
 pub(crate) struct ReferenceWriteReadback {
     original: OperationIdentity,
     readback: OperationIdentity,
+    #[cfg(all(test, unix))]
     original_result_ref: Option<String>,
+    #[cfg(all(test, unix))]
     readback_result_ref: Option<String>,
+    #[cfg(all(test, unix))]
     deadline: Option<tokio::time::Instant>,
 }
+#[cfg(test)]
 impl ReferenceDocumentObservation {
+    #[cfg(all(test, unix))]
     pub(super) fn check_deadline(&self) -> Result<()> {
         ensure!(
             self.deadline
@@ -419,12 +461,15 @@ impl ReferenceDocumentObservation {
         );
         Ok(())
     }
+    #[cfg(all(test, unix))]
     pub(super) fn identity(&self) -> &OperationIdentity {
         &self.identity
     }
+    #[cfg(all(test, unix))]
     pub(super) fn record_ref(&self) -> Result<&str> {
         self.record_ref.as_deref().context("原文档观察尚未耐久提交")
     }
+    #[cfg(all(test, unix))]
     pub(super) fn kind(&self) -> DocumentResultKind {
         match &self.data {
             DocumentObservation::Document { .. } => DocumentResultKind::Document,
@@ -434,11 +479,13 @@ impl ReferenceDocumentObservation {
         }
     }
     /// 只供账本私有 HMAC；不导出到普通审计、事件或客户端。
+    #[cfg(all(test, unix))]
     pub(super) fn fingerprint_bytes(&self) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(&(&self.identity, &self.data))?)
     }
 
     /// 单独读取必须在发送前绑定原已提交写回执，不允许拿更早读取倒填因果关系。
+    #[cfg(all(test, unix))]
     pub(crate) fn bind_readback(
         &self,
         ledger: &ConnectionOperationLedger,
@@ -497,8 +544,11 @@ impl ReferenceDocumentObservation {
         Ok(ReferenceWriteReadback {
             original: write_identity.clone(),
             readback: read_identity.clone(),
+            #[cfg(all(test, unix))]
             original_result_ref: self.record_ref.clone(),
+            #[cfg(all(test, unix))]
             readback_result_ref: readback.record_ref.clone(),
+            #[cfg(all(test, unix))]
             deadline: self
                 .deadline
                 .zip(readback.deadline)
@@ -506,6 +556,7 @@ impl ReferenceDocumentObservation {
         })
     }
 }
+#[cfg(all(test, unix))]
 impl ReferenceWriteReadback {
     pub(super) fn check_deadline(&self) -> Result<()> {
         ensure!(
@@ -540,6 +591,7 @@ impl ReferenceWriteReadback {
         ledger.verify_document_readback(self, admission, services)
     }
 }
+#[cfg(test)]
 fn digest_matches(content: &str, sha256: &str) -> bool {
     sha256.len() == 64
         && sha256
@@ -547,6 +599,7 @@ fn digest_matches(content: &str, sha256: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         && format!("{:x}", Sha256::digest(content.as_bytes())) == sha256
 }
+#[cfg(test)]
 fn reference(value: &str) -> Result<()> {
     ensure!(
         !value.is_empty()

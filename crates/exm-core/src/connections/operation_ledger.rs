@@ -6,15 +6,20 @@
 //! 参数仅在内存中用于服务端 HMAC，不存原文；HMAC key/指纹没有公开 Serialize/Debug。
 //! 当前没有连接执行 API：后续服务仍须在领取发送权前重验 grant/来源/审批/根预算。
 
-use super::operation_control::{ConnectionStopReason, LocalConnectionControl, LocalStopRegistry};
+#[cfg(all(test, unix))]
+use super::operation_control::LocalConnectionControl;
+use super::operation_control::{ConnectionStopReason, LocalStopRegistry};
+#[cfg(all(test, unix))]
 use super::operation_resources::{
-    ConnectionActivity, ConnectionResourceReservation, ConnectionResourceRoot,
-    ConnectionResourceView, ConnectionRootBudgetSource, ConnectionUsageReceipt,
-    ReservedConnectionResources,
+    ConnectionActivity, ConnectionResourceReservation, ConnectionResourceView,
+    ConnectionRootBudgetSource, ConnectionUsageReceipt,
 };
+use super::operation_resources::{ConnectionResourceRoot, ReservedConnectionResources};
+#[cfg(all(test, unix))]
+use super::operation_state::OperationRevision;
 use super::operation_state::{
     ConnectionOperation, EffectState, ExecutionState, HostChange, OperationAssociation,
-    OperationIdentity, OperationRevision,
+    OperationIdentity,
 };
 use super::registration_store::{ConnectionRegistrationStore, CredentialReference};
 use crate::fsdb::FsDb;
@@ -111,7 +116,7 @@ struct LedgerInner {
     db: FsDb,
     state: Mutex<LedgerState>,
     local_stops: LocalStopRegistry,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fail_commit: Mutex<Option<TestCommitFailure>>,
 }
 static OPEN_LEDGERS: OnceLock<Mutex<HashMap<PathBuf, Weak<LedgerInner>>>> = OnceLock::new();
@@ -123,6 +128,7 @@ pub struct ConnectionOperationLedger {
 }
 
 /// 仅由受信操作服务装配，来源权限、原根预算及必需审计没有默认放行替身。
+#[cfg(all(test, unix))]
 pub(crate) struct ConnectionOperationServices<'a> {
     pub grants: &'a super::authorization::ConnectionGrantStore,
     pub permissions: &'a dyn super::authorization::ConnectionPermissionSource,
@@ -130,6 +136,7 @@ pub(crate) struct ConnectionOperationServices<'a> {
     pub audit: &'a crate::store::Store,
     pub admission: &'a dyn super::operation_admission::ConnectionAdmissionAuthority,
 }
+#[cfg(all(test, unix))]
 impl ConnectionOperationServices<'_> {
     /// 所有执行侧路径使用同一准入；审批/登记/历史读取不通过本方法获得执行权。
     pub(super) fn with_admission<'a, T>(
@@ -210,6 +217,7 @@ impl ConnectionOperationServices<'_> {
 }
 
 /// 和发送 CAS 一次提交的响应预留；只能由一次性 HTTP 监督器持有。
+#[cfg(all(test, unix))]
 pub(super) struct ConnectionHttpAdmission {
     pub control: LocalConnectionControl,
     pub response_ref: String,
@@ -358,7 +366,7 @@ impl ConnectionOperationLedger {
                 resources.validate(&root.policy)?;
                 ensure!(
                     resources.deadline_unix_ms == entry.intent.deadline_unix_ms
-                        && &resources.binding == &operation.identity().association().binding
+                        && resources.binding == operation.identity().association().binding
                         && resources.reservation_ref == entry.intent.budget_reservation_ref
                         && resources.reserved_at_ms >= root.created_at_ms
                         && reservation_refs.insert(resources.reservation_ref.clone())
@@ -454,7 +462,7 @@ impl ConnectionOperationLedger {
                 unavailable: false,
             }),
             local_stops: Arc::new(Mutex::new(HashMap::new())),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             fail_commit: Mutex::new(None),
         });
         ledgers.insert(root, Arc::downgrade(&inner));
@@ -576,6 +584,7 @@ impl ConnectionOperationLedger {
     }
 
     /// 软件/AI路径须以实际解析后的出站正文构建幂等意图，不能只对文档名或脱敏摘要取指纹。
+    #[cfg(all(test, unix))]
     pub(crate) fn prepare_outbound(
         &self,
         association: OperationAssociation,
@@ -599,6 +608,7 @@ impl ConnectionOperationLedger {
     }
 
     /// 即使 grant 已撤销/过期，原 owner 在当前来源 ACL 允许时仍可读历史；不恢复准入。
+    #[cfg(all(test, unix))]
     pub(crate) fn get_for_owner(
         &self,
         operation_id: &str,
@@ -620,6 +630,7 @@ impl ConnectionOperationLedger {
     }
 
     /// 和原业务意图共用耐久提交；重复登记不会刷新根期限、费用预留或计数。
+    #[cfg(all(test, unix))]
     pub(crate) fn reserve_resources(
         &self,
         operation_id: &str,
@@ -727,6 +738,7 @@ impl ConnectionOperationLedger {
 
     /// 所有真实只读状态/核验重试及协调都走同一个根预算；此方法本身不会发网络。
     /// 非只读重放仍须被操作服务禁止，消费 Retry 额度不构成第二次发送许可。
+    #[cfg(all(test, unix))]
     pub(crate) fn consume_activity(
         &self,
         operation_id: &str,
@@ -781,6 +793,7 @@ impl ConnectionOperationLedger {
 
     /// 回执只能由认证回调或原计量 owner 构造；重复只返回 false，不双重释放预留。
     /// 超出根限额的实际费用仍耐久保留，并关闭后续准入，不能靠返回错误抹掉费用。
+    #[cfg(all(test, unix))]
     pub(crate) fn settle_usage(
         &self,
         operation_id: &str,
@@ -825,6 +838,7 @@ impl ConnectionOperationLedger {
         Ok(true)
     }
 
+    #[cfg(all(test, unix))]
     pub(crate) fn resource_view(
         &self,
         operation_id: &str,
@@ -860,6 +874,7 @@ impl ConnectionOperationLedger {
 
     /// 仍须原 grant/来源/当前工具面有效，并消费原根预算和绝对截止；过期或失权后
     /// 只能读本地历史，不能借“恢复”创建新根、新任务或重发有副作用请求。
+    #[cfg(all(test, unix))]
     pub(crate) fn begin_recovery_query(
         &self,
         operation_id: &str,
@@ -914,6 +929,7 @@ impl ConnectionOperationLedger {
 
     /// 受信适配器完成有界读取后消费许可；迟到核验只补原操作记录，绝不复活原状态。
     /// 回执无法确认时 pending 保留，重开不返回第二份相同查询许可。
+    #[cfg(all(test, unix))]
     pub(crate) fn finish_recovery_query(
         &self,
         mut permit: super::operation_recovery::ConnectionRecoveryPermit,
@@ -967,6 +983,7 @@ impl ConnectionOperationLedger {
 
     /// 丢弃/断连只标记这次查询中断，保留未确认响应字节、原业务效果、槽及费用。
     /// 新显式查询另计数，不重新签发原 query_ref，也不需要伪造进程重启。
+    #[cfg(all(test, unix))]
     pub(super) fn interrupt_recovery_query(
         &self,
         operation_id: &str,
@@ -997,6 +1014,7 @@ impl ConnectionOperationLedger {
         self.commit(&mut state, next)
     }
 
+    #[cfg(all(test, unix))]
     pub(super) fn check_recovery_query_current(
         &self,
         permit: &super::operation_recovery::ConnectionRecoveryPermit,
@@ -1038,6 +1056,7 @@ impl ConnectionOperationLedger {
         Ok(())
     }
 
+    #[cfg(all(test, unix))]
     pub(crate) fn recovery_for_owner(
         &self,
         operation_id: &str,
@@ -1064,6 +1083,7 @@ impl ConnectionOperationLedger {
 
     /// 原适配器以宿主生成的响应 ID 计量已受限读取的实际字节；重复确认不重复记账。
     /// 先用 reserve_response_bytes 限制流式读取，不允许先完整缓存未知大小响应。
+    #[cfg(all(test, unix))]
     pub(crate) fn account_response(
         &self,
         operation_id: &str,
@@ -1104,6 +1124,7 @@ impl ConnectionOperationLedger {
         Ok(true)
     }
 
+    #[cfg(all(test, unix))]
     pub(crate) fn reserve_response_bytes(
         &self,
         operation_id: &str,
@@ -1131,6 +1152,7 @@ impl ConnectionOperationLedger {
     }
 
     /// 精确 owner 的停止仍使用当前历史访问 ACL；失效 grant 不妨碍原 owner 停止。
+    #[cfg(all(test, unix))]
     pub(crate) fn cancel_for_owner(
         &self,
         operation_id: &str,
@@ -1147,6 +1169,7 @@ impl ConnectionOperationLedger {
         self.get(operation_id)?.context("操作不存在")
     }
 
+    #[cfg(all(test, unix))]
     pub(crate) fn close_for_grant(
         &self,
         grant: &super::authorization::ConnectionGrant,
@@ -1181,6 +1204,7 @@ impl ConnectionOperationLedger {
         })
     }
 
+    #[cfg(all(test, unix))]
     pub(crate) fn close_root(
         &self,
         owner: &super::authorization::ConnectionOperationOwner,
@@ -1195,6 +1219,7 @@ impl ConnectionOperationLedger {
         })
     }
 
+    #[cfg(all(test, unix))]
     pub(crate) fn expire_due(&self, now_ms: u64) -> Result<usize> {
         ensure!(now_ms > 0, "过期检查时钟无效");
         let due = {
@@ -1329,6 +1354,7 @@ impl ConnectionOperationLedger {
     }
 
     /// 原受信传输只关闭已绑定的这次操作；无外部路由，也不接受另选目标。
+    #[cfg(all(test, unix))]
     pub(super) fn close_transport(
         &self,
         operation_id: &str,
@@ -1351,6 +1377,7 @@ impl ConnectionOperationLedger {
     }
 
     /// 构建请求前只读取原截止；发送 CAS 仍会重新检查同一个 revision/完整关联。
+    #[cfg(all(test, unix))]
     pub(super) fn http_dispatch_deadline(
         &self,
         target: (&str, OperationRevision),
@@ -1372,6 +1399,7 @@ impl ConnectionOperationLedger {
     }
 
     /// 发送许可可能排队；真正执行前由授权同步段重新检查，不二次消费已领取的额度。
+    #[cfg(all(test, unix))]
     pub(super) fn check_http_dispatch_current(
         &self,
         operation_id: &str,
@@ -1451,6 +1479,7 @@ impl ConnectionOperationLedger {
         Ok(())
     }
 
+    #[cfg(all(test, unix))]
     pub(super) fn finish_http_readback(
         &self,
         operation_id: &str,
@@ -1489,6 +1518,7 @@ impl ConnectionOperationLedger {
 
     /// 调用者持有当前 grant→登记的同步准入锁；只接实际 HTTP 校验后生成的不可恢复票据。
     /// 元数据、结果态与待核验/拒绝态一次提交，失败不能交付正文；不确认取消或本地回收。
+    #[cfg(all(test, unix))]
     pub(super) fn record_document_result(
         &self,
         readback: &super::operation_transport::ConnectionHttpReadback<'_>,
@@ -1613,6 +1643,7 @@ impl ConnectionOperationLedger {
         Ok(record_ref)
     }
 
+    #[cfg(all(test, unix))]
     pub(super) fn bind_document_readback(
         &self,
         original: &super::reference_documents::ReferenceDocumentObservation,
@@ -1708,6 +1739,7 @@ impl ConnectionOperationLedger {
 
     /// 仅提交已独立获取的实际内容比对；不发送、不重领根额度，不释放未知远端槽/费用。
     /// 两份不可从 wire 恢复的观察还须与同账本的因果链接、回执及当前原写权限匹配。
+    #[cfg(all(test, unix))]
     pub(super) fn verify_document_readback(
         &self,
         matched: &super::reference_documents::ReferenceWriteReadback,
@@ -1832,6 +1864,7 @@ impl ConnectionOperationLedger {
         )
     }
 
+    #[cfg(all(test, unix))]
     pub(crate) fn supervise_local(
         &self,
         operation_id: &str,
@@ -1862,6 +1895,7 @@ impl ConnectionOperationLedger {
     }
 
     /// 只能在真实传输/受管进程已完成本地回收之后由原监督器调用；不是停止请求或 Drop。
+    #[cfg(all(test, unix))]
     pub(crate) fn acknowledge_local_stop(
         &self,
         operation_id: &str,
@@ -1897,6 +1931,7 @@ impl ConnectionOperationLedger {
     }
 
     /// 原适配器检查取消协议结果，先记事实再释放并发；此操作不清费用，也不改变外部效果。
+    #[cfg(all(test, unix))]
     pub(crate) fn record_remote_cancel(
         &self,
         operation_id: &str,
@@ -1954,6 +1989,7 @@ impl ConnectionOperationLedger {
 
     /// 一次性宿主安全回收：撤权/根取消/业务预算耗尽不应阻止尝试停止原远端任务。
     /// 此额外安全配额单独计数且每个已发操作最多一次，不准入业务、恢复或重试发送。
+    #[cfg(all(test, unix))]
     pub(crate) fn claim_remote_cleanup(
         &self,
         operation_id: &str,
@@ -2018,6 +2054,7 @@ impl ConnectionOperationLedger {
     }
 
     /// 原适配器取得精确远端 task 后签发；票据不会落盘或进入普通事件。
+    #[cfg(all(test, unix))]
     pub(crate) fn issue_callback_ticket(
         &self,
         operation_id: &str,
@@ -2137,6 +2174,7 @@ impl ConnectionOperationLedger {
 
     /// 仅处理观察/远端费用报告，不调用工具、不产生审批或宿主已验证事实。
     /// 去重高水位、操作状态及 reported 用量在同一提交中写入，失败不确认受理。
+    #[cfg(all(test, unix))]
     pub(crate) fn receive_callback(
         &self,
         operation_id: &str,
@@ -2295,6 +2333,7 @@ impl ConnectionOperationLedger {
     }
 
     /// 在发布既有审批卡前先持久化精确 challenge；主审批库写失败时仍无法发送。
+    #[cfg(all(test, unix))]
     pub(crate) fn prepare_approval(
         &self,
         operation_id: &str,
@@ -2435,6 +2474,7 @@ impl ConnectionOperationLedger {
     }
 
     /// 与幂等登记共用锁，事件/状态CAS和发送意图不可分开落盘。不是 wire 请求入口。
+    #[cfg(all(test, unix))]
     pub(crate) fn record_host(
         &self,
         operation_id: &str,
@@ -2459,7 +2499,7 @@ impl ConnectionOperationLedger {
 
     /// 后续受信适配服务唯一的发送边界；只有一个并发调用能得到耐久后的结果。
     /// 此函数不实际发送。返回失败不能外发；返回成功后回执丢失也不能再次领取。
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn begin_dispatch(
         &self,
         operation_id: &str,
@@ -2470,6 +2510,7 @@ impl ConnectionOperationLedger {
 
     /// 授权和账本发送CAS在同一同步准入段内排序；适配器不得使用裸 begin_dispatch。
     /// 这仍非完整执行服务：计划/审批、材料及根预算的实际预留须由上层先完成。
+    #[cfg(all(test, unix))]
     pub(crate) fn begin_dispatch_authorized(
         &self,
         operation_id: &str,
@@ -2490,6 +2531,7 @@ impl ConnectionOperationLedger {
         .map(|(operation, _)| operation)
     }
 
+    #[cfg(all(test, unix))]
     pub(super) fn begin_http_dispatch(
         &self,
         target: (&str, OperationRevision),
@@ -2503,6 +2545,7 @@ impl ConnectionOperationLedger {
         http.context("HTTP 发送未得到原子监督和响应预留")
     }
 
+    #[cfg(all(test, unix))]
     fn dispatch_authorized(
         &self,
         target: (&str, OperationRevision),
@@ -2658,9 +2701,9 @@ impl ConnectionOperationLedger {
             serde_json::to_vec(&next)?.len() <= MAX_DOCUMENT_BYTES,
             "操作账本超过字节上限"
         );
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let failure = self.inner.fail_commit.lock().take();
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if failure == Some(TestCommitFailure::BeforeWrite) {
             state.unavailable = true;
             self.signal_local_stops(None, ConnectionStopReason::Interrupted);
@@ -2676,7 +2719,7 @@ impl ConnectionOperationLedger {
             self.signal_local_stops(None, ConnectionStopReason::Interrupted);
             anyhow::bail!("操作账本提交结果不确定，禁止发送并须重开核验");
         }
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if failure == Some(TestCommitFailure::AfterDurableWrite) {
             state.unavailable = true;
             self.signal_local_stops(None, ConnectionStopReason::Interrupted);
@@ -2691,6 +2734,7 @@ fn snapshot(operation: &ConnectionOperation) -> Result<Value> {
     Ok(serde_json::from_slice(&operation.trusted_snapshot()?)?)
 }
 
+#[cfg(all(test, unix))]
 fn check_result_root(document: &LedgerDocument, index: usize, now_ms: u64) -> Result<()> {
     let entry = document.operations.get(index).context("原结果操作不存在")?;
     let resources = entry.resources.as_ref().context("原结果缺少根资源预留")?;
@@ -2861,6 +2905,7 @@ fn validate_document_records(
     Ok(())
 }
 
+#[cfg(all(test, unix))]
 fn audit_pending(
     store: &crate::store::Store,
     document: &LedgerDocument,
@@ -2888,6 +2933,7 @@ fn audit_pending(
     super::operation_observation::audit_intent(store, operation, phase, view.as_ref())
 }
 
+#[cfg(all(test, unix))]
 fn callback_auth_bytes(operation_id: &str, authorization: &str) -> Result<Vec<u8>> {
     ensure!(
         authorization.starts_with("ExmCallback ")
@@ -2898,6 +2944,7 @@ fn callback_auth_bytes(operation_id: &str, authorization: &str) -> Result<Vec<u8
     Ok(serde_json::to_vec(&(operation_id, authorization))?)
 }
 
+#[cfg(all(test, unix))]
 fn callback_progress_allowed(
     execution: ExecutionState,
     report: super::operation_state::Observation,
@@ -2945,6 +2992,7 @@ fn check_root_cost(document: &LedgerDocument, root_index: usize) -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, unix))]
 fn charge_resource_activity(
     document: &mut LedgerDocument,
     index: usize,
@@ -2998,6 +3046,7 @@ fn pending_response_bytes(document: &LedgerDocument, root_execution_id: &str) ->
     Ok(pending)
 }
 
+#[cfg(all(test, unix))]
 fn reserve_response_in_document(
     document: &mut LedgerDocument,
     index: usize,
@@ -3039,6 +3088,7 @@ fn reserve_response_in_document(
     Ok(limit)
 }
 
+#[cfg(all(test, unix))]
 fn account_response_in_document(
     document: &mut LedgerDocument,
     index: usize,
@@ -3069,6 +3119,7 @@ fn account_response_in_document(
     Ok(true)
 }
 
+#[cfg(all(test, unix))]
 fn claim_resource_slot(
     document: &mut LedgerDocument,
     index: usize,
@@ -3200,7 +3251,7 @@ fn canonical(value: &Value, depth: usize) -> Result<Value> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TestCommitFailure {
     BeforeWrite,

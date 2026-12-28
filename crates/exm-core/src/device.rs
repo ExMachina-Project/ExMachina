@@ -2504,7 +2504,7 @@ impl DeviceService {
         device_id: &str,
         capabilities: Option<&BTreeSet<DeviceCapability>>,
     ) {
-        if capabilities.map_or(true, |caps| caps.contains(&DeviceCapability::ImageCapture)) {
+        if capabilities.is_none_or(|caps| caps.contains(&DeviceCapability::ImageCapture)) {
             self.capture_confirmations
                 .lock()
                 .retain(|_, item| item.device_id != device_id);
@@ -4178,7 +4178,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wifi_discovery_and_status_never_fetch_a_snapshot() {
+    async fn wifi_discovery_and_status_never_fetch_asnapshot() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/snapshot.jpg", listener.local_addr().unwrap());
         let adapter = WifiSnapshotAdapter::new_for_loopback_fixture(

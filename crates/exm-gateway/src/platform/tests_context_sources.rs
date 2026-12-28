@@ -865,7 +865,7 @@ mod context_endpoint_tests {
     }
 
     #[tokio::test]
-    async fn 学习候选REST清单对旧未知回执也禁止重放_读取不改写原账本() {
+    async fn 学习候选_rest清单对旧未知回执也禁止重放_读取不改写原账本() {
         for code in [
             "memory_commit_unconfirmed",
             "skill_commit_unconfirmed",

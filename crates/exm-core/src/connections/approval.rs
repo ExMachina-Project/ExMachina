@@ -94,6 +94,8 @@ pub(super) struct ConnectionApprovalRecord {
 impl crate::Core {
     /// 只由受信操作服务调用：先有权限交集及原意图，再复用既有审批库/事件。
     /// 无原始参数、凭据或可公开破解的参数散列；主审批库失败不取消账本的待审闸门。
+    #[cfg(all(test, unix))]
+    #[allow(dead_code)] // 生产路径只接入已有审批的裁决。
     pub(crate) fn request_connection_approval(
         &self,
         operation_id: &str,

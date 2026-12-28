@@ -95,27 +95,25 @@ fn evidence_coordination(root: &Path) -> Arc<Mutex<bool>> {
         .get_or_init(Mutex::default)
         .lock()
         .entry(root.into())
-        .or_insert_with(|| {
-            // 进程首次看到既有绑定，不知道上个owner的目录同步/回执交付是否成功。
-            // 不能把“磁盘可解析”当作已经核验；同进程重开Store则沿用原关闩。
-            // 显式跨进程核验owner尚待共享Store接线，此处绝不自动补签/重放。
-            let closed = crate::fsdb::FsDb::open(root)
-                .and_then(|db| {
-                    db.list_strict_bounded::<BoundTerminalJob>(
-                        "terminal_jobs",
-                        128 * 1024,
-                        256,
-                        32 * 1024 * 1024,
-                    )
-                })
-                .map(|rows| {
-                    rows.iter()
-                        .any(|(_, row)| row.binding.is_some() || row.completion.is_some())
-                })
-                .unwrap_or(true);
-            Arc::new(Mutex::new(closed))
-        })
+        .or_insert_with(|| Arc::new(Mutex::new(evidence_needs_reconciliation(root))))
         .clone()
+}
+
+fn evidence_needs_reconciliation(root: &Path) -> bool {
+    // 进程首次看到既有绑定，不知道上个owner的目录同步/回执交付是否成功。
+    // 不能把“磁盘可解析”当作已经核验；同进程重开Store则沿用原关闩。
+    // 显式跨进程核验owner尚待共享Store接线，此处绝不自动补签/重放。
+    crate::fsdb::FsDb::open(root)
+        .and_then(|db| {
+            db.list_strict_bounded::<BoundTerminalJob>(
+                "terminal_jobs",
+                128 * 1024,
+                256,
+                32 * 1024 * 1024,
+            )
+        })
+        .map(|rows| rows.iter().any(|(_, row)| row.has_evidence()))
+        .unwrap_or(true)
 }
 
 pub(crate) fn put_terminal_job(store: &Store, record: &TerminalJobRecord) -> anyhow::Result<()> {
@@ -212,7 +210,7 @@ fn persist_job_locked(
     creating: bool,
     closed: &mut bool,
 ) -> anyhow::Result<()> {
-    if row.binding.is_none() && row.completion.is_none() && !row.completion_invalidated {
+    if !row.has_evidence() {
         return db.put("terminal_jobs", &row.record.id, &row.record);
     }
     if let Some(original) = &row.binding {
@@ -246,6 +244,12 @@ fn persist_job_locked(
         return Err(error.context("终端耐久回执未确认；不重放命令或补发测试通过证明"));
     }
     Ok(())
+}
+
+impl BoundTerminalJob {
+    fn has_evidence(&self) -> bool {
+        self.binding.is_some() || self.completion.is_some() || self.completion_invalidated
+    }
 }
 
 /// 私有、不可复制的runner准入凭据。普通Store API既不返回也不接受此类型。
@@ -374,11 +378,7 @@ impl TerminalRunnerProof {
 fn may_evict_terminal_job(store: &Store, id: &str) -> bool {
     crate::fsdb::FsDb::open(store.root())
         .and_then(|db| db.get_bounded::<BoundTerminalJob>("terminal_jobs", id, 128 * 1024))
-        .is_ok_and(|row| {
-            row.is_some_and(|row| {
-                row.binding.is_none() && row.completion.is_none() && !row.completion_invalidated
-            })
-        })
+        .is_ok_and(|row| row.is_some_and(|row| !row.has_evidence()))
 }
 
 /// 前台也先保留原job身份；只有同一runner持有此凭据，才能提交真实JobOutcome。
@@ -505,6 +505,7 @@ impl ToolGateway {
     /// 兼容旧command-only宿主调用；绑定原动作但不猜完整request，也不继承外层请求摘要。
     /// 学习test_result要求with_terminal_request_evidence；缺项目/根/请求时仍未验证。
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) async fn with_terminal_execution_evidence<F: std::future::Future>(
         &self,
         session: &str,
@@ -1605,7 +1606,7 @@ fn recover_candidates_locked(
     for record in records {
         if record.status == "running" {
             let active = registered(&record.id);
-            recover_interrupted_locked(store, record, active, closed)?;
+            recover_interrupted_locked(store, record, active, closed, RecoveryWrite::Required)?;
         }
     }
     Ok(())
@@ -1707,7 +1708,14 @@ fn recover_interrupted(store: &Store, record: &mut TerminalJobRecord) -> anyhow:
         record,
         foreground.contains(&key) || active.contains_key(&key) || interactive.contains_key(&key),
         &mut closed,
+        RecoveryWrite::IfOpen,
     )
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryWrite {
+    Required,
+    IfOpen,
 }
 
 /// 锁序：canonical根evidence → foreground → live → interactive → record → persist。
@@ -1717,6 +1725,7 @@ fn recover_interrupted_locked(
     record: &mut TerminalJobRecord,
     registered: bool,
     closed: &mut bool,
+    write: RecoveryWrite,
 ) -> anyhow::Result<()> {
     let db = crate::fsdb::FsDb::open(store.root())?;
     let mut current = db
@@ -1727,6 +1736,8 @@ fn recover_interrupted_locked(
         *record = current.record;
         return Ok(());
     }
+    // 授权读者仍可观察原句柄已丢失。关闩时只派生视图，不改账本、补票或重新开放准入。
+    let view_only = *closed && current.has_evidence() && matches!(write, RecoveryWrite::IfOpen);
     let recovered = &mut current.record;
     let log_error = OutputLog::reconcile(store, recovered).err();
     recovered.status = "interrupted".into();
@@ -1738,9 +1749,16 @@ fn recover_interrupted_locked(
     if let Some(error) = log_error {
         message.push_str(&format!("；保留输出无法确认：{error}"));
     }
+    if view_only {
+        recovered.finished_at_ms = None;
+        recovered.action_finished_at_ms = None;
+        message.push_str("；终端证据待核验，只显示中断状态，原记录未改写");
+    }
     recovered.error = Some(message);
     let recovered = recovered.clone();
-    persist_job_locked(&db, current, false, closed)?;
+    if !view_only {
+        persist_job_locked(&db, current, false, closed)?;
+    }
     *record = recovered;
     Ok(())
 }
@@ -2683,6 +2701,7 @@ impl ToolGateway {
                     record,
                     foreground.contains(&(root.clone(), record.id.clone())),
                     &mut closed,
+                    RecoveryWrite::IfOpen,
                 )?;
             }
         }

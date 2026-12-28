@@ -544,7 +544,7 @@ async fn 远端适配器同作业并发启动只领取一次发送权_不依赖�
 }
 
 #[tokio::test]
-async fn 远端启动回执未知后同ID重复和换描述都不发第二次POST() {
+async fn 远端启动回执未知后同_id重复和换描述都不发第二次_post() {
     let fixture = fixture(3, true).await;
     let backend = RemoteBackendLauncher::connect(&fixture.endpoint, String::new())
         .await
@@ -570,7 +570,7 @@ async fn 远端启动回执未知后同ID重复和换描述都不发第二次POS
 }
 
 #[tokio::test]
-async fn 远端非法作业ID在领取发送权和HTTP前拒绝_不留下可控制占位() {
+async fn 远端非法作业_id在领取发送权和_http前拒绝_不留下可控制占位() {
     let fixture = fixture(0, true).await;
     let backend = RemoteBackendLauncher::connect(&fixture.endpoint, String::new())
         .await
@@ -624,7 +624,7 @@ async fn 远端256发送记录满额后拒257_回收首项仍保留不可重发�
 }
 
 #[tokio::test]
-async fn 远端原始正文重复接受字段不能被Value折叠成有效回执() {
+async fn 远端原始正文重复接受字段不能被_value折叠成有效回执() {
     let fixture = fixture(6, true).await;
     let backend = RemoteBackendLauncher::connect(&fixture.endpoint, String::new())
         .await
@@ -636,7 +636,7 @@ async fn 远端原始正文重复接受字段不能被Value折叠成有效回执
 }
 
 #[tokio::test]
-async fn 远端原始frame重复任务ID不能覆盖错关联_未知仍只发一次() {
+async fn 远端原始frame重复任务_id不能覆盖错关联_未知仍只发一次() {
     let fixture = fixture(7, true).await;
     let backend = RemoteBackendLauncher::connect(&fixture.endpoint, String::new())
         .await

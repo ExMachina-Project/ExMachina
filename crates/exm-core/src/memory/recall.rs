@@ -8,7 +8,7 @@ fn recall_visible(
     layer: AgentLayer<'_>,
     group: Option<&str>,
     boundary: Option<&graph::GraphAgentContext>,
-    learning_visible: Option<&dyn Fn(&MemoryEntry) -> Result<bool>>,
+    learning_visible: Option<&LearningVisibility<'_>>,
 ) -> Result<bool> {
     if entry.is_learning() {
         let Some(check) = learning_visible else {
@@ -154,7 +154,7 @@ impl MemoryStore {
         qe: Option<&[f32]>,
         embedding_model: Option<&str>,
         boundary: Option<&graph::GraphAgentContext>,
-        learning_visible: Option<&dyn Fn(&MemoryEntry) -> Result<bool>>,
+        learning_visible: Option<&LearningVisibility<'_>>,
     ) -> Result<Vec<RecallHit>> {
         // 版本历史先写、正文后发布；召回与统计全程同锁，既不读中间态也不重入取锁。
         let _guard = self.write_lock.lock();
@@ -361,7 +361,7 @@ impl MemoryStore {
         layer: AgentLayer<'_>,
         scope: Option<&str>,
         boundary: Option<&graph::GraphAgentContext>,
-        learning_visible: Option<&dyn Fn(&MemoryEntry) -> Result<bool>>,
+        learning_visible: Option<&LearningVisibility<'_>>,
     ) -> Result<Vec<RecallHit>> {
         self.ensure_content_available()?;
         let entries: Vec<MemoryEntry> = self.db.list(ENTRIES)?;

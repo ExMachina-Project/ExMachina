@@ -56,12 +56,12 @@ impl Drop for CommitGuard<'_> {
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SkillCommitBarrier {
-    AfterArchive,
-    AfterPublish,
-    AfterLegacyBaseline,
-    AfterDirectoryMove,
-    AfterLiveRemoval,
-    AfterMarker,
+    Archive,
+    Publish,
+    LegacyBaseline,
+    DirectoryMove,
+    LiveRemoval,
+    Marker,
 }
 
 /// 只回收本次新建且仍为空的技能槽，不删除正文、历史或其他人的文件。
@@ -157,7 +157,7 @@ impl SkillCoordination {
             }
             self.sync_directory(path.parent().context("技能归档缺少目录")?)?;
             #[cfg(test)]
-            self.barrier(SkillCommitBarrier::AfterArchive)?;
+            self.barrier(SkillCommitBarrier::Archive)?;
             Ok(())
         })
     }
@@ -206,7 +206,7 @@ impl SkillCoordination {
                 );
                 std::fs::rename(&temporary, &target)?;
                 #[cfg(test)]
-                self.barrier(SkillCommitBarrier::AfterLegacyBaseline)?;
+                self.barrier(SkillCommitBarrier::LegacyBaseline)?;
                 self.sync_directory(directory)
             })
         })();
@@ -248,7 +248,7 @@ impl SkillCoordination {
             self.commit(|| {
                 std::fs::rename(&temporary, path)?;
                 #[cfg(test)]
-                self.barrier(SkillCommitBarrier::AfterPublish)?;
+                self.barrier(SkillCommitBarrier::Publish)?;
                 self.sync_directory(path.parent().context("技能正文缺少目录")?)?;
                 finish()
             })
@@ -292,8 +292,7 @@ impl SkillCoordination {
 #[cfg(test)]
 impl super::LocalRegistry {
     pub(crate) fn fail_next_skill_commit_after_publish(&self) -> Result<()> {
-        coordination(self.dir.parent().unwrap_or(&self.dir))?
-            .fail_at(SkillCommitBarrier::AfterPublish);
+        coordination(self.dir.parent().unwrap_or(&self.dir))?.fail_at(SkillCommitBarrier::Publish);
         Ok(())
     }
 }

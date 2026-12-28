@@ -1525,7 +1525,7 @@ mod tests {
     }
 
     #[test]
-    fn 原生Store并发追加也须在同根锁内校验状态_不写出双裁决() {
+    fn 原生_store并发追加也须在同根锁内校验状态_不写出双裁决() {
         let fx = fixture("native-record-cas", true);
         let original = pending(&fx);
         let other = Store::open(fx._dir.join(".")).unwrap();

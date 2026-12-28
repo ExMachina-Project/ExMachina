@@ -377,7 +377,7 @@ async fn 人工修订admission后撤权仍是提交未知_不伪装无副作用�
 }
 
 #[tokio::test]
-async fn 只读及preview不交旧正文_无guard聊天与跨上下文和旧CAS都拒绝() {
+async fn 只读及preview不交旧正文_无guard聊天与跨上下文和旧_cas都拒绝() {
     let rig = Rig::new();
     let before = rig.state().revision;
     let request = rig.control_request();
@@ -454,7 +454,7 @@ async fn 只读及preview不交旧正文_无guard聊天与跨上下文和旧CAS�
 }
 
 #[tokio::test]
-async fn 未观察分区A到B到A不能续签入口source_控制只读及preview均拒绝旧派发() {
+async fn 未观察分区_a到_b到_a不能续签入口source_控制只读及preview均拒绝旧派发() {
     for (phase, action, mode) in [
         (
             CommandAuditPhase::Started,

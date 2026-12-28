@@ -166,6 +166,10 @@ fn source_kind_name(kind: SourceKind) -> &'static str {
     }
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "Boundary validation returns the complete Axum rejection response to its handler."
+)]
 fn require_instance_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     // A connection catalogue contains instance/account metadata and is an admin surface.
     // Unlike a read-only source projection, an unconfigured global admin credential is

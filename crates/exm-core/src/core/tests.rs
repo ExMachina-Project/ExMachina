@@ -713,8 +713,8 @@ mod plan_tests {
         valid.store(false, std::sync::atomic::Ordering::SeqCst);
         drop(held);
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while !crate::task_queue::batch(&session.id)
-                .is_some_and(|batch| batch.status == "blocked")
+            while crate::task_queue::batch(&session.id)
+                .is_none_or(|batch| batch.status != "blocked")
             {
                 events.recv().await.unwrap();
             }
@@ -766,8 +766,8 @@ mod plan_tests {
         .await
         .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !crate::task_queue::batch(&session.id)
-                .is_some_and(|batch| batch.status == "blocked")
+            while crate::task_queue::batch(&session.id)
+                .is_none_or(|batch| batch.status != "blocked")
             {
                 events.recv().await.unwrap();
             }

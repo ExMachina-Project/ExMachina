@@ -30,10 +30,10 @@ impl Drop for CommitGuard<'_> {
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MemoryCommitBarrier {
-    AfterHistory,
-    AfterEntry,
-    AfterTombstone,
-    AfterRemoval,
+    History,
+    Entry,
+    Tombstone,
+    Removal,
 }
 
 impl MemoryStore {
@@ -139,21 +139,21 @@ impl MemoryStore {
                 MAX_MEMORY_HISTORY_BYTES,
             )?;
             #[cfg(test)]
-            self.content_commit_barrier(MemoryCommitBarrier::AfterHistory)?;
+            self.content_commit_barrier(MemoryCommitBarrier::History)?;
             check()?;
             if change == "forgotten" {
                 self.db
                     .put_durable_checked(TOMBSTONES, &next.id, next, check)?;
                 #[cfg(test)]
-                self.content_commit_barrier(MemoryCommitBarrier::AfterTombstone)?;
+                self.content_commit_barrier(MemoryCommitBarrier::Tombstone)?;
                 self.db.delete_durable(ENTRIES, &next.id)?;
                 #[cfg(test)]
-                self.content_commit_barrier(MemoryCommitBarrier::AfterRemoval)?;
+                self.content_commit_barrier(MemoryCommitBarrier::Removal)?;
             } else {
                 self.db
                     .put_durable_checked(ENTRIES, &next.id, next, check)?;
                 #[cfg(test)]
-                self.content_commit_barrier(MemoryCommitBarrier::AfterEntry)?;
+                self.content_commit_barrier(MemoryCommitBarrier::Entry)?;
                 if change == "restored" {
                     self.db.delete_durable(TOMBSTONES, &next.id)?;
                 }
@@ -192,7 +192,7 @@ impl MemoryStore {
             self.db
                 .put_durable_checked(ENTRIES, &next.id, next, check)?;
             #[cfg(test)]
-            self.content_commit_barrier(MemoryCommitBarrier::AfterEntry)?;
+            self.content_commit_barrier(MemoryCommitBarrier::Entry)?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -223,7 +223,7 @@ impl MemoryStore {
 
     #[cfg(test)]
     pub(crate) fn fail_next_content_commit_after_entry(&self) {
-        *self.fail_content_at.lock() = Some(MemoryCommitBarrier::AfterEntry);
+        *self.fail_content_at.lock() = Some(MemoryCommitBarrier::Entry);
     }
 }
 

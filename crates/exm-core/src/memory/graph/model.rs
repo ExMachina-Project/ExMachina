@@ -525,6 +525,10 @@ pub struct GraphRelation {
     rename_all = "snake_case",
     deny_unknown_fields
 )]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Preserve the public owned-payload API without adding an allocation to every record."
+)]
 pub enum GraphRecord {
     Source(SourceDocument),
     Entity(GraphEntity),
@@ -975,10 +979,7 @@ fn explicit_replacement_statement(
             times.push(time.format("%Y年%-m月%-d日").to_string());
         }
     }
-    let statement = quote
-        .trim()
-        .trim_end_matches(|c: char| matches!(c, '。' | '.' | '！' | '!'))
-        .trim();
+    let statement = quote.trim().trim_end_matches(['。', '.', '！', '!']).trim();
     times.iter().any(|time| {
         [
             format!("{subject}于{time}从{old}迁移到{new}，{predicate}{new}"),

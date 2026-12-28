@@ -204,6 +204,7 @@ impl PeerPruningReceipt {
         self.usage.tokens()
     }
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn usage(&self) -> &PeerPruningUsage {
         &self.usage
     }
@@ -425,6 +426,7 @@ impl PeerPruningHost {
 
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
+    #[cfg(unix)]
     pub(crate) fn prepare_claim_for_test(
         &self,
         provider: &dyn LlmProvider,
@@ -621,6 +623,7 @@ pub(crate) async fn chat_checked(
     validate()?;
     Ok(response)
 }
+#[cfg(all(test, unix))]
 pub(crate) async fn chat(provider: &dyn LlmProvider, request: ChatRequest) -> Result<ChatResponse> {
     if current().is_none() {
         return super::context::chat(provider, request).await;

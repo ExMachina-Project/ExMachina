@@ -123,11 +123,11 @@ impl RemoteBackendLauncher {
         suffix: &str,
         payload: Option<Value>,
     ) -> Result<T, String> {
-        if !self
+        if self
             .owned
             .lock()
             .get(id)
-            .is_some_and(|attempt| !attempt.reaped)
+            .is_none_or(|attempt| attempt.reaped)
         {
             return Err("作业不属于此远端适配器".into());
         }

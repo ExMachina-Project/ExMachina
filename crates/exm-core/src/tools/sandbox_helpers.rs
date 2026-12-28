@@ -137,6 +137,7 @@ impl ToolGateway {
     pub(crate) fn shell_opts(&self, cmd: &str) -> ShellOpts {
         ProcessPolicy {
             root: &self.effective_root(),
+            #[cfg(unix)]
             security: &self.security,
             sandbox: &self.sandbox,
             create_env_dirs: true,
@@ -148,6 +149,7 @@ impl ToolGateway {
 /// 终端和本地扩展共用身份、环境、工作区及隔离策略，不依赖工具网关的存储装配。
 pub(crate) struct ProcessPolicy<'a> {
     pub root: &'a Path,
+    #[cfg(unix)]
     pub security: &'a SecurityConfig,
     pub sandbox: &'a SandboxConfig,
     pub create_env_dirs: bool,
@@ -263,7 +265,9 @@ impl ProcessPolicy<'_> {
             return ShellOpts::plain();
         }
         let root = self.effective_root();
-        let mut envs = self.sandbox_env();
+        let envs = self.sandbox_env();
+        #[cfg(unix)]
+        let mut envs = envs;
         let memory = self.sandbox.memory_mb;
         let max_procs = self.sandbox.max_processes as u32;
         #[cfg(not(target_os = "windows"))]

@@ -1839,7 +1839,7 @@ fn verify_signature(key: &[u8; 32], bytes: &[u8], signature: &str) -> Result<()>
     let hex = signature.strip_prefix("sha256=").context("事件签名无效")?;
     ensure!(hex.len() == 64, "事件签名无效");
     let mut tag = [0; 32];
-    for (index, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let nibble = |byte: u8| match byte {
             b'0'..=b'9' => Some(byte - b'0'),
             b'a'..=b'f' => Some(byte - b'a' + 10),

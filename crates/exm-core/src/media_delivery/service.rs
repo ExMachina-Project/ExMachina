@@ -368,21 +368,22 @@ fn expected_artifact_id(artifact: &MediaArtifact) -> Option<String> {
 }
 
 pub(crate) fn valid_artifact(artifact: &MediaArtifact) -> bool {
-    let kind_mime_matches = match (&artifact.kind, artifact.mime_type.as_str()) {
-        (MediaKind::Image, "image/png" | "image/jpeg") => true,
-        (MediaKind::Audio, "audio/wav" | "audio/mpeg") => true,
-        (MediaKind::Video, "video/mp4") => true,
-        (
+    let kind_mime_matches =
+        matches!(
+        (&artifact.kind, artifact.mime_type.as_str()),
+        (MediaKind::Image, "image/png" | "image/jpeg")
+        | (MediaKind::Audio, "audio/wav" | "audio/mpeg")
+        | (MediaKind::Video, "video/mp4")
+        | (
             MediaKind::Document,
             "application/pdf"
             | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
             | "text/plain; charset=utf-8",
-        ) => true,
-        (MediaKind::File, "application/octet-stream" | "application/zip") => true,
-        _ => false,
-    };
+        )
+        | (MediaKind::File, "application/octet-stream" | "application/zip")
+    );
     artifact.schema_version == MEDIA_DELIVERY_VERSION
         && hash(&artifact.id)
         && expected_artifact_id(artifact).is_some_and(|id| id == artifact.id)
@@ -1796,7 +1797,7 @@ impl MediaDeliveryService {
         Ok(latest)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn dispatch(
         self: &Arc<Self>,
         session: &crate::types::Session,
@@ -1813,6 +1814,7 @@ impl MediaDeliveryService {
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     pub(super) async fn dispatch_until(
         self: &Arc<Self>,
         session: &crate::types::Session,
@@ -2288,7 +2290,7 @@ impl MediaDeliveryService {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn verify(
         self: &Arc<Self>,
         session: &crate::types::Session,
@@ -2303,6 +2305,7 @@ impl MediaDeliveryService {
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     pub(super) async fn verify_until(
         self: &Arc<Self>,
         session: &crate::types::Session,

@@ -26,10 +26,10 @@ impl LlmProvider for Capture {
         "local-window-test"
     }
     async fn chat(&self, request: ChatRequest) -> anyhow::Result<ChatResponse> {
-        if !request
+        if request
             .messages
             .first()
-            .is_some_and(|m| m.content == crate::compaction::COMPACTER_SYSTEM)
+            .is_none_or(|m| m.content != crate::compaction::COMPACTER_SYSTEM)
         {
             self.seen.lock().push(request.clone());
         }
@@ -179,7 +179,7 @@ async fn fallback_rechecks_the_actual_model_in_directed_single_and_planning() {
 }
 
 #[tokio::test]
-async fn successful_primary_and_partial_text_never_prepare_a_backup() {
+async fn successful_primary_and_partial_text_never_prepare_abackup() {
     for (route, action) in [
         (Route::Single, Action::Answer),
         (Route::Single, Action::FailAfterText),
@@ -223,7 +223,7 @@ async fn empty_stream_uses_the_same_budget_and_only_charges_actual_receipts() {
 }
 
 #[tokio::test]
-async fn unknown_primary_window_does_not_disable_a_tiny_backup_guard() {
+async fn unknown_primary_window_does_not_disable_atiny_backup_guard() {
     let (rig, seen) = routed(Action::Fail, Action::Answer, None, 32, 1000);
     let err = rig.run(Route::Single).await.unwrap_err();
     assert!(
@@ -452,7 +452,7 @@ async fn manual_publication_refreshes_this_round_only_and_keeps_all_pending_inpu
 }
 
 #[tokio::test]
-async fn sliding_retarget_restores_unpublished_rows_for_a_larger_window() {
+async fn sliding_retarget_restores_unpublished_rows_for_alarger_window() {
     let rig = Rig::new(Reply::UnknownAndStop, 36);
     let o = &rig.orchestrator;
     let session = &rig.script.session;

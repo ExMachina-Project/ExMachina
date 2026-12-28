@@ -4,10 +4,12 @@
 //! 连接侧硬上限、外部费用预留/可信度和未确认并发槽存入同一操作账本。
 //! 费用使用定点微单位；远端口头声明、请求数和本地超时都不能证明已强制限费或费用为零。
 
+#[cfg(all(test, unix))]
 use super::capability::{CapabilityGuarantee, CapabilitySnapshot};
 use super::identity::RegistrationBinding;
 use super::operation_state::OperationAssociation;
 use crate::config::ConnectionFabricConfig;
+#[cfg(all(test, unix))]
 use crate::execution_context::{ContextSource, ExecutionContext, ExecutionKind};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -44,6 +46,7 @@ pub(crate) struct ConnectionRootResourcePolicy {
     pub hard_cost_limit: Option<ConnectionCost>,
 }
 impl ConnectionRootResourcePolicy {
+    #[cfg(test)]
     pub(crate) fn from_config(
         config: &ConnectionFabricConfig,
         instance_concurrency: usize,
@@ -101,6 +104,7 @@ impl ConnectionRootResourcePolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) enum ConnectionActivity {
     Invoke,
     Coordinate,
@@ -113,6 +117,7 @@ pub(crate) enum ConnectionActivity {
 
 /// check_current 不消费；consume 必须使用同一个根执行计数器，不能按 operationId 开新桶。
 /// 受信执行服务负责提供上下文；没有默认放行实现，也不能由回调选择预算服务。
+#[cfg(all(test, unix))]
 pub(crate) trait ConnectionRootBudgetSource: Send + Sync {
     fn check_current(&self, context: &ExecutionContext) -> Result<()>;
     /// 已原子领取本次额度后的安全重检，不要求为同一次发送/交付再留一个步骤。
@@ -122,6 +127,7 @@ pub(crate) trait ConnectionRootBudgetSource: Send + Sync {
     fn account_cleanup(&self, context: &ExecutionContext) -> Result<()>;
 }
 
+#[cfg(all(test, unix))]
 impl ConnectionRootBudgetSource for crate::tools::ToolGateway {
     fn check_current(&self, context: &ExecutionContext) -> Result<()> {
         self.check_dispatched(context)?;
@@ -156,12 +162,14 @@ impl ConnectionRootBudgetSource for crate::tools::ToolGateway {
 
 /// 只有实际原适配器校验过本次远端强制限费值后才能构造；能力自述不满足此接口。
 /// 不实现 Deserialize/Serialize/Debug，不能在回调正文中伪造。
+#[cfg(test)]
 pub(crate) struct HostEnforcedCostLimit {
     association: OperationAssociation,
     limit: ConnectionCost,
     expires_at_ms: u64,
     evidence_ref: String,
 }
+#[cfg(all(test, unix))]
 impl HostEnforcedCostLimit {
     pub(crate) fn verified(
         association: &OperationAssociation,
@@ -192,6 +200,7 @@ impl HostEnforcedCostLimit {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct ConnectionResourceReservation<'a> {
     pub policy: &'a ConnectionRootResourcePolicy,
     pub max_response_bytes: u64,
@@ -217,6 +226,7 @@ pub(super) struct ConnectionResourceRoot {
     pub closed: bool,
 }
 impl ConnectionResourceRoot {
+    #[cfg(test)]
     pub fn new(
         association: &OperationAssociation,
         policy: ConnectionRootResourcePolicy,
@@ -270,6 +280,7 @@ impl ConnectionResourceRoot {
         );
         Ok(())
     }
+    #[cfg(test)]
     pub fn charge(&mut self, activity: ConnectionActivity, bytes: u64, now_ms: u64) -> Result<()> {
         ensure!(
             !self.closed && now_ms >= self.created_at_ms && now_ms < self.policy.deadline_unix_ms,
@@ -287,6 +298,7 @@ impl ConnectionResourceRoot {
         }
         self.account_bytes(bytes)
     }
+    #[cfg(test)]
     pub fn account_bytes(&mut self, bytes: u64) -> Result<()> {
         self.transferred_bytes = self
             .transferred_bytes
@@ -319,6 +331,7 @@ pub(super) struct ReservedConnectionResources {
     pub response_charges: Vec<(String, u64, Option<u64>)>,
 }
 impl ReservedConnectionResources {
+    #[cfg(test)]
     pub fn new(
         association: &OperationAssociation,
         reservation_ref: String,
@@ -369,7 +382,7 @@ impl ReservedConnectionResources {
             previous_report: None,
             response_charges: Vec::new(),
         };
-        reservation.validate(&request.policy)?;
+        reservation.validate(request.policy)?;
         Ok(reservation)
     }
     pub fn validate(&self, policy: &ConnectionRootResourcePolicy) -> Result<()> {
@@ -446,6 +459,7 @@ impl ReservedConnectionResources {
         }
         self.cost_upper_bound.as_ref()
     }
+    #[cfg(test)]
     pub fn settle(&mut self, receipt: ConnectionUsageReceipt) -> Result<bool> {
         let receipt = receipt.0;
         receipt.validate()?;
@@ -481,6 +495,7 @@ pub(crate) enum CostConfidence {
 
 /// 回调仅能使用 reported；提高可信度须由原计量 owner 做实际验证后调用 verified。
 /// 公开观察用量另出脱敏视图，不能把本私有存储结构直接作为 wire 导入。
+#[cfg(test)]
 pub(crate) struct ConnectionUsageReceipt(StoredConnectionUsageReceipt);
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -490,6 +505,7 @@ struct StoredConnectionUsageReceipt {
     confidence: CostConfidence,
     evidence_ref: Option<String>,
 }
+#[cfg(test)]
 impl ConnectionUsageReceipt {
     pub(crate) fn reported(receipt_ref: String, total: ConnectionCost) -> Result<Self> {
         let receipt = StoredConnectionUsageReceipt {
@@ -539,6 +555,7 @@ impl StoredConnectionUsageReceipt {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg(test)]
 pub(crate) struct ConnectionResourceView {
     pub reservation_ref: String,
     pub root_execution_id: String,
@@ -558,6 +575,7 @@ pub(crate) struct ConnectionResourceView {
     pub remote_cost: Option<ConnectionCost>,
     pub confidence: CostConfidence,
 }
+#[cfg(test)]
 impl ReservedConnectionResources {
     pub fn view(&self, root: &ConnectionResourceRoot) -> ConnectionResourceView {
         ConnectionResourceView {
@@ -890,6 +908,7 @@ mod tests {
             .is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn 连接活动消费真实gateway原根会话计数而非新预算桶() {
         use crate::execution_context::WorkspaceBoundary;

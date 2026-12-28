@@ -619,6 +619,10 @@ impl InstructionStore {
         )?;
         Ok(true)
     }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The commit checks the original session, project, revision, input and attempt before accepting suggestions."
+    )]
     pub(crate) fn finish(
         &self,
         session: &str,

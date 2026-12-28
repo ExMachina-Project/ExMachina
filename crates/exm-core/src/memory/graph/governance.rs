@@ -111,6 +111,10 @@ impl MemoryGraphStore {
     }
 
     /// 拆分只搬用户明确选中的断言；新实体必须带原文定位，不能按名称全局替换。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Public mutation APIs keep revision, payload, independent authorities and time explicit."
+    )]
     pub fn split_entity(
         &self,
         expected_revision: u64,
@@ -248,6 +252,10 @@ impl MemoryGraphStore {
         Ok(state.snapshot.clone())
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Public mutation APIs keep revision, payload, independent authorities and time explicit."
+    )]
     pub fn revise_entity(
         &self,
         expected_revision: u64,
@@ -284,6 +292,10 @@ impl MemoryGraphStore {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Public mutation APIs keep revision, payload, independent authorities and time explicit."
+    )]
     pub fn revise_assertion(
         &self,
         expected_revision: u64,
@@ -365,6 +377,10 @@ impl MemoryGraphStore {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Public mutation APIs keep revision, payload, independent authorities and time explicit."
+    )]
     pub fn add_typed_relation(
         &self,
         expected_revision: u64,

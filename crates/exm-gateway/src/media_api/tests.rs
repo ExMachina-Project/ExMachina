@@ -1,4 +1,6 @@
 //! 隔离HTTP开发回归，未运行；没有实际平台或模型调用。
+#![cfg(unix)]
+
 use super::*;
 use axum::{
     body::{to_bytes, Body},

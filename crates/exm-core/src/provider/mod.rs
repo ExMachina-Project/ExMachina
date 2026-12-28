@@ -201,7 +201,7 @@ pub struct ModelChain {
 
 mod bounded;
 mod compat;
-pub(crate) use bounded::{chat_single_attempt, chat_single_attempt_checked};
+pub(crate) use bounded::chat_single_attempt_checked;
 mod effort;
 mod identity;
 pub mod mock;

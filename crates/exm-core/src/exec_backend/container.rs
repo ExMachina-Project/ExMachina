@@ -11,10 +11,15 @@ use std::path::PathBuf;
 
 const CLI_OUTPUT_LIMIT: usize = 65_536;
 const CLI_TIMEOUT_MAX_MS: u64 = 750;
+#[cfg(target_os = "linux")]
 const ARTIFACT_FILE_LIMIT: u64 = 8 * 1024 * 1024;
+#[cfg(target_os = "linux")]
 const ARTIFACT_TOTAL_LIMIT: u64 = 64 * 1024 * 1024;
+#[cfg(target_os = "linux")]
 const WORKSPACE_ENTRY_LIMIT: usize = 16_384;
+#[cfg(target_os = "linux")]
 const RUNTIME_FILE_LIMIT: u64 = 128 * 1024 * 1024;
+#[cfg(target_os = "linux")]
 const WORKSPACE_TARGET: &str = "/workspace";
 const CONTROL_TOTAL_MS: u64 = 2_500;
 /// 固定镜像内必须经宿主独立核验的 GNU timeout；作为 PID 1 的硬运行时长闸门。
@@ -507,6 +512,18 @@ mod linux {
         Fixture,
     }
 
+    impl PinnedDirectory {
+        fn held(&self) -> Result<&File, String> {
+            match self {
+                Self::Held(file) => Ok(file),
+                #[cfg(test)]
+                Self::Fixture => {
+                    Err("Fixture directories cannot prove file bytes or mount identity".into())
+                }
+            }
+        }
+    }
+
     struct WorkspacePin {
         path: PathBuf,
         project: PathBuf,
@@ -525,11 +542,7 @@ mod linux {
         }
 
         async fn check(&self) -> Result<(), String> {
-            let directory = match &self.directory {
-                PinnedDirectory::Held(file) => file,
-                #[cfg(test)]
-                PinnedDirectory::Fixture => return Err("纯夹具目录不能提供文件或挂载证明".into()),
-            };
+            let directory = self.directory.held()?;
             exact_path(&self.project).await?;
             exact_path(&self.path).await?;
             let meta = tokio::fs::symlink_metadata(&self.path)
@@ -1608,6 +1621,10 @@ mod linux {
         }
 
         /// 只允许 Core/registration 宿主代码装配，不能从模型/JSON/自报 Ready 调用。
+        #[allow(
+            dead_code,
+            reason = "Reserved for independently verified host registration, which is not mounted by default."
+        )]
         pub(crate) async fn verified(
             config: ContainerRuntimeConfig,
             verification: Arc<dyn ContainerBackendVerification>,
@@ -1935,11 +1952,7 @@ mod linux {
         path: &str,
     ) -> Result<Option<ArtifactBytes>, String> {
         let relative = artifact_relative(workspace, path)?;
-        let directory = match &workspace.directory {
-            PinnedDirectory::Held(file) => file,
-            #[cfg(test)]
-            PinnedDirectory::Fixture => return Err("纯夹具不能证明真实文件字节".into()),
-        };
+        let directory = workspace.directory.held()?;
         let relative =
             CString::new(relative.as_os_str().as_encoded_bytes()).map_err(|_| "产物路径含 NUL")?;
         #[repr(C)]
@@ -2672,6 +2685,10 @@ impl ContainerBackendLauncher {
         )
     }
 
+    #[allow(
+        dead_code,
+        reason = "Reserved for independently verified host registration, which is not mounted by default."
+    )]
     pub(crate) async fn verified(
         _config: ContainerRuntimeConfig,
         _verification: Arc<dyn ContainerBackendVerification>,

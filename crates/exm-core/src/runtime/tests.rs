@@ -593,7 +593,7 @@ mod timeout_tests {
                 |_| {},
             )
             .await;
-        let error = result.err().expect("完整的当前输入放不下必须受阻");
+        let error = result.expect_err("完整的当前输入放不下必须受阻");
         assert!(error.to_string().contains("预算"), "{error:#}");
         assert!(observed.lock().unwrap().is_empty());
     }

@@ -1,6 +1,6 @@
 //! 旧来源显式接纳与当前版本核对；打开页面、启动 Core 和预检均不迁移/抽取。
 use super::*;
-use crate::memory::{MemoryEntry, MemoryHistoryRow, MemoryStore, RecallHit};
+use crate::memory::{LearningVisibility, MemoryEntry, MemoryHistoryRow, MemoryStore, RecallHit};
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -102,7 +102,7 @@ impl GraphMutationAuthority for LegacyOwner<'_> {
 /// 必须在原 MemoryStore 共享写锁内使用，图锁不得反向调用 MemoryStore 写接口。
 pub(super) struct CurrentSources<'a> {
     pub store: &'a MemoryStore,
-    pub learning_visible: Option<&'a dyn Fn(&MemoryEntry) -> Result<bool>>,
+    pub learning_visible: Option<&'a LearningVisibility<'a>>,
 }
 impl GraphSourceAuthority for CurrentSources<'_> {
     fn is_current(&self, source: &SourceDocument) -> Result<bool> {
@@ -461,7 +461,7 @@ impl MemoryStore {
             sources.push(source);
         }
         let domain = material_domain(&sources[0].meta.domain, &sources[1].meta.domain)?;
-        for existing in snapshot.relations.values().filter(|value| {
+        if let Some(existing) = snapshot.relations.values().find(|value| {
             value.kind == kind
                 && value.from == GraphNodeRef::Source(from.into())
                 && value.to == GraphNodeRef::Source(to.into())
@@ -569,6 +569,10 @@ impl MemoryStore {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Recall validates query bounds, model space, time, visibility and graph authority in one operation."
+    )]
     pub(crate) fn graph_recall_with_model_checked(
         &self,
         context: &GraphAgentContext,

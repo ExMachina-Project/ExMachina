@@ -1,6 +1,8 @@
 //! SQLite 自己持有来源、快照依据和周期。SQL 事务是单库的发布边界，
 //! 只有同时发布指令或投影文件时才需要跨文件恢复屏障。
 use super::*;
+#[cfg(test)]
+use crate::store::completed_exchange::ExchangeStart;
 use crate::{
     compaction::progress::{
         CompactionCycleProgress, CompletedSnapshot, CompletionHistory,
@@ -8,7 +10,7 @@ use crate::{
     },
     context_pruning::digest,
     store::{
-        completed_exchange::{self, CompletedExchange, EvidenceRows, ExchangeStart},
+        completed_exchange::{self, CompletedExchange, EvidenceRows},
         cycle::{self, CycleState},
         session_binding, BranchBase,
     },
@@ -666,6 +668,7 @@ impl SqliteStore {
         Ok(value)
     }
 
+    #[cfg(test)]
     pub(crate) fn capture_exchange_start(&self, session: &str) -> Result<Option<ExchangeStart>> {
         self.with_completion_history(session, false, |_, state, rows, history| {
             Ok(Some(ExchangeStart {

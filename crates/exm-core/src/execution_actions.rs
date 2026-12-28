@@ -251,6 +251,7 @@ pub(crate) struct ActionGuard {
 }
 
 impl ActionGuard {
+    #[cfg(test)]
     pub(crate) fn begin(
         store: Arc<Store>,
         session_id: &str,
@@ -394,7 +395,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rooted_actions_follow_bounded_real_ancestry_without_treating_a_fork_as_delegation() {
+    fn rooted_actions_follow_bounded_real_ancestry_without_treating_afork_as_delegation() {
         let path = std::path::PathBuf::from("/tmp/opencode")
             .join(format!("action-delegation-{}", new_id()));
         let store = Arc::new(Store::open(&path).unwrap());
@@ -499,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn action_list_does_not_mark_a_live_action_interrupted() {
+    fn action_list_does_not_mark_alive_action_interrupted() {
         let root = std::env::temp_dir().join(format!("exm-action-live-{}", new_id()));
         let store = Arc::new(Store::open(&root).unwrap());
         let _guard = ActionGuard::begin(

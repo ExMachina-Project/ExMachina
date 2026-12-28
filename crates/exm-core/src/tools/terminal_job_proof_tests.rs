@@ -432,6 +432,40 @@ async fn 无注册且仍running的恢复只记中断未知不签发完成证明(
 }
 
 #[tokio::test]
+async fn closed_evidence_allows_interruption_view_without_rewriting_original() {
+    let fixture = Fixture::new("bg");
+    let (running, runner) = fixture.admitted("bg").await;
+    let capture = fixture.capture(running.clone(), runner);
+    capture.push(Stream::Stdout, b"retained before restart", false);
+    drop(capture);
+    let before = serde_json::to_value(fixture.row(&running.id)).unwrap();
+    let data_root = root(&fixture.store).unwrap();
+    // 使用新进程初始化时的同一判断，保留原账本和已落盘日志。
+    assert!(evidence_needs_reconciliation(&data_root));
+    let coordination = evidence_coordination(&data_root);
+    *coordination.lock() = true;
+
+    assert!(recover_records(&fixture.store).is_err());
+    let mut view = running.clone();
+    recover_interrupted(&fixture.store, &mut view).unwrap();
+    assert_eq!(view.status, "interrupted");
+    assert_eq!(view.effect_state, "unknown");
+    assert!(view.verification_action.is_some());
+    assert!(view.finished_at_ms.is_none());
+    assert!(view.action_finished_at_ms.is_none());
+    assert!(view.exit_code.is_none() && view.receipt_recorded_at_ms.is_none());
+    let log = OutputLog::read(&fixture.store, &running.id).unwrap();
+    log.validate(&view).unwrap();
+    assert!(log.tail_text(100).contains("retained before restart"));
+    assert_eq!(
+        serde_json::to_value(fixture.row(&running.id)).unwrap(),
+        before
+    );
+    assert!(*coordination.lock());
+    assert!(!fixture.confirmed());
+}
+
+#[tokio::test]
 async fn 共同费用根与真实member动作执行轴不同仍精确验证_不能把node改签预算run() {
     let mut fixture = Fixture::new("bg");
     let root_execution = fixture.invocation.root_execution_id.clone();

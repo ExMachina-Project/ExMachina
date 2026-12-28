@@ -348,7 +348,7 @@ pub(super) async fn send_once(
     // 不接受压缩体或自动重定向后的资源。客户端固定 identity，禁用代理/重定向/重试。
     let headers = response.headers();
     let status = response.status().as_u16();
-    if !matches!(status, 200 | 201 | 202)
+    if !matches!(status, 200..=202)
         || headers.contains_key(reqwest::header::CONTENT_RANGE)
         || headers
             .get_all(reqwest::header::CONTENT_ENCODING)

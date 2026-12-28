@@ -82,11 +82,12 @@ try {
   await Promise.all(servers.map((server) => server.listen()));
   if (prewarm) {
     for (const server of servers) {
-      // WebUI 的首屏对话页是懒加载模块，入口静态依赖不包含它。
+      // WebUI 的首屏对话页和 Nexus 是懒加载模块，入口静态依赖不包含它们。
       // 这里只编译模块，不运行应用或创建会话，所有 API 请求仍由用例接管。
       assert.ok(await server.transformRequest("/src/main.tsx"), "Missing fixture entry module");
       if (path.basename(server.config.root) === "webui") {
         assert.ok(await server.transformRequest("/src/views/ChatView.tsx"), "Missing initial chat module");
+        assert.ok(await server.transformRequest("/src/views/channels/ChannelsView.tsx"), "Missing Nexus module");
       }
       await server.waitForRequestsIdle();
       console.log("Ready for browser tests in", path.basename(server.config.root));

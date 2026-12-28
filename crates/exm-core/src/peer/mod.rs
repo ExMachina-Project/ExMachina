@@ -9,7 +9,9 @@ mod store;
 pub(crate) use context::{current, with_tool, PeerContext, CURRENT};
 pub(crate) use model::PeerTaskAcceptance;
 pub use model::*;
-pub(crate) use model_gateway::{chat, chat_checked, PeerMaintenancePurpose};
+#[cfg(all(test, unix))]
+pub(crate) use model_gateway::chat;
+pub(crate) use model_gateway::{chat_checked, PeerMaintenancePurpose};
 pub(crate) use report::{public_report, report_digest, PeerReportDraft};
 pub use service::PEER_HELP;
 pub(crate) use store::{PeerLiveLease, PeerStore};

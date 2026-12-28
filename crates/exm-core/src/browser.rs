@@ -1537,6 +1537,17 @@ struct CdpDispatcher {
     request_policy: BrowserRequestPolicy,
 }
 
+fn increment_event_overflow(counter: &AtomicUsize) {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.saturating_add(1);
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 impl CdpDispatcher {
     fn new(
         socket: CdpSocket,
@@ -1646,11 +1657,7 @@ impl CdpDispatcher {
                     } else if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
                         events.try_send(message)
                     {
-                        let _ = event_overflow.fetch_update(
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                            |count| Some(count.saturating_add(1)),
-                        );
+                        increment_event_overflow(&event_overflow);
                     }
                 }
                 Some(Ok(Message::Close(frame))) => {
@@ -2567,11 +2574,7 @@ impl BrowserSession {
         if deferred.len() < MAX_CDP_EVENTS {
             deferred.push_back(event);
         } else {
-            let _ = self.cdp.event_overflow.fetch_update(
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-                |count| Some(count.saturating_add(1)),
-            );
+            increment_event_overflow(&self.cdp.event_overflow);
         }
     }
 
@@ -2588,11 +2591,7 @@ impl BrowserSession {
                 if retained.len() < MAX_CDP_EVENTS {
                     retained.push_back(event);
                 } else {
-                    let _ = self.cdp.event_overflow.fetch_update(
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                        |count| Some(count.saturating_add(1)),
-                    );
+                    increment_event_overflow(&self.cdp.event_overflow);
                 }
             }
         }
@@ -3827,11 +3826,7 @@ impl BrowserSession {
                         if retained.len() < MAX_CDP_EVENTS {
                             retained.push_back(event);
                         } else {
-                            let _ = overflow.fetch_update(
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                                |count| Some(count.saturating_add(1)),
-                            );
+                            increment_event_overflow(&overflow);
                         }
                     }
                     _ = tokio::time::sleep_until(deadline) => {
@@ -4622,11 +4617,7 @@ impl BrowserSession {
                 if retained.len() < MAX_CDP_EVENTS {
                     retained.push_back(event);
                 } else {
-                    let _ = self.cdp.event_overflow.fetch_update(
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                        |count| Some(count.saturating_add(1)),
-                    );
+                    increment_event_overflow(&self.cdp.event_overflow);
                 }
             }
         };
@@ -4641,11 +4632,7 @@ impl BrowserSession {
             if bounded.len() < MAX_CDP_EVENTS {
                 bounded.push_back(event);
             } else {
-                let _ = self.cdp.event_overflow.fetch_update(
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                    |count| Some(count.saturating_add(1)),
-                );
+                increment_event_overflow(&self.cdp.event_overflow);
             }
         }
         *deferred_events = bounded;
@@ -4978,6 +4965,7 @@ impl BrowserSessions {
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     fn len(&self) -> usize {
         self.entries.lock().len()
     }
@@ -5250,7 +5238,7 @@ mod cdp_request_policy_tests {
     }
 
     #[tokio::test]
-    async fn installs_request_policy_before_resuming_a_paused_target() {
+    async fn installs_request_policy_before_resuming_apaused_target() {
         check_attach(true, true).await;
     }
 
@@ -5330,6 +5318,10 @@ mod windows_cleanup_tests {
     }
 
     #[test]
+    #[allow(
+        clippy::zombie_processes,
+        reason = "The leader must exit before its descendant to verify Job Object cleanup of the remaining process tree."
+    )]
     fn job_child_fixture() {
         let Some(profile) = std::env::var_os("EXM_TEST_BROWSER_JOB_PROFILE") else {
             return;

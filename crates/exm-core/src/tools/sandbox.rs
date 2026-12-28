@@ -259,14 +259,6 @@ pub(crate) fn bwrap_available() -> bool {
         .unwrap_or(false)
 }
 
-/// Windows：无 bubblewrap（沙箱走作业对象/环境净化），恒不可用。
-/// 保留函数形状使跨平台调用方（tools/mod.rs re-export、sandbox_helpers）
-/// 无需逐处 cfg——「能力探测统一返回 false」比条件编译分散更不易漏。
-#[cfg(target_os = "windows")]
-pub(crate) fn bwrap_available() -> bool {
-    false
-}
-
 // ---------------------------------------------------------------- Windows 作业对象
 
 /// Windows 作业对象（Job Object）：把子进程收进作业，由内核强制

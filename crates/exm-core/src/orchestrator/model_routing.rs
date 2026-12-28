@@ -680,7 +680,7 @@ impl Orchestrator {
                     tokio::select! {
                         biased;
                         _ = crate::round_trace::wait_for_cancel(fence.cancellation()) => anyhow::bail!("原模型分配决策已停止"),
-                        response = crate::provider::chat_single_attempt_checked(provider.as_ref(), request, deadline, 256 * 1024, || selection_current()) => response?,
+                        response = crate::provider::chat_single_attempt_checked(provider.as_ref(), request, deadline, 256 * 1024, selection_current) => response?,
                     }
                 };
                 self.tools.record_model_response_usage(

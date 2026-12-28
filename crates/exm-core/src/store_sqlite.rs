@@ -2156,7 +2156,7 @@ mod store_tests {
     }
 
     #[test]
-    fn sqlite原生流写入与同根Store复合操作共锁_安全化冲突和元组歧义均拒绝() {
+    fn sqlite原生流写入与同根_store复合操作共锁_安全化冲突和元组歧义均拒绝() {
         let root = std::env::temp_dir().join(format!("sqlite-flow-lock-{}", new_id()));
         let native = Store::open(&root).unwrap();
         let sqlite = SqliteStore::open(root.join(".")).unwrap();

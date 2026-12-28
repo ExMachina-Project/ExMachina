@@ -78,7 +78,7 @@ fn 正文发布后失败保留实际版本并关闭读写_新句柄和别名不�
         }
         coordination(&root)
             .unwrap()
-            .fail_at(SkillCommitBarrier::AfterPublish);
+            .fail_at(SkillCommitBarrier::Publish);
         unconfirmed(registry.write_skill_versioned(&next));
         let slot = root.join("entities/skills").join(&next.id);
         let published = std::fs::read(slot.join("SKILL.md")).unwrap();
@@ -133,7 +133,7 @@ fn 归档已写后的错误不继续替换正文_保留归档并关闩() {
     };
     coordination(&root)
         .unwrap()
-        .fail_at(SkillCommitBarrier::AfterArchive);
+        .fail_at(SkillCommitBarrier::Archive);
     unconfirmed(registry.write_skill_versioned(&next));
     assert_eq!(std::fs::read(&live).unwrap(), before);
     assert_eq!(
@@ -146,10 +146,7 @@ fn 归档已写后的错误不继续替换正文_保留归档并关闩() {
 
 #[test]
 fn 删除标记或正文移除后失败均保留证据_不重新注入旧JSON() {
-    for barrier in [
-        SkillCommitBarrier::AfterMarker,
-        SkillCommitBarrier::AfterLiveRemoval,
-    ] {
+    for barrier in [SkillCommitBarrier::Marker, SkillCommitBarrier::LiveRemoval] {
         let (registry, root) = fixture();
         let current = registry
             .write_skill_versioned(&skill("delete-boundary", "保留删除证据。"))
@@ -164,9 +161,9 @@ fn 删除标记或正文移除后失败均保留证据_不重新注入旧JSON() 
         assert!(slot.join(".history/v1.md").is_file());
         assert_eq!(
             slot.join("SKILL.md").is_file(),
-            barrier == SkillCommitBarrier::AfterMarker
+            barrier == SkillCommitBarrier::Marker
         );
-        assert_eq!(legacy.is_file(), barrier == SkillCommitBarrier::AfterMarker);
+        assert_eq!(legacy.is_file(), barrier == SkillCommitBarrier::Marker);
         closed(&registry, &current);
         closed(
             &LocalRegistry::new(root.join("entities")).unwrap(),
@@ -270,7 +267,7 @@ fn 旧JSON基线发布未确认关闭原生入口_不删除旧档或按新槽猜
     let (old, bytes) = legacy_fixture(&registry, &root);
     coordination(&root)
         .unwrap()
-        .fail_at(SkillCommitBarrier::AfterLegacyBaseline);
+        .fail_at(SkillCommitBarrier::LegacyBaseline);
     unconfirmed(registry.write_skill_versioned(&old));
     assert_eq!(
         std::fs::read(root.join("entities/skills/legacy-private.json")).unwrap(),
@@ -295,7 +292,7 @@ fn 旧目录已移动但同步未确认时不回退或伪报空清单() {
     .unwrap();
     coordination(&root)
         .unwrap()
-        .fail_at(SkillCommitBarrier::AfterDirectoryMove);
+        .fail_at(SkillCommitBarrier::DirectoryMove);
     unconfirmed(registry.load_skills());
     assert!(!old.exists());
     assert!(root

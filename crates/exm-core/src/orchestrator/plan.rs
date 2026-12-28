@@ -437,11 +437,11 @@ impl Orchestrator {
             let mut request = ChatRequest::new(model.clone(), prepared.messages.clone());
             request.max_tokens = Some(prepared.output);
             let response = if crate::peer::current().is_some() {
-                crate::peer::chat_checked(provider.as_ref(), request, || validate()).await?
+                crate::peer::chat_checked(provider.as_ref(), request, validate).await?
             } else {
                 tokio::select! {
                     biased;
-                    response = crate::provider::chat_single_attempt_checked(provider.as_ref(), request, deadline, 1024 * 1024, || validate()) => response?,
+                    response = crate::provider::chat_single_attempt_checked(provider.as_ref(), request, deadline, 1024 * 1024, validate) => response?,
                     _ = crate::round_trace::wait_for_cancel(request_fence.cancellation()) => anyhow::bail!("原规划请求已停止"),
                 }
             };
@@ -617,7 +617,7 @@ impl Orchestrator {
                     if acc.is_empty() && resp.content.is_empty() {
                         let fallback = tokio::select! {
                             biased;
-                            response = crate::provider::chat_single_attempt_checked(provider.as_ref(), req, deadline, 1024 * 1024, || validate()) => response?,
+                            response = crate::provider::chat_single_attempt_checked(provider.as_ref(), req, deadline, 1024 * 1024, validate) => response?,
                             _ = crate::round_trace::wait_for_cancel(request_fence.cancellation()) => anyhow::bail!("原规划兼容请求已停止"),
                         };
                         self.tools.record_model_response_usage(

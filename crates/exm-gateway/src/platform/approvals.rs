@@ -45,7 +45,7 @@ pub async fn list_approvals(
                 }
                 if let Some(target) = q.target.as_deref() {
                     let session = st.core.store.get_session(&item.session_id)?;
-                    if !session.is_some_and(|session| session.group_id == target) {
+                    if session.is_none_or(|session| session.group_id != target) {
                         continue;
                     }
                 }

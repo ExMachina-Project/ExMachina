@@ -1456,6 +1456,10 @@ pub struct LearningAgentScope {
     rename_all = "snake_case",
     deny_unknown_fields
 )]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Preserve the public owned-payload API without adding an allocation to every record."
+)]
 pub enum SkillVisibility {
     /// 仅显式全局治理批准的学习候选使用；不是由空agents推断。
     Global,

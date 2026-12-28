@@ -106,7 +106,7 @@ fn more_than_five_hundred_messages_keep_source_identity_order_and_long_originals
                 None,
                 vec![Statement::new(
                     SpeechTag::要求,
-                    &format!(
+                    format!(
                         "requirement-{index}: {}",
                         "Do not truncate this contract. ".repeat(40)
                     ),
@@ -466,7 +466,7 @@ fn final_request_token_rejects_manual_restore_new_sources_and_incomplete_source_
 }
 
 #[test]
-fn 片段管理拒绝归档退役及所有成员私域_不能用旧同会话ID恢复读取权() {
+fn 片段管理拒绝归档退役及所有成员私域_不能用旧同会话_id恢复读取权() {
     for fault in [
         "archive",
         "retire",
@@ -1241,7 +1241,7 @@ fn 同一用量回执不能归属两个根_旧可选候选摘要缺省仍保留�
 
 #[cfg(not(unix))]
 #[test]
-fn unsupported_durability_refuses_claim_and_never_writes_a_projection() {
+fn unsupported_durability_refuses_claim_and_never_writes_aprojection() {
     let rig = Rig::new();
     let session = &rig.session.id;
     let catalog = duplicate_catalog(session);
@@ -1284,7 +1284,7 @@ fn unsupported_durability_refuses_claim_and_never_writes_a_projection() {
 }
 
 #[test]
-fn nondurable_or_missing_usage_never_publishes_a_pruning_decision() {
+fn nondurable_or_missing_usage_never_publishes_apruning_decision() {
     for durability_flag in [false, true] {
         let rig = Rig::new();
         let service = rig.service();

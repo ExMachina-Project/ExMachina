@@ -2,16 +2,21 @@
 //! 不将凭据混入 JSON；材料解析和凭据仍由原 owner 提供。本模块不会主动发送请求。
 //! 请求构建不能替代 grant/计划审批/根预算；真正外发前仍须重验当前授权及取消。
 
+#[cfg(all(test, unix))]
 use super::authorization::{ConnectionActorTarget, ConnectionGrant, ConnectionOperationOwner};
 use super::capability::{DataDestination, MAX_CAPABILITY_PAYLOAD_BYTES};
+#[cfg(all(test, unix))]
 use super::identity::{ConnectionKind, RegistrationBinding};
+#[cfg(all(test, unix))]
 use super::registration_store::{ConnectionRegistrationStore, CredentialReference};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
+#[cfg(all(test, unix))]
 use std::net::{IpAddr, SocketAddr};
+#[cfg(all(test, unix))]
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +94,7 @@ impl OutboundPolicy {
 }
 
 /// 远端可以提出非秘密材料引用，但不会因此拥有读取权。解析器须再次执行来源读权限。
+#[cfg(all(test, unix))]
 pub(crate) enum OutboundField {
     Argument(Value),
     Material {
@@ -98,6 +104,7 @@ pub(crate) enum OutboundField {
 }
 
 /// 元数据由原服务读取，不采纳模型/外部回调自报的 project/session/member。
+#[cfg(all(test, unix))]
 pub(crate) enum OutboundMaterialScope {
     Project {
         project_id: String,
@@ -116,12 +123,14 @@ pub(crate) enum OutboundMaterialScope {
         target: ConnectionActorTarget,
     },
 }
+#[cfg(all(test, unix))]
 pub(crate) struct ResolvedOutboundMaterial {
     pub kind: OutboundMaterialKind,
     pub reference: String,
     pub scope: OutboundMaterialScope,
     pub content: Value,
 }
+#[cfg(all(test, unix))]
 pub(crate) trait OutboundMaterialSource {
     /// 对 ProjectFile 必须使用原文件服务的项目根/符号链接校验；不能直接 read 模型路径。
     /// 此方法只会在本次 grant 的独立外发白名单已通过后被调用。
@@ -132,6 +141,7 @@ pub(crate) trait OutboundMaterialSource {
     ) -> Result<ResolvedOutboundMaterial>;
 }
 
+#[cfg(all(test, unix))]
 fn check_scope(
     material: &ResolvedOutboundMaterial,
     owner: &ConnectionOperationOwner,
@@ -171,6 +181,7 @@ fn check_scope(
 }
 
 /// 无 Debug/Serialize，不能作为模型上下文、审计/事件正文或公开快照输出。
+#[cfg(all(test, unix))]
 pub(crate) struct OutboundPayload {
     binding: RegistrationBinding,
     // 已解析正文只能归原 grant 使用；同能力/目的地不代表另一 grant 也准许这些材料。
@@ -179,6 +190,7 @@ pub(crate) struct OutboundPayload {
     purpose_ref: String,
     body: Vec<u8>,
 }
+#[cfg(all(test, unix))]
 impl OutboundPayload {
     /// 仅供账本私有 HMAC 使用，禁止发送到审计/事件/目录；绑定真实外发正文而非材料名称。
     pub(crate) fn effective_parameters(
@@ -221,6 +233,7 @@ impl OutboundPayload {
 
 /// 先检查所有字段/材料请求，再调用原来源；未知字段不静默删掉后继续外发。
 /// 这是构建步骤而非授权票据，grant 的当前状态仍须在实际发送准入时重检。
+#[cfg(all(test, unix))]
 pub(crate) fn prepare_outbound(
     grant: &ConnectionGrant,
     owner: &ConnectionOperationOwner,
@@ -335,10 +348,12 @@ pub(super) fn encode_bounded(value: &Value, max_bytes: u64) -> Result<Vec<u8>> {
 
 /// 无公网降级模式。loopback 例外仅用于明确批准的参考服务；设备协议不经过此桥。
 #[derive(Clone, Copy)]
+#[cfg(all(test, unix))]
 pub(crate) enum HttpEndpointTransport {
     Https,
     LoopbackReference,
 }
+#[cfg(all(test, unix))]
 pub(crate) struct ApprovedHttpEndpoint {
     binding: RegistrationBinding,
     destination: DataDestination,
@@ -347,6 +362,7 @@ pub(crate) struct ApprovedHttpEndpoint {
     transport: HttpEndpointTransport,
     expires_at_ms: u64,
 }
+#[cfg(all(test, unix))]
 impl ApprovedHttpEndpoint {
     /// addresses 由显式受限 probe/enroll 的解析结果提供；加载/浏览时不做 DNS。
     /// 所有解析地址都须在批准范围，随后固定到 client，避免发送时再解析/代理漂移。
@@ -552,11 +568,13 @@ impl ApprovedHttpEndpoint {
 }
 
 /// 不实现 Debug/Serialize/Clone；构造仅由原来源凭据 owner 接线，不接模型或 wire。
+#[cfg(all(test, unix))]
 pub(crate) struct HttpCredentialLease {
     reference: CredentialReference,
     authorization: reqwest::header::HeaderValue,
     expires_at_ms: u64,
 }
+#[cfg(all(test, unix))]
 impl HttpCredentialLease {
     pub(super) fn reference(&self) -> &CredentialReference {
         &self.reference
@@ -587,6 +605,7 @@ impl HttpCredentialLease {
     }
 }
 
+#[cfg(all(test, unix))]
 fn public_address(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {

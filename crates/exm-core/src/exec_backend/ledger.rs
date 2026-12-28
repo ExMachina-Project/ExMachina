@@ -256,6 +256,7 @@ impl BackendJobLedger {
 
     // 原始投影仅用于执行器内部隔离测试，管理入口必须使用 snapshots_in。
     #[cfg(test)]
+    #[cfg(unix)]
     pub(super) fn snapshots(&self, session: &str) -> Result<Vec<JobSnapshot>, String> {
         let mut state = self.state.lock();
         self.available(&mut state)?;

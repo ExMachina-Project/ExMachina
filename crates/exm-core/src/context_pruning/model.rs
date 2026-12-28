@@ -596,6 +596,7 @@ impl Catalog {
             fragment.info.protection.push("recent_window".into());
         }
     }
+    #[cfg(test)]
     pub(crate) fn version(&self) -> Result<String> {
         digest(&(
             self.session.as_str(),
@@ -688,10 +689,10 @@ impl Catalog {
             })
             .ok_or_else(|| anyhow::anyhow!("缺少本次治理批次"))?;
         let mut affected = BTreeMap::new();
-        if !batch
+        if batch
             .before_chars
             .zip(batch.after_chars)
-            .is_some_and(|(before, after)| before > after)
+            .is_none_or(|(before, after)| before <= after)
         {
             return Ok(affected);
         }

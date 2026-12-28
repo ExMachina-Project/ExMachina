@@ -828,15 +828,14 @@ pub(crate) fn project_plugins(
                 ProjectionReason::UnsupportedSource,
             );
         }
-        if entry.form == "declarative" {
-            if plugin_template_credentials(entry, credentials.get(id))
+        if entry.form == "declarative"
+            && plugin_template_credentials(entry, credentials.get(id))
                 == SourceCredentialState::Missing
-            {
-                projection.readiness.block(
-                    ProjectionAvailability::Unavailable,
-                    ProjectionReason::MissingCredentials,
-                );
-            }
+        {
+            projection.readiness.block(
+                ProjectionAvailability::Unavailable,
+                ProjectionReason::MissingCredentials,
+            );
         }
         if entry.error.is_some() {
             projection.readiness.block(
@@ -1708,7 +1707,9 @@ mod tests {
                 std::env::temp_dir()
             };
             let path = parent.join(format!("exm-source-projection-{}", uuid::Uuid::new_v4()));
-            let mut builder = std::fs::DirBuilder::new();
+            let builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            let mut builder = builder;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;

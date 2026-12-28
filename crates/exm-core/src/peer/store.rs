@@ -861,6 +861,7 @@ impl PeerStore {
     }
     /// 兼容既有本地夹具；生产调度必须带start_turn返回的轮次快照。
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn finish_turn(
         &self,
         run_id: &str,
@@ -1900,6 +1901,7 @@ impl PeerStore {
         .map(|(run, ())| run)
     }
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn conclude(
         &self,
         run_id: &str,
@@ -2039,21 +2041,6 @@ impl PeerStore {
         }
         deliver(&current)
     }
-    #[cfg(test)]
-    pub(crate) fn finish_reporter(&self, run_id: &str, instance_id: &str) -> Result<()> {
-        self.update(run_id, None, false, |run| {
-            let member = run
-                .instances
-                .get_mut(instance_id)
-                .context("汇报实例不存在")?;
-            if member.status == PeerInstanceStatus::Running {
-                member.status = PeerInstanceStatus::Idle;
-            }
-            run.member_turns.remove(instance_id);
-            Ok(())
-        })?;
-        Ok(())
-    }
     pub(crate) fn finish_reporter_bound(&self, expected: &PeerRun) -> Result<()> {
         let owner = expected
             .member_turns
@@ -2118,6 +2105,7 @@ impl PeerStore {
         }
         Ok(())
     }
+    #[cfg(all(test, unix))]
     pub(crate) fn recover(
         &self,
         session_id: &str,
@@ -2428,6 +2416,7 @@ impl PeerStore {
 
     /// 仅确认旧写者已静止后的显式用户核验。单文档原子保存核验与清屏障；
     /// 原始失败/未知工具证据和任务状态保持不变，不启动任务，不返还预算。
+    #[cfg(all(test, unix))]
     pub(crate) fn verify_project_write(
         &self,
         session_id: &str,
@@ -2531,6 +2520,7 @@ impl PeerStore {
         let _guard = self.coordination.lock();
         action()
     }
+    #[cfg(unix)]
     pub(crate) fn with_pruning_lock_for_test<T>(&self, action: impl FnOnce() -> T) -> T {
         let _guard = self.coordination.lock();
         action()

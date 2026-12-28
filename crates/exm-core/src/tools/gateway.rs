@@ -1411,6 +1411,7 @@ impl ToolGateway {
 
     /// 宿主关闭准入后仅为原远端任务的一次回收调用记账。此入口不提供执行许可，
     /// 必须由连接账本的一次性 cleanup CAS 限制，不能作为业务预算不足时的重试路径。
+    #[cfg(all(test, unix))]
     pub(crate) fn account_execution_cleanup(
         &self,
         context: &crate::execution_context::ExecutionContext,

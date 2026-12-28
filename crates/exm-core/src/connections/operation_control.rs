@@ -1,17 +1,22 @@
 //! 本地等待/传输监督的停止信号；不能把 future 被取消等同于远端已停或费用归零。
-use anyhow::{ensure, Result};
+#[cfg(all(test, unix))]
+use anyhow::ensure;
+use anyhow::Result;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::watch;
+#[cfg(all(test, unix))]
 use tokio::time::Instant;
 
 /// 仅能请求原远端关联的取消；不携带可另选动作/账户/端点或复用作新业务的参数。
+#[cfg(all(test, unix))]
 pub(crate) struct RemoteCleanupPermit {
     pub(super) remote: super::operation_state::RemoteCorrelation,
     pub(super) deadline_unix_ms: u64,
 }
+#[cfg(all(test, unix))]
 impl RemoteCleanupPermit {
     pub(crate) fn remote(&self) -> &super::operation_state::RemoteCorrelation {
         &self.remote
@@ -37,6 +42,7 @@ pub(crate) enum ConnectionStopReason {
 
 pub(super) struct LocalStopRegistration {
     pub operation_id: String,
+    #[cfg(all(test, unix))]
     pub registration_id: String,
     pub sender: watch::Sender<Option<ConnectionStopReason>>,
 }
@@ -44,6 +50,7 @@ pub(super) type LocalStopRegistry = Arc<Mutex<HashMap<String, LocalStopRegistrat
 
 /// 执行服务持有该 guard，并在传输/进程监督器里等待 stopped。Drop 只移除本地通知，
 /// 不释放远端并发或费用预留，不生成“远端确认停止”。
+#[cfg(all(test, unix))]
 pub(crate) struct LocalConnectionControl {
     // 活动传输也属于共享句柄；不能在旧监督器仍存活时重开出第二份账本/通知域。
     _ledger: super::operation_ledger::ConnectionOperationLedger,
@@ -54,6 +61,7 @@ pub(crate) struct LocalConnectionControl {
     root: Option<watch::Receiver<bool>>,
     deadline: Instant,
 }
+#[cfg(all(test, unix))]
 impl LocalConnectionControl {
     pub(super) fn register(
         ledger: super::operation_ledger::ConnectionOperationLedger,
@@ -148,6 +156,7 @@ impl LocalConnectionControl {
         }
     }
 }
+#[cfg(all(test, unix))]
 impl Drop for LocalConnectionControl {
     fn drop(&mut self) {
         let mut active = self.registry.lock();

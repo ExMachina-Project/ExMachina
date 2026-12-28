@@ -169,7 +169,10 @@ export function NexusTopology({
             <div className="topo-detail-edges">
               {selEdges.map((e, index) => (
                 <div key={edgeKey(e, index)} className="topo-edge-row">
-                  <div>{e.agentName}<div className="mono dim">{identity(e)}</div></div>
+                  <div>
+                    <span>{e.agentName}</span>
+                    <div className="mono dim">{identity(e)}</div>
+                  </div>
                   <Tag>{t("nexus.mode." + (e.linkMode ?? "delegate"))}</Tag>
                   {ambiguous(e) ? <span className="dim">{t("nexus.topoAmbiguous")}</span> : <Popconfirm
                     title={<div style={{ maxWidth: "min(300px, 65vw)", overflowWrap: "anywhere" }}>

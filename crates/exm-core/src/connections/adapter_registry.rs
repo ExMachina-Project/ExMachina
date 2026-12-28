@@ -4,10 +4,11 @@
 //! 替代 check_current；重开不恢复握手或宿主验证事实。
 
 use super::capability::{
-    CancellationSupport, CapabilityAvailability, CapabilityDescriptor, CapabilityEffect,
-    CapabilityGuarantee, CapabilityProjection, CapabilityRole, CapabilitySnapshot,
-    CapabilityVersion, HostCapabilityEvidence,
+    CancellationSupport, CapabilityAvailability, CapabilityDescriptor, CapabilityProjection,
+    CapabilityRole, CapabilitySnapshot, CapabilityVersion,
 };
+#[cfg(all(test, unix))]
+use super::capability::{CapabilityEffect, CapabilityGuarantee, HostCapabilityEvidence};
 use super::identity::{ConnectionKind, RegistrationBinding};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -403,6 +404,7 @@ impl ConnectionAdapterRegistry {
 
     /// 宿主验证只写本轮权威快照；旧轮次证据即使声明/revision 相同也不能重贴。
     /// expected_revision 是握手清单版本，不是 capability revision。这里不产生 grant。
+    #[cfg(all(test, unix))]
     pub(crate) fn record_detection(
         &mut self,
         binding: &RegistrationBinding,
@@ -414,6 +416,7 @@ impl ConnectionAdapterRegistry {
         self.host_snapshot(binding, expected_revision, capability_id, now_ms)?
             .record_detection(evidence, now_ms)
     }
+    #[cfg(all(test, unix))]
     pub(crate) fn record_verification(
         &mut self,
         binding: &RegistrationBinding,
@@ -425,6 +428,7 @@ impl ConnectionAdapterRegistry {
         self.host_snapshot(binding, expected_revision, capability_id, now_ms)?
             .record_verification(evidence, now_ms)
     }
+    #[cfg(all(test, unix))]
     pub(crate) fn record_effect_verification(
         &mut self,
         binding: &RegistrationBinding,
@@ -437,6 +441,7 @@ impl ConnectionAdapterRegistry {
         self.host_snapshot(binding, expected_revision, capability_id, now_ms)?
             .record_effect_verification(effects, evidence, now_ms)
     }
+    #[cfg(all(test, unix))]
     pub(crate) fn record_guarantee(
         &mut self,
         binding: &RegistrationBinding,
@@ -450,6 +455,7 @@ impl ConnectionAdapterRegistry {
             .record_guarantee(guarantee, evidence, now_ms)
     }
 
+    #[cfg(all(test, unix))]
     fn host_snapshot(
         &mut self,
         binding: &RegistrationBinding,

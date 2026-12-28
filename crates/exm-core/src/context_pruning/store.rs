@@ -709,6 +709,7 @@ impl ProjectionStore {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn control(
         &self,
         catalog: &Catalog,
@@ -809,6 +810,10 @@ impl ProjectionStore {
         Ok(state)
     }
     /// 先耐久领取调用/token占用。未知用量、取消或Drop无退款，也不能隐式重试同候选。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The durable claim checks the execution, model, session budget and governance deadline together under one lock."
+    )]
     pub(crate) fn claim(
         &self,
         session: &str,
@@ -1612,10 +1617,6 @@ impl ProjectionHistory<'_> {
 #[cfg(test)]
 impl ProjectionStore {
     pub(super) fn with_command_lock_for_test<T>(&self, action: impl FnOnce() -> T) -> T {
-        let _guard = self.coordination.lock();
-        action()
-    }
-    pub(crate) fn with_pruning_lock_for_test<T>(&self, action: impl FnOnce() -> T) -> T {
         let _guard = self.coordination.lock();
         action()
     }

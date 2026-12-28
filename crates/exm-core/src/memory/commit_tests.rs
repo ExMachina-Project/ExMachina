@@ -97,7 +97,7 @@ fn 创建历史追加后失败关闭全部正文入口_同根别名和释放重�
     let dir = Temp::new();
     let store = MemoryStore::open(&dir.0).unwrap();
     let sibling = MemoryStore::open(dir.0.join(".")).unwrap();
-    *store.fail_content_at.lock() = Some(MemoryCommitBarrier::AfterHistory);
+    *store.fail_content_at.lock() = Some(MemoryCommitBarrier::History);
     unconfirmed(store.remember(&draft()));
     let files = std::fs::read_dir(dir.0.join(HISTORY))
         .unwrap()
@@ -154,10 +154,10 @@ fn 编辑回滚遗忘恢复各提交窗口失败均保留真实证据且关闭�
             store.forget(&entry.id).unwrap();
         }
         let barrier = match action {
-            "forget_tombstone" => MemoryCommitBarrier::AfterTombstone,
-            "forget_removed" => MemoryCommitBarrier::AfterRemoval,
-            "restore" => MemoryCommitBarrier::AfterEntry,
-            _ => MemoryCommitBarrier::AfterHistory,
+            "forget_tombstone" => MemoryCommitBarrier::Tombstone,
+            "forget_removed" => MemoryCommitBarrier::Removal,
+            "restore" => MemoryCommitBarrier::Entry,
+            _ => MemoryCommitBarrier::History,
         };
         *store.fail_content_at.lock() = Some(barrier);
         match action {

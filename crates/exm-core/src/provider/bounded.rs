@@ -17,6 +17,7 @@ pub(super) fn current_single_attempt() -> Option<Arc<SingleAttempt>> {
 }
 
 /// 仅限本机provider实现遵守的单次传输；不得用作独立的材料外发/费用授权。
+#[cfg(test)]
 pub(crate) async fn chat_single_attempt(
     provider: &dyn LlmProvider,
     request: ChatRequest,

@@ -885,8 +885,6 @@ pub(crate) struct MediaItem {
     /// 绝对路径（spawn_reply 已从工作区相对路径解析）
     pub path: std::path::PathBuf,
     pub caption: String,
-    /// 字节大小（降级注记展示用；登记时未知则 0）
-    pub size: u64,
 }
 
 /// 审批推送的富消息钩子载荷（approval-ergonomics 平台交互）：文本摘要 + 审批单号。

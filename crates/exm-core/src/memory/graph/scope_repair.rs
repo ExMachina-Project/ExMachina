@@ -1220,6 +1220,7 @@ fn repair_barrier(root: &Path, point: RepairBarrier) -> Result<()> {
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 pub(super) fn fail_repair_at(root: &Path, point: RepairBarrier) {
     REPAIR_FAILURES
         .get_or_init(parking_lot::Mutex::default)

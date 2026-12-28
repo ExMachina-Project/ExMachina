@@ -491,7 +491,7 @@ impl Orchestrator {
                     reserved_tokens,
                     &selected,
                     deadline,
-                    || validate(),
+                    validate,
                 )
                 .await?,
             );
@@ -499,7 +499,7 @@ impl Orchestrator {
         } else {
             let response = tokio::select! {
                 biased;
-                response = crate::provider::chat_single_attempt_checked(provider.as_ref(), request, deadline, 16 * 1024, || validate()) => Some(response),
+                response = crate::provider::chat_single_attempt_checked(provider.as_ref(), request, deadline, 16 * 1024, validate) => Some(response),
                 _ = crate::round_trace::wait_for_cancel(request_fence.cancellation()) => None,
             };
             match response {

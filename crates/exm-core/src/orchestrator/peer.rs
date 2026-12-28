@@ -394,8 +394,7 @@ impl Orchestrator {
             }
             let available = self
                 .max_concurrency
-                .max(1)
-                .min(MAX_INSTANCES)
+                .clamp(1, MAX_INSTANCES)
                 .saturating_sub(running.len());
             for instance in run
                 .instances

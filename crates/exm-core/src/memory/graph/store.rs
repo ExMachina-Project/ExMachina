@@ -74,7 +74,7 @@ pub(super) struct GraphStoreInner {
     root: PathBuf,
     pub state: Mutex<GraphState>,
     admission_closed: Arc<AtomicBool>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fail_at: Mutex<Option<CommitBarrier>>,
 }
 
@@ -170,7 +170,7 @@ impl MemoryGraphStore {
                 admission_closed: admission_closed.clone(),
             }),
             admission_closed: admission_closed.clone(),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             fail_at: Mutex::new(None),
         });
         admission_closed.store(false, Ordering::Release);
@@ -445,6 +445,7 @@ impl MemoryGraphStore {
 
     /// 仅由全新隔离根的备份恢复调用；保留材料/记录原版本，不伪造本地逐次编辑历史。
     /// 日志显式标记restore，普通commit仍强制每个记录版本恰好+1。
+    #[cfg(unix)]
     pub(super) fn restore_empty_snapshot(
         &self,
         snapshot: GraphSnapshot,
@@ -645,8 +646,9 @@ impl MemoryGraphStore {
         }
     }
 
+    #[cfg(unix)]
     fn barrier(&self, point: CommitBarrier) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if self.inner.fail_at.lock().as_ref() == Some(&point) {
             anyhow::bail!("fixture: 图提交边界中断");
         }
@@ -654,12 +656,13 @@ impl MemoryGraphStore {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn fail_at(&self, point: CommitBarrier) {
         *self.inner.fail_at.lock() = Some(point);
     }
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CommitBarrier {
     Prepared,

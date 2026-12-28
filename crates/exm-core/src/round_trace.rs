@@ -695,7 +695,7 @@ mod model_receipt_worker_tests {
     use super::*;
 
     #[tokio::test]
-    async fn 宿主收束先关新worker_仍等待原worker完成且Drop不能重开() {
+    async fn 宿主收束先关新worker_仍等待原worker完成且_drop不能重开() {
         let scope = ModelReceiptScope::new();
         let workers = scope.workers();
         let original = workers.enter().unwrap();

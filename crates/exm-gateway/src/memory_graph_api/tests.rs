@@ -123,7 +123,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn 只读GET需要显式管理凭据且零迁移零模型调用() {
+async fn 只读_get需要显式管理凭据且零迁移零模型调用() {
     let fixture = Fixture::new("graph-fixture-key");
     let path = fixture.path("?");
     assert_eq!(
@@ -432,7 +432,7 @@ async fn 图状态与原版本详情均冻结管理对象且只读不启动抽�
 }
 
 #[tokio::test]
-async fn 迁移HTTP只操作本地登记的隔离副本且拒绝路径登记过期实例与版本重放() {
+async fn 迁移_http只操作本地登记的隔离副本且拒绝路径登记过期实例与版本重放() {
     let mut fixture = Fixture::new("graph-fixture-key");
     let path = fixture.path("/migration?");
     assert_eq!(

@@ -1,7 +1,10 @@
 //! 操作级回调 wire 只允许远端报告，不接受本地主体/会话、授权、效果或宿主验证字段。
 //! 回调票据只用于精确操作的观察；不是工具执行、用户回答或管理 API 的 bearer key。
+#[cfg(all(test, unix))]
 use super::operation_resources::ConnectionCost;
-use super::operation_state::{Observation, RemoteCorrelation};
+#[cfg(all(test, unix))]
+use super::operation_state::Observation;
+use super::operation_state::RemoteCorrelation;
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -17,6 +20,7 @@ pub(crate) enum CallbackScope {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg(all(test, unix))]
 pub(crate) enum ConnectionCallbackEvent {
     Observation {
         report: Observation,
@@ -26,6 +30,7 @@ pub(crate) enum ConnectionCallbackEvent {
         total: ConnectionCost,
     },
 }
+#[cfg(all(test, unix))]
 impl ConnectionCallbackEvent {
     pub(super) fn scope(&self) -> CallbackScope {
         match self {
@@ -47,6 +52,7 @@ impl ConnectionCallbackEvent {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg(all(test, unix))]
 pub(crate) struct ConnectionCallbackEnvelope {
     pub ticket_ref: String,
     pub event_id: String,
@@ -55,6 +61,7 @@ pub(crate) struct ConnectionCallbackEnvelope {
     pub remote: RemoteCorrelation,
     pub event: ConnectionCallbackEvent,
 }
+#[cfg(all(test, unix))]
 impl ConnectionCallbackEnvelope {
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self> {
         ensure!(
@@ -76,10 +83,12 @@ impl ConnectionCallbackEnvelope {
 }
 
 /// 没有 Serialize/Debug/Clone，秘密只交原适配器一次，不能进入持久快照或事件。
+#[cfg(all(test, unix))]
 pub(crate) struct ConnectionCallbackTicket {
     pub(super) ticket_ref: String,
     pub(super) secret: String,
 }
+#[cfg(all(test, unix))]
 impl ConnectionCallbackTicket {
     pub(crate) fn ticket_ref(&self) -> &str {
         &self.ticket_ref
@@ -150,6 +159,7 @@ impl CallbackRegistration {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(all(test, unix))]
 pub(crate) enum CallbackDisposition {
     Applied,
     Duplicate,

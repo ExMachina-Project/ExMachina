@@ -194,7 +194,9 @@ fn access_as(paths: &[PathBuf], identity: Option<(u32, u32)>) -> Result<Vec<Acce
     }
     output
         .stdout
-        .chunks_exact(7)
+        .as_chunks::<7>()
+        .0
+        .iter()
         .map(|line| {
             if line[6] != b'\n' || line[..6].iter().any(|byte| !matches!(byte, b'0' | b'1')) {
                 return Err(());

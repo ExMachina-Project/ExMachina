@@ -355,7 +355,7 @@ async fn 只读正文及preview也重验角色_旧无guard聊天不能固化admi
 }
 
 #[tokio::test]
-async fn 跨会话项目flow与旧CAS继续拒绝_耐久发布失败保留提交未知() {
+async fn 跨会话项目flow与旧_cas继续拒绝_耐久发布失败保留提交未知() {
     let rig = Rig::new();
     for field in ["session", "project", "flow"] {
         let mut request = rig.control_request(0);
@@ -413,7 +413,7 @@ async fn 跨会话项目flow与旧CAS继续拒绝_耐久发布失败保留提交
 }
 
 #[tokio::test]
-async fn source_version含代际_未观察分区ABA不续签旧控制只读或preview() {
+async fn source_version含代际_未观察分区_aba不续签旧控制只读或preview() {
     for (phase, action, mode) in [
         (
             CommandAuditPhase::Started,

@@ -295,6 +295,10 @@ impl Core {
 
     /// 停止请求、原快照归档与换绑共用流锁；None只能由成功读取的未绑定输入传入。
     /// 失败可能留下未绑定候选，但其唯一标题不被普通入站的legacy标题认领。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The guarded reset binds the original channel session and display metadata to a caller authority check."
+    )]
     pub fn reset_channel_flow_session_guarded(
         &self,
         channel_id: &str,

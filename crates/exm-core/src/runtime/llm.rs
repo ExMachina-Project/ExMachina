@@ -174,12 +174,12 @@ impl AgentRuntime {
             request.tools = tools.to_vec();
             request.max_tokens = Some(prepared.output);
             let response = if crate::peer::current().is_some() {
-                crate::peer::chat_checked(provider.as_ref(), request, || validate()).await?
+                crate::peer::chat_checked(provider.as_ref(), request, validate).await?
             } else {
                 tokio::select! {
                     biased;
                     _ = crate::round_trace::wait_for_cancel(request_fence.cancellation()) => anyhow::bail!("原模型请求已停止"),
-                    response = crate::provider::chat_single_attempt_checked(provider.as_ref(), request, request_deadline, 1024 * 1024, || validate()) => response?,
+                    response = crate::provider::chat_single_attempt_checked(provider.as_ref(), request, request_deadline, 1024 * 1024, validate) => response?,
                 }
             };
             // 回执先落账，再检查截止/轮次及交付；任何后续失败都不重复结算。

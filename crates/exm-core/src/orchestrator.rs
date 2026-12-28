@@ -624,15 +624,14 @@ impl Orchestrator {
         // 这里取走按消息 id 回填——WebUI 聊天流据此渲染缩略图/下载卡片。
         // 无附件即空转；普通 IM 文本链路零额外开销。
         let inbound = crate::inbox_stash::take(session_id);
-        if !inbound.is_empty() {
-            if self
+        if !inbound.is_empty()
+            && self
                 .store
                 .attach_inbound_checked(session_id, &user_msg.id, inbound)
                 .is_err()
-            {
-                let _ = crate::image_stash::take(session_id);
-                anyhow::bail!("入站附件来源未能耐久绑定原用户消息；未把本次材料发送给模型，请核验原会话，不自动重试");
-            }
+        {
+            let _ = crate::image_stash::take(session_id);
+            anyhow::bail!("入站附件来源未能耐久绑定原用户消息；未把本次材料发送给模型，请核验原会话，不自动重试");
         }
         crate::store::completed_exchange::input(
             &user_msg,
@@ -2552,10 +2551,11 @@ impl ExecCtx {
                 // 组共享上下文（实验性，experiments.groupSharedContext）：
                 // 携带组主会话的滚动摘要 + 最近对话窗口——子个体不再只有 objective 孤岛视角。
                 // 派发只读已确认的摘要及未覆盖原文，不再为每个节点重复调用摘要模型。
-                if {
+                let share_group_context = {
                     let experiments = &o.config_snapshot.read().experiments;
                     experiments.group_shared_context && !experiments.context_pruning
-                } {
+                };
+                if share_group_context {
                     let params = o.compact_params(None, false);
                     let history = match o.rolling_history(&self.session_id, params, None, None) {
                         Ok(history) => history.current().render(),
