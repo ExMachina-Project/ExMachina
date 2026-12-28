@@ -24,7 +24,7 @@ impl LocalRegistry {
 
     /// 轮次内有效的作用域读取（task-local；不在轮次内 = None）。
     /// 轮次把会话归属作为临时上下文（并发跨组轮次互不干扰），全局激活态不被污染。
-    fn round_scope(&self) -> Option<(String, Option<String>)> {
+    pub(crate) fn round_scope(&self) -> Option<(String, Option<String>)> {
         round_scope_decl::ROUND_SCOPE
             .try_with(|s| s.clone())
             .ok()
@@ -268,6 +268,21 @@ impl LocalRegistry {
         name: &str,
         description: &str,
     ) -> anyhow::Result<AgentDefinition> {
+        self.create_agent_from_template_with_link(
+            gid, template_id, identifier, name, description, None,
+        )
+    }
+
+    /// 执行授权取自管理者确认的绑定，模板本身不能授权调用本机 CLI。
+    pub fn create_agent_from_template_with_link(
+        &self,
+        gid: &str,
+        template_id: &str,
+        identifier: &str,
+        name: &str,
+        description: &str,
+        binding: Option<(String, crate::types::LinkMode)>,
+    ) -> anyhow::Result<AgentDefinition> {
         Self::validate_identifier(identifier)?;
         let tdir = self
             .find_template_dir("unit", template_id)
@@ -294,9 +309,15 @@ impl LocalRegistry {
             &description,
         ))
         .context("模板 agent.json 校验失败")?;
+        // 执行身份和本机连结均由此次创建请求决定，不能由模板改写目标个体。
+        def.identifier = identifier.to_owned();
         def.name = name;
         def.description = description.clone();
         def.when_to_call = description;
+        (def.link, def.link_mode) = match binding {
+            Some((id, mode)) => (Some(id), mode),
+            None => (None, Default::default()),
+        };
         // 模板提示词：PROMPT.md 优先（系统级提示词正式名），回落 AGENTS.md（项目级规则存量）
         let prompt_path = {
             let p = tdir.join("PROMPT.md");
@@ -471,6 +492,15 @@ impl LocalRegistry {
             bundle.get("schema").and_then(|v| v.as_str()) == Some("exmachina.group-bundle"),
             "bundle 格式不符（缺少 schema 标记）"
         );
+        // 外派也能调用本机配置的 CLI 或网关。任何 bundle 均不携带本机绑定授权，
+        // 包括没有显式 linkMode 的旧定义。完成导入后由管理者显式重新绑定。
+        let mut members: Vec<AgentDefinition> = serde_json::from_value(
+            bundle.get("agents").context("bundle 缺少 agents")?.clone(),
+        ).context("个体定义解析失败")?;
+        for member in &mut members {
+            member.link = None;
+            member.link_mode = Default::default();
+        }
         let ginfo = bundle.get("group").context("bundle 缺少 group 字段")?;
         let kind: crate::types::GroupType = serde_json::from_value(ginfo.get("groupType").cloned().unwrap_or(serde_json::json!("hierarchical")))?;
         if kind == crate::types::GroupType::Peer {
@@ -478,7 +508,6 @@ impl LocalRegistry {
                 && bundle.get("capability").and_then(|v| v.as_str()) == Some("peer-agent-groups-v1"), "平级组bundle须明确版本2与能力标记");
             let mut meta: GroupMeta = serde_json::from_value(ginfo.clone())?;
             meta.id = new_id.unwrap_or_else(|| format!("g-{}", &crate::types::new_id()[..8]));
-            let members: Vec<AgentDefinition> = serde_json::from_value(bundle.get("agents").context("bundle缺少agents")?.clone())?;
             let prompts = bundle.get("prompts").and_then(|value| value.as_object()).cloned().unwrap_or_default();
             anyhow::ensure!(members.iter().all(|member| prompts.get(&member.prompt_file).is_some_and(|value| value.is_string())),
                 "平级bundle必须包含每位成员的原提示词，不能用模板静默替代");
@@ -498,15 +527,9 @@ impl LocalRegistry {
             .and_then(|v| v.as_str())
             .map(String::from);
         let meta = self.create_group(new_id, name, description)?;
-        let agents = bundle
-            .get("agents")
-            .and_then(|v| v.as_array())
-            .context("bundle 缺少 agents")?;
         let prompts = bundle.get("prompts").and_then(|v| v.as_object());
         let mut first: Option<String> = None;
-        for av in agents {
-            let def: AgentDefinition =
-                serde_json::from_value(av.clone()).context("个体定义解析失败")?;
+        for def in members {
             if first.is_none() {
                 first = Some(def.identifier.clone());
             }

@@ -67,24 +67,18 @@ impl Orchestrator {
         anyhow::ensure!(current.1 == selected.model && Arc::ptr_eq(&current.0, &selected.provider), "固定模型/端点实例已变化");
         Ok(())
     }
-    /// Conservative character budget shared by the in-round transcript limiter.
-    /// If any fallback candidate has an unknown window, leave the request untouched
-    /// rather than claiming a bound that the selected model cannot be verified to fit.
+    /// Ordinary requests resolve the window of each actual candidate during
+    /// dispatch. A caller-provided bound must not shrink unrelated candidates.
     pub(super) fn context_budget_chars(
         &self,
         chain: &crate::provider::ModelChain,
     ) -> Option<usize> {
-        let windows = chain
-            .candidates
-            .iter()
-            .map(|(profile, _, model)| self.model_pool.context_window(profile, model))
-            .collect::<Option<Vec<_>>>()?;
-        let window = windows.into_iter().min()?;
-        let ratio = self.tools.context_budget_ratio();
-        Some(
-            ((window as f64 * ratio).floor() as usize)
-                .saturating_mul(crate::budget::CHARS_PER_TOKEN),
-        )
+        if self.context_experiments().context_pruning {
+            return self.pruning_budget(chain);
+        }
+        let [(profile, _, model)] = chain.candidates.as_slice() else { return None };
+        self.model_pool.context_window(profile, model)
+            .map(|window| super::request_context::input_chars(window, self.tools.context_budget_ratio()))
     }
 
     /// Auxiliary calls before a chat round (voice input, proactive evaluation) use the
@@ -145,6 +139,14 @@ impl Orchestrator {
             if id == format!("spawn-of-{}", owner.agent_id) {
                 return self.routing_agent(&owner.agent_id);
             }
+        }
+        // 已绑定的轮次只能读取原组成员或原单体。非会话预览保留跨登记查找。
+        if let Some((group, single)) = self.registry.round_scope() {
+            return match single {
+                Some(owner) if owner == id => self.registry.single(id),
+                Some(_) => None,
+                None => self.registry.session_agent(&group, id),
+            };
         }
         if self.registry.active_single().as_deref() == Some(id) {
             return self.registry.single(id);
@@ -223,19 +225,13 @@ impl Orchestrator {
                     let router = weak
                         .upgrade()
                         .ok_or_else(|| anyhow::anyhow!("运行时已释放"))?;
-                    let session_data = router.store.get_session(&session)?;
-                    let workspace = session_data
-                        .as_ref()
-                        .and_then(|s| s.workspace.as_deref())
+                    let session_data = router.store.get_session(&session)?
+                        .ok_or_else(|| anyhow::anyhow!("派生任务的原会话已不存在"))?;
+                    let workspace = session_data.workspace.as_deref()
                         .map(crate::workspace::pinned)
                         .transpose()?;
-                    let context = session_data.and_then(|s| {
-                        crate::core::sessions::parse_session_scope(&router.registry, &s.group_id)
-                    });
-                    anyhow::ensure!(
-                        workspace.is_none() || context.is_some(),
-                        "项目会话的对话对象已不存在"
-                    );
+                    let context = crate::core::sessions::parse_session_scope(&router.registry, &session_data.group_id)
+                        .ok_or_else(|| anyhow::anyhow!("派生任务的对话对象已不存在"))?;
                     let caller = crate::model_routing::ModelCaller {
                         agent_id: agent.clone(),
                         session_id: session.clone(),
@@ -283,7 +279,7 @@ impl Orchestrator {
                     crate::workspace::scope(
                         workspace,
                         crate::registry::round_scope_decl::ROUND_SCOPE.scope(
-                            context,
+                            Some(context),
                             crate::model_routing::MODEL_CALLER.scope(caller, run),
                         ),
                     )
@@ -307,43 +303,6 @@ impl Orchestrator {
                     || matches!(purpose, ModelPurpose::Speech | ModelPurpose::Transcribe)
             }
         }
-    }
-
-    /// Resolve a summary model only when compaction will actually call it.
-    pub(super) async fn compact_for_agent(
-        &self,
-        def: &AgentDefinition,
-        session: &str,
-        params: crate::compaction::CompactParams,
-    ) -> anyhow::Result<crate::compaction::Compacted> {
-        self.tools.validate_context_policy_current()?;
-        if self.config_snapshot.read().experiments.context_pruning {
-            let messages = self.project_history(def, session, params).await?;
-            let recent = messages.iter().map(|message| format!("[{}] {}", message.role, message.content)).collect::<Vec<_>>().join("\n");
-            return Ok(crate::compaction::Compacted { summary: None, recent });
-        }
-        let messages = self.store.list_messages(session, 0)?;
-        let state = self.store.get_session(session)?;
-        let needed = crate::compaction::compaction_needed(&messages, state.as_ref(), &params);
-        let (provider, model) = if needed {
-            let (_, provider, model) = self
-                .resolve_agent_model(
-                    def,
-                    ModelPurpose::Summary,
-                    "压缩旧对话，保留目标、事实与未完成事项",
-                    session,
-                    None,
-                )
-                .await?;
-            (provider, model)
-        } else {
-            (self.orch_provider.clone(), self.orch_model.clone())
-        };
-        self.tools.validate_context_policy_current()?;
-        Ok(
-            crate::compaction::ensure_compacted(&self.store, &provider, &model, session, params)
-                .await,
-        )
     }
 
     pub fn routing_preview(&self, def: &AgentDefinition, purpose: ModelPurpose) -> RoutingPreview {
@@ -701,6 +660,35 @@ impl Orchestrator {
         self.emit(session,"model.selected",serde_json::json!({"agentId":def.identifier,"purpose":purpose,"profile":resolved.0,"model":resolved.2,"source":preview.source,"automatic":preview.assignment.mode==AssignmentMode::Auto,"reason":reason}));
         validate()?;
         Ok(resolved)
+    }
+
+    /// 先完成业务选型，再从同一运行池绑定本次首选候选的压缩依据。回退时需按
+    /// 新候选重新调用 compaction_candidate，摘要执行路由不参与业务策略选择。
+    pub(super) async fn resolve_business_chain(
+        &self,
+        def: &AgentDefinition,
+        purpose: ModelPurpose,
+        task: &str,
+        session: &str,
+        selection: Option<&ModelSelection>,
+    ) -> anyhow::Result<(ModelChain, crate::provider::CompactionCandidate)> {
+        anyhow::ensure!(
+            purpose.is_text() && purpose != ModelPurpose::Summary,
+            "压缩策略只能绑定实际业务文本模型"
+        );
+        anyhow::ensure!(
+            selection.is_none_or(|choice| choice.purpose == purpose),
+            "模型选择用途与业务请求不一致"
+        );
+        let chain = self
+            .resolve_agent_chain(def, purpose, task, session, selection)
+            .await?;
+        let selected = chain
+            .candidates
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("缺少业务模型候选"))?;
+        let target = self.model_pool.compaction_candidate(selected)?;
+        Ok((chain, target))
     }
 
     pub async fn resolve_agent_chain(

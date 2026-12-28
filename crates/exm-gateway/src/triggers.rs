@@ -562,6 +562,7 @@ mod tests {
             tools: vec![],
             when_to_call: String::new(),
             link: None,
+            link_mode: Default::default(),
             dependencies: vec![],
             composable_with: vec![],
             input_schema: Default::default(),

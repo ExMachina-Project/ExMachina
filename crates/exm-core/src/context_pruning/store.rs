@@ -30,6 +30,14 @@ pub(crate) struct ProjectionRestore {
     archive: Option<ProjectionState>,
     copies: Vec<WireSource>,
 }
+mod remap;
+
+pub(crate) struct ProjectionPublication<'a> {
+    pub store: &'a Store,
+    pub target: &'a crate::store::cycle::SummaryTarget,
+    pub current: &'a dyn Fn() -> Result<()>,
+}
+
 pub(crate) struct ClaimedAttempt {
     pub id: String, pub revision: u64,
     execution: String, budget_session: String, session: String,
@@ -220,9 +228,15 @@ impl ProjectionStore {
     fn save(&self, coordination: &mut Coordination, state: &mut ProjectionState) -> Result<()> {
         self.save_checked(coordination, state, &|| Ok(()))
     }
-    fn save_checked(&self, coordination: &mut Coordination, state: &mut ProjectionState, current: &dyn Fn() -> Result<()>) -> Result<()> {
+    fn next_revision(state: &mut ProjectionState) -> Result<()> {
         state.revision = state.revision.checked_add(1).ok_or_else(|| anyhow::anyhow!("投影版本耗尽"))?;
-        Self::validate_save(state)?;
+        Self::validate_save(state)
+    }
+    fn save_checked(&self, coordination: &mut Coordination, state: &mut ProjectionState, current: &dyn Fn() -> Result<()>) -> Result<()> {
+        Self::next_revision(state)?;
+        self.persist_checked(coordination, state, current)
+    }
+    fn persist_checked(&self, coordination: &mut Coordination, state: &ProjectionState, current: &dyn Fn() -> Result<()>) -> Result<()> {
         if let Err(error) = self.db.put_durable_checked("context_projections", &state.session, state, current) {
             // 已同步临时文件但最终授权拒绝，目标从未发布；不能误标提交未知，
             // 也不能把rename/目录同步失败降格成无副作用的拒绝。
@@ -255,10 +269,46 @@ impl ProjectionStore {
         ensure!(after <= before, "治理没有净节省，保留上版");
         if let Some(batch) = state.history.last_mut() { batch.before_chars = Some(before); batch.after_chars = Some(after); } Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn apply(&self, catalog: &Catalog, expected: u64, proposals: &[Proposal], origin: &str) -> Result<ProjectionState> {
         let mut guard = self.coordination.lock(); let mut state = self.admit(&guard, &catalog.session, expected)?;
         Self::proposals(&mut state, catalog, proposals, origin)?; self.save(&mut guard, &mut state)?; Ok(state)
     }
+    pub(crate) fn apply_candidate(&self, catalog: &Catalog, expected: u64, proposals: &[Proposal],
+        publication: Option<ProjectionPublication<'_>>, current: &dyn Fn() -> Result<()>) -> Result<ProjectionState> {
+        let mut guard = self.coordination.lock();
+        current()?;
+        let mut state = self.admit(&guard, &catalog.session, expected)?;
+        Self::proposals(&mut state, catalog, proposals, "model_candidate")?;
+        Self::next_revision(&mut state)?;
+        if let Some(publication) = publication {
+            self.publish_batch(catalog, &state, publication, || self.persist_checked(&mut guard, &state, &|| Ok(())))?;
+        } else {
+            // Peer 工具只能提交轮内片段，不能代替父会话推进持久问答周期。
+            ensure!(catalog.fragments.iter().all(|fragment| fragment.info.fragment_id.starts_with("w-")),
+                "轮内候选不能携带其他会话历史");
+            self.persist_checked(&mut guard, &state, current)?;
+        }
+        Ok(state)
+    }
+
+    fn publish_batch(&self, catalog: &Catalog, state: &ProjectionState, publication: ProjectionPublication<'_>,
+        write: impl FnOnce() -> Result<()>) -> Result<()> {
+        let store = publication.store;
+        ensure!(PathBuf::from(store.root()).canonicalize()? == self.db.root(), "治理发布不属于原始数据根");
+        let session = &catalog.session;
+        let protection = super::ProtectionSnapshot::read(store, session);
+        let version = digest(&protection)?;
+        ensure!(catalog.fragments.iter().all(|fragment| fragment.info.protection_version.as_ref() == Some(&version)),
+            "治理发布前宿主保护已变化");
+        let affected = catalog.shortened_history(state)?;
+        // 读取活动历史的检查必须先于指令锁、消息锁和待核验屏障。
+        (publication.current)()?;
+        crate::instruction_memory::service::with_current_protection(store, session, protection.instruction_stamp.as_deref(), || {
+            store.publish_projection_change(session, publication.target, &affected, write)
+        })
+    }
+
     pub(crate) fn control(&self, catalog: &Catalog, expected: u64, command: &UserControl) -> Result<ProjectionState> {
         self.control_checked(catalog, expected, command, &|| Ok(()))
     }
@@ -338,7 +388,13 @@ impl ProjectionStore {
         Ok(Some(ClaimedAttempt { id: attempt_id, revision: state.revision, execution: execution.into(), budget_session: budget_session.into(),
             session: session.into(), candidate_digest: candidate_digest.into(), model: model.into(), reserved_tokens: tokens }))
     }
+    #[cfg(test)]
     pub(crate) fn finish(&self, catalog: &Catalog, claim: &ClaimedAttempt, proposals: Option<&[Proposal]>, usage: Option<u64>, usage_durable: bool) -> Result<ProjectionState> {
+        self.finish_checked(catalog, claim, proposals, usage, usage_durable, None)
+    }
+
+    pub(crate) fn finish_checked(&self, catalog: &Catalog, claim: &ClaimedAttempt, proposals: Option<&[Proposal]>,
+        usage: Option<u64>, usage_durable: bool, publication: Option<ProjectionPublication<'_>>) -> Result<ProjectionState> {
         let mut guard = self.coordination.lock(); ensure!(!guard.closed.contains(&catalog.session), PruneCommitUnconfirmed);
         ensure!(catalog.session == claim.session, "治理回执不属于冻结原会话，不能替换结算对象");
         let mut state = self.read_unlocked(&catalog.session)?; let unchanged = state.revision == claim.revision;
@@ -352,6 +408,7 @@ impl ProjectionStore {
         let execution = attempt.root_execution.clone(); let actual_tokens = attempt.actual_tokens;
         let reserved_tokens = attempt.reserved_tokens; let candidate_digest = attempt.candidate_digest.clone();
         let root_key = digest(&execution)?;
+        ensure!(!guard.closed.contains(&format!("root:{root_key}")), PruneCommitUnconfirmed);
         let mut root = self.db.get_bounded::<RootGovernance>("context_governance_roots", &root_key, 16 * 1024)?.ok_or_else(|| anyhow::anyhow!("根治理预留缺失"))?;
         let budget_session = claim.budget_session.clone(); self.validate_root(&root, &execution, &budget_session)?;
         ensure!(root.reservations.iter().any(|reservation| reservation.id == claim.id && reservation.session == catalog.session
@@ -359,19 +416,37 @@ impl ProjectionStore {
             && reservation.candidate_digest.as_deref().is_none_or(|digest| digest == candidate_digest)),
             "治理回执与原根预留的会话、用途、候选或额度不符；不发布投影或解除预留");
         let confirmed_usage = match actual_tokens { Some(tokens) if usage_durable => self.maintenance_usage_matches(&budget_session, &claim.id, "context_pruning", tokens)?, _ => false };
+        if !confirmed_usage {
+            attempt.actual_tokens = None;
+            if unchanged { attempt.status = "receipt_unknown".into(); }
+        }
         if unchanged && confirmed_usage {
             if let Some(proposals) = proposals.filter(|proposals| !proposals.is_empty()) {
                 let mut candidate = state.clone();
                 if Self::proposals(&mut candidate, catalog, proposals, "automatic").is_ok() { state = candidate; }
             }
         }
-        self.save(&mut guard, &mut state)?;
+        Self::next_revision(&mut state)?;
         if confirmed_usage {
             let reservation = root.reservations.iter_mut().find(|reservation| reservation.id == claim.id && reservation.session == catalog.session).ok_or_else(|| anyhow::anyhow!("根治理预留归属不符"))?;
             reservation.actual_tokens = actual_tokens;
-            if self.db.put_durable("context_governance_roots", &root_key, &root).is_err() {
-                guard.closed.insert(format!("root:{root_key}")); guard.closed.insert(catalog.session.clone()); return Err(PruneCommitUnconfirmed.into());
+            self.validate_root(&root, &execution, &budget_session)?;
+        }
+        let mut write = || -> Result<()> {
+            self.persist_checked(&mut guard, &state, &|| Ok(()))?;
+            if confirmed_usage {
+                if let Err(error) = self.db.put_durable("context_governance_roots", &root_key, &root) {
+                    guard.closed.insert(format!("root:{root_key}"));
+                    guard.closed.insert(catalog.session.clone());
+                    return Err(error.context(PruneCommitUnconfirmed));
+                }
             }
+            Ok(())
+        };
+        if let Some(publication) = publication.filter(|_| state.automatic_batch(claim.revision).is_some()) {
+            self.publish_batch(catalog, &state, publication, write)?;
+        } else {
+            write()?;
         }
         Ok(state)
     }
@@ -549,14 +624,14 @@ impl ProjectionHistory<'_> {
         Ok(())
     }
     pub(crate) fn prepare_restore(&self, source: &str, target: &str, snapshot: Option<&str>,
-        seal: Option<&crate::store::CheckpointSeal>) -> Result<Option<ProjectionRestore>> {
+        sealed_hash: Option<&Option<String>>) -> Result<Option<ProjectionRestore>> {
         reference(source)?; reference(target)?;
         ensure!(!self.guard.closed.contains(source) && !self.guard.closed.contains(target), PruneCommitUnconfirmed);
         let old = self.store.read_unlocked(target)?;
         ensure!(source == target || old.revision == 0, "分支目标已有投影记录，不能覆盖");
         let restored = snapshot.map(|id| self.load(source, id)).transpose()?.flatten();
-        if let Some(seal) = seal {
-            ensure!(restored.as_ref().map(digest).transpose()? == seal.projection, "投影检查点缺失或与轮次不符");
+        if let Some(expected) = sealed_hash {
+            ensure!(restored.as_ref().map(digest).transpose()?.as_ref() == expected.as_ref(), "投影检查点缺失或与轮次不符");
         }
         // 未登记投影的旧轮次只保留原文，不能从当前分支借用未来的决策。
         let mut state = restored.unwrap_or_else(|| ProjectionState::empty(target));
@@ -610,3 +685,6 @@ impl ProjectionStore {
     pub(super) fn with_command_lock_for_test<T>(&self, action: impl FnOnce() -> T) -> T { let _guard = self.coordination.lock(); action() }
     pub(crate) fn with_pruning_lock_for_test<T>(&self, action: impl FnOnce() -> T) -> T { let _guard = self.coordination.lock(); action() }
 }
+
+#[cfg(test)]
+mod publication_tests;

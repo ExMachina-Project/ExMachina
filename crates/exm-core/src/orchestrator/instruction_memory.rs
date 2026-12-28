@@ -117,27 +117,15 @@ impl Orchestrator {
             "attemptId":claim.id,"usageTokens":usage,"usageDurable":durable,"status":if applied { "updated" } else { "raw_input_protected" }}));
         Ok(())
     }
-    pub(crate) async fn prepare_instruction_request(&self, agent: &str, session: &str, messages: &[ChatMessage], tools: &[crate::provider::ToolSpec], chain: &crate::provider::ModelChain)
-        -> anyhow::Result<service::ProtectedRequest> {
-        self.tools.validate_context_policy_current()?;
-        let def = self.routing_agent(agent).context("指令请求智能体已撤下")?;
-        self.maintain_instructions(&def, session).await?;
+    pub(super) fn check_instruction_budget(&self, session: &str, messages: &[ChatMessage],
+        tools: &[crate::provider::ToolSpec], output: u32) -> anyhow::Result<()> {
         let cfg = self.config_snapshot.read().clone();
-        let request = service::protect(&self.store, session, messages, &cfg.experiments.instruction_memory_limits)?;
-        if !cfg.experiments.context_pruning {
-            self.check_instruction_budget(session, &request.messages, tools, chain)?;
-        }
-        Ok(request)
-    }
-    pub(crate) fn check_instruction_budget(&self, session: &str, messages: &[ChatMessage], tools: &[crate::provider::ToolSpec], chain: &crate::provider::ModelChain) -> anyhow::Result<()> {
-        let cfg = self.config_snapshot.read().clone();
-        let limit = self.pruning_budget(chain).context("指令保护缺少明确的候选模型窗口，未发送缺约束请求")?;
-        let chars = wire_chars(messages).saturating_add(serde_json::to_string(tools)?.chars().count());
-        ensure!(chars <= limit, "完整指令/未提取原输入与业务上下文超预算（{chars}>{limit}），请缩小任务或核对要求；未发送缺约束请求");
+        let chars = crate::runtime::context::request_chars(messages, tools)?;
         if cfg.max_session_tokens > 0 && crate::peer::current().is_none() {
             let (root, _) = self.tools.context_governance_root(session).context("指令请求缺少原根预算")?;
             let (prompt, completion, _) = self.store.usage_total_checked(&root)?;
-            ProjectionStore::open(&self.store)?.check_request_budget(&root, cfg.max_session_tokens, prompt.saturating_add(completion), crate::budget::est_tokens(chars) as u64 + 2048)?;
+            let reservation = (chars.div_ceil(crate::budget::CHARS_PER_TOKEN) as u64).saturating_add(u64::from(output));
+            ProjectionStore::open(&self.store)?.check_request_budget(&root, cfg.max_session_tokens, prompt.saturating_add(completion), reservation)?;
         }
         Ok(())
     }

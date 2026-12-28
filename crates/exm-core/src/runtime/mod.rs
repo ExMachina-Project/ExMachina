@@ -173,7 +173,7 @@ impl AgentRuntime {
 // ---------------------------------------------------------------- 域分文件
 
 mod chat;
-mod context;
+pub(crate) mod context;
 mod llm;
 mod report;
 mod tools;

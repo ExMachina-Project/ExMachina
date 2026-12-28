@@ -42,6 +42,48 @@ pub(crate) struct InstructionRestore {
     start: Option<(String, InstructionState)>,
     admission: Admission,
 }
+impl InstructionRestore {
+    /// 调用方已在同一事务核对旧快照和重建主键后的完整原文副本。
+    pub(crate) fn remap_copied_messages(&mut self, original: &[ChatMessage], copies: &[ChatMessage]) -> Result<()> {
+        ensure!(self.archive.is_none() && original.len() == copies.len(), "指令检查点不是同一分支前缀");
+        let state = &mut self.state;
+        let mut mapping = BTreeMap::new();
+        let mut inputs = std::mem::take(&mut state.inputs);
+        for (source, copy) in original.iter().zip(copies) {
+            let Some(mut input) = inputs.remove(&source.id) else { continue; };
+            let version = digest(&(&copy.id, &copy.role, &copy.agent_id, &copy.statements))?;
+            if input.attempt_origin.is_none() {
+                input.attempt_origin = Some(input.source_version.clone());
+            }
+            input.message_id = copy.id.clone();
+            input.source_version = version;
+            ensure!(!state.entries.contains_key(&source.id) && !state.entries.contains_key(&copy.id)
+                && mapping.insert(&source.id, &copy.id).is_none()
+                && state.inputs.insert(copy.id.clone(), input).is_none(), "分支指令来源身份冲突");
+        }
+        ensure!(inputs.is_empty(), "分支指令缺少对应的原文");
+        for entry in state.entries.values_mut() {
+            for reference in &mut entry.sources {
+                let id = *mapping.get(&reference.message_id).context("分支指令缺少原文映射")?;
+                reference.message_id = id.clone();
+                reference.source_version = state.inputs[id].source_version.clone();
+            }
+        }
+        for event in &mut state.history {
+            for id in &mut event.ids {
+                if let Some(copy) = mapping.get(&*id) { *id = (*copy).clone(); }
+            }
+        }
+        if !self.admission.message_id.is_empty() {
+            let id = *mapping.get(&self.admission.message_id).context("分支缺少指令接纳凭证")?;
+            self.admission.message_id = id.clone();
+            self.admission.source_version = state.inputs[id].source_version.clone();
+        }
+        state.validate(&state.session_id)?;
+        state.verify_sources(copies)
+    }
+}
+
 impl InstructionStore {
     pub(crate) fn open(store: &Store) -> Result<Self> {
         Self::open_root(store.root())
@@ -84,9 +126,10 @@ impl InstructionStore {
     fn merge_attempts(&self, state: &mut InstructionState) -> Result<()> {
         let project = state.project.as_str();
         for input in state.inputs.values_mut() {
-            if let Some(attempt) = self.db.get_bounded::<Attempt>("instruction_attempts", &digest(&(project, &input.source_version))?, 4096)? {
+            let origin = input.attempt_key();
+            if let Some(attempt) = self.db.get_bounded::<Attempt>("instruction_attempts", &digest(&(project, origin))?, 4096)? {
                 reference(&attempt.id)?;
-                ensure!(attempt.project == project && attempt.source_version == input.source_version
+                ensure!(attempt.project == project && attempt.source_version == origin
                     && input.attempt.as_ref().is_none_or(|id| id == &attempt.id), InstructionCommitUnconfirmed);
                 input.attempt = Some(attempt.id);
             }
@@ -159,7 +202,7 @@ impl InstructionStore {
         ensure!(state.inputs.len() < MAX_INPUTS && state.inputs.values().filter(|input| !input.processed).map(|input| input.text.chars().count()).sum::<usize>().saturating_add(text.chars().count()) <= 65_536,
             "未提取原输入超过保护保留上限，不能丢弃后继续");
         let actor = authority.actor.clone();
-        state.inputs.insert(message.id.clone(), Input { message_id: message.id.clone(), source_version: source_version.clone(), authority: authority.clone(), text,
+        state.inputs.insert(message.id.clone(), Input { attempt_origin: None, message_id: message.id.clone(), source_version: source_version.clone(), authority: authority.clone(), text,
             task_ref: state.task_ref.clone(), generation: mode.generation, order: state.revision.checked_add(1).context("指令版本耗尽")?, processed: false, attempt: None });
         self.seed_start(&mut guard, &state)?;
         Self::prepare(&mut state, &actor, "input_accepted", vec![message.id.clone()])?;
@@ -183,8 +226,8 @@ impl InstructionStore {
         ensure!(state.revision == revision && state.generation == mode.generation && !state.closed, InstructionConflict);
         let source = state.inputs.get_mut(input).context("原指令输入不存在")?;
         ensure!(!source.processed && source.attempt.is_none(), InstructionConflict); reference(attempt)?;
-        let key = digest(&(project, &source.source_version))?;
-        let record = Attempt { project: project.into(), source_version: source.source_version.clone(), id: attempt.into() };
+        let key = digest(&(project, source.attempt_key()))?;
+        let record = Attempt { project: project.into(), source_version: source.attempt_key().to_owned(), id: attempt.into() };
         source.attempt = Some(attempt.into());
         Self::prepare(&mut state, "host", "extraction_reserved", vec![input.into()])?;
         if self.db.put_durable("instruction_attempts", &key, &record).is_err() {
@@ -385,7 +428,7 @@ impl InstructionStore {
                         ensure!(message.statements.len() == 1 && message.statements[0].text == *text, "修订原文不符");
                         let version = digest(&(&message.id, &message.role, &message.agent_id, &message.statements))?;
                         ensure!(state.inputs.len() < MAX_INPUTS, "指令输入保留已满");
-                        state.inputs.insert(message.id.clone(), Input { message_id: message.id.clone(), source_version: version.clone(), authority: authority.clone(), text: text.clone(),
+                        state.inputs.insert(message.id.clone(), Input { attempt_origin: None, message_id: message.id.clone(), source_version: version.clone(), authority: authority.clone(), text: text.clone(),
                             task_ref: state.task_ref.clone(), generation: mode.generation.clone(), order: next, processed: true, attempt: None });
                         let mut replacement = old.clone(); replacement.id = format!("i-{}", new_id()); replacement.text = text.clone(); replacement.status = InstructionStatus::Active;
                         replacement.evidence.clear();
@@ -447,32 +490,6 @@ impl InstructionStore {
         if self.db.put_durable("instruction_inheritance", child, &inheritance).is_err() { guard.closed.insert(child.into()); return Err(InstructionCommitUnconfirmed.into()); }
         Ok(())
     }
-    /// 宿主绑定只允许读取适用条目，不向子执行暴露父历史或未提取的私有原输入。
-    pub(crate) fn inherited(&self, store: &Store, child: &str) -> Result<Option<(InstructionState, BTreeSet<String>)>> {
-        let guard = self.coordination.lock(); let mode = self.mode_unlocked()?;
-        ensure!(!guard.closed.contains("policy"), InstructionCommitUnconfirmed);
-        let mut current = child.to_string(); let mut allowed: Option<BTreeSet<String>> = None; let mut seen = BTreeSet::new();
-        loop {
-            reference(&current)?;
-            store.require_active_media_source(&current)?;
-            ensure!(store.get_session(&current)?.context("指令继承原会话已删除")?.archived_at.is_none(), "指令继承来源已归档；不继续发送旧父域要求");
-            ensure!(!guard.closed.contains(&current)
-                && self.db.get_bounded::<Tombstone>("instruction_tombstones", &current, 4096)?.is_none(), InstructionCommitUnconfirmed);
-            ensure!(seen.len() < 16 && seen.insert(current.clone()), "子执行指令链循环或超过硬深度");
-            let binding = self.db.get_bounded::<Inheritance>("instruction_inheritance", &current, 16 * 1024)?;
-            let Some(binding) = binding else {
-                let Some(allowed) = allowed else { return Ok(None); };
-                let project = store.get_session(&current)?.context("委派原会话已删除")?.workspace.context("委派原项目缺失")?;
-                return Ok(Some((self.read_unlocked(&current, &project, &mode)?, allowed)));
-            };
-            let parent = store.get_session(&binding.parent)?.context("委派原会话已删除")?;
-            let session = store.get_session(&current)?.context("子执行已删除")?;
-            ensure!(binding.child == current && session.parent_session.as_deref() == Some(binding.parent.as_str())
-                && session.parent_upto.is_none() && parent.workspace.as_deref() == Some(binding.project.as_str()) && session.workspace == parent.workspace, "子执行指令继承边界失效");
-            allowed = Some(match allowed { None => binding.task_refs, Some(previous) => previous.intersection(&binding.task_refs).cloned().collect() });
-            current = binding.parent;
-        }
-    }
     pub(crate) fn history(&self) -> InstructionHistory<'_> {
         InstructionHistory { store: self, guard: self.coordination.lock() }
     }
@@ -514,6 +531,43 @@ impl InstructionStore {
 }
 
 impl InstructionHistory<'_> {
+    pub(super) fn mode(&self) -> Result<Mode> {
+        ensure!(!self.guard.closed.contains("policy"), InstructionCommitUnconfirmed);
+        self.store.mode_unlocked()
+    }
+
+    pub(super) fn read(&self, session: &str, project: &str) -> Result<InstructionState> {
+        ensure!(!self.guard.closed.contains(session), InstructionCommitUnconfirmed);
+        self.store.read_unlocked(session, project, &self.mode()?)
+    }
+
+    /// 宿主绑定只允许读取适用条目，不向子执行暴露父历史或未提取的私有原输入。
+    pub(super) fn inherited(&self, store: &Store, child: &str) -> Result<Option<(InstructionState, BTreeSet<String>)>> {
+        let guard = &self.guard; let mode = self.mode()?;
+        ensure!(!guard.closed.contains("policy"), InstructionCommitUnconfirmed);
+        let mut current = child.to_string(); let mut allowed: Option<BTreeSet<String>> = None; let mut seen = BTreeSet::new();
+        loop {
+            reference(&current)?;
+            store.require_active_media_source(&current)?;
+            ensure!(store.get_session(&current)?.context("指令继承原会话已删除")?.archived_at.is_none(), "指令继承来源已归档；不继续发送旧父域要求");
+            ensure!(!guard.closed.contains(&current)
+                && self.store.db.get_bounded::<Tombstone>("instruction_tombstones", &current, 4096)?.is_none(), InstructionCommitUnconfirmed);
+            ensure!(seen.len() < 16 && seen.insert(current.clone()), "子执行指令链循环或超过硬深度");
+            let binding = self.store.db.get_bounded::<Inheritance>("instruction_inheritance", &current, 16 * 1024)?;
+            let Some(binding) = binding else {
+                let Some(allowed) = allowed else { return Ok(None); };
+                let project = store.get_session(&current)?.context("委派原会话已删除")?.workspace.context("委派原项目缺失")?;
+                return Ok(Some((self.store.read_unlocked(&current, &project, &mode)?, allowed)));
+            };
+            let parent = store.get_session(&binding.parent)?.context("委派原会话已删除")?;
+            let session = store.get_session(&current)?.context("子执行已删除")?;
+            ensure!(binding.child == current && session.parent_session.as_deref() == Some(binding.parent.as_str())
+                && session.parent_upto.is_none() && parent.workspace.as_deref() == Some(binding.project.as_str()) && session.workspace == parent.workspace, "子执行指令继承边界失效");
+            allowed = Some(match allowed { None => binding.task_refs, Some(previous) => previous.intersection(&binding.task_refs).cloned().collect() });
+            current = binding.parent;
+        }
+    }
+
     pub(crate) fn prepare_checkpoint(&self, session: &str, project: &str, snapshot: &str,
         messages: Option<&[ChatMessage]>) -> Result<Option<PreparedCheckpoint<InstructionState>>> {
         ensure!(!self.guard.closed.contains(session) && !self.guard.closed.contains("policy"), InstructionCommitUnconfirmed);
@@ -536,12 +590,12 @@ impl InstructionHistory<'_> {
     }
 
     pub(crate) fn prepare_restore(&self, source: &str, target: &str, project: Option<&str>, snapshot: Option<&str>,
-        seal: Option<&crate::store::CheckpointSeal>, prefix: Option<&[ChatMessage]>) -> Result<Option<InstructionRestore>> {
+        sealed_hash: Option<&Option<String>>, prefix: Option<&[ChatMessage]>) -> Result<Option<InstructionRestore>> {
         ensure!(!self.guard.closed.contains(source) && !self.guard.closed.contains(target)
             && !self.guard.closed.contains("policy"), InstructionCommitUnconfirmed);
         let mode = self.store.mode_unlocked()?;
         let Some(project) = project else {
-            ensure!(!mode.enabled && seal.is_none_or(|seal| seal.instruction.is_none()), "指令恢复缺少冻结项目");
+            ensure!(!mode.enabled && sealed_hash.is_none_or(Option::is_none), "指令恢复缺少冻结项目");
             return Ok(None);
         };
         let old = self.store.read_unlocked(target, project, &mode)?;
@@ -550,8 +604,8 @@ impl InstructionHistory<'_> {
         let original = parent.as_ref().unwrap_or(&old);
         let key = digest(&(source, snapshot.unwrap_or(SESSION_START)))?;
         let restored = self.store.db.get_bounded::<InstructionState>("instruction_checkpoints", &key, MAX_STATE_BYTES)?;
-        if let Some(seal) = seal {
-            ensure!(restored.as_ref().map(digest).transpose()? == seal.instruction, "指令检查点缺失或与轮次不符");
+        if let Some(expected) = sealed_hash {
+            ensure!(restored.as_ref().map(digest).transpose()?.as_ref() == expected.as_ref(), "指令检查点缺失或与轮次不符");
         } else if restored.is_none() {
             ensure!(original.revision == 0, "原会话缺少可信指令时点；不能用空账本伪造恢复，请先核验");
         }

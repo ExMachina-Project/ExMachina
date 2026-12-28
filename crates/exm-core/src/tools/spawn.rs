@@ -1,4 +1,6 @@
-//! tools/spawn.rs —— 自 tools.rs 按领域拆出（纯搬移，零行为变更）
+//! 子执行会话的工具授权、并发、停止与结果回收。
+
+mod nexus;
 
 use super::*;
 use crate::store::SpawnExecutionRecord;
@@ -344,6 +346,11 @@ impl ToolGateway {
         session_id: &str,
         args: &serde_json::Value,
     ) -> ToolResult {
+        if !args.as_object().is_some_and(|args| args.keys().all(|key| matches!(
+            key.as_str(), "task" | "tools" | "timeoutSecs" | "background" | "op" | "spawnId"
+        ))) {
+            return ToolResult::err("spawn 不接受额外参数，连结体、模型和工作区由宿主绑定");
+        }
         // 后台回收面（spec: subagent-spawn 异步并行）：status/list 不走派生流程，
         // 也不依赖执行器装配（只读注册表）
         match args.get("op").and_then(|v| v.as_str()).unwrap_or("") {
@@ -356,7 +363,8 @@ impl ToolGateway {
                 return self.spawn_bg_cancel(session_id, sid);
             }
             "list" => return self.spawn_bg_list(session_id),
-            _ => {}
+            "" if args.get("op").is_none() && args.get("spawnId").is_none() => {}
+            _ => return ToolResult::err("spawn 管理操作仅支持 status、list 或 cancel"),
         }
         if self.delegated_tool_names(session_id).is_some() {
             return ToolResult::err("子任务禁止再次派生");
@@ -476,6 +484,15 @@ impl ToolGateway {
         if selection.builtins.is_empty() && selection.extensions.is_empty() {
             return ToolResult::err("工具白名单为空（或全部被剔除）：至少保留一个工具");
         }
+        let exec = match self.nexus_subagent_executor(parent_allowlist, agent_id, session_id) {
+            Ok(Some(cli)) => {
+                // 仍经过原生 spawn 的工具授权求交，CLI 不获得 EXM 内建、MCP 或插件执行权。
+                selection = SpawnToolSelection::default();
+                cli
+            }
+            Ok(None) => exec,
+            Err(error) => return ToolResult::err(format!("CLI 子代理未启动，{error}")),
+        };
         let timeout = args
             .get("timeoutSecs")
             .and_then(|v| v.as_u64())
@@ -656,67 +673,58 @@ impl ToolGateway {
         result
     }
 
-    /// 动态上下文压缩（实验性，experiments.dynamicCompaction）：模型主动触发。
-    /// 压缩执行体在 compaction.rs（compact_now），网关只做装配判定与结果转述。
+    /// 主动压缩只使用当前会话、当前调用者的摘要路由，不接受跨会话来源。
     pub(crate) async fn tool_context_compact(
         &self,
         agent_id: &str,
         session_id: &str,
         args: &serde_json::Value,
-    ) -> ToolResult {
-        if !self.context_experiments().is_some_and(|experiments| experiments.dynamic_compaction && !experiments.sliding_context_window && !experiments.context_pruning) {
-            return ToolResult::err("context_compact仅在旧动态压缩开启且滑动/剔除模式关闭时可执行");
+    ) -> anyhow::Result<ToolResult> {
+        if !self.context_experiments().is_some_and(|e| {
+            e.dynamic_compaction && !e.sliding_context_window && !e.context_pruning
+        }) {
+            return Ok(ToolResult::err("仅在动态压缩开启且滑动窗口和片段剔除关闭时可主动压缩"));
+        }
+        if self.context_source_disabled(session_id, crate::context_files::SourceKind::Retrieval) {
+            return Ok(ToolResult::err("会话摘要来源已禁用"));
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Options {
+            keep_recent: Option<u64>,
+            #[serde(default)]
+            note: String,
+        }
+        let Ok(options) = serde_json::from_value::<Options>(args.clone()) else {
+            return Ok(ToolResult::err("主动压缩只接受 keepRecent 和 note"));
+        };
+        let keep = options.keep_recent.unwrap_or(crate::compaction::COMPACT_KEEP as u64).clamp(2, 100) as usize;
+        let history = crate::compaction::RollingHistory::manual(
+            &self.store, session_id, keep, Some(agent_id),
+        )?;
+        if !history.needs_summary() {
+            return Ok(ToolResult::ok("窗口外没有可压缩的历史，无需压缩。"));
         }
         let fallback = self.compactor.read().clone();
-        let (provider, model) = match self
-            .agent_aux_model(
-                crate::model_routing::ModelPurpose::Summary,
-                "压缩会话历史",
-                fallback,
-            )
-            .await
-        {
-            Ok(value) => value,
-            Err(e) => return ToolResult::err(format!("压缩模型不可用：{e}")),
+        let target = self.agent_aux_model_full(
+            crate::model_routing::ModelPurpose::Summary, "压缩会话历史", fallback,
+        );
+        let response = history.request_checked(self, session_id, &options.note, target).await?;
+        let Some((summary, n)) = history.finish_manual(&self.store, session_id, response)? else {
+            return Ok(ToolResult::err("未获得有效摘要，保留原有摘要和未覆盖的历史。"));
         };
-        let keep = args
-            .get("keepRecent")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(crate::compaction::COMPACT_KEEP as u64)
-            .clamp(2, 100) as usize;
-        let note = args
-            .get("note")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        match crate::compaction::compact_now(
-            &self.store,
-            &provider,
-            &model,
-            session_id,
-            keep,
-            &note,
-        )
-        .await
-        {
-            Some((summary, n)) => {
-                self.emit_and_persist(CoreEvent {
-                    kind: "context.compacted".into(),
-                    session_id: session_id.to_string(),
-                    payload: serde_json::json!({
-                        "agentId": agent_id, "messagesCompacted": n,
-                        "keepRecent": keep, "summaryChars": summary.chars().count(),
-                    }),
-                });
-                ToolResult::ok(format!(
-                    "已压缩 {n} 条更早历史为滚动摘要（保留最近 {keep} 条原文）。摘要要点：{}",
-                    summary.chars().take(300).collect::<String>()
-                ))
-            }
-            None => ToolResult::ok(
-                "窗口外没有待压缩的历史（已全部压过或条数不足）——无需压缩。".to_string(),
-            ),
-        }
+        crate::context_pruning::execution::note_manual_summary(agent_id, session_id);
+        self.emit_and_persist(CoreEvent {
+            kind: "context.compacted".into(),
+            session_id: session_id.to_string(),
+            payload: serde_json::json!({
+                "agentId": agent_id, "messagesCompacted": n,
+                "keepRecent": keep, "summaryChars": summary.chars().count(),
+            }),
+        });
+        Ok(ToolResult::ok(format!(
+            "已压缩 {n} 条更早历史为滚动摘要（保留至少 {keep} 条原文）。摘要要点：{}",
+            summary.chars().take(300).collect::<String>()
+        )))
     }
 }

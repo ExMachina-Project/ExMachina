@@ -1526,6 +1526,7 @@ mod skills_dir_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],

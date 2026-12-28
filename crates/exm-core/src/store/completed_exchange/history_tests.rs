@@ -203,7 +203,7 @@ async fn undo_rebuilds_cursors_and_reused_turn_numbers_never_reuse_future_answer
 }
 
 #[tokio::test]
-async fn forked_history_remains_unknown_until_its_inherited_completion_evidence_is_bound() {
+async fn forked_history_preserves_verified_answers_but_not_parent_cursors() {
     let fixture = Fixture::new();
     let session = &fixture.session.id;
     complete(&fixture.store, session).await;
@@ -217,11 +217,14 @@ async fn forked_history_remains_unknown_until_its_inherited_completion_evidence_
         .store
         .restore_turn(&source, 1, Some(&mut branch))
         .unwrap();
-    let error = fixture
-        .store
-        .completed_exchange_history(&branch.id)
-        .unwrap_err();
-    assert!(error.is::<CompletionHistoryUnavailable>());
+    let inherited = view(&fixture.store, &branch.id);
+    assert_eq!(inherited.verified_answer_count(), 1);
+    let parent = cursor(&fixture.store, session);
+    assert!(inherited.completed_since(&parent).is_err());
+    assert_eq!(inherited.baseline_cursor().unwrap().snapshot_id(), parent.snapshot_id());
+    let first = complete(&fixture.store, &branch.id).await;
+    assert_eq!(first.turn, 1);
+    assert_eq!(view(&fixture.store, &branch.id).verified_answer_count(), 2);
     assert_eq!(fixture.store.history_version(session).unwrap(), before);
     assert_eq!(view(&fixture.store, session).verified_answer_count(), 1);
 }

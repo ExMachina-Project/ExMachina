@@ -116,6 +116,54 @@ fn reads_do_not_create_a_cycle_and_missing_is_not_zero() {
 }
 
 #[tokio::test]
+async fn governance_moves_only_the_cycle_to_the_latest_completed_answer() {
+    let rig = Rig::new();
+    rig.initialize();
+    for _ in 0..8 { answer(&rig.store, &rig.session.id).await; }
+    let before = rig.view();
+    let session = &rig.session.id;
+    let rows = rig.store.context_source_messages(session).unwrap();
+    for (summary, upto) in [("", 6), ("split", 5), ("too far", 20)] {
+        assert!(rig.store.publish_compaction_summary(&before, summary, upto).is_err());
+        assert_eq!(rig.view(), before);
+    }
+    let progress = rig.store.publish_compaction_summary(&before, "first three", 6).unwrap();
+    assert_eq!(progress.source(), CycleBaselineSource::Governance);
+    assert_eq!(progress.baseline(), &before.baseline_cursor().unwrap());
+    assert_eq!(progress.completed_turns(), 0);
+    assert_eq!(progress.revision(), 2);
+    assert!(rig.store.publish_compaction_summary(&before, "late", 8).is_err());
+    let reopened = Store::open(&rig.root).unwrap();
+    for _ in 0..2 { answer(&reopened, session).await; }
+    assert_eq!(reopened.compaction_cycle_progress(session).unwrap().completed_turns(), 2);
+    let source = reopened.get_session(session).unwrap().unwrap();
+    assert_eq!(source.rolling_summary.as_deref(), Some("first three"));
+    assert_eq!(source.summary_upto, Some(6));
+    assert_eq!(source.summary_cursor.as_ref(), Some(&rows[5].id));
+    assert_eq!(digest(&&reopened.context_source_messages(session).unwrap()[..16]).unwrap(), before.message_prefix());
+    rig.restore(9);
+    assert_eq!(rig.progress().completed_turns(), 1);
+    rig.restore(2);
+    assert_eq!(rig.progress().completed_turns(), 2);
+    assert!(rig.store.get_session(session).unwrap().unwrap().rolling_summary.is_none());
+}
+
+#[tokio::test]
+async fn failed_publication_after_summary_keeps_the_history_unavailable_after_reopen() {
+    let rig = Rig::new();
+    rig.initialize();
+    answer(&rig.store, &rig.session.id).await;
+    let old = rig.view();
+    let failure = rig.store.publish_summary_checked(&old, "one", 2, &|| anyhow::bail!("interrupted"))
+        .unwrap_err();
+    assert!(failure.is::<crate::store::TurnCommitUnconfirmed>());
+    let reopened = Store::open(&rig.root).unwrap();
+    assert!(reopened.get_session(&rig.session.id).is_err());
+    assert!(reopened.compaction_cycle_progress(&rig.session.id).is_err());
+    assert!(reopened.publish_compaction_summary(&old, "retry", 2).is_err());
+}
+
+#[tokio::test]
 async fn empty_origin_is_durable_and_reinitializing_never_consumes_new_answers() {
     let rig = Rig::new();
     let initial = rig.initialize();
@@ -411,7 +459,7 @@ async fn undo_to_origin_preserves_only_a_previously_published_empty_session_orig
 }
 
 #[tokio::test]
-async fn fork_retains_unknown_child_cycle_without_consuming_or_changing_the_parent() {
+async fn fork_seals_an_independent_cycle_at_the_selected_checkpoint() {
     let rig = Rig::new();
     rig.initialize();
     answer(&rig.store, &rig.session.id).await;
@@ -433,12 +481,14 @@ async fn fork_retains_unknown_child_cycle_without_consuming_or_changing_the_pare
         .unwrap()
         .unwrap();
     assert_eq!(state.session, branch.id);
-    assert!(state.baseline.is_none());
-    assert!(rig
-        .store
-        .compaction_cycle_progress(&branch.id)
-        .unwrap_err()
-        .is::<CompletionHistoryUnavailable>());
+    assert!(state.baseline.is_some());
+    let child = rig.store.compaction_cycle_progress(&branch.id).unwrap();
+    assert_eq!(child.completed_turns(), 1);
+    assert_ne!(child.revision_id(), rig.progress().revision_id());
+    answer(&rig.store, &branch.id).await;
+    assert_eq!(rig.store.compaction_cycle_progress(&branch.id).unwrap().completed_turns(), 2);
+    assert_eq!(rig.progress().completed_turns(), 1);
+    assert_eq!(rig.state_bytes(), original);
 }
 
 #[tokio::test]
@@ -714,3 +764,44 @@ async fn pruning_checkpoints_alone_cannot_claim_a_new_cycle_or_reuse_future_prog
         4
     );
 }
+
+#[tokio::test]
+async fn zero_turn_branch_and_undo_after_governance_only_use_a_verified_origin() {
+    let rig = Rig::new();
+    rig.initialize();
+    let session = &rig.session.id;
+    answer(&rig.store, session).await;
+    rig.store.publish_compaction_summary(&rig.view(), "later", 2).unwrap();
+    answer(&rig.store, session).await;
+    let parent = rig.store.get_session(session).unwrap().unwrap();
+    let mut empty = parent.clone();
+    empty.id = new_id();
+    empty.parent_session = Some(session.clone());
+    empty.parent_upto = Some(0);
+    rig.store.restore_turn(&parent, 0, Some(&mut empty)).unwrap();
+    assert_eq!(rig.store.compaction_cycle_progress(&empty.id).unwrap().completed_turns(), 0);
+    assert!(rig.store.context_source_messages(&empty.id).unwrap().is_empty());
+    assert!(rig.store.get_session(&empty.id).unwrap().unwrap().rolling_summary.is_none());
+    answer(&rig.store, &empty.id).await;
+    assert_eq!(rig.store.compaction_cycle_progress(&empty.id).unwrap().completed_turns(), 1);
+    let mut fork = parent.clone();
+    fork.id = new_id();
+    fork.parent_session = Some(session.clone());
+    fork.parent_upto = Some(2);
+    rig.store.restore_turn(&parent, 2, Some(&mut fork)).unwrap();
+    let saved = rig.store.db.get_bounded::<CycleState>(STATES, &fork.id, MAX_STATE_BYTES).unwrap().unwrap();
+    assert!(saved.empty_origin.is_none());
+    assert_eq!(rig.store.compaction_cycle_progress(&fork.id).unwrap().completed_turns(), 1);
+    rig.store.restore_turn(&fork, 0, None).unwrap();
+    assert!(rig.store.compaction_cycle_progress(&fork.id).is_err());
+    assert!(rig.store.get_session(&fork.id).unwrap().unwrap().rolling_summary.is_none());
+    assert_eq!(rig.progress().completed_turns(), 1);
+    rig.restore(0);
+    let reboot = Store::open(&rig.root).unwrap();
+    let origin = reboot.compaction_cycle_progress(session).unwrap();
+    assert_eq!(origin.source(), CycleBaselineSource::NewSession);
+    assert_eq!(origin.completed_turns(), 0);
+    assert!(reboot.get_session(session).unwrap().unwrap().rolling_summary.is_none());
+}
+
+mod projection;

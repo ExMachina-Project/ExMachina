@@ -46,11 +46,17 @@ pub(crate) fn input_head(store: &Store, session: &str) -> Result<String> {
 }
 pub(crate) struct ProtectedRequest { pub messages: Vec<Wire>, pub session: String, pub project: String, pub version: String }
 pub(crate) fn snapshot(store: &Store, session: &str) -> Result<(InstructionState, Option<BTreeSet<String>>)> {
+    let service = InstructionStore::open(store)?;
+    let locked = service.history();
+    snapshot_locked(store, session, &locked)
+}
+
+fn snapshot_locked(store: &Store, session: &str, service: &super::store::InstructionHistory<'_>)
+    -> Result<(InstructionState, Option<BTreeSet<String>>)> {
     store.require_active_media_source(session)?;
     let original = store.get_session(session)?.context("请求原会话已删除")?;
     ensure!(original.id == session && original.archived_at.is_none(), "指令请求原会话已归档或身份不符");
     let project = original.workspace.as_deref().context("指令请求缺少冻结项目")?;
-    let service = InstructionStore::open(store)?;
     if let Some((state, tasks)) = service.inherited(store, session)? {
         state.verify_sources(&store.instruction_messages(&state.session_id)?)?;
         return Ok((state, Some(tasks)));
@@ -147,10 +153,35 @@ pub(crate) fn inherit(store: &Store, parent: &str, child: &str) -> Result<()> {
     let tasks = existing_tasks.unwrap_or_else(|| BTreeSet::from([state.task_ref.clone()]));
     service.inherit(store, parent, child, tasks)
 }
-pub(crate) fn protection_version(store: &Store, session: &str) -> Result<Option<(String, Vec<String>)>> {
-    let mode = InstructionStore::open(store)?.mode()?; if !mode.enabled { return Ok(None); }
-    let (state, tasks) = snapshot(store, session)?;
+/// The ownership and instruction ledger are rechecked under the instruction
+/// lock before publication. Peer lifecycle observation stays outside that lock.
+type ProtectionInputs = (String, Option<BTreeSet<String>>, String);
+fn protection_inputs(store: &Store, session: &str, locked: &super::store::InstructionHistory<'_>)
+    -> Result<Option<(InstructionState, ProtectionInputs)>> {
+    let mode = locked.mode()?;
+    if !mode.enabled { return Ok(None); }
+    let (state, tasks) = snapshot_locked(store, session, locked)?;
     ensure!(state.generation == mode.generation && !state.closed, "指令记忆保护尚未核对");
+    let inputs = (state.version()?, tasks, mode.generation);
+    Ok(Some((state, inputs)))
+}
+
+pub(crate) fn protection_version(store: &Store, session: &str) -> Result<Option<(String, String, Vec<String>)>> {
+    let service = InstructionStore::open(store)?;
+    let inputs = protection_inputs(store, session, &service.history())?;
+    let Some((state, inputs)) = inputs else { return Ok(None); };
     let references = state.inputs.keys().cloned().chain(state.active().map(|entry| entry.id.clone())).collect();
-    Ok(Some((digest(&(state.version()?, tasks, mode.generation, super::lifecycle::version(store, &state)?))?, references)))
+    let stamp = digest(&inputs)?;
+    let (version, tasks, generation) = inputs;
+    let version = digest(&(version, tasks, generation, super::lifecycle::version(store, &state)?))?;
+    Ok(Some((version, stamp, references)))
+}
+
+pub(crate) fn with_current_protection<T>(store: &Store, session: &str, expected: Option<&str>,
+    publish: impl FnOnce() -> Result<T>) -> Result<T> {
+    let service = InstructionStore::open(store)?;
+    let locked = service.history();
+    let actual = protection_inputs(store, session, &locked)?.map(|(_, inputs)| digest(&inputs)).transpose()?;
+    ensure!(actual.as_deref() == expected, "治理发布前指令保护已变化");
+    publish()
 }

@@ -22,6 +22,14 @@ pub(crate) enum InstructionScope { Session, Task { task_ref: String } }
 pub(crate) struct Input {
     pub message_id: String, pub source_version: String, pub authority: Authority, pub text: String,
     pub task_ref: String, pub generation: String, pub order: u64, pub processed: bool, pub attempt: Option<String>,
+    /// SQLite 分支重建消息主键，提取领取仍按最初的原文版本去重。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_origin: Option<String>,
+}
+impl Input {
+    pub(super) fn attempt_key(&self) -> &str {
+        self.attempt_origin.as_deref().unwrap_or(&self.source_version)
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -57,7 +65,8 @@ impl InstructionState {
             reference(id)?; reference(&input.task_ref)?; reference(&input.generation)?;
             ensure!(id == &input.message_id && input.authority.session == session && input.authority.project == self.project
                 && !input.authority.actor.trim().is_empty() && input.authority.actor.len() <= 256 && input.text.chars().count() <= 32_768
-                && input.order > 0 && input.order <= self.revision && !input.text.trim().is_empty() && valid_hash(&input.source_version), "指令输入来源无效");
+                && input.order > 0 && input.order <= self.revision && !input.text.trim().is_empty()
+                && valid_hash(&input.source_version) && valid_hash(input.attempt_key()), "指令输入来源无效");
             if let Some(attempt) = &input.attempt { reference(attempt)?; }
         }
         for (id, entry) in &self.entries {

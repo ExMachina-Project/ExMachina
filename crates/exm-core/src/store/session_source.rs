@@ -215,7 +215,7 @@ fn canonical(value: serde_json::Value) -> serde_json::Value {
 
 fn digest(value: &impl Serialize) -> Result<String> { crate::context_pruning::digest(&canonical(serde_json::to_value(value)?)) }
 
-pub(super) fn binding(session: &Session) -> Result<String> {
+pub(crate) fn binding(session: &Session) -> Result<String> {
     digest(&(&session.id, &session.created_at, &session.group_id, session.group_type, &session.group_snapshot,
         &session.workspace, &session.memory_partition, &session.parent_session, session.parent_upto,
         &session.collaboration_id, &session.archived_at))

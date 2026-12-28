@@ -32,6 +32,7 @@ mod knowledge_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],
@@ -70,6 +71,9 @@ mod knowledge_tool_tests {
         let session = rig.gw.store.create_session("usage fixture", "t").unwrap();
         rig.gw.record_usage(&session.id, 3, 2, "fixture/model").unwrap();
         assert_eq!(rig.gw.store.usage_total_checked(&session.id).unwrap(), (3, 2, 1));
+        rig.gw.record_usage(&session.id, 4, 1, "fixture/other").unwrap();
+        let reopened = Store::open(rig.gw.store.root()).unwrap();
+        assert_eq!(reopened.usage_total_checked(&session.id).unwrap(), (7, 3, 2));
         let blocked = rig.gw.store.create_session("blocked usage", "t").unwrap();
         let path = std::path::PathBuf::from(rig.gw.store.root()).join("usage").join(format!("{}.jsonl", blocked.id));
         std::fs::create_dir_all(&path).unwrap();
@@ -245,6 +249,7 @@ mod image_gen_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],
@@ -380,6 +385,7 @@ mod chart_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],
@@ -542,6 +548,7 @@ mod memory_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],
@@ -744,6 +751,7 @@ mod memory_tool_tests {
             description: "测试个体".into(),
             capabilities: vec![],
             link: None,
+            link_mode: Default::default(),
             max_steps: None,
             tools: tools.to_vec(),
             when_to_call: String::new(),
@@ -3234,93 +3242,17 @@ mod terminal_gate_tests {
         );
     }
 
-    /// 动态压缩执行：装配压缩器后调用成功落库摘要；未装配时明确报错
     #[tokio::test]
-    async fn 动态压缩_装配后执行并落库() {
-        use crate::provider::{ChatRequest, LlmProvider};
-        struct OkCompacter;
-        #[async_trait::async_trait]
-        impl LlmProvider for OkCompacter {
-            fn name(&self) -> &'static str {
-                "test-compacter"
-            }
-            async fn chat(
-                &self,
-                _req: ChatRequest,
-            ) -> anyhow::Result<crate::provider::ChatResponse> {
-                Ok(crate::provider::ChatResponse {
-                    content: "目标 X 已完成；结论 Y；未决 Z".into(),
-                    reasoning: String::new(),
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    tool_calls: Vec::new(),
-                })
-            }
-            async fn stream(
-                &self,
-                _req: ChatRequest,
-                _tx: tokio::sync::mpsc::UnboundedSender<crate::provider::StreamDelta>,
-            ) -> anyhow::Result<crate::provider::ChatResponse> {
-                anyhow::bail!("测试替身不支持流式")
-            }
-        }
-
+    async fn 动态压缩_只有工具授权而无实验路由时拒绝() {
         let gw = gw_with_approval("off", 0);
-        // 造 6 条历史，keep=2 → 压 4 条
         let sid = gw.store.create_session("压缩测试", "g1").unwrap().id;
-        for i in 0..6 {
-            gw.store
-                .add_message(
-                    &sid,
-                    crate::types::MessageRole::User,
-                    None,
-                    vec![crate::types::Statement::new(
-                        crate::types::SpeechTag::要求,
-                        format!("第 {i} 条"),
-                    )],
-                )
-                .unwrap();
-        }
-        // 未装配：明确报错（不是静默失败）
-        let r = gw
-            .execute(
-                "a1",
-                &sid,
-                &[],
-                ToolName::ContextCompact,
-                &serde_json::json!({ "keepRecent": 2 }),
-            )
-            .await;
-        assert!(!r.ok);
-
-        // 装配后：压缩成功 + 会话滚动摘要落库
-        gw.set_compactor(Arc::new(OkCompacter), "test-model".into());
-        let r = gw
-            .execute(
-                "a1",
-                &sid,
-                &[],
-                ToolName::ContextCompact,
-                &serde_json::json!({ "keepRecent": 2, "note": "进入长任务阶段" }),
-            )
-            .await;
-        assert!(r.ok, "压缩应成功: {:?}", r.error);
-        let s = gw.store.get_session(&sid).unwrap().unwrap();
-        assert_eq!(s.summary_upto, Some(4), "摘要应覆盖前 4 条");
-        assert!(s.rolling_summary.is_some());
-
-        // 幂等：窗口外已全部压过 → 无可压缩说明
-        let r2 = gw
-            .execute(
-                "a1",
-                &sid,
-                &[],
-                ToolName::ContextCompact,
-                &serde_json::json!({ "keepRecent": 2 }),
-            )
-            .await;
-        assert!(r2.ok);
-        assert!(r2.output.contains("无需压缩"), "二次压缩应报无可压缩");
+        let result = gw.execute(
+            "a1", &sid, &[ToolName::ContextCompact], ToolName::ContextCompact,
+            &serde_json::json!({"keepRecent": 2}),
+        ).await;
+        assert!(!result.ok);
+        assert!(result.error.unwrap().contains("动态压缩"));
+        assert!(gw.store.get_session(&sid).unwrap().unwrap().rolling_summary.is_none());
     }
 
     // ---------------- 插件声明式工具（T1：命名空间接入 custom 执行链）
@@ -4476,6 +4408,7 @@ mod schedule_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],
@@ -4621,6 +4554,7 @@ mod speech_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],

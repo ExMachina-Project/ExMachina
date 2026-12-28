@@ -49,7 +49,7 @@ impl Fixture {
         registry.upsert_agent("device-fixture",AgentDefinition {
             identifier:"device-agent".into(),name:"设备夹具".into(),domain:"fixture".into(),tier:Tier::Orchestrator,
             description:"仅供模拟设备测试".into(),capabilities:vec![],tools:vec![ToolName::DeviceAudioPlay,ToolName::DeviceCameraCapture],when_to_call:String::new(),
-            link:None,max_steps:None,dependencies:vec![],composable_with:vec![],input_schema:Default::default(),output_schema:Default::default(),
+            link:None, link_mode: Default::default(),max_steps:None,dependencies:vec![],composable_with:vec![],input_schema:Default::default(),output_schema:Default::default(),
             prompt_file:String::new(),model_hint:None,model_routing:Some(exm_core::model_routing::ModelRouting {purposes:[(exm_core::model_routing::ModelPurpose::Vision,
                 exm_core::model_routing::ModelAssignment {mode:exm_core::model_routing::AssignmentMode::Fixed,model:"offline-device/vision".into(),..Default::default()})].into_iter().collect(),..Default::default()}),
         },None).unwrap();

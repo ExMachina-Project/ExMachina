@@ -1,6 +1,7 @@
 //! Shared engine adapter for ExMachina's provider candidate and stream loop.
 
 use super::*;
+use crate::orchestrator::request_context::RequestContext;
 use exm_agent_core::{
     AgentEngine, AgentEngineConfig, AgentEngineError, AgentEngineEvent, CancellationToken,
     ModelCandidate,
@@ -24,6 +25,7 @@ struct AccountedStreamProvider {
     model_reference: String,
     fence: crate::round_trace::ModelRequestFence,
     deadline: Option<std::time::Instant>,
+    output: Option<u32>,
     host_failure: Arc<parking_lot::Mutex<Option<anyhow::Error>>>,
     workers: Arc<crate::round_trace::ModelReceiptWorkers>,
 }
@@ -33,10 +35,11 @@ impl LlmProvider for AccountedStreamProvider {
     async fn chat(&self, _: ChatRequest) -> anyhow::Result<crate::provider::ChatResponse> {
         anyhow::bail!("流式记账适配器不提供隐式非流式回退")
     }
-    async fn stream(&self, request: ChatRequest, deltas: tokio::sync::mpsc::UnboundedSender<StreamDelta>) -> anyhow::Result<crate::provider::ChatResponse> {
+    async fn stream(&self, mut request: ChatRequest, deltas: tokio::sync::mpsc::UnboundedSender<StreamDelta>) -> anyhow::Result<crate::provider::ChatResponse> {
         let _worker = self.workers.enter()?;
         self.fence.check()?; self.tools.validate_context_policy_current()?;
         anyhow::ensure!(self.deadline.is_none_or(|deadline| std::time::Instant::now() < deadline), "原模型发送截止已到");
+        request.max_tokens = self.output;
         let result = match self.inner.stream(request, deltas).await {
             Ok(response) => self.tools.record_usage(&self.trace, response.prompt_tokens, response.completion_tokens, &self.model_reference)
                 .map(|()| response),
@@ -55,12 +58,31 @@ impl LlmProvider for AccountedStreamProvider {
 }
 
 impl AgentRuntime {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn call_llm<F>(
+        &self,
+        session_id: &str,
+        messages: &[ChatMessage],
+        hint: &Option<String>,
+        chain: &crate::provider::ModelChain,
+        tools: &[crate::provider::ToolSpec],
+        deadline: Option<std::time::Instant>,
+        on_delta: &mut F,
+    ) -> anyhow::Result<(String, Vec<ToolCall>, (u64, u64), String)>
+    where
+        F: FnMut(StreamDelta),
+    {
+        self.call_llm_in_context(&mut RequestContext::default(), session_id, messages, hint, chain, tools, deadline, on_delta).await
+    }
+
     /// Dispatch one model request through the shared engine while keeping
     /// ExMachina's failover state, usage events, cancellation and empty-stream
     /// compatibility behavior at the host boundary.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn call_llm<F>(
+    pub(super) async fn call_llm_in_context<F>(
         &self,
+        context: &mut RequestContext,
         session_id: &str,
         messages: &[ChatMessage],
         hint: &Option<String>,
@@ -76,32 +98,29 @@ impl AgentRuntime {
         let request_deadline = deadline.map(tokio::time::Instant::from_std)
             .unwrap_or_else(|| tokio::time::Instant::now() + std::time::Duration::from_secs(600));
         self.tools.validate_context_policy_current()?;
-        let original_messages = messages;
-        let instruction_request = if self.experiments.instruction_memory {
-            Some(self.tools.prepare_instruction_request(hint.as_deref().ok_or_else(|| anyhow::anyhow!("指令请求缺少宿主智能体身份"))?, session_id, messages, tools, chain).await?)
+        context.refresh_manual(&self.tools.store, session_id)?;
+        let managed = crate::peer::current().is_some() || self.experiments.context_pruning || self.experiments.instruction_memory;
+        let host = self.tools.model_router.read().upgrade();
+        let prepared = if managed {
+            Some(context.prepare_managed(host.as_deref(), &self.tools, hint.as_deref(), session_id,
+                chain, messages, tools, &self.experiments).await?)
         } else { None };
-        let messages = instruction_request.as_ref().map(|request| request.messages.as_slice()).unwrap_or(messages);
-        let projected = if self.experiments.context_pruning {
-            Some(self.tools.project_context_request(hint.as_deref().ok_or_else(|| anyhow::anyhow!("片段请求缺少执行智能体身份"))?, session_id, messages, tools, chain).await?)
-        } else { None };
-        let messages = projected.as_ref().map(|request| request.messages.as_slice()).unwrap_or(messages);
         let validate = || -> anyhow::Result<()> {
             self.tools.validate_context_policy_current()?;
             request_fence.check()?;
-            if let Some(request) = &instruction_request { self.tools.validate_instruction_request(request)?; }
-            if let Some(request) = &projected { self.tools.validate_context_request(request)?; }
+            if let Some(request) = &prepared { request.validate(&self.tools)?; }
             Ok(())
         };
         validate()?;
         // 平级活动的每个provider调用单独领取根/实例预算；不经隐藏流回退
         // 或引擎内部重试。普通层级/单体路径保持原行为。
-        if crate::peer::current().is_some() || self.experiments.context_pruning || self.experiments.instruction_memory {
+        if let Some(prepared) = &prepared {
             self.tools.validate_context_policy_current()?;
             let (profile, provider, model) = chain.candidates.first().cloned()
                 .ok_or_else(|| anyhow::anyhow!("受管模型请求缺少明确候选；不回退默认档案或换模型"))?;
-            let mut request = ChatRequest::new(model.clone(), messages.to_vec());
+            let mut request = ChatRequest::new(model.clone(), prepared.messages.clone());
             request.key_hint = hint.clone(); request.tools = tools.to_vec();
-            if self.experiments.context_pruning || self.experiments.instruction_memory { request.max_tokens = Some(2048); }
+            request.max_tokens = Some(prepared.output);
             let response = if crate::peer::current().is_some() { crate::peer::chat_checked(provider.as_ref(), request, || validate()).await? }
                 else {
                     tokio::select! {
@@ -119,7 +138,7 @@ impl AgentRuntime {
                 Ok(())
             };
             delivery_current()?;
-            if let Some(context) = crate::peer::current() { context.save_private_history(original_messages, &response)?; }
+            if let Some(context) = crate::peer::current() { context.save_private_history(messages, &response)?; }
             self.tools.emit_and_persist(crate::types::CoreEvent { kind: "model.used".into(), session_id: session_id.into(),
                 payload: serde_json::json!({"profile":profile,"model":model,"agentId":hint,"peerBudgeted":crate::peer::current().is_some(),
                     "contextPruning":self.experiments.context_pruning,"instructionMemory":self.experiments.instruction_memory}) });
@@ -143,21 +162,7 @@ impl AgentRuntime {
             candidates.push((String::new(), provider, model));
         }
 
-        let host_failure = Arc::new(parking_lot::Mutex::new(None));
-        let receipts = crate::round_trace::ModelReceiptScope::new();
         let usage_trace = crate::context_pruning::execution::active_trace(session_id).unwrap_or_else(|| session_id.into());
-        let shared_candidates: Vec<ModelCandidate> = candidates
-            .iter()
-            .map(|(profile, provider, model)| ModelCandidate {
-                profile: profile.clone(),
-                provider: Arc::new(AccountedStreamProvider { inner: provider.clone(), tools: self.tools.clone(), trace: usage_trace.clone(),
-                    model_reference: if profile.is_empty() { model.clone() } else { format!("{profile}/{model}") },
-                    fence: request_fence.clone(), deadline, host_failure: host_failure.clone(), workers: receipts.workers() }),
-                model: model.clone(),
-                key_hint: hint.clone(),
-            })
-            .collect();
-
         let cancellation = CancellationToken::new();
         let cancellation_signal = cancellation.clone();
         let original_cancellation = request_fence.cancellation();
@@ -167,27 +172,6 @@ impl AgentRuntime {
         });
         let _cancel_waiter = AbortOnDrop(cancel_waiter);
 
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
-        let events = move |event| {
-            let _ = event_tx.send(event);
-        };
-        let mut handle_event = |event| match event {
-            AgentEngineEvent::TextDelta(text) if delivery_current().is_ok() => on_delta(StreamDelta::Text(text)),
-            AgentEngineEvent::ThinkingDelta(text) if delivery_current().is_ok() => on_delta(StreamDelta::Thinking(text)),
-            AgentEngineEvent::ModelFailed { profile, .. } if !profile.is_empty() && host_failure.lock().is_none() => {
-                chain
-                    .failover
-                    .cool(&profile, crate::provider::FAILOVER_COOLDOWN_SECS);
-            }
-            AgentEngineEvent::ModelRequest { .. }
-            | AgentEngineEvent::ModelFailed { .. }
-            | AgentEngineEvent::ToolStarted { .. }
-            | AgentEngineEvent::ToolFinished { .. }
-            | AgentEngineEvent::ToolResult { .. }
-            | AgentEngineEvent::TextDelta(_)
-            | AgentEngineEvent::ThinkingDelta(_) => {}
-        };
-
         let config = AgentEngineConfig {
             // The host applies one absolute deadline to the entire fallback chain.
             // Unbounded chat calls retain their previous cancel-only semantics.
@@ -196,71 +180,109 @@ impl AgentRuntime {
             ..AgentEngineConfig::default()
         };
         let engine = AgentEngine::new(config);
-        // provider可在一次poll内失败并立即进入下一候选；不能只靠外层select
-        // 的定时器/取消分支，旧轮次或过期请求在下一次发送之前也必须受阻。
-        let should_fallback = |error: &str| host_failure.lock().is_none() && delivery_current().is_ok() && !error.contains("未配置 API Key");
-        let completion = {
-            let request = engine.complete_with_failure_policy(
-                messages.to_vec(),
-                &shared_candidates,
-                tools,
-                &cancellation,
-                &should_fallback,
-                &events,
-            );
-            tokio::pin!(request);
-            let deadline_wait = async {
-                match deadline {
-                    Some(until) => {
-                        tokio::time::sleep_until(tokio::time::Instant::from_std(until)).await
+        // Prepare only after the engine has approved failover. Governance needs
+        // the host's round-local state and must never run in the stream worker.
+        let mut candidates = candidates.iter().peekable();
+        let (candidate, prepared, completion) = loop {
+            let candidate = candidates.next().ok_or_else(|| anyhow::anyhow!("未找到可用模型候选"))?;
+            delivery_current()?;
+            let prepared = context.prepare(host.as_deref(), &self.tools, session_id, candidate, messages, tools).await?;
+            delivery_current()?;
+            let (profile, provider, model) = candidate;
+            let host_failure = Arc::new(parking_lot::Mutex::new(None));
+            let receipts = crate::round_trace::ModelReceiptScope::new();
+            let single = [ModelCandidate {
+                profile: profile.clone(),
+                provider: Arc::new(AccountedStreamProvider {
+                    inner: provider.clone(), tools: self.tools.clone(), trace: usage_trace.clone(),
+                    model_reference: if profile.is_empty() { model.clone() } else { format!("{profile}/{model}") },
+                    fence: request_fence.clone(), deadline, output: prepared.output,
+                    host_failure: host_failure.clone(), workers: receipts.workers(),
+                }),
+                model: model.clone(), key_hint: hint.clone(),
+            }];
+            let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let events = move |event| { let _ = event_tx.send(event); };
+            let mut allow_next = false;
+            let mut handle_event = |event| match event {
+                AgentEngineEvent::TextDelta(text) if delivery_current().is_ok() => on_delta(StreamDelta::Text(text)),
+                AgentEngineEvent::ThinkingDelta(text) if delivery_current().is_ok() => on_delta(StreamDelta::Thinking(text)),
+                // The shared engine emits ModelFailed only for recoverable
+                // errors before the first delta, after should_fallback accepts.
+                AgentEngineEvent::ModelFailed { profile, .. } if host_failure.lock().is_none() => {
+                    allow_next = true;
+                    if !profile.is_empty() {
+                        chain.failover.cool(&profile, crate::provider::FAILOVER_COOLDOWN_SECS);
                     }
-                    None => std::future::pending().await,
                 }
+                _ => {}
             };
-            tokio::pin!(deadline_wait);
-            let completion = loop {
-                tokio::select! {
-                    biased;
-                    event = event_rx.recv() => {
-                        if let Some(event) = event {
-                            handle_event(event);
+            // provider可在一次poll内失败并立即进入下一候选；不能只靠外层select
+            // 的定时器/取消分支，旧轮次或过期请求在下一次发送之前也必须受阻。
+            let should_fallback = |error: &str| host_failure.lock().is_none() && delivery_current().is_ok() && !error.contains("未配置 API Key");
+            let completion = {
+                let request = engine.complete_with_failure_policy(
+                    prepared.messages.clone(),
+                    &single,
+                    tools,
+                    &cancellation,
+                    &should_fallback,
+                    &events,
+                );
+                tokio::pin!(request);
+                let deadline_wait = async {
+                    match deadline {
+                        Some(until) => {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(until)).await
                         }
+                        None => std::future::pending().await,
                     }
-                    _ = cancellation.cancelled() => {
-                        break Err(AgentEngineError::Cancelled);
+                };
+                tokio::pin!(deadline_wait);
+                let completion = loop {
+                    tokio::select! {
+                        biased;
+                        event = event_rx.recv() => {
+                            if let Some(event) = event {
+                                handle_event(event);
+                            }
+                        }
+                        _ = cancellation.cancelled() => {
+                            break Err(AgentEngineError::Cancelled);
+                        }
+                        _ = &mut deadline_wait => {
+                            break Err(AgentEngineError::ModelTimeout(
+                                "派发截止已到".into(),
+                            ));
+                        }
+                        result = &mut request => break result,
                     }
-                    _ = &mut deadline_wait => {
-                        break Err(AgentEngineError::ModelTimeout(
-                            "dispatch deadline exceeded".into(),
-                        ));
-                    }
-                    result = &mut request => break result,
-                }
+                };
+                // 先关新worker准入，再drop引擎future（其Drop会abort原worker）；
+                // 不能在worker仍进行同步耐久提交时读取一次side-channel便返回普通取消。
+                receipts.close();
+                completion
             };
-            // 先关新worker准入，再drop引擎future（其Drop会abort原worker）；
-            // 不能在worker仍进行同步耐久提交时读取一次side-channel便返回普通取消。
-            receipts.close();
-            completion
-        };
-        let settled = receipts.settle().await;
-        if let Some(error) = host_failure.lock().take() { return Err(error); }
-        settled?;
-        while let Ok(event) = event_rx.try_recv() {
-            handle_event(event);
-        }
-        let completion = match completion {
-            Ok(completion) => completion,
-            Err(AgentEngineError::Cancelled) => {
-                anyhow::bail!("本轮已被用户停止");
+            let settled = receipts.settle().await;
+            if let Some(error) = host_failure.lock().take() { return Err(error); }
+            settled?;
+            while let Ok(event) = event_rx.try_recv() {
+                handle_event(event);
             }
-            Err(AgentEngineError::ModelTimeout(message)) => {
-                anyhow::bail!("LLM 调用超时：{message}");
-            }
-            Err(AgentEngineError::Model(message)) => return Err(anyhow::anyhow!(message)),
-            Err(error) => return Err(anyhow::anyhow!(error.to_string())),
+            match completion {
+                Ok(completion) => break (candidate, prepared, completion),
+                Err(AgentEngineError::Model(_)) if allow_next && candidates.peek().is_some() => continue,
+                Err(AgentEngineError::Cancelled) => {
+                    anyhow::bail!("本轮已被用户停止");
+                }
+                Err(AgentEngineError::ModelTimeout(message)) => {
+                    anyhow::bail!("LLM 调用超时：{message}");
+                }
+                Err(AgentEngineError::Model(message)) => return Err(anyhow::anyhow!(message)),
+                Err(error) => return Err(anyhow::anyhow!(error.to_string())),
+            };
         };
-
-        let (profile, provider, model) = &candidates[completion.candidate_index];
+        let (profile, provider, model) = candidate;
         if !profile.is_empty() {
             chain.failover.clear(profile);
         }
@@ -275,7 +297,8 @@ impl AgentRuntime {
         if response.content.trim().is_empty() && response.tool_calls.is_empty() {
             // 空正文不是零费用；原流已独立记账，不能把它与备用请求合并或重记。
             delivery_current()?;
-            let mut request = ChatRequest::new(model.clone(), messages.to_vec());
+            let mut request = ChatRequest::new(model.clone(), prepared.messages);
+            request.max_tokens = prepared.output;
             request.key_hint = hint.clone();
             if !tools.is_empty() {
                 request.tools = tools.to_vec();

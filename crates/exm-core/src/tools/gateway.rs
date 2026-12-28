@@ -17,6 +17,9 @@ struct ToolInvocation {
 
 tokio::task_local! {
     static TOOL_INVOCATION: ToolInvocation;
+    // 工具卡和审计仍需一个脱敏的失败回执。保留底层错误类型交给发起本批调用的运行时，
+    // 包括 programmatic 内嵌的串行调用，避免用文本标记触发终止或把费用未知回灌给模型。
+    static TOOL_EXECUTION_ERROR: std::cell::RefCell<Option<anyhow::Error>>;
     /// Optional caller-owned cancellation scope for synchronous delegated work.
     /// Research fanout uses this to cancel every child with its root deadline.
     pub(crate) static SPAWN_CANCELLATION: tokio::sync::watch::Receiver<bool>;
@@ -715,18 +718,8 @@ impl ToolGateway {
         *self.model_router.write() = router;
     }
 
-    pub(crate) async fn project_context_request(&self, agent: &str, session: &str, messages: &[crate::provider::ChatMessage],
-        tools: &[crate::provider::ToolSpec], chain: &crate::provider::ModelChain) -> anyhow::Result<crate::context_pruning::request::ProjectedRequest> {
-        let router = self.model_router.read().upgrade().ok_or_else(|| anyhow::anyhow!("片段投影模型路由未装配，未发送请求"))?;
-        router.project_wire(agent, session, messages, tools, router.pruning_budget(chain)).await
-    }
     pub(crate) fn validate_context_request(&self, request: &crate::context_pruning::request::ProjectedRequest) -> anyhow::Result<()> {
         self.validate_context_policy_current()?; crate::context_pruning::request::validate(&self.store, request)
-    }
-    pub(crate) async fn prepare_instruction_request(&self, agent: &str, session: &str, messages: &[crate::provider::ChatMessage],
-        tools: &[crate::provider::ToolSpec], chain: &crate::provider::ModelChain) -> anyhow::Result<crate::instruction_memory::service::ProtectedRequest> {
-        let router = self.model_router.read().upgrade().ok_or_else(|| anyhow::anyhow!("指令保护路由未装配，未发送缺约束请求"))?;
-        router.prepare_instruction_request(agent, session, messages, tools, chain).await
     }
     pub(crate) fn validate_instruction_request(&self, request: &crate::instruction_memory::service::ProtectedRequest) -> anyhow::Result<()> {
         self.validate_context_policy_current()?; crate::instruction_memory::service::validate_request(&self.store, request)
@@ -2089,6 +2082,26 @@ impl ToolGateway {
             .await
     }
 
+    pub(crate) async fn execute_named_checked(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        allowlist: &[ToolName],
+        name: &str,
+        args: &serde_json::Value,
+        call_id: Option<&str>,
+    ) -> anyhow::Result<ToolResult> {
+        TOOL_EXECUTION_ERROR.scope(std::cell::RefCell::new(None), async {
+            let result = self.execute_named_with_call_id(
+                agent_id, session_id, allowlist, name, args, call_id,
+            ).await;
+            match TOOL_EXECUTION_ERROR.with(|slot| slot.take()) {
+                Some(error) => Err(error),
+                None => Ok(result),
+            }
+        }).await
+    }
+
     pub(crate) async fn execute_plugin_command(
         &self,
         agent_id: &str,
@@ -2137,7 +2150,8 @@ impl ToolGateway {
                         session_id: session_id.to_string(),
                         allowlist: allowlist.to_vec(),
                     },
-                    crate::peer::with_tool(self, agent_id, session_id, name, args, self.execute_named_inner(
+                    // 工具执行器含多种互斥分支，避免跨多层 task-local 再内联整个状态机。
+                    crate::peer::with_tool(self, agent_id, session_id, name, args, Box::pin(self.execute_named_inner(
                         agent_id,
                         session_id,
                         allowlist,
@@ -2145,7 +2159,7 @@ impl ToolGateway {
                         args,
                         plugin_command,
                         call_id,
-                    )),
+                    ))),
                 ),
             ),
         )
@@ -2351,7 +2365,7 @@ impl ToolGateway {
         let mut research_web_call = None;
         let mut result = match ToolName::parse(name) {
             Some(tool) => {
-                if !allowlist.contains(&tool) && tool != ToolName::ContextCompact {
+                if !allowlist.contains(&tool) {
                     ToolResult::err(format!("工具 {} 不在本节点放行白名单内", tool.key()))
                 } else if tool == ToolName::AgentManage
                     && self
@@ -2378,9 +2392,15 @@ impl ToolGateway {
                     // 与父 allowlist 求交后传给执行器
                     self.tool_spawn(allowlist, agent_id, session_id, args).await
                 } else if tool == ToolName::ContextCompact {
-                    // 实验性动态压缩：豁免 allowlist（能力面由 schema 下发门控控制——
-                    // 未开实验开关时模型根本看不到该工具 schema，不会有调用进来）
-                    self.tool_context_compact(agent_id, session_id, args).await
+                    match self.tool_context_compact(agent_id, session_id, args).await {
+                        Ok(result) => result,
+                        Err(error) => {
+                            let _ = TOOL_EXECUTION_ERROR.try_with(|slot| {
+                                slot.borrow_mut().get_or_insert(error);
+                            });
+                            ToolResult::err("压缩执行或提交未确认，已停止本次调用，请勿自动重试")
+                        }
+                    }
                 } else if matches!(tool, ToolName::ContextView | ToolName::ContextPrune) {
                     if !self.context_experiments().is_some_and(|experiments| experiments.context_pruning) {
                         ToolResult::err("contextPruning未开启或原路由未装配")

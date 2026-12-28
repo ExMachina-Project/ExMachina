@@ -3,6 +3,8 @@ use crate::config::{ExmConfig, LlmProfile, ModelEntry};
 use crate::provider::{ChatResponse, MockLlmProvider};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod compaction;
+
 struct Selector {
     calls: AtomicUsize,
 }
@@ -38,6 +40,10 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_pool(|_| {})
+    }
+
+    fn with_pool(configure: impl FnOnce(&mut ModelPool)) -> Self {
         let root =
             std::env::temp_dir().join(format!("exm-routing-policy-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -89,6 +95,7 @@ impl Fixture {
         pool.set_active("p");
         pool.insert("expensive", Arc::new(MockLlmProvider), "premium");
         pool.set_fallback("p", "expensive");
+        configure(&mut pool);
         let mut router = crate::build_orchestrator(
             &cfg,
             &core.store,
@@ -226,6 +233,31 @@ async fn fixed_models_and_purpose_overrides_are_enforced() {
         .await
         .is_err());
     assert_eq!(f.selector.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn bound_routing_never_borrows_a_different_target_when_the_owner_disappears() {
+    let f = Fixture::new();
+    let reg = &f.core.registry;
+    let mut solo = f.agent(None);
+    solo.identifier = "solo".into();
+    solo.prompt_file.clear();
+    reg.upsert_single(solo, None).unwrap();
+    assert!(f.router.routing_agent("solo").is_some());
+    let scope = &crate::registry::round_scope_decl::ROUND_SCOPE;
+    scope.scope(Some(("policy".into(), None)), async {
+        assert!(f.router.routing_agent("commander").is_some());
+        assert!(f.router.routing_agent("solo").is_none());
+    }).await;
+    scope.scope(Some(("policy".into(), Some("solo".into()))), async {
+        assert!(f.router.routing_agent("commander").is_none());
+        assert_eq!(reg.primary().unwrap().identifier, "solo");
+        reg.remove_single("solo").unwrap();
+        assert!(reg.primary().is_none());
+        assert!(f.router.routing_agent("solo").is_none());
+        assert!(f.router.routing_agent("commander").is_none());
+    }).await;
+    assert_eq!(reg.primary().unwrap().identifier, "commander");
 }
 
 #[tokio::test]

@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct ProtectionSnapshot {
     references: BTreeMap<String, String>, read_only_receipts: BTreeMap<String, String>, unconfirmed: bool,
     authority_versions: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(super) instruction_stamp: Option<String>,
 }
 impl ProtectionSnapshot {
     pub(crate) fn read(store: &Store, session: &str) -> Self {
@@ -21,7 +23,8 @@ impl ProtectionSnapshot {
         let owner = crate::peer::current().map(|context| context.root_session)
             .or_else(|| crate::execution_actions::CURRENT_NODE.try_with(|node| node.session_id.clone()).ok()).unwrap_or_else(|| session.into());
         let db = FsDb::open(store.root())?;
-        if let Some((version, references)) = crate::instruction_memory::service::protection_version(store, session)? {
+        if let Some((version, stamp, references)) = crate::instruction_memory::service::protection_version(store, session)? {
+            self.instruction_stamp = Some(stamp);
             self.authority_versions.insert("instruction_memory".into(), version);
             for reference in references { self.references.insert(reference, "instruction_memory".into()); }
         }

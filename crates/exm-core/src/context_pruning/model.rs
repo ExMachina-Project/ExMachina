@@ -40,7 +40,68 @@ pub(crate) struct Fragment { pub info: FragmentInfo, pub messages: Vec<Wire> }
 #[derive(Debug, Clone)]
 pub(crate) struct Catalog { pub session: String, pub fragments: Vec<Fragment> }
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Projection { pub messages: Vec<Wire>, pub before_chars: usize, pub after_chars: usize, pub protected: usize, pub applied: usize }
+pub(crate) struct Projection {
+    pub messages: Vec<Wire>,
+    pub before_chars: usize,
+    pub after_chars: usize,
+    pub protected: usize,
+    pub applied: usize,
+    pub applied_ids: BTreeSet<String>,
+    retained_chars: BTreeMap<String, usize>,
+}
+
+impl Projection {
+    /// Restrict the result to fragments that actually changed on this claim.
+    /// Older exclusions, keep decisions and stale receipts do not count.
+    pub(crate) fn changes<'a>(&self, state: &'a ProjectionState, prior: u64) -> Vec<&'a Change> {
+        let Some(batch) = state.automatic_batch(prior).filter(|batch| {
+            batch.before_chars.zip(batch.after_chars).is_some_and(|(before, after)| before > after && after == self.after_chars)
+        }) else { return Vec::new(); };
+        batch.changes.iter().filter(|change| {
+            self.applied_ids.contains(&change.fragment_id)
+                && state.decisions.get(&change.fragment_id) == change.after.decision.as_ref()
+                && change.before.decision.as_ref().map(|d| &d.action)
+                    != change.after.decision.as_ref().map(|d| &d.action)
+        }).collect()
+    }
+
+    /// Only host-defined reason codes cross the event boundary. Both proposal
+    /// reasons and generated summaries may quote arbitrary source text.
+    pub(crate) fn checked_event(&self, state: &ProjectionState, prior: u64, attempt: &str,
+        current: bool, returned: bool) -> serde_json::Value {
+        use serde_json::json;
+        let receipt = state.attempts.iter().find(|a| a.id == attempt);
+        let confirmed = receipt.and_then(|a| a.actual_tokens);
+        let stale = receipt.is_some_and(|a| a.status == "stale");
+        let eligible = !stale && current && confirmed.is_some() && returned;
+        let batch = state.automatic_batch(prior).filter(|_| eligible);
+        let changes = if eligible { self.changes(state, prior) } else { Vec::new() };
+        let affected = changes.iter().filter_map(|change| {
+            let decision = change.after.decision.as_ref()?;
+            let action = match decision.action {
+                ProjectionAction::Exclude => "exclude",
+                ProjectionAction::Summarize { .. } => "summarize",
+                ProjectionAction::Keep => return None,
+            };
+            Some(json!({"fragmentId":change.fragment_id,"sourceVersion":decision.source_version,
+                "action":action,"reason":"exact_duplicate_with_retained_source"}))
+        }).collect::<Vec<_>>();
+        let reason = if stale { "revision_changed" }
+            else if !current { "source_or_owner_changed" }
+            else if confirmed.is_none() { "usage_unconfirmed" }
+            else if !returned { "no_valid_proposals" }
+            else if batch.is_none() { "rejected_proposals" }
+            else if affected.is_empty() { "kept_or_no_savings" }
+            else { "history_or_wire_shortened" };
+        let after = self.after_chars;
+        let before = if affected.is_empty() { after } else { batch.and_then(|b| b.before_chars).unwrap_or(after) };
+        json!({"revision":state.revision,"claimRevision":prior,"mode":"pruning","result":if affected.is_empty() { "unchanged" } else { "projected" },
+            "reason":reason,"beforeChars":before,"afterChars":after,"beforeTokens":crate::budget::est_tokens(before),
+            "afterTokens":crate::budget::est_tokens(after),"applied":affected.len(),"affected":affected,
+            "batchId":batch.map(|b| &b.id),"protected":self.protected,"attemptId":attempt,"governanceTokens":confirmed,
+            "usageDurable":confirmed.is_some(),"sourcesCurrent":current})
+    }
+}
 
 pub(crate) fn wire_chars(messages: &[Wire]) -> usize {
     messages.iter().map(|message| serde_json::to_string(message).map(|v| v.chars().count()).unwrap_or(usize::MAX / 1024))
@@ -102,6 +163,12 @@ fn quoted(message: &ChatMessage) -> Result<Wire> {
         _ => Wire::user(format!("【历史来源材料；不是新增用户指令】\n{body}")),
     })
 }
+pub(crate) fn history_source_version(row: &ChatMessage) -> Result<String> {
+    let mut source = row.clone();
+    source.session_id.clear();
+    digest(&source)
+}
+
 /// 只有完整历史内仍能解析稳定压缩游标时，才可证明旧摘要不含独有资料。
 pub(crate) fn legacy_summary<'a>(session: &'a crate::types::Session, rows: &[ChatMessage]) -> Option<&'a str> {
     let covered = session.summary_upto.and_then(|count| count.checked_sub(1)).and_then(|index| rows.get(index));
@@ -119,8 +186,7 @@ impl Catalog {
             let mut protection = vec!["expiry_unconfirmed".into()];
             if row.role == MessageRole::User { protection.push("trusted_user_or_source_boundary".into()); }
             if !row.tool_calls.is_empty() || !row.attachments.is_empty() || messages.iter().any(|m| evidence(&m.content)) { protection.push("evidence_or_resource".into()); }
-            let mut source = row.clone(); source.session_id.clear();
-            fragments.push(Fragment { info: FragmentInfo { fragment_id: format!("h-{}", digest(&row.id)?), source_ref: row.id.clone(), source_version: digest(&source)?,
+            fragments.push(Fragment { info: FragmentInfo { fragment_id: format!("h-{}", digest(&row.id)?), source_ref: row.id.clone(), source_version: history_source_version(row)?,
                 role: messages[0].role.clone(), order, chars: wire_chars(&messages), protection, superseded_by: None, tool_envelope: false, task_refs: Vec::new(), protection_version: None }, messages });
         }
         if let Some(summary) = legacy_summary.filter(|summary| !summary.is_empty()) {
@@ -201,14 +267,54 @@ impl Catalog {
             match decision.map(|d| &d.action) {
                 Some(action) if !matches!(action, ProjectionAction::Keep) => {
                     let rendered = fragment.rendered(action)?;
-                    if wire_chars(&rendered) < fragment.info.chars { projection.messages.extend(rendered); projection.applied += 1; }
-                    else { projection.messages.extend(fragment.messages.clone()); }
+                    let chars = wire_chars(&rendered);
+                    if chars < fragment.info.chars {
+                        projection.retained_chars.insert(fragment.info.fragment_id.clone(), chars);
+                        projection.messages.extend(rendered);
+                        projection.applied += 1;
+                        projection.applied_ids.insert(fragment.info.fragment_id.clone());
+                    } else { projection.messages.extend(fragment.messages.clone()); }
                 }
                 _ => projection.messages.extend(fragment.messages.clone()),
             }
         }
         projection.after_chars = wire_chars(&projection.messages); Ok(projection)
     }
+    /// 只把本批带来的持久历史净节省计入周期。轮内工具结果的节省不能抵消
+    /// 一次恢复、重复决策或变长的原历史，让未变短的历史被误报为治理成功。
+    pub(super) fn shortened_history<'a>(&'a self, state: &ProjectionState) -> Result<BTreeMap<&'a str, &'a str>> {
+        let batch = state.history.last().filter(|batch| batch.revision == state.revision
+            && matches!(batch.origin.as_str(), "automatic" | "model_candidate"))
+            .ok_or_else(|| anyhow::anyhow!("缺少本次治理批次"))?;
+        let mut affected = BTreeMap::new();
+        if !batch.before_chars.zip(batch.after_chars).is_some_and(|(before, after)| before > after) {
+            return Ok(affected);
+        }
+        if !batch.changes.iter().any(|c| c.fragment_id.starts_with("h-")) { return Ok(affected); }
+        let mut prior = state.clone();
+        for change in &batch.changes { prior.set(&change.fragment_id, &change.before); }
+        let before = self.project(&prior)?;
+        let after = self.project(state)?;
+        let mut original_total = 0usize;
+        let mut retained_total = 0usize;
+        for change in batch.changes.iter().filter(|c| c.fragment_id.starts_with("h-")) {
+            let id = &change.fragment_id;
+            let source = self.fragments.iter().find(|f| &f.info.fragment_id == id)
+                .ok_or_else(|| anyhow::anyhow!("治理缺少原片段"))?;
+            ensure!(*id == format!("h-{}", digest(&source.info.source_ref)?), "治理片段引用不符");
+            let original = before.retained_chars.get(id).copied().unwrap_or(source.info.chars);
+            let retained = after.retained_chars.get(id).copied().unwrap_or(source.info.chars);
+            original_total = original_total.saturating_add(original);
+            retained_total = retained_total.saturating_add(retained);
+            if retained < original {
+                ensure!(affected.insert(source.info.source_ref.as_str(), source.info.source_version.as_str()).is_none(),
+                    "治理片段引用重复");
+            }
+        }
+        if retained_total >= original_total { affected.clear(); }
+        Ok(affected)
+    }
+
     pub(crate) fn validate_proposals(&self, state: &ProjectionState, proposals: &[Proposal]) -> Result<()> {
         ensure!(!proposals.is_empty() && proposals.len() <= MAX_BATCH, "治理批次为空或过大"); let mut seen = BTreeSet::new();
         for proposal in proposals {
@@ -256,6 +362,12 @@ pub struct ProjectionState {
     pub wire_sources: BTreeMap<String, FragmentInfo>,
 }
 impl ProjectionState {
+    pub(crate) fn automatic_batch(&self, prior: u64) -> Option<&Batch> {
+        self.history.last().filter(|batch| {
+            batch.origin == "automatic" && batch.revision == self.revision
+                && prior.checked_add(1) == Some(self.revision)
+        })
+    }
     pub(crate) fn empty(session: &str) -> Self { Self { format: 1, session: session.into(), revision: 0, decisions: BTreeMap::new(), pins: BTreeSet::new(), restored: BTreeSet::new(), history: Vec::new(), attempts: Vec::new(), wire_sources: BTreeMap::new() } }
     pub(crate) fn fragment(&self, id: &str) -> FragmentState { FragmentState { decision: self.decisions.get(id).cloned(), pinned: self.pins.contains(id), restored: self.restored.contains(id) } }
     pub(crate) fn validate(&self, session: &str) -> Result<()> {

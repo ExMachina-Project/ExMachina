@@ -44,9 +44,9 @@ impl Orchestrator {
             self.ingest_user_message(&session.id, text, origin).await?;
             self.tools.reset_turn_tool_budget(&session.id);
             let _scope = self.tools.clone().scoped_session_tool_scope(&session.id, scope);
-            let result = self.run_peer(session, text, scope).await;
+            let result = Box::pin(self.run_peer(session, text, scope)).await;
             // 共用收束保留原始 typed 错误链；快照另失败也不能把费用未知降为取消。
-            self.finalize_round(&session.id, result, scope).await
+            Box::pin(self.finalize_round(&session.id, result, scope)).await
         }).await
     }
 
@@ -55,7 +55,7 @@ impl Orchestrator {
         ensure!(!service.session_model_usage_unconfirmed(&session.id), crate::tools::ModelUsageCommitUnconfirmed);
         // 内层future的Drop先回收原资源。即使成员被join/解包成普通失败或panic，已进入的
         // 同根费用未知闩仍优先，不能被取消收束或一次状态读取错误覆盖。
-        let result = std::panic::AssertUnwindSafe(self.run_peer_inner(session, text, scope)).catch_unwind().await;
+        let result = std::panic::AssertUnwindSafe(Box::pin(self.run_peer_inner(session, text, scope))).catch_unwind().await;
         let result = match result { Ok(result) => result, Err(_) => Err(anyhow::anyhow!("原peer执行future异常中断；不重放模型或工具")) };
         if service.session_model_usage_unconfirmed(&session.id) {
             return match result {
@@ -216,20 +216,14 @@ impl Orchestrator {
                             let (_, provider, model) = chain.candidates.first().cloned().context("临时汇报者缺少明确模型")?;
                             let original = vec![ChatMessage::system("你是本次临时汇报者，不是指挥体。只概述提供的公共状态；review不是done，未知工具效果和分歧必须保留，不声称已验收。不要生成工具调用。"), ChatMessage::user(&deterministic)];
                             let policy = self.context_experiments();
-                            let instructions = if policy.instruction_memory {
-                                Some(self.prepare_instruction_request(&definition.identifier, &context.session_id, &original, &[], &chain).await?)
-                            } else { None };
-                            let messages = instructions.as_ref().map(|request| request.messages.as_slice()).unwrap_or(&original);
-                            let projected = if policy.context_pruning {
-                                Some(self.project_wire(&definition.identifier, &context.session_id, messages, &[], self.pruning_budget(&chain)).await?)
-                            } else { None };
-                            let messages = projected.as_ref().map(|request| request.messages.as_slice()).unwrap_or(messages);
-                            let request = ChatRequest::new(model, messages.to_vec());
+                            let prepared = RequestContext::default().prepare_managed(Some(self), &self.tools,
+                                Some(&definition.identifier), &context.session_id, &chain, &original, &[], &policy).await?;
+                            let mut request = ChatRequest::new(model, prepared.messages.clone());
+                            request.max_tokens = Some(prepared.output);
                             let response = crate::peer::chat_checked(provider.as_ref(), request, || {
                                 service.check_reporter_bound(&snapshot)?;
                                 self.tools.validate_context_policy_current()?;
-                                if let Some(request) = &instructions { self.tools.validate_instruction_request(request)?; }
-                                if let Some(request) = &projected { self.tools.validate_context_request(request)?; }
+                                prepared.validate(&self.tools)?;
                                 Ok(())
                             }).await?;
                             service.check_reporter_bound(&snapshot)?;

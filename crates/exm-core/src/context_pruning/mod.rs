@@ -8,9 +8,9 @@ pub(crate) mod request;
 pub(crate) mod execution;
 pub use service::{ControlRequest, HELP};
 pub use model::{Batch, Decision, FragmentInfo, FragmentState, ProjectionAction, ProjectionState, Proposal};
-pub(crate) use model::{Catalog, wire_chars, digest, legacy_summary, reference};
+pub(crate) use model::{Catalog, wire_chars, digest, history_source_version, legacy_summary, reference};
 pub(crate) use protection::ProtectionSnapshot;
-pub(crate) use store::{ProjectionStore, now_ms};
+pub(crate) use store::{ProjectionPublication, ProjectionStore, now_ms};
 pub use store::{PruneConflict, PruneCommitUnconfirmed, UserControl};
 #[cfg(test)]
 mod tests;

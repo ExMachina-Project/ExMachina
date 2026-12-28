@@ -367,8 +367,9 @@ impl ToolGateway {
             },
             "required": ["action"]
         }));
-        push(ToolName::Spawn, "派生子智能体执行封闭子任务：每次创建独立、持久化的 childSessionId/证据轨迹，并以 spawnId 关联父 execution；不继承本会话历史。完成后返回结论摘要。适合全库检索、网页操作和其他可独立完成的工作。子工具只会从父级当前可用且本次明确选择的内建/MCP/插件工具中求交；空请求仍为只读默认。并发上限与全流程截止时间受控，审批等待也计入时限；子智能体不可再派生（单层）。background=true 立即返回 spawnId 后台执行（期间可继续对话/派生其它子任务），用 op=status/list 查询、用 op=cancel 显式停止并关闭待审批动作；父轮次正常结束不会停止后台任务，显式停止父会话会传播到活动子任务。重开后仍可查询，未完成的旧运行标为 interrupted 且不会自动重放。", serde_json::json!({
+        push(ToolName::Spawn, "派生子智能体执行封闭子任务：每次创建独立、持久化的 childSessionId/证据轨迹，并以 spawnId 关联父 execution；不继承本会话历史。完成后返回结论摘要。适合全库检索、网页操作和其他可独立完成的工作。子工具只会从父级当前可用且本次明确选择的内建/MCP/插件工具中求交；空请求仍为只读默认。绑定 CLI 子代理时，宿主只委派任务书，不授予 EXM 工具。不能指定连结体、命令、模型或工作区。并发上限与全流程截止时间受控，审批等待也计入时限；子智能体不可再派生（单层）。background=true 立即返回 spawnId 后台执行（期间可继续对话/派生其它子任务），用 op=status/list 查询、用 op=cancel 显式停止并关闭待审批动作；父轮次正常结束不会停止后台任务，显式停止父会话会传播到活动子任务。重开后仍可查询，未完成的旧运行标为 interrupted 且不会自动重放。", serde_json::json!({
             "type": "object",
+            "additionalProperties": false,
             "properties": {
                 "task": { "type": "string", "description": "自包含的任务书：目标、范围、期望产出（子智能体看不到本会话，必须写全背景）" },
                 "tools": { "type": "array", "items": { "type": "string" }, "description": "本次子智能体工具白名单；内建工具可选当前父级可用项（含 browser），也可填写父个体当前可见的完整 MCP/插件工具名。网关会再次求交；未授权项不可执行。缺省只读：read/grep/glob/web_fetch" },
@@ -434,9 +435,10 @@ impl ToolGateway {
         push(ToolName::ContextCompact, "主动压缩会话上下文：把最近窗口之外的更早历史压成滚动摘要（原文保留在会话记录中，仅上下文视图替换）。何时调用由你判断：上下文已冗长、早期细节不再关键、即将进入需要大量新鲜上下文的长任务阶段。压缩是增量的，可多次调用", serde_json::json!({
             "type": "object",
             "properties": {
-                "keepRecent": { "type": "integer", "description": "保留最近 N 条原文不压缩（默认 12，范围 2-100）" },
+                "keepRecent": { "type": "integer", "minimum": 2, "maximum": 100, "description": "保留最近 N 条原文不压缩（默认 12，范围 2-100）" },
                 "note": { "type": "string", "description": "本次压缩时机判断的简要说明（为什么现在压、想保住什么）" }
             },
+            "additionalProperties": false,
             "required": []
         }));
         push(ToolName::ContextView, "只读本执行获准的片段元信息，可按fragmentId展开原文；不能指定其他会话、实例或路径。不运行治理模型。", serde_json::json!({

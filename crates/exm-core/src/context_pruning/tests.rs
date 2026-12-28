@@ -1,4 +1,4 @@
-//! 仅编写、尚未运行。纯投影/宿主回执/持久状态夹具，不替代真实模型或最终wire验收。
+//! 纯投影、宿主回执和隔离持久状态夹具，真实模型及最终请求另行验证。
 use super::*;
 use super::now_ms;
 use super::model::*;
@@ -9,7 +9,7 @@ use std::{path::PathBuf, sync::{Arc, Barrier}};
 struct Rig { root: PathBuf, store: Arc<Store>, session: Session }
 impl Rig {
     fn new() -> Self {
-        let root = PathBuf::from("/tmp/opencode").join(format!("exm-pruning-fixture-{}", new_id()));
+        let root = std::env::temp_dir().join(format!("exm-pruning-fixture-{}", new_id()));
         std::fs::create_dir_all(root.join("project")).unwrap();
         let store = Arc::new(Store::open(root.join("store")).unwrap());
         let session = store.create_session("isolated pruning fixture", "fixture").unwrap();
@@ -432,6 +432,28 @@ fn 同一用量回执不能归属两个根_旧可选候选摘要缺省仍保留�
     assert!(rig.service().check_request_budget(&rig.session.id, 10000, 0, 0).is_err(), "回执ID重复不能被足够大的预算掩盖");
 }
 
+#[cfg(not(unix))]
+#[test]
+fn unsupported_durability_refuses_claim_and_never_writes_a_projection() {
+    let rig = Rig::new();
+    let session = &rig.session.id;
+    let catalog = duplicate_catalog(session);
+    let service = rig.service();
+    let result = service.claim(session, 0, "unsupported", &catalog.version().unwrap(),
+        "fixture/model", 600, &Default::default(), session, 1000, 0, now_ms());
+    assert!(result.err().is_some_and(|error| error.is::<PruneCommitUnconfirmed>()));
+    assert!(service.is_closed(session));
+    let db = crate::fsdb::FsDb::open(rig.store.root()).unwrap();
+    assert!(!db.exists("context_governance_roots", &digest(&"unsupported").unwrap()).unwrap());
+    assert!(!db.exists("context_projections", session).unwrap());
+    let reopened = rig.service();
+    assert!(reopened.is_closed(session));
+    assert!(reopened.control(&catalog, 0, &UserControl::Pin {
+        fragment_id: candidate(&catalog).info.fragment_id.clone(),
+    }).unwrap_err().is::<PruneCommitUnconfirmed>());
+    assert!(!db.exists("context_projections", session).unwrap());
+}
+
 #[test]
 fn nondurable_or_missing_usage_never_publishes_a_pruning_decision() {
     for durability_flag in [false, true] {
@@ -575,7 +597,16 @@ async fn execution_views_do_not_inherit_parent_material_or_manual_control_rights
     let rig = Rig::new(); let mut parent = duplicate_catalog(&rig.session.id);
     ProtectionSnapshot::read(&rig.store, &rig.session.id).apply(&mut parent).unwrap();
     execution::scope("same-agent", &rig.session.id, "parent-trace", async {
-        execution::remember("same-agent", &parent);
+        let source = request::source_version(&rig.store, &rig.session.id);
+        #[cfg(not(unix))]
+        {
+            assert!(source.is_err());
+            execution::remember("same-agent", parent.clone(), "unverifiable".into());
+            assert!(execution::tool(&rig.store, "same-agent", "parent-trace", "context_view", &json!({})).is_err());
+        }
+        #[cfg(unix)]
+        execution::remember("same-agent", parent, source.unwrap());
+        #[cfg(unix)]
         assert!(execution::tool(&rig.store, "same-agent", "parent-trace", "context_view", &json!({})).is_ok());
         assert!(execution::tool(&rig.store, "same-agent", "parent-trace", "context_view", &json!({"sessionId":"other"})).is_err());
         assert!(execution::tool(&rig.store, "same-agent", "parent-trace", "context_prune", &json!({"expectedRevision":0,"command":{"action":"pin","fragmentId":"anything"}})).is_err());
@@ -583,5 +614,7 @@ async fn execution_views_do_not_inherit_parent_material_or_manual_control_rights
             assert!(execution::tool(&rig.store, "same-agent", "child-trace", "context_view", &json!({})).is_err());
         }).await;
         assert!(execution::tool(&rig.store, "other-agent", "parent-trace", "context_view", &json!({})).is_err());
+        rig.store.add_message(&rig.session.id, MessageRole::User, None, vec![Statement::report("new input")]).unwrap();
+        assert!(execution::tool(&rig.store, "same-agent", "parent-trace", "context_view", &json!({})).is_err());
     }).await;
 }

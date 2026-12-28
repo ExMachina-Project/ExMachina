@@ -441,10 +441,11 @@ mod timeout_tests {
             .chat_execute_with_context_budget_outcome(
                 &def_with(),
                 "system prompt".into(),
-                vec![ChatMessage::user(format!(
-                    "目标：修复脚本。验收：npm test 必须通过。\n{}",
-                    "large-script-output ".repeat(2_000)
-                ))],
+                vec![
+                    ChatMessage::user("目标：修复脚本。验收：npm test 必须通过。"),
+                    ChatMessage::assistant("large-script-output ".repeat(2_000)),
+                    ChatMessage::user("继续核对结果"),
+                ],
                 "bounded-chat",
                 "bounded-chat",
                 crate::provider::ModelChain {
@@ -469,7 +470,28 @@ mod timeout_tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(prompt.contains("npm test 必须通过"));
-        assert!(crate::runtime::context::bound_round_context(&requests[0], &[], budget).is_ok());
+        assert!(prompt.contains("继续核对结果"));
+        assert!(prompt.contains("历史内容已裁剪"));
+        assert!(crate::runtime::context::request_chars(&requests[0], &[]).unwrap() <= budget);
+    }
+
+    #[tokio::test]
+    async fn oversized_current_request_is_never_truncated_or_sent() {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn LlmProvider> = Arc::new(BoundedPromptProvider { observed: observed.clone() });
+        let runtime = runtime_with(provider.clone());
+        let result = runtime.chat_execute_with_context_budget_outcome(
+            &def_with(), "system prompt".into(),
+            vec![ChatMessage::user(format!("目标：修复脚本。验收：npm test 必须通过。\n{}", "large-script-output ".repeat(2_000)))],
+            "oversized-chat", "oversized-chat",
+            crate::provider::ModelChain {
+                candidates: vec![("test".into(), provider, "test-model".into())],
+                failover: Arc::new(FailoverState::default()),
+            }, false, ToolScope::Chat, false, Some(2_400), |_| {},
+        ).await;
+        let error = result.err().expect("完整的当前输入放不下必须受阻");
+        assert!(error.to_string().contains("预算"), "{error:#}");
+        assert!(observed.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -479,17 +501,21 @@ mod timeout_tests {
             observed: observed.clone(),
         });
         let runtime = runtime_with(provider.clone());
-        runtime
-            .registry
-            .write_skill(&crate::types::SkillDef {
-                id: "direct-chat-check".into(),
-                name: "直接对话验收技能".into(),
-                description: "匹配直接对话请求".into(),
-                triggers: vec!["browser task".into()],
-                instructions: "DIRECT_CHAT_SKILL_BODY".into(),
-                ..Default::default()
-            })
-            .unwrap();
+        // Discovery reads existing skills. Provision a standard file in the
+        // isolated fixture even on hosts without a durable publication backend.
+        let skill = crate::types::SkillDef {
+            id: "direct-chat-check".into(),
+            name: "直接对话验收技能".into(),
+            description: "匹配直接对话请求".into(),
+            triggers: vec!["browser task".into()],
+            instructions: "DIRECT_CHAT_SKILL_BODY".into(),
+            version: 1,
+            ..Default::default()
+        };
+        let root = std::path::PathBuf::from(runtime.tools.store.root());
+        let dir = root.parent().unwrap().join("entities/skills").join(&skill.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), crate::registry::render_skill_md(&skill)).unwrap();
         let _ = runtime
             .chat_execute_with_context_budget_outcome(
                 &def_with(),
@@ -521,8 +547,8 @@ mod timeout_tests {
         assert!(prompt.contains("[来源：技能 direct-chat-check v1]"));
     }
 
-    #[test]
-    fn configured_round_context_budget_trims_and_records_evidence() {
+    #[tokio::test]
+    async fn configured_round_context_budget_trims_and_records_evidence() {
         let runtime = runtime_with(Arc::new(ImmediateAnswerProvider));
         let mut call = ChatMessage::assistant("");
         call.tool_calls = vec![ToolCall {
@@ -538,7 +564,7 @@ mod timeout_tests {
             ),
         );
         result.name = Some("terminal".into());
-        let mut messages = vec![
+        let messages = vec![
             ChatMessage::system("system"),
             ChatMessage::user("目标：修复并验证。验收：npm test 必须通过。"),
             call,
@@ -551,9 +577,11 @@ mod timeout_tests {
             parameters: serde_json::json!({"type": "object"}),
         }];
 
-        runtime
-            .enforce_context_budget("context-budget", &mut messages, &tools, Some(1_700))
-            .unwrap();
+        let mut context = crate::orchestrator::request_context::RequestContext::with_limit(Some(1_700));
+        let candidate = (String::new(), runtime.provider_clone(), "test-model".to_owned());
+        let prepared = context.prepare(None, &runtime.tools, "context-budget", &candidate, &messages, &tools).await.unwrap();
+        assert!(messages[3].content.contains(&"log ".repeat(900)), "预算裁剪不能改变源记录");
+        let messages = prepared.messages;
         let measured =
             crate::runtime::context::bound_round_context(&messages, &tools, 1_700).unwrap();
         assert!(measured.retained_chars <= 1_700);
@@ -2003,7 +2031,7 @@ mod tool_loop_tests {
                 false,
                 ToolScope::Computer,
             )
-            .await;
+            .await.unwrap();
         let (ok_fb, fail_fb) = (&feedbacks[0].0, &feedbacks[1].0);
         assert!(
             ok_fb.contains("〔回执 model-call-check〕"),
@@ -2766,7 +2794,7 @@ mod tool_loop_tests {
                 false,
                 ToolScope::Computer,
             )
-            .await;
+            .await.unwrap();
         assert_eq!(first_calls.load(Ordering::SeqCst), 1);
         assert_eq!(second_calls.load(Ordering::SeqCst), 0);
         assert!(feedback[1].0.contains("已被用户停止"));

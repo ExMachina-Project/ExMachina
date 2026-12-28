@@ -14,12 +14,12 @@ pub(crate) fn source_version(store: &Store, session: &str) -> Result<String> {
     ensure!(original.id == session && original.archived_at.is_none(), "原请求会话已归档或身份不符；不发送陈旧来源");
     let generation = store.session_source_generation(&original)?;
     let rows = store.context_source_messages(session)?;
-    store.verify_history_source(&original, &rows)?;
+    let content_history = store.verified_request_history(&original, &rows)?;
     // 不含updatedAt等展示字段；项目缺失仍是缺失，不从全局补绑。记忆分区变化同样使旧请求失效。
     let version = digest(&((&original.id, &original.created_at, &original.group_id, original.group_type,
         &original.group_snapshot, &original.workspace, &original.collaboration_id, &original.memory_partition,
         &original.parent_session, original.parent_upto, &generation),
-        (&original.rolling_summary, original.summary_upto, &original.summary_cursor, &history), rows))?;
+        (&original.rolling_summary, original.summary_upto, &original.summary_cursor, &content_history), rows))?;
     ensure!(store.session_source_generation(&original)? == generation && store.history_version(session)? == history,
         "请求来源换代；不把恢复相同字段签作原请求");
     Ok(version)

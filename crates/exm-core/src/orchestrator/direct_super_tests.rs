@@ -21,7 +21,7 @@ impl LlmProvider for Capture {
 struct Rig { root: PathBuf, core: crate::Core, orchestrator: Arc<Orchestrator>, capture: Arc<Capture> }
 impl Rig {
     fn new(enabled: bool) -> Self {
-        let root = PathBuf::from("/tmp/opencode").join(format!("direct-super-fixture-{}", new_id()));
+        let root = std::env::temp_dir().join(format!("direct-super-fixture-{}", new_id()));
         std::fs::create_dir_all(root.join("project")).unwrap();
         let mut cfg = ExmConfig::load(&root); cfg.use_mock = true; cfg.data_dir = root.join("data");
         cfg.agents_dir = root.join("registry"); cfg.workspace_root = root.join("project");
@@ -31,12 +31,18 @@ impl Rig {
         cfg.experiments = Default::default(); cfg.experiments.super_agent = enabled;
         let core = crate::Core::with_config(cfg.clone()).unwrap();
         let mut routing = ModelRouting::default(); routing.set_default_model("fixture-direct/fixture-model");
-        core.registry.upsert_agent(&core.active_group(), AgentDefinition {
+        let group = core.registry.create_group(None, "direct", "fixture").unwrap();
+        core.registry.set_active_group(&group.id).unwrap();
+        let unit = core.registry.upsert_agent(&group.id, AgentDefinition {
             identifier: "direct-fixture-unit".into(), name: "隔离定向个体".into(), domain: "fixture".into(), tier: Tier::Unit,
-            description: String::new(), capabilities: vec![], tools: vec![ToolName::Read], when_to_call: String::new(), link: None,
+            description: "定向对话测试".into(), capabilities: vec![], tools: vec![ToolName::Read], when_to_call: String::new(), link: None, link_mode: Default::default(),
             max_steps: None, dependencies: vec![], composable_with: vec![], input_schema: Default::default(), output_schema: Default::default(),
             prompt_file: String::new(), model_hint: None, model_routing: Some(routing),
         }, Some("只按原用户范围交付；不调用工具或新增权限。".into())).unwrap();
+        let mut single = unit;
+        single.prompt_file.clear();
+        core.registry.upsert_single(single, Some("UNRELATED-SINGLE-PROMPT".into())).unwrap();
+        core.registry.single_set_persona("direct-fixture-unit", "UNRELATED-SINGLE-SOUL").unwrap();
         let capture = Arc::new(Capture { requests: Mutex::new(Vec::new()) }); let provider: Arc<dyn LlmProvider> = capture.clone();
         let mut pool = ModelPool::new(); pool.insert("fixture-direct", provider.clone(), "fixture-model"); pool.set_active("fixture-direct");
         let mut orchestrator = crate::build_orchestrator(&cfg, &core.store, &core.registry, &core.events, &core.memory, &core.knowledge, None, None, None).unwrap();
@@ -58,9 +64,15 @@ async fn 定向个体入口默认零纪律零停机事件_启用后只加纪律�
         assert_eq!(reason, CompletionReason::Completed);
         let requests = rig.capture.requests.lock(); assert_eq!(requests.len(), 1, "纪律不新增规划/委派或反思调用");
         let system = requests[0].messages.iter().filter(|message| message.role == "system").map(|message| message.content.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(!system.contains("UNRELATED-SINGLE"));
+        assert!(system.contains("只按原用户范围交付"));
         assert_eq!(system.matches(crate::autonomy::SUPER_AGENT_DISCIPLINE).count(), usize::from(enabled));
-        assert_eq!(requests[0].tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(), vec!["read"],
-            "显式只读个体在两种开关下都不能获得写入、终端或委派权限");
+        // knowledge-base 规定全部个体共享知识读写，技能发现也恒下发。
+        // 两种开关下的显式文件权限均只读，不得增加文件写入、终端或派生工具。
+        let mut names = requests[0].tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>();
+        names.sort_unstable();
+        assert_eq!(names, ["knowledge_read", "knowledge_write", "read", "skill_read"]);
+        assert_eq!(rig.core.store.usage_total_checked(&session.id).unwrap(), (4, 2, 1));
         drop(requests);
         let rows = rig.core.store.list_events(&session.id).unwrap();
         let events: Vec<_> = rows.iter().filter_map(|row| row.get("payload")).collect();

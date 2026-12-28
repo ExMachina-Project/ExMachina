@@ -602,6 +602,7 @@ impl Core {
             // 先退休旧授权/发送取消，保存未知亦不可继续沿用旧策略。
             self.device_service.apply_config(device_context, cfg.experiments.device_connectivity.clone(), cfg.nexus.devices.clone())?;
         }
+        let nexus_leases = self.orchestrator().nexus_leases.renew(&self.config(), &cfg);
         let saved = if devices_changed { cfg.save_durable() } else { cfg.save() };
         if self.config().experiments.context_pruning || cfg.experiments.context_pruning
             || self.config().experiments.instruction_memory || cfg.experiments.instruction_memory {
@@ -633,7 +634,7 @@ impl Core {
                 pm.remove_entry("builtin-resources");
             }
         }
-        let orch = build_orchestrator(
+        let mut orch = build_orchestrator(
             &cfg,
             &self.store,
             &self.registry,
@@ -644,6 +645,7 @@ impl Core {
             self.remote(),
             Some(self.cron.clone()),
         )?;
+        orch.nexus_leases = nexus_leases;
         let orch = Arc::new(orch);
         orch.bind_model_tools();
         let committed = Arc::new(cfg);
@@ -1091,20 +1093,17 @@ impl Core {
         // 实现为 task-local 轮次作用域：归属只在本轮任务内生效，全局激活态
         // 零污染——REST / 通道绑定 / 并发轮次读到的仍是各自显式设置的上下文
         // （旧实现写全局态再还原，run.finished 事件先于还原到达时会泄漏临时态）。
-        // 归属目标已删除 → scope None → 回落全局激活态（轮次不中断）。
-        let ctx = crate::core::sessions::parse_session_scope(&self.registry, &session.group_id);
+        // begin_group_run 后单体仍可能被移除。无项目的会话也必须保持原来的归属。
+        let ctx = crate::core::sessions::parse_session_scope(&self.registry, &session.group_id)
+            .ok_or_else(|| anyhow::anyhow!("原会话的对话对象已不存在"))?;
         let workspace = session
             .workspace
             .as_deref()
             .map(crate::workspace::pinned)
             .transpose()?;
-        anyhow::ensure!(
-            workspace.is_none() || ctx.is_some(),
-            "项目会话的对话对象已不存在"
-        );
         crate::workspace::scope(
             workspace,
-            crate::registry::round_scope_decl::ROUND_SCOPE.scope(ctx, crate::registry::round_scope_decl::ROUND_GROUP_META.scope(session.group_snapshot.clone(), async {
+            crate::registry::round_scope_decl::ROUND_SCOPE.scope(Some(ctx), crate::registry::round_scope_decl::ROUND_GROUP_META.scope(session.group_snapshot.clone(), async {
                 let orch = self.orchestrator();
                 // 必须先分流：peer没有primary，也不能用定向成员路径逃逸根任务板。
                 if session.group_type == GroupType::Peer {
@@ -1112,7 +1111,7 @@ impl Core {
                     anyhow::ensure!(session.parent_session.is_none() || session.parent_upto.is_some(), "平级证据会话仅供观察；不能另作根任务执行或重置实例授权");
                     orch.emit(session_id, "run.progress", serde_json::json!({"stage":"preparing", "message":preparation_message(text),
                         "announce":should_announce_preparation(text), "groupType":"peer"}));
-                    return orch.handle_peer_message(session, text, scope, origin).await;
+                    return Box::pin(orch.handle_peer_message(session, text, scope, origin)).await;
                 }
                 let caller_id = agent.map(str::to_string).unwrap_or_else(|| orch.orch_id());
                 let progress_agent_id = caller_id.clone();
@@ -1134,14 +1133,14 @@ impl Core {
                         );
                         if let Some(agent) = agent {
                             crate::store::completed_exchange::scope(&self.store, session_id, async {
-                                let result = orch
-                                    .unit_direct_round_origin_outcome(session_id, agent, text, origin)
-                                    .await;
-                                orch.finalize_round(session_id, result, scope).await
+                                let result = Box::pin(orch.unit_direct_round_origin_outcome(
+                                    session_id, agent, text, origin,
+                                )).await;
+                                Box::pin(orch.finalize_round(session_id, result, scope)).await
                             }).await
                         } else {
-                            orch.handle_user_message_scoped(session_id, text, scope, origin)
-                                .await
+                            // 避免每层 task-local 都复制最大的未选中执行分支。
+                            Box::pin(orch.handle_user_message_scoped(session_id, text, scope, origin)).await
                         }
                     })
                     .await
@@ -1436,7 +1435,7 @@ impl Core {
         self.execution_backend_registrations.retire();
         if let Some(remote) = remote { *self.remote.write() = Some(remote); }
         let cfg = self.config();
-        let orch = build_orchestrator(
+        let mut orch = build_orchestrator(
             &cfg,
             &self.store,
             &self.registry,
@@ -1447,6 +1446,7 @@ impl Core {
             self.remote(),
             Some(self.cron.clone()),
         )?;
+        orch.nexus_leases = self.orchestrator().nexus_leases.clone();
         let orch = Arc::new(orch);
         orch.bind_model_tools();
         *self.orchestrator.write() = orch.clone();
@@ -1987,21 +1987,14 @@ pub fn build_orchestrator(
     // 独立上下文 = 不继承会话历史；子级精确工具面由网关按派发会话强制收窄。
     {
         let runtime = unit_runtime.clone();
-        let default_model = cfg.llm.model.clone();
-        let spawn_context_budget_chars = pool
-            .context_window(&cfg.active_profile, &cfg.llm.model)
-            .map(|window| {
-                ((window as f64 * tools.context_budget_ratio()).floor() as usize)
-                    .saturating_mul(crate::budget::CHARS_PER_TOKEN)
-            });
+        let spawn_candidate = pool.spawn_candidate(cfg, runtime.provider_clone());
         let spawn_exec: crate::tools::SpawnOutcomeExec = Arc::new(
             move |agent_id: &str,
                   session_id: &str,
                   task: &str,
                   tools: crate::tools::SpawnToolSelection| {
                 let runtime = runtime.clone();
-                let default_model = default_model.clone();
-                let context_budget_chars = spawn_context_budget_chars;
+                let candidate = spawn_candidate.clone();
                 let def = crate::types::AgentDefinition {
                     name: "派生子智能体".into(),
                     identifier: agent_id.to_string(),
@@ -2019,6 +2012,7 @@ pub fn build_orchestrator(
                     model_hint: None,
                     model_routing: None,
                     link: None,
+                    link_mode: Default::default(),
                     max_steps: None,
                 };
                 let task = task.to_string();
@@ -2027,7 +2021,7 @@ pub fn build_orchestrator(
                  仅依据本轮任务书自主使用已授权工具，并输出结论摘要（含关键产出引用）。"
                         .to_string();
                 let chain = crate::provider::ModelChain {
-                    candidates: vec![(String::new(), runtime.provider_clone(), default_model)],
+                    candidates: vec![candidate],
                     failover: Arc::new(crate::provider::FailoverState::default()),
                 };
                 let session = session_id.to_string();
@@ -2045,7 +2039,7 @@ pub fn build_orchestrator(
                             false,
                             crate::types::ToolScope::Tools,
                             false,
-                            context_budget_chars,
+                            None, // 在实际候选发送前统一扣除输出预留并核算输入。
                             |_| {},
                         )
                         .await
@@ -2087,6 +2081,7 @@ pub fn build_orchestrator(
         queue_draining: parking_lot::Mutex::new(std::collections::HashSet::new()),
         auto_adapt: cfg.automation.auto_adapt,
         config_snapshot: Arc::new(parking_lot::RwLock::new(cfg.clone())),
+        nexus_leases: crate::nexus::LinkLeases::new(&cfg.nexus.links),
     };
     // 语音合成回接（assistant-parity T2）：speech_reply 工具 → orchestrator
     // speak_audio（能力槽位链：组覆盖 speech → 全局 speech → tts-1 兜底）。

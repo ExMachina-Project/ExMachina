@@ -129,7 +129,7 @@ impl Rig {
     }
     async fn project(&self) -> anyhow::Result<crate::context_pruning::request::ProjectedRequest> {
         crate::peer::CURRENT.scope(self.context.clone(), self.orchestrator.project_wire(&self.context.agent_id,
-            &self.context.session_id, &self.messages(), &[], Some(200_000))).await
+            &self.context.session_id, &self.messages(), &[], Some(200_000), None)).await
     }
     fn host(&self) -> PeerPruningHost {
         PeerPruningHost::capture(&self.context, self.core.store.clone(), self.core.registry.clone(),

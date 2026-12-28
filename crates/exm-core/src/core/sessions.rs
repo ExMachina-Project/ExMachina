@@ -8,8 +8,7 @@ use crate::registry::LocalRegistry;
 use crate::types::*;
 
 /// 会话归属键 → 轮次作用域元组：`"single:<id>"` → (单智能体原组回落, Some(id))；
-/// 组名 → (组名, None)。归属目标已被删除时返回 None（轮次回落全局激活态，
-/// 与旧 align_to_session_group 的「目标不存在保持现状」语义一致）。
+/// 组名 → (组名, None)。目标被删除时返回 None，已绑定会话必须停止执行。
 pub(crate) fn parse_session_scope(
     registry: &LocalRegistry,
     group_id: &str,

@@ -45,6 +45,7 @@ pub struct AgentPatch {
     /// 连结体代理绑定（智能连结网络）：None = 不动；Some(None) = 解绑；
     /// Some(Some(link_id)) = 绑定（校验由调用面承担——gateway 持有 config）
     pub link: Option<Option<String>>,
+    pub link_mode: Option<crate::types::LinkMode>,
 }
 
 impl AgentPatch {
@@ -87,7 +88,14 @@ impl AgentPatch {
             };
         }
         if let Some(v) = &self.link {
+            // 旧客户端更新同一来源不会意外停用后台；换绑不沿用旧来源的授权用途。
+            if v.is_none() || def.link != *v {
+                def.link_mode = Default::default();
+            }
             def.link = v.clone();
+        }
+        if let Some(mode) = self.link_mode.filter(|_| def.link.is_some()) {
+            def.link_mode = mode;
         }
     }
 }

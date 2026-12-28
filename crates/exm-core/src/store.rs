@@ -26,6 +26,8 @@ pub(crate) mod completed_exchange;
 mod service_owner;
 mod session_source;
 mod turn_history;
+pub(crate) use session_source::binding as session_binding;
+pub(crate) use turn_history::{cycle, BranchBase};
 pub use turn_history::TurnCommitUnconfirmed;
 pub(crate) use turn_history::{check_snapshot_ref, ensure_history_ready, publish_history, validate_snapshot, CheckpointSeal, PreparedCheckpoint};
 pub(crate) mod channel_flow;

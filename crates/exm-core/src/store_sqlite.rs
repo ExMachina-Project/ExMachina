@@ -14,8 +14,15 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
+mod completion_history;
+use completion_history::SqliteHistory;
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS completion_sources (
+    session_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -164,6 +171,7 @@ impl SqliteStore {
             ("messages", "turn", "INTEGER"),
             ("messages", "steps", "TEXT NOT NULL DEFAULT '[]'"),
             ("messages", "attachments", "TEXT NOT NULL DEFAULT '[]'"),
+            ("turn_snapshots", "completion_seal", "TEXT"),
             ("sync_reports", "session_id", "TEXT"),
             ("sync_reports", "execution_id", "TEXT"),
         ] { add_column_if_missing(&schema, table, column, ddl)?; }
@@ -206,7 +214,11 @@ impl SqliteStore {
             anyhow::ensure!(legacy.list_strict_bounded::<serde_json::Value>(collection, 16 * 1024, 1, 16 * 1024)?.is_empty(),
                 "SQLite尚不支持导入受管压缩周期；保留原存储并核验隔离副本");
         }
-        if migrated { return Ok(0); }
+        if migrated {
+            SqliteHistory::upgrade_sources(&conn)?;
+            conn.commit()?;
+            return Ok(0);
+        }
         // 新轮次头、退休证据和待核验标记都不能按无证明的旧快照导入。
         for collection in ["turn_heads", "turn_head_receipts", "turn_retired_ids", "turn_recovery"] {
             anyhow::ensure!(legacy.list_strict_bounded::<serde_json::Value>(collection, 4096, 1, 4096)?.is_empty(),
@@ -268,6 +280,7 @@ impl SqliteStore {
             Self::save_turn_head(&conn, &id, &turns)?;
         }
         conn.execute("INSERT INTO meta(k,v) VALUES('migrated','1')", [])?;
+        SqliteHistory::upgrade_sources(&conn)?;
         conn.commit()?;
         Ok(n)
     }
@@ -370,8 +383,12 @@ impl SqliteStore {
             created_at: now.clone(),
             updated_at: now,
         };
-        let conn = self.conn.lock();
-        Self::insert_session_conn(&conn, &s)?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        anyhow::ensure!(Self::get_session_conn(&tx, &s.id)?.is_none(), "SQLite会话身份已存在");
+        Self::insert_session_conn(&tx, &s)?;
+        SqliteHistory::register(&tx, &s, true)?;
+        tx.commit()?;
         Ok(s)
     }
 
@@ -434,14 +451,18 @@ impl SqliteStore {
     where
         F: FnOnce(&mut SessionLedger),
     {
-        let conn = self.conn.lock();
-        let mut session = Self::get_session_conn(&conn, session_id)?
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        crate::store::ensure_history_ready(&self.fsdb, session_id)?;
+        let mut session = Self::get_session_conn(&tx, session_id)?
             .ok_or_else(|| anyhow::anyhow!("会话不存在: {session_id}"))?;
         f(&mut session.ledger);
-        session.updated_at = now_iso();
-        let ledger = session.ledger.clone();
-        Self::insert_session_conn(&conn, &session)?;
-        Ok(ledger)
+        tx.execute(
+            "UPDATE sessions SET ledger=?2, updated_at=?3 WHERE id=?1",
+            rusqlite::params![session_id, serde_json::to_string(&session.ledger)?, now_iso()],
+        )?;
+        tx.commit()?;
+        Ok(session.ledger)
     }
 
     pub fn ledger_of(&self, session_id: &str) -> Result<SessionLedger> {
@@ -477,8 +498,13 @@ impl SqliteStore {
         upto: usize,
         cursor: Option<&str>,
     ) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        crate::store::ensure_history_ready(&self.fsdb, session_id)?;
+        if let Some(history) = SqliteHistory::load(&tx, session_id)? {
+            history.require_legacy_compaction()?;
+        }
+        tx.execute(
             "UPDATE sessions SET rolling_summary=?2, summary_upto=?3, summary_cursor=?4, updated_at=?5 WHERE id=?1",
             rusqlite::params![
                 session_id,
@@ -492,6 +518,7 @@ impl SqliteStore {
                 now_iso()
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -868,6 +895,15 @@ impl SqliteStore {
         crate::store::ensure_history_ready(&self.fsdb, session_id)?;
         anyhow::ensure!(Self::turns_conn(&conn, session_id)?.last().is_none_or(|turn| turn.message_count <= keep),
             "不能单独截断已确认的SQLite轮次");
+        let dropped: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND archived=0 AND seq>?2)",
+            rusqlite::params![session_id, keep], |row| row.get(0),
+        )?;
+        if dropped {
+            if let Some(history) = SqliteHistory::load(&conn, session_id)? {
+                history.trim(&conn, &self.root, None, keep)?;
+            }
+        }
         let keep = i64::try_from(keep).context("截断游标越界")?;
         let n = conn.execute(
             "UPDATE messages SET archived=1 WHERE session_id=?1 AND archived=0 AND id NOT IN (
@@ -895,6 +931,10 @@ impl SqliteStore {
         dst_session: &str,
         keep: usize,
     ) -> Result<usize> {
+        let projections = crate::context_pruning::ProjectionStore::open_root(&self.root)?;
+        let instructions = crate::instruction_memory::InstructionStore::open_root(&self.root)?;
+        let mut projection = projections.history();
+        let mut instruction = instructions.history();
         let _outbox = self.outbox_lock.lock();
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -904,9 +944,9 @@ impl SqliteStore {
         }
         anyhow::ensure!(src_session != dst_session && Self::instruction_messages_conn(&tx, dst_session)?.is_empty()
             && Self::turns_conn(&tx, dst_session)?.is_empty(), "SQLite分支目标已有历史，不可覆盖");
-        let mut prefix = Self::instruction_messages_conn(&tx, src_session)?;
-        anyhow::ensure!(keep <= prefix.len(), "SQLite分支所需原文不完整");
-        prefix.truncate(keep);
+        let original = Self::instruction_messages_conn(&tx, src_session)?;
+        let mut prefix = original.get(..keep).context("SQLite分支所需原文不完整")?.to_vec();
+        let history = SqliteHistory::load(&tx, dst_session)?.context("SQLite分支目标会话不存在")?;
         for (i, copy) in prefix.iter_mut().enumerate() {
             copy.id = new_id(); // SQLite 的消息主键跨会话唯一，不移动原会话的消息。
             copy.session_id = dst_session.to_owned();
@@ -918,6 +958,40 @@ impl SqliteStore {
         let persisted = Self::instruction_messages_conn(&tx, dst_session)?;
         anyhow::ensure!(crate::context_pruning::digest(&persisted)? == crate::context_pruning::digest(&prefix)?,
             "SQLite分支前缀复制不完整");
+        let checkpoint = history.mark_copied(&tx, &self.root, src_session, &original, &persisted)?;
+        if let Some(checkpoint) = checkpoint {
+            let snapshot = checkpoint.snapshot.as_deref();
+            let sources = &original[..keep];
+            let mut instructions = instruction.prepare_restore(
+                src_session, dst_session, checkpoint.project.as_deref(), snapshot,
+                checkpoint.instruction.as_ref(), Some(sources),
+            )?;
+            let mut projections = projection.prepare_restore(
+                src_session, dst_session, snapshot, checkpoint.projection.as_ref(),
+            )?;
+            // 先在原 ID 上验证时点与来源，随后才允许把检查点绑定给已读回的副本。
+            if let Some(plan) = &mut instructions {
+                plan.remap_copied_messages(sources, &persisted)?;
+            }
+            if let Some(plan) = &mut projections {
+                plan.remap_copied_messages(sources, &persisted)?;
+            }
+            if instructions.is_some() || projections.is_some() {
+                anyhow::ensure!(cfg!(unix), "当前平台不支持耐久跨文件分支");
+                if let Some(project) = checkpoint.project.as_deref() { crate::workspace::pinned(project)?; }
+                crate::store::ensure_history_ready(&self.fsdb, src_session)?;
+                crate::store::publish_history(&self.fsdb, dst_session, "sqlite_fork", checkpoint.turn, || {
+                    instruction.publish(instructions)?;
+                    projection.publish(projections)?;
+                    tx.commit()?;
+                    Ok(())
+                })?;
+                return Ok(prefix.len());
+            }
+        }
+        for session in [src_session, dst_session] {
+            crate::store::ensure_history_ready(&self.fsdb, session)?;
+        }
         tx.commit()?;
         Ok(prefix.len())
     }
@@ -945,10 +1019,20 @@ impl SqliteStore {
 
     pub fn insert_session(&self, session: &Session) -> Result<()> {
         let _guard = self.outbox_lock.lock();
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         crate::store::ensure_history_ready(&self.fsdb, &session.id)?;
         anyhow::ensure!(!crate::media_delivery::sources::retired(&self.fsdb, &session.id)?, "SQLite已退役会话不能重用");
-        Self::insert_session_conn(&conn, session)
+        let exists = Self::get_session_conn(&tx, &session.id)?.is_some();
+        if let Some(history) = SqliteHistory::load(&tx, &session.id)? {
+            history.check_replacement(&tx, session)?;
+        }
+        Self::insert_session_conn(&tx, session)?;
+        if !exists {
+            SqliteHistory::register(&tx, session, false)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     // ------------------------------------------------- 任务图
@@ -1337,7 +1421,8 @@ impl SqliteStore {
             "DELETE FROM turn_snapshots WHERE session_id=?1",
             rusqlite::params![id],
         )?;
-        conn.execute("DELETE FROM meta WHERE k='turn-head:' || ?1", [id])?;
+        conn.execute("DELETE FROM completion_sources WHERE session_id=?1", [id])?;
+        conn.execute("DELETE FROM meta WHERE k IN ('turn-head:' || ?1, 'completion-head:' || ?1)", [id])?;
         conn.commit()?;
         drop(connection);
         // FsDb 侧(本批次保留的集合)
@@ -1413,8 +1498,7 @@ impl SqliteStore {
             [&snap.id], |row| row.get(0))?;
         anyhow::ensure!(!retired, "SQLite已裁剪的轮次身份不可复用");
         let mut previous = Self::turns_conn(&tx, session)?;
-        anyhow::ensure!(previous.len() < 8192 && snap.turn == previous.len() + 1 && previous.last().is_none_or(|last| last.message_count <= snap.message_count),
-            "SQLite轮次不连续或游标倒退");
+        let mut history = SqliteHistory::load(&tx, session)?;
         if let Some(last) = previous.last() {
             anyhow::ensure!(generated || !crate::store::validate_snapshot(last)?, "SQLite受管历史不得降级");
         }
@@ -1427,10 +1511,25 @@ impl SqliteStore {
         let instructions = source.and_then(|s| s.workspace)
             .map(|project| instruction.prepare_checkpoint(session, &project, &snap.id, Some(&rows))).transpose()?.flatten();
         let projections = projection.prepare_checkpoint(session, &snap.id)?;
+        if let Some(history) = &mut history {
+            if history.append(&self.root, &rows, snap,
+                instructions.as_ref().map(|plan| plan.hash()),
+                projections.as_ref().map(|plan| plan.hash()),
+            )? {
+                return Ok(());
+            }
+        }
+        anyhow::ensure!(previous.len() < 8192 && snap.turn == previous.len() + 1 && previous.last().is_none_or(|last| last.message_count <= snap.message_count),
+            "SQLite轮次不连续或游标倒退");
         Self::put_snapshot_conn(&tx, snap)?;
+        if let Some(history) = history {
+            history.publish_snapshot(&tx, snap)?;
+        }
         previous.push(snap.clone());
         Self::save_turn_head(&tx, session, &previous)?;
+        crate::store::ensure_history_ready(&self.fsdb, session)?;
         if instructions.is_some() || projections.is_some() {
+            anyhow::ensure!(cfg!(unix), "当前平台不支持耐久跨文件检查点");
             // 预检和 SQL 拒绝在副本发布前回滚。跨数据库/文件发布一旦开始则须保留待核验标记。
             return crate::store::publish_history(&self.fsdb, session, "sqlite_snapshot", snap.turn, || {
                 instruction.publish_checkpoint(session, instructions)?;
@@ -1485,25 +1584,12 @@ impl SqliteStore {
         Ok(self.list_turn_snapshots(session_id)?.pop())
     }
 
-    /// SQLite尚未持有完成问答的受管依据；不借FsDb视图、旧done或轮号推算。
-    /// 后续实现须在SQLite自身事务中绑定快照、来源和周期，当前明确失败关闭。
-    pub fn completed_exchange_history(
-        &self,
-        session_id: &str,
-    ) -> Result<crate::compaction::progress::CompletionHistory> {
-        crate::store::ensure_history_ready(&self.fsdb, session_id)?;
-        Err(crate::compaction::progress::CompletionHistoryUnavailable::Backend.into())
-    }
-
-    pub fn initialize_compaction_cycle(&self, expected: &crate::compaction::progress::CompletionHistory)
-        -> Result<crate::compaction::progress::CompactionCycleProgress> {
-        crate::store::ensure_history_ready(&self.fsdb, expected.session_id())?;
-        Err(crate::compaction::progress::CompletionHistoryUnavailable::Backend.into())
-    }
-
-    pub fn compaction_cycle_progress(&self, session: &str) -> Result<crate::compaction::progress::CompactionCycleProgress> {
-        crate::store::ensure_history_ready(&self.fsdb, session)?;
-        Err(crate::compaction::progress::CompletionHistoryUnavailable::Backend.into())
+    fn retire_snapshots(conn: &Connection, session_id: &str, kept: &[TurnSnapshot]) -> Result<()> {
+        let turn = i64::try_from(kept.len()).context("SQLite裁剪轮号越界")?;
+        conn.execute("INSERT INTO meta(k,v) SELECT 'retired-turn:' || id,session_id FROM turn_snapshots WHERE session_id=?1 AND turn>?2",
+            rusqlite::params![session_id, turn])?;
+        conn.execute("DELETE FROM turn_snapshots WHERE session_id=?1 AND turn>?2", rusqlite::params![session_id, turn])?;
+        Self::save_turn_head(conn, session_id, kept)
     }
 
     pub fn prune_turn_snapshots_after(&self, session_id: &str, upto_turn: usize) -> Result<()> {
@@ -1513,14 +1599,11 @@ impl SqliteStore {
         let mut previous = Self::turns_conn(&tx, session_id)?;
         if upto_turn >= previous.len() { return Ok(()); }
         previous.truncate(upto_turn);
-        let turn = i64::try_from(upto_turn).context("SQLite裁剪轮号越界")?;
-        tx.execute("INSERT INTO meta(k,v) SELECT 'retired-turn:' || id,session_id FROM turn_snapshots WHERE session_id=?1 AND turn>?2",
-            rusqlite::params![session_id, turn])?;
-        tx.execute(
-            "DELETE FROM turn_snapshots WHERE session_id=?1 AND turn>?2",
-            rusqlite::params![session_id, turn],
-        )?;
-        Self::save_turn_head(&tx, session_id, &previous)?;
+        if let Some(history) = SqliteHistory::load(&tx, session_id)? {
+            let keep = previous.last().map_or(0, |snap| snap.message_count);
+            history.trim(&tx, &self.root, Some(upto_turn), keep)?;
+        }
+        Self::retire_snapshots(&tx, session_id, &previous)?;
         tx.commit()?;
         Ok(())
     }
@@ -1707,7 +1790,7 @@ mod store_tests {
 
     #[test]
     fn sqlite原生流写入与同根Store复合操作共锁_安全化冲突和元组歧义均拒绝() {
-        let root = PathBuf::from("/tmp/opencode").join(format!("sqlite-flow-lock-{}", new_id()));
+        let root = std::env::temp_dir().join(format!("sqlite-flow-lock-{}", new_id()));
         let native = Store::open(&root).unwrap();
         let sqlite = SqliteStore::open(root.join(".")).unwrap();
         let flow = ChannelFlow { id: crate::Core::flow_id("account", "chat:one"), channel_id: "account".into(), chat_key: "chat:one".into(),

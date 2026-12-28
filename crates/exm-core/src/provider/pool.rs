@@ -3,6 +3,15 @@
 use super::*;
 // ---------------------------------------------------------------- 模型档案运行池
 
+/// 已选业务候选的压缩依据。模型名保留完整路径，未登记的模型不借用档案默认值。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CompactionCandidate {
+    pub profile: String,
+    pub model: String,
+    pub context_window: Option<u64>,
+    pub compaction_trigger: Option<crate::config::CompactionTrigger>,
+}
+
 /// 模型档案运行池：档案ID → (Provider, 模型名)。
 /// 供按个体/组解析默认模型（提示格式："档案ID" 或 "档案ID/模型名"）；
 /// 档案编辑经 apply_config 重建池，组/个体的提示则热读取。
@@ -38,21 +47,77 @@ impl ModelPool {
         self.models.insert(id.into(), models);
     }
 
+    fn model_entry(&self, pid: &str, model: &str) -> Option<&crate::config::ModelEntry> {
+        self.models.get(pid)?.iter().find(|row| row.model == model)
+    }
+
+    /// 从产生候选的同一运行池读取窗口和策略，不能再从热更新后的配置或路由预览查找。
+    pub(crate) fn compaction_candidate(
+        &self,
+        (profile, provider, model): &(String, std::sync::Arc<dyn LlmProvider>, String),
+    ) -> anyhow::Result<CompactionCandidate> {
+        let entry = if profile.is_empty() {
+            // 兼容未配置档案的旧式全局模型，无法据此推断任何档案身份。
+            None
+        } else {
+            anyhow::ensure!(
+                self.entries
+                    .get(profile)
+                    .is_some_and(|(current, _)| std::sync::Arc::ptr_eq(provider, current)),
+                "业务模型候选与当前运行池不一致"
+            );
+            self.model_entry(profile, model)
+        };
+        let window = entry.map_or(0, |row| row.context_window);
+        let compaction_trigger = entry.and_then(|row| row.compaction_trigger);
+        if let Some(trigger) = compaction_trigger {
+            trigger
+                .validate_for_window(window)
+                .map_err(anyhow::Error::msg)?;
+        }
+        Ok(CompactionCandidate {
+            profile: profile.clone(),
+            model: model.clone(),
+            context_window: (window > 0).then_some(window),
+            compaction_trigger,
+        })
+    }
+
     /// 模型能力标记：档案清单里该模型名的 vision/audio 开关。
     /// None = 清单为空或模型不在清单里（能力未知，调用方保持直通行为）。
     pub fn capability(&self, pid: &str, model: &str, vision: bool) -> Option<bool> {
-        let list = self.models.get(pid)?;
-        list.iter()
-            .find(|m| m.model == model)
+        self.model_entry(pid, model)
             .map(|m| if vision { m.vision } else { m.audio })
     }
 
     /// 模型上下文窗口（token 数）；档案/模型未登记或登记 0 = 未知 None
     pub fn context_window(&self, pid: &str, model: &str) -> Option<u64> {
-        let list = self.models.get(pid)?;
-        list.iter()
-            .find(|m| m.model == model)
+        self.model_entry(pid, model)
             .and_then(|m| (m.context_window > 0).then_some(m.context_window))
+    }
+
+    /// 派生任务原本只授权全局通道。生效档案的完整调用配置相同才可
+    /// 使用池内实例和已登记窗口，不沿档案的 fallback 扩大候选。
+    pub(crate) fn spawn_candidate(
+        &self,
+        cfg: &crate::config::ExmConfig,
+        global: std::sync::Arc<dyn LlmProvider>,
+    ) -> (String, std::sync::Arc<dyn LlmProvider>, String) {
+        let channel = &cfg.llm;
+        let same = cfg.llm_profiles.iter().find(|p| p.id == self.active_id).is_some_and(|p| {
+            p.id == cfg.active_profile && !p.id.is_empty() && p.model == channel.model
+                && p.base_url == channel.base_url && p.api_format == channel.api_format
+                && p.client_identity == channel.client_identity
+                && p.api_key == channel.api_key && p.api_keys == channel.api_keys
+        });
+        if same {
+            if let Some((provider, model)) = self.entries.get(&self.active_id) {
+                if model == &channel.model {
+                    return (self.active_id.clone(), provider.clone(), model.clone());
+                }
+            }
+        }
+        (String::new(), global, channel.model.clone())
     }
 
     /// 全局生效档案 id（build_orchestrator 注入）

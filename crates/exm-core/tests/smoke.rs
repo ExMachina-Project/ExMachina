@@ -2908,6 +2908,7 @@ async fn 工具面声明_白名单裁剪与未声明全量() {
         input_schema: Default::default(),
         output_schema: Default::default(),
         link: None,
+        link_mode: Default::default(),
         max_steps: None,
         model_hint: None,
         model_routing: None,

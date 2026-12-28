@@ -232,6 +232,7 @@ pub fn run_agent_create(
         model_hint: None,
         model_routing: None,
         link: None,
+        link_mode: Default::default(),
         max_steps: None,
     };
     let saved = core.registry().upsert_agent(&gid, def, prompt)?;

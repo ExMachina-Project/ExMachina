@@ -735,6 +735,8 @@ impl GroupMeta {
             let ids: std::collections::BTreeSet<_> = members.iter().map(|member| &member.identifier).collect();
             anyhow::ensure!(members.len() >= 2 && ids.len() == members.len(), "平级组须至少两位不重复成员");
             anyhow::ensure!(!self.self_optimize_enabled(), "平级协作不授予自动修改编成权");
+            anyhow::ensure!(members.iter().all(|member| member.link_mode == LinkMode::Delegate),
+                "平级协作不支持 CLI 后台或子代理");
         }
         Ok(())
     }
@@ -757,6 +759,20 @@ pub struct AgentIoSchema {
     pub required: Vec<String>,
     #[serde(default)]
     pub optional: Vec<String>,
+}
+
+/// 同一智能连结在不同个体上的用途。旧定义的 link 只接收外派任务。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkMode {
+    #[default]
+    Delegate,
+    Subagent,
+    Backend,
+}
+
+impl LinkMode {
+    fn is_delegate(&self) -> bool { *self == Self::Delegate }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -788,11 +804,11 @@ pub struct AgentDefinition {
     pub model_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_routing: Option<crate::model_routing::ModelRouting>,
-    /// 连结体代理声明（智能连结网络，实验性）：该个体是外部连结体的代理——
-    /// 派发到此个体的任务节点转交连结体执行，其回报作为本节点回流。
-    /// 值 = nexus.links 中的连结体 id。
+    /// 引用 nexus.links 中的连结体，配置和密钥只由智能连结持有。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "LinkMode::is_delegate")]
+    pub link_mode: LinkMode,
     /// 单智能体对话循环工具步数上限覆盖（None = 用全局默认 security.chatMaxSteps；
     /// 组派发路径不受此项影响，仍取派发约束 unitMaxSteps）
     #[serde(default, skip_serializing_if = "Option::is_none")]

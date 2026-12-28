@@ -1,5 +1,5 @@
 //! 共享的例行触发纯判定。没有I/O，不授予治理权，不证明最终请求满足窗口。
-//! 当前只接入继承分支；显式模式在完成问答/候选/发布接线前继续由配置owner拒绝。
+//! 模型身份与策略来自同一候选。进度只能来自本次已核验历史，缺失时拒绝按轮判定。
 
 use crate::config::CompactionTrigger;
 
@@ -48,6 +48,52 @@ pub enum RoutineThreshold {
 pub struct RoutineDecision {
     pub reason: Option<RoutineReason>,
     pub threshold: RoutineThreshold,
+}
+
+/// 业务候选与其生效参数。不能用辅助 Summary 路由或回退链的最小窗口替代。
+#[derive(Clone, Copy)]
+pub(crate) struct BusinessPolicy<'a> {
+    pub target: &'a crate::provider::CompactionCandidate,
+    pub budget_ratio: f64,
+}
+
+pub(crate) struct Assessment {
+    pub decision: RoutineDecision,
+    pub metadata: serde_json::Value,
+}
+
+impl BusinessPolicy<'_> {
+    pub(crate) fn assess(
+        self,
+        legacy: LegacyCondition,
+        history_chars: usize,
+        message_count: usize,
+        completed_turns: Option<u64>,
+    ) -> Result<Assessment, TriggerError> {
+        let input = RoutineInput {
+            history_chars,
+            message_count,
+            completed_turns,
+            context_window: self.target.context_window,
+            context_budget_ratio: self.budget_ratio,
+        };
+        let decision = decide(self.target.compaction_trigger, input, legacy)?;
+        let (mode, threshold) = match decision.threshold {
+            RoutineThreshold::Inherited => ("inherit", serde_json::json!({
+                "triggerRatio":legacy.ratio,"countAbove":legacy.count_above,
+            })),
+            RoutineThreshold::Context { budget_tokens, at_tokens } => ("context", serde_json::json!({
+                "budgetTokens":budget_tokens, "atTokens":at_tokens,
+            })),
+            RoutineThreshold::Turns { every, .. } => ("turns", serde_json::json!({"every":every})),
+        };
+        Ok(Assessment { decision, metadata: serde_json::json!({
+            "profile":self.target.profile, "model":self.target.model, "strategy":mode,
+            "strategySource":if mode == "inherit" { "global" } else { "model" },
+            "windowTokens":self.target.context_window, "budgetRatio":self.budget_ratio,
+            "threshold":threshold, "completedTurns":completed_turns,
+        }) })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +156,10 @@ pub fn inherited(
 }
 
 /// 三种策略仅选择一种例行条件。到期不等于有旧段可治理，也不推进周期或启动模型。
+///
+/// 显式占比按两个参数各自最短往返十进制值计算。实际业务窗口乘预算比例向下
+/// 取整，所得整数预算再乘模型占比向上取整。历史沿用 budget::est_tokens 的
+/// 整数估算，达到阈值即到期。此精度规则不改变继承路径的浮点比较。
 pub fn decide(
     strategy: Option<CompactionTrigger>,
     input: RoutineInput,
@@ -148,14 +198,12 @@ pub fn decide(
             let product = budget
                 .checked_mul(ratio_n)
                 .ok_or(TriggerError::ArithmeticOverflow)?;
-            // ceil(预算token×占比)：不把小数阈值向下取整导致提前触发。
-            let at_tokens = product / ratio_d + u128::from(product % ratio_d != 0);
-            let at_tokens =
-                u64::try_from(at_tokens).map_err(|_| TriggerError::ArithmeticOverflow)?;
-            let tokens = input.history_chars / crate::budget::CHARS_PER_TOKEN;
-            let reached = tokens as u128 >= u128::from(at_tokens);
+            let at_tokens = u64::try_from(product.div_ceil(ratio_d))
+                .map_err(|_| TriggerError::ArithmeticOverflow)?;
+            let tokens = u64::try_from(crate::budget::est_tokens(input.history_chars))
+                .map_err(|_| TriggerError::ArithmeticOverflow)?;
             Ok(RoutineDecision {
-                reason: reached.then_some(RoutineReason::TokenRatio),
+                reason: (tokens >= at_tokens).then_some(RoutineReason::TokenRatio),
                 threshold: RoutineThreshold::Context {
                     budget_tokens,
                     at_tokens,

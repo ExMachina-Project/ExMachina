@@ -14,10 +14,10 @@ impl AgentRuntime {
         calls: &[ToolCall],
         attach_images: bool,
         scope: ToolScope,
-    ) -> Vec<ToolFeedback> {
+    ) -> anyhow::Result<Vec<ToolFeedback>> {
         // 仅聊天档：即使模型绕过 schema 硬造 tool call，也在执行层全部拒绝。
         if !scope.allows_tools() {
-            return calls
+            return Ok(calls
                 .iter()
                 .map(|c| {
                     (
@@ -28,7 +28,7 @@ impl AgentRuntime {
                         None,
                     )
                 })
-                .collect();
+                .collect());
         }
         let mut out: Vec<Option<ToolFeedback>> = vec![None; calls.len()];
         let mut readonly: Vec<usize> = Vec::new();
@@ -107,7 +107,7 @@ impl AgentRuntime {
                 // 统一入口：内置按白名单放行，声明式自定义按 agents 可见性放行
                 (
                     self.tools
-                        .execute_named_with_call_id(
+                        .execute_named_checked(
                             agent_id,
                             trace,
                             allowlist,
@@ -115,13 +115,13 @@ impl AgentRuntime {
                             &c.arguments,
                             Some(&c.id),
                         )
-                        .await,
+                        .await?,
                     c.name.clone(),
                 )
             };
             let images = self.image_feedback(trace, &name, &r.images, attach_images);
             out[i] = Some((tool_feedback(&name, &r, &c.id), images));
         }
-        out.into_iter().map(|x| x.unwrap_or_default()).collect()
+        Ok(out.into_iter().map(|x| x.unwrap_or_default()).collect())
     }
 }

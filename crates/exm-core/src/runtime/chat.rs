@@ -1,6 +1,7 @@
 //! runtime 域分文件（自 runtime.rs 按域拆出，纯搬移零行为变更）。
 
 use super::*;
+use crate::orchestrator::request_context::{BudgetBlocked, OptionalBlock, RequestContext};
 
 impl AgentRuntime {
     /// 在模型/工具循环的安全检查点把已接收的 steering 追加到当前上下文。
@@ -88,7 +89,10 @@ impl AgentRuntime {
         session_id: &str, trace: &str, attach_images: bool, scope: ToolScope,
         context_budget_chars: Option<usize>, on_delta: F,
     ) -> anyhow::Result<SyncReport> where F: FnMut(StreamDelta) {
-        crate::context_pruning::execution::scope(&def.identifier, session_id, trace, self.execute_with_context_budget_inner(def, order, chain, session_id, trace, attach_images, scope, context_budget_chars, on_delta)).await
+        let request = Box::pin(self.execute_with_context_budget_inner(
+            def, order, chain, session_id, trace, attach_images, scope, context_budget_chars, on_delta,
+        ));
+        crate::context_pruning::execution::scope(&def.identifier, session_id, trace, request).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -110,6 +114,7 @@ impl AgentRuntime {
         // 多 Key 粘性键位按个体区分：每个子个体用自己的 Key（限额才在该键位上前进）
         let _mcp_cleanup = self.tools.mcp().session_guard(trace);
         let agent_hint = Some(def.identifier.clone());
+        let mut context = RequestContext::with_limit(context_budget_chars);
         // 系统提示词 = 职责提示词（内置最优，已含统一智械纪律）。
         // 子个体无人格层（SOUL 仅限用户面智能体：组主智能体 / 独立智能体）。
         let mut system_prompt = self.registry.load_prompt(&def.prompt_file)?;
@@ -272,13 +277,9 @@ impl AgentRuntime {
                     );
                 }
             }
-            if let Err(error) =
-                self.enforce_context_budget(session_id, &mut messages, &specs, context_budget_chars)
-            {
-                return Err(error);
-            }
             let (text, calls, _, _) = match self
-                .call_llm(
+                .call_llm_in_context(
+                    &mut context,
                     session_id,
                     &messages,
                     &agent_hint,
@@ -317,6 +318,7 @@ impl AgentRuntime {
             // 1a) 原生 function calling：协议级工具调用
             //     只读工具（read/grep/glob/web_fetch/web_search）并发执行；写工具按原顺序串行
             if !calls.is_empty() {
+                super::context::validate_next_calls(&messages, &calls)?;
                 let mut assistant = ChatMessage::assistant(text.clone());
                 assistant.tool_calls = calls.clone();
                 messages.push(assistant);
@@ -329,7 +331,7 @@ impl AgentRuntime {
                         attach_images,
                         scope,
                     )
-                    .await;
+                    .await?;
                 let mut image_feedback = Vec::new();
                 for (c, (feedback, images)) in calls.iter().zip(feedbacks) {
                     let mut msg = ChatMessage::tool_result(&c.id, feedback);
@@ -358,8 +360,8 @@ impl AgentRuntime {
                     if let Some((tool, args)) = parse::as_tool_call(&raw) {
                         let result = self
                             .tools
-                            .execute(&def.identifier, trace, &scoped_allowlist, tool, &args)
-                            .await;
+                            .execute_named_checked(&def.identifier, trace, &scoped_allowlist, tool.key(), &args, None)
+                            .await?;
                         messages.push(ChatMessage::assistant(text));
                         let feedback = if result.ok {
                             format!("【报告】工具 {} 执行结果：\n{}", tool.key(), result.output)
@@ -437,13 +439,9 @@ impl AgentRuntime {
             messages.push(ChatMessage::user(
                 "【系统提示】工具调用步数已用完，不得再调用任何工具。请仅基于已有工具结果输出最终 SyncReport JSON；工具返回成功不等于外部操作已完成，dry-run 表示未实际提交。已获得的标题、字幕、截图等材料必须如实保留，未完成或未验证的事项列入 blockers，不要把缺少最终收束误写为从未访问。",
             ));
-            if let Err(error) =
-                self.enforce_context_budget(session_id, &mut messages, &[], context_budget_chars)
-            {
-                return Err(error);
-            }
             let final_response = self
-                .call_llm(
+                .call_llm_in_context(
+                    &mut context,
                     session_id,
                     &messages,
                     &agent_hint,
@@ -456,7 +454,7 @@ impl AgentRuntime {
             let final_response = match final_response {
                 Ok(response) => Some(response),
                 Err(error) => {
-                    if error.is::<crate::tools::ModelUsageCommitUnconfirmed>() || crate::peer::current().is_some()
+                    if error.is::<BudgetBlocked>() || error.is::<crate::tools::ModelUsageCommitUnconfirmed>() || crate::peer::current().is_some()
                         || self.experiments.context_pruning || self.experiments.instruction_memory {
                         return Err(error);
                     }
@@ -731,8 +729,21 @@ impl AgentRuntime {
         chain: crate::provider::ModelChain, attach_images: bool, scope: ToolScope, already_has_context: bool,
         context_budget_chars: Option<usize>, on_delta: F,
     ) -> anyhow::Result<ChatExecutionOutcome> where F: FnMut(StreamDelta) {
-        crate::context_pruning::execution::scope(&def.identifier, session_id, trace, self.chat_execute_with_context_budget_outcome_inner(def, system_prompt, history, session_id, trace, chain,
-            attach_images, scope, already_has_context, context_budget_chars, on_delta)).await
+        self.chat_execute_in_context(def, system_prompt, history, session_id, trace, chain, attach_images,
+            scope, already_has_context, RequestContext::with_limit(context_budget_chars), on_delta).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn chat_execute_in_context<F>(
+        &self, def: &AgentDefinition, system_prompt: String, history: Vec<ChatMessage>, session_id: &str, trace: &str,
+        chain: crate::provider::ModelChain, attach_images: bool, scope: ToolScope, already_has_context: bool,
+        context: RequestContext, on_delta: F,
+    ) -> anyhow::Result<ChatExecutionOutcome> where F: FnMut(StreamDelta) {
+        let request = Box::pin(self.chat_execute_with_context_budget_outcome_inner(
+            def, system_prompt, history, session_id, trace, chain, attach_images, scope,
+            already_has_context, context, on_delta,
+        ));
+        crate::context_pruning::execution::scope(&def.identifier, session_id, trace, request).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -747,7 +758,7 @@ impl AgentRuntime {
         attach_images: bool,
         scope: ToolScope,
         already_has_context: bool,
-        context_budget_chars: Option<usize>,
+        mut context: RequestContext,
         mut on_delta: F,
     ) -> anyhow::Result<ChatExecutionOutcome>
     where
@@ -757,7 +768,7 @@ impl AgentRuntime {
         let mut system_prompt = system_prompt;
         if let Some(intent) = history.iter().rev().find(|message| message.role == "user") {
             let memory = self.tools.memory_prompt_for_session(&def.identifier, session_id, &intent.content, 8000);
-            if !memory.is_empty() { system_prompt.push_str("\n\n"); system_prompt.push_str(&memory); }
+            if !memory.is_empty() { context.append(&mut system_prompt, OptionalBlock::Memory, &format!("\n\n{memory}")); }
         }
         // 单轮工具预算清零（agent-budget-audit）：每轮用户输入一个新预算周期
         self.tools.reset_turn_tool_budget(session_id);
@@ -782,8 +793,7 @@ impl AgentRuntime {
                     &def.identifier,
                     intent,
                 ) {
-                    system_prompt.push_str("\n\n");
-                    system_prompt.push_str(&injection.summary);
+                    context.append(&mut system_prompt, OptionalBlock::Skills, &format!("\n\n{}", injection.summary));
                 }
             }
         }
@@ -926,13 +936,9 @@ impl AgentRuntime {
                 anyhow::bail!("本轮已被用户停止");
             }
             self.apply_pending_steering(session_id, &mut messages);
-            if let Err(error) =
-                self.enforce_context_budget(session_id, &mut messages, &specs, context_budget_chars)
-            {
-                return Err(error);
-            }
             let (text, calls, _, _) = match self
-                .call_llm(
+                .call_llm_in_context(
+                    &mut context,
                     session_id,
                     &messages,
                     &agent_hint,
@@ -955,6 +961,7 @@ impl AgentRuntime {
 
             // 原生 function calling:只读并发 / 写串行,结果回灌后继续
             if !calls.is_empty() {
+                super::context::validate_next_calls(&messages, &calls)?;
                 self.tools.emit_and_persist(crate::types::CoreEvent {
                     kind: "run.progress".into(),
                     session_id: trace.to_string(),
@@ -978,7 +985,7 @@ impl AgentRuntime {
                         attach_images,
                         scope,
                     )
-                    .await;
+                    .await?;
                 let mut image_feedback = Vec::new();
                 let mut batch_failed = false;
                 let mut batch_productive = 0usize;
@@ -1045,8 +1052,8 @@ impl AgentRuntime {
                     if let Some((tool, args)) = parse::as_tool_call(&raw) {
                         let result = self
                             .tools
-                            .execute(&def.identifier, trace, &scoped_allowlist, tool, &args)
-                            .await;
+                            .execute_named_checked(&def.identifier, trace, &scoped_allowlist, tool.key(), &args, None)
+                            .await?;
                         done_tools.push(tool.key().to_string());
                         messages.push(ChatMessage::assistant(text));
                         let feedback = if result.ok {
@@ -1129,13 +1136,9 @@ impl AgentRuntime {
             if crate::round_trace::is_cancelled(session_id) {
                 anyhow::bail!("本轮已被用户停止");
             }
-            if let Err(error) =
-                self.enforce_context_budget(session_id, &mut messages, &[], context_budget_chars)
-            {
-                return Err(error);
-            }
             let (text, calls, _, _) = match self
-                .call_llm(
+                .call_llm_in_context(
+                    &mut context,
                     session_id,
                     &messages,
                     &agent_hint,
