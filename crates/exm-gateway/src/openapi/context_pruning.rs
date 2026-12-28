@@ -39,7 +39,7 @@ pub(super) fn schemas() -> Value {
 }
 pub(super) fn describe(endpoint: Endpoint) -> Endpoint {
     if endpoint.path == "/api/sessions/:session/context-pruning/control" {
-        endpoint.json_request("PruneControlInput",json!({"expectedRevision":0,"command":{"action":"pin","fragmentId":"h-原片段哈希"}}))
+        endpoint.json_request("PruneControlInput",json!({"expectedRevision":0,"command":{"action":"pin","fragmentId":"h-original-fragment"}}))
     } else { endpoint }
 }
 pub(super) fn decorate_operation(path: &str, operation: &mut Value) {
