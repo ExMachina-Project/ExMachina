@@ -100,7 +100,8 @@ pub async fn list_singles(State(st): State<AppState>) -> impl IntoResponse {
                 "identifier": d.identifier, "name": d.name, "description": d.description,
                 "domain": d.domain, "tier": d.tier, "modelHint": d.model_hint,
                 "capabilities": d.capabilities,
-                "modelRouting": d.model_routing,
+                "modelRouting": d.model_routing, "tools": d.tools,
+                "link": d.link, "linkMode": d.link_mode,
             })
         }).collect::<Vec<_>>(),
     }))
@@ -123,28 +124,32 @@ pub struct SingleBody {
     /// 连结体代理绑定（智能连结网络）：提供即绑定（校验存在）
     #[serde(default)]
     pub link: Option<String>,
+    pub link_mode: Option<exm_core::types::LinkMode>,
 }
 
 pub async fn create_single(
     State(st): State<AppState>,
     Json(b): Json<SingleBody>,
 ) -> impl IntoResponse {
-    // 连结体代理绑定校验：link_id 必须指向已存在的连结体
-    let link = match b.link.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-        Some(id) => {
-            if !st.core.config().nexus.links.iter().any(|l| l.id == id) {
+    let (link, link_mode) =
+        match crate::nexus_api::create_binding(&st, b.link.as_deref(), b.link_mode, None) {
+            Ok(binding) => binding,
+            Err(error) => {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(
-                        json!({ "error": format!("连结体不存在: {id}（先在「智能连结」页添加）") }),
-                    ),
+                    Json(json!({ "error": error.to_string() })),
                 )
-                    .into_response();
+                    .into_response()
             }
-            Some(id.to_string())
-        }
-        None => None,
-    };
+        };
+    let mut tools = vec![
+        exm_core::types::ToolName::Read,
+        exm_core::types::ToolName::Filesystem,
+        exm_core::types::ToolName::Terminal,
+    ];
+    if link_mode == exm_core::types::LinkMode::Subagent {
+        tools.push(exm_core::types::ToolName::Spawn);
+    }
     let def = AgentDefinition {
         name: b.name,
         identifier: b.identifier,
@@ -152,11 +157,7 @@ pub async fn create_single(
         tier: exm_core::types::Tier::Orchestrator,
         description: b.description,
         capabilities: vec![],
-        tools: vec![
-            exm_core::types::ToolName::Read,
-            exm_core::types::ToolName::Filesystem,
-            exm_core::types::ToolName::Terminal,
-        ],
+        tools,
         when_to_call: String::new(),
         dependencies: vec![],
         composable_with: vec![],
@@ -166,6 +167,7 @@ pub async fn create_single(
         model_hint: b.model.filter(|s| !s.trim().is_empty()),
         model_routing: None,
         link,
+        link_mode,
         max_steps: None,
     };
     match st.core.registry().upsert_single(def, b.prompt) {
@@ -194,24 +196,33 @@ pub async fn delete_single(
 }
 
 /// 更新智能体可编辑字段（name/domain/description/capabilities/tools/model_hint）。
-/// 与 /api/agents/:identifier 共用 registry::update_agent（智能体优先命中）；identifier 不可改。
+/// URL 已确定独立智能体，注册表在写锁内再次核实该目标。identifier 不可改。
 pub async fn update_single(
     State(st): State<AppState>,
     Path(id): Path<String>,
     Json(b): Json<crate::agents_admin::AgentUpdateBody>,
 ) -> impl IntoResponse {
-    // 连结体代理绑定校验（与 update_agent 同口径）
-    if let Some(link_id) = b.link.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-        if !st.core.config().nexus.links.iter().any(|l| l.id == link_id) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("连结体不存在: {link_id}（先在「智能连结」页添加）") })),
-            )
-                .into_response();
-        }
+    if !st.core.registry().single_exists(&id) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "智能体不存在" })),
+        )
+            .into_response();
     }
-    match st.core.registry().update_agent(&id, &b.into_patch()) {
-        Ok(saved) => Json(serde_json::to_value(saved).unwrap_or(Value::Null)).into_response(),
+    let target = format!("single:{id}");
+    if b.target
+        .as_deref()
+        .is_some_and(|requested| requested != target)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "操作对象与独立智能体不匹配" })),
+        )
+            .into_response();
+    }
+    match crate::nexus_api::update_binding(&st, Some(&target), &id, &b.into_patch(), |_, _| Ok(()))
+    {
+        Ok((_, saved)) => Json(serde_json::to_value(saved).unwrap_or(Value::Null)).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": e.to_string() })),

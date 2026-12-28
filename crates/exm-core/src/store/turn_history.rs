@@ -29,7 +29,7 @@ const RECOVERY: &str = "turn_recovery";
 const RETIRED: &str = "turn_retired_ids";
 const MAX_TURN_BYTES: usize = 4 * 1024 * 1024;
 
-mod cycle;
+pub(crate) mod cycle;
 
 #[derive(Default)]
 pub(super) struct HistoryLocks {
@@ -65,14 +65,118 @@ struct RetiredUsage {
 /// 分支的继承前缀不占用独立轮号。首轮对话之前也必须能识别缺行、迟到附件和私域变更。
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BranchBase {
-    count: usize,
+pub(crate) struct BranchBase {
+    pub(crate) count: usize,
     prefix: String,
     domain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inherited: Option<InheritedCompletions>,
+    // 显式回到零轮或从零轮分支，与缺少继承依据的旧分支区分。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    empty_start: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InheritedCompletions {
+    checkpoint: String,
+    positions: Vec<CompletedSnapshot>,
 }
 
 impl BranchBase {
-    fn verify(&self, domain: Option<&String>, rows: &[crate::types::ChatMessage]) -> Result<()> {
+    /// 分支头只保存已经核验过的完成位置和目标消息摘要，不复制父分支的轮次、用量或检查点。
+    pub(crate) fn capture(
+        target: &Session,
+        rows: &[crate::types::ChatMessage],
+        domain: String,
+        verified: Option<(&CompletionHistory, &TurnSnapshot)>,
+    ) -> Result<Self> {
+        let inherited = if let Some((history, checkpoint)) = verified {
+            ensure!(
+                validate_snapshot(checkpoint)?
+                    && checkpoint.session_id == history.session_id()
+                    && target.parent_session.as_deref() == Some(history.session_id())
+                    && target.parent_upto == Some(checkpoint.turn)
+                    && checkpoint.message_count == rows.len(),
+                "分支继承依据不属于选定的父会话与检查点"
+            );
+            let positions = history.inherited_prefix(&target.id, rows.len());
+            ensure!(positions.len() <= 8192, "分支继承的完整问答超限");
+            Some(InheritedCompletions {
+                checkpoint: checkpoint.id.clone(),
+                positions,
+            })
+        } else {
+            None
+        };
+        let base = Self {
+            count: rows.len(),
+            prefix: digest(&rows)?,
+            domain,
+            inherited,
+            empty_start: None,
+        };
+        ensure!(
+            serde_json::to_vec(&base)?.len() <= MAX_TURN_BYTES - 64 * 1024,
+            "分支继承依据超限"
+        );
+        Ok(base)
+    }
+
+    pub(crate) fn at_start(target: &Session, domain: String) -> Result<Self> {
+        let parent = target
+            .parent_session
+            .as_deref()
+            .context("空分支缺少父会话")?;
+        let turn = target.parent_upto.context("空分支缺少原时点")?;
+        ensure!(parent != target.id, "分支不能继承自己");
+        let mut base = Self::capture(target, &[], domain, None)?;
+        base.empty_start = Some(digest(&(&target.id, parent, turn))?);
+        Ok(base)
+    }
+
+    pub(crate) fn is_start(&self) -> bool {
+        self.empty_start.is_some()
+    }
+
+    pub(crate) fn positions(&self, source: &Session) -> Result<Vec<CompletedSnapshot>> {
+        let parent = source.parent_session.as_deref().context("分支缺少父会话")?;
+        let turn = source.parent_upto.context("分支缺少分叉时点")?;
+        if let Some(binding) = &self.empty_start {
+            ensure!(
+                self.count == 0
+                    && self.inherited.is_none()
+                    && parent != source.id
+                    && *binding == digest(&(&source.id, parent, turn))?,
+                "空分支来源与选定时点不符"
+            );
+            return Ok(Vec::new());
+        }
+        let inherited = self
+            .inherited
+            .as_ref()
+            .context(CompletionHistoryUnavailable::Inherited)?;
+        ensure!(
+            turn > 0
+                && parent != source.id
+                && inherited
+                    .checkpoint
+                    .starts_with(&format!("{parent}:{turn}:"))
+                && inherited.positions.len() <= 8192
+                && inherited.positions.iter().all(|position| {
+                    position.inherited_by.as_deref() == Some(source.id.as_str())
+                        && position.message_count <= self.count
+                }),
+            "分支继承依据与来源或消息前缀不符"
+        );
+        Ok(inherited.positions.clone())
+    }
+
+    pub(crate) fn verify(
+        &self,
+        domain: Option<&String>,
+        rows: &[crate::types::ChatMessage],
+    ) -> Result<()> {
         let prefix = rows.get(..self.count).context("分支继承的原消息缺失")?;
         ensure!(
             domain == Some(&self.domain) && digest(&prefix)? == self.prefix,
@@ -182,7 +286,7 @@ impl TurnHead {
     }
 
     fn load(db: &FsDb, session: &str) -> Result<Option<Self>> {
-        let head = db.get_bounded::<Self>(HEADS, session, 4096)?;
+        let head = db.get_bounded::<Self>(HEADS, session, MAX_TURN_BYTES)?;
         let receipt = db.get_bounded::<String>(HEAD_RECEIPTS, session, 256)?;
         ensure!(
             head.as_ref().map(|head| &head.manifest) == receipt.as_ref(),
@@ -219,6 +323,10 @@ pub(crate) struct PreparedCheckpoint<T> {
 }
 
 impl<T: Serialize> PreparedCheckpoint<T> {
+    pub(crate) fn hash(&self) -> &str {
+        &self.hash
+    }
+
     pub(crate) fn prepare(
         collection: &'static str,
         key: String,
@@ -563,7 +671,17 @@ impl Store {
         source: &Session,
         rows: &[crate::types::ChatMessage],
     ) -> Result<()> {
-        let (records, head) = self.stored_turns(&source.id)?;
+        self.verified_request_history(source, rows).map(|_| ())
+    }
+
+    /// 请求正文绑定全部快照、分支和时间线。单独推进片段周期不改变原文，
+    /// 不应使同一请求刚装配的指令过期。投影版本由其独立凭证核验。
+    pub(crate) fn verified_request_history(
+        &self,
+        source: &Session,
+        rows: &[crate::types::ChatMessage],
+    ) -> Result<Option<String>> {
+        let (records, mut head) = self.stored_turns(&source.id)?;
         if let Some(state) = cycle::load(self, &source.id, &records)? {
             state.verify_source(self, source, &head)?;
             state.verify_summary(source)?;
@@ -577,7 +695,13 @@ impl Store {
             };
             head.verify_prefix(&records, source, domain.as_ref(), rows)?;
         }
-        Ok(())
+        if head.manifest.is_empty() {
+            return Ok(None);
+        }
+        if head.compaction_cycle.take().is_some() {
+            head.manifest = head.manifest(&source.id, &records)?;
+        }
+        Ok(Some(head.manifest))
     }
 
     /// 在接纳下一轮输入前先拒绝残缺的既有历史，不能执行完业务后才发现轮次链无法续写。
@@ -673,16 +797,16 @@ impl Store {
             .registered_generation(&source)?
             .context(CompletionHistoryUnavailable::Source)?;
         let (records, head) = self.stored_turns(session)?;
-        ensure!(
-            head.base.is_none() && source.parent_session.is_none(),
-            CompletionHistoryUnavailable::Inherited
-        );
         let rows = self.context_source_messages(session)?;
         head.verify_prefix(&records, &source, Some(&domain), &rows)?;
         // 已发布head绑定最后完整前缀与每份seal的commit；各问答引用复用同一原文索引。
         let index = EvidenceRows::new(session, &rows)?;
         let binding = session_source::binding(&source)?;
-        let mut completed = Vec::new();
+        let mut completed = match &head.base {
+            Some(base) => base.positions(&source)?,
+            None if source.parent_session.is_none() && source.parent_upto.is_none() => Vec::new(),
+            None => return Err(CompletionHistoryUnavailable::Inherited.into()),
+        };
         for record in &records {
             if let Some(proof) = record
                 .seal
@@ -699,6 +823,7 @@ impl Store {
                     snapshot_id: record.snapshot.id.clone(),
                     attempt_id: proof.attempt_id().into(),
                     message_count: record.snapshot.message_count,
+                    inherited_by: None,
                 });
             }
         }
@@ -1175,9 +1300,6 @@ impl Store {
                 .context("已归档输出用量溢出")?;
         }
         head.lineage = Some(new_id());
-        if kept.is_empty() {
-            head.base = None;
-        }
         head.manifest = head.manifest(session, kept)?;
         Ok(head)
     }
@@ -1266,10 +1388,15 @@ impl Store {
             &target,
             current.workspace.as_deref(),
             snapshot,
-            seal,
+            seal.map(|seal| &seal.instruction),
             Some(prefix),
         )?;
-        let projections = projection.prepare_restore(session, &target, snapshot, seal)?;
+        let projections = projection.prepare_restore(
+            session,
+            &target,
+            snapshot,
+            seal.map(|seal| &seal.projection),
+        )?;
         if instructions.is_some()
             || projections.is_some()
             || seal.is_some_and(|s| s.instruction.is_some() || s.projection.is_some())
@@ -1283,6 +1410,19 @@ impl Store {
             }
         }
         let is_fork = fork.is_some();
+        let inherited = if is_fork
+            && seal.is_some()
+            && generation.is_some()
+            && (source.parent_session.is_none()
+                || head
+                    .base
+                    .as_ref()
+                    .is_some_and(|base| base.inherited.is_some() || base.is_start()))
+        {
+            Some(self.completed_exchange_history_locked(session)?)
+        } else {
+            None
+        };
         let restored_cycle = seal
             .and_then(|seal| seal.compaction_cycle.as_ref())
             .cloned();
@@ -1312,27 +1452,39 @@ impl Store {
         };
         let archived = if is_fork {
             let branch = Self::branch_messages(session, &target, messages, cursor)?;
-            let prefix = digest(&branch)?;
+            let mut base = if turn == 0 {
+                BranchBase::at_start(restored, String::new())?
+            } else {
+                BranchBase::capture(
+                    restored,
+                    &branch,
+                    String::new(),
+                    inherited
+                        .as_ref()
+                        .zip(records.last().map(|record| &record.snapshot)),
+                )?
+            };
+            if restored_cycle.is_some() {
+                cycle::verify_summary_boundary(restored, &branch)?;
+            }
+            let prepared = cycle::prepare_branch(
+                restored,
+                &base,
+                &cycle::summary_version(restored)?,
+                current_cycle.as_ref(),
+                restored_cycle.as_ref(),
+            )?;
             publish_history(&self.db, &target, "fork", turn, || {
                 self.db
                     .rewrite_lines_durable("messages", &target, &branch)?;
                 instruction.publish(instructions)?;
                 projection.publish(projections)?;
-                let domain = self.publish_new_branch(restored)?;
+                base.domain = self.publish_new_branch(restored)?;
                 let mut head = TurnHead::empty();
-                head.base = Some(BranchBase {
-                    count: cursor,
-                    prefix,
-                    domain,
-                });
-                // 尚未核验继承完成依据的分支保留显式未知状态，不借用父会话可消费周期。
-                let cycle = cycle::fork_unknown(
-                    self,
-                    restored,
-                    &head,
-                    current_cycle.as_ref(),
-                    restored_cycle.as_ref(),
-                )?;
+                let cycle = prepared
+                    .map(|plan| plan.bind(restored, base.domain.clone(), head.lineage.clone()))
+                    .transpose()?;
+                head.base = Some(base);
                 cycle::publish(self, cycle.as_ref())?;
                 cycle::bind_head(&mut head, cycle.as_ref())?;
                 head.manifest = head.manifest(&target, &[])?;
@@ -1341,6 +1493,10 @@ impl Store {
             0
         } else {
             let mut head = Self::trimmed_head(session, &records, &later, head)?;
+            if turn == 0 && restored.parent_session.is_some() {
+                let domain = domain.context("清空分支缺少历史身份")?;
+                head.base = Some(BranchBase::at_start(restored, domain.clone())?);
+            }
             let cycle = cycle::prepare_restore(
                 restored,
                 &head,

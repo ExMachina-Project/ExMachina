@@ -4,15 +4,24 @@
 use super::*;
 
 /// 新去重键包含完整权限域；旧的仅按组键只在精确核对原归属后兼容命中。
-pub(super) fn graph_content_hash(title: &str, body: &str, domain: &graph::GraphDomain) -> Result<String> {
+pub(super) fn graph_content_hash(
+    title: &str,
+    body: &str,
+    domain: &graph::GraphDomain,
+) -> Result<String> {
     use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(&(title, body, domain))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 /// 学习条目单独去重，不接管未绑定的普通条目，也不丢失候选身份和完整冻结范围。
-pub(super) fn graph_content_hash_for_entry(title: &str, body: &str, domain: &graph::GraphDomain,
-    learning_scope: Option<&crate::types::LearningSourceScope>, source_ref: Option<&str>) -> Result<String> {
+pub(super) fn graph_content_hash_for_entry(
+    title: &str,
+    body: &str,
+    domain: &graph::GraphDomain,
+    learning_scope: Option<&crate::types::LearningSourceScope>,
+    source_ref: Option<&str>,
+) -> Result<String> {
     if learning_scope.is_some() || is_learning_source_ref(source_ref) {
         use sha2::{Digest, Sha256};
         let bytes = serde_json::to_vec(&(title, body, domain, learning_scope, source_ref))?;
@@ -42,7 +51,9 @@ impl MemoryStore {
         if let Some(g) = group {
             entries.retain(|e| e.group_id.as_deref().is_none_or(|eg| eg == g));
         }
-        for entry in &entries { self.history_locked(&entry.id)?; }
+        for entry in &entries {
+            self.history_locked(&entry.id)?;
+        }
         entries.sort_by(|a, b| {
             b.importance
                 .partial_cmp(&a.importance)
@@ -95,7 +106,8 @@ impl MemoryStore {
         path: impl AsRef<Path>,
     ) -> Result<usize> {
         let _guard = self.write_lock.lock();
-        let mut entries: Vec<MemoryEntry> = self.list_filtered_locked(None, Some(agent), usize::MAX, group, false)?;
+        let mut entries: Vec<MemoryEntry> =
+            self.list_filtered_locked(None, Some(agent), usize::MAX, group, false)?;
         entries.truncate(200);
         // 该个体的私有记忆在前（新→旧），群体共享仅收录置顶
         entries.sort_by(|a, b| {
@@ -152,7 +164,8 @@ impl MemoryStore {
     /// 深层记忆在 MemoryStore；子个体不单独建文件，成员记忆经检索注入。
     pub fn render_group_memory_md(&self, gid: &str, path: impl AsRef<Path>) -> Result<usize> {
         let _guard = self.write_lock.lock();
-        let mut entries: Vec<MemoryEntry> = self.list_filtered_locked(None, None, usize::MAX, Some(gid), false)?;
+        let mut entries: Vec<MemoryEntry> =
+            self.list_filtered_locked(None, None, usize::MAX, Some(gid), false)?;
         entries.truncate(200);
         let mut sorted = entries.clone();
         sorted.sort_by(|a, b| {

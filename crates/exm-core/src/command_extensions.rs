@@ -426,7 +426,12 @@ impl Core {
                 .require_plugin_execution_capability(&descriptor.name, capability)
                 .map_err(|_| error(CommandErrorCategory::Internal, "扩展命令装配失败"))?;
         }
-        let skills = crate::skill_selection::skills_for_session(&self.registry, &self.store, context.session.as_deref()).unwrap_or_else(|_| {
+        let skills = crate::skill_selection::skills_for_session(
+            &self.registry,
+            &self.store,
+            context.session.as_deref(),
+        )
+        .unwrap_or_else(|_| {
             registry.push_diagnostic(CommandRegistryDiagnostic {
                 severity: CommandDiagnosticSeverity::Error,
                 category: CommandErrorCategory::Unavailable,
@@ -440,8 +445,13 @@ impl Core {
         });
         for skill in skills {
             // 先裁剪个体轴，不能先注册名称/说明再仅把命令标成不可执行。
-            if !skill.agents.is_empty() && !subject.as_ref()
-                .is_some_and(|subject| skill.applies_to(&subject.agent.identifier)) { continue; }
+            if !skill.agents.is_empty()
+                && !subject
+                    .as_ref()
+                    .is_some_and(|subject| skill.applies_to(&subject.agent.identifier))
+            {
+                continue;
+            }
             let name = match registry.register_skill_command(&skill) {
                 Ok(name) => name,
                 Err(diagnostic) => {
@@ -621,8 +631,16 @@ impl CommandHandler for ExtensionHandler {
                 .load_skills_readonly()
                 .map_err(|_| error(CommandErrorCategory::Unavailable, "无法读取技能"))?
                 .into_iter()
-                .find(|skill| skill.id == id && skill.applies_to(&subject.agent.identifier)
-                    && crate::skill_selection::visible_in_session(&self.core.store, skill, Some(session_id), Some(&self.core.registry)))
+                .find(|skill| {
+                    skill.id == id
+                        && skill.applies_to(&subject.agent.identifier)
+                        && crate::skill_selection::visible_in_session(
+                            &self.core.store,
+                            skill,
+                            Some(session_id),
+                            Some(&self.core.registry),
+                        )
+                })
                 .ok_or_else(|| error(CommandErrorCategory::Forbidden, "技能不可用"))?;
             let input = request
                 .args

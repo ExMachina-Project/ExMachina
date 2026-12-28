@@ -99,18 +99,31 @@ mod timeout_tests {
 
     struct EmptyStreamProvider;
 
-    struct NonYieldingReceiptProvider { empty: bool, chats: std::sync::atomic::AtomicUsize }
+    struct NonYieldingReceiptProvider {
+        empty: bool,
+        chats: std::sync::atomic::AtomicUsize,
+    }
     #[async_trait::async_trait]
     impl LlmProvider for NonYieldingReceiptProvider {
-        fn name(&self) -> &'static str { "non-yielding-receipt" }
+        fn name(&self) -> &'static str {
+            "non-yielding-receipt"
+        }
         async fn chat(&self, _: ChatRequest) -> anyhow::Result<ChatResponse> {
             self.chats.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             anyhow::bail!("原响应已过截止，不能继续兼容回退")
         }
-        async fn stream(&self, _: ChatRequest, _: tokio::sync::mpsc::UnboundedSender<StreamDelta>) -> anyhow::Result<ChatResponse> {
+        async fn stream(
+            &self,
+            _: ChatRequest,
+            _: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+        ) -> anyhow::Result<ChatResponse> {
             std::thread::sleep(Duration::from_millis(60));
-            Ok(ChatResponse { content: if self.empty { "" } else { "late receipt" }.into(),
-                prompt_tokens: 7, completion_tokens: 3, ..Default::default() })
+            Ok(ChatResponse {
+                content: if self.empty { "" } else { "late receipt" }.into(),
+                prompt_tokens: 7,
+                completion_tokens: 3,
+                ..Default::default()
+            })
         }
     }
 
@@ -123,37 +136,79 @@ mod timeout_tests {
     struct TypedUsageFailureProvider;
     #[async_trait::async_trait]
     impl LlmProvider for TypedUsageFailureProvider {
-        fn name(&self) -> &'static str { "typed-usage-failure" }
-        async fn chat(&self, _: ChatRequest) -> anyhow::Result<ChatResponse> { anyhow::bail!("不得兼容回退") }
-        async fn stream(&self, _: ChatRequest, _: tokio::sync::mpsc::UnboundedSender<StreamDelta>) -> anyhow::Result<ChatResponse> {
-            Err(anyhow::anyhow!("isolated provider-side receipt failure").context(crate::tools::ModelUsageCommitUnconfirmed))
+        fn name(&self) -> &'static str {
+            "typed-usage-failure"
+        }
+        async fn chat(&self, _: ChatRequest) -> anyhow::Result<ChatResponse> {
+            anyhow::bail!("不得兼容回退")
+        }
+        async fn stream(
+            &self,
+            _: ChatRequest,
+            _: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+        ) -> anyhow::Result<ChatResponse> {
+            Err(anyhow::anyhow!("isolated provider-side receipt failure")
+                .context(crate::tools::ModelUsageCommitUnconfirmed))
         }
     }
 
-    struct CancelWhileReturningReceiptProvider { session: String }
+    struct CancelWhileReturningReceiptProvider {
+        session: String,
+    }
     #[async_trait::async_trait]
     impl LlmProvider for CancelWhileReturningReceiptProvider {
-        fn name(&self) -> &'static str { "cancel-with-receipt" }
-        async fn chat(&self, _: ChatRequest) -> anyhow::Result<ChatResponse> { anyhow::bail!("不得兼容回退") }
-        async fn stream(&self, _: ChatRequest, _: tokio::sync::mpsc::UnboundedSender<StreamDelta>) -> anyhow::Result<ChatResponse> {
+        fn name(&self) -> &'static str {
+            "cancel-with-receipt"
+        }
+        async fn chat(&self, _: ChatRequest) -> anyhow::Result<ChatResponse> {
+            anyhow::bail!("不得兼容回退")
+        }
+        async fn stream(
+            &self,
+            _: ChatRequest,
+            _: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+        ) -> anyhow::Result<ChatResponse> {
             crate::round_trace::request_cancel(&self.session);
             // 只在隔离替身里模拟同一poll中的同步回执解析/记账窗口，不调用网络。
             std::thread::sleep(Duration::from_millis(60));
-            Ok(ChatResponse { content: "must not deliver".into(), prompt_tokens: 7, completion_tokens: 3, ..Default::default() })
+            Ok(ChatResponse {
+                content: "must not deliver".into(),
+                prompt_tokens: 7,
+                completion_tokens: 3,
+                ..Default::default()
+            })
         }
     }
 
     #[async_trait::async_trait]
     impl LlmProvider for MeteredEmptyStreamProvider {
-        fn name(&self) -> &'static str { "metered-empty-stream" }
+        fn name(&self) -> &'static str {
+            "metered-empty-stream"
+        }
         async fn chat(&self, _request: ChatRequest) -> anyhow::Result<ChatResponse> {
             self.chats.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let content = self.fallback.ok_or_else(|| anyhow::anyhow!("fixture fallback rejected"))?;
-            Ok(ChatResponse { content: content.into(), prompt_tokens: 5, completion_tokens: 4, ..Default::default() })
+            let content = self
+                .fallback
+                .ok_or_else(|| anyhow::anyhow!("fixture fallback rejected"))?;
+            Ok(ChatResponse {
+                content: content.into(),
+                prompt_tokens: 5,
+                completion_tokens: 4,
+                ..Default::default()
+            })
         }
-        async fn stream(&self, _request: ChatRequest, _tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>) -> anyhow::Result<ChatResponse> {
-            self.streams.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(ChatResponse { prompt_tokens: 7, completion_tokens: 3, ..Default::default() })
+        async fn stream(
+            &self,
+            _request: ChatRequest,
+            _tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.streams
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ChatResponse {
+                prompt_tokens: 7,
+                completion_tokens: 3,
+                ..Default::default()
+            })
         }
     }
 
@@ -162,35 +217,70 @@ mod timeout_tests {
         blocked_usage: std::path::PathBuf,
     }
 
-    struct UncommittedToolProvider { calls: std::sync::atomic::AtomicUsize, blocked_usage: std::path::PathBuf }
+    struct UncommittedToolProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        blocked_usage: std::path::PathBuf,
+    }
     #[async_trait::async_trait]
     impl LlmProvider for UncommittedToolProvider {
-        fn name(&self) -> &'static str { "uncommitted-tool" }
-        async fn chat(&self, _: ChatRequest) -> anyhow::Result<ChatResponse> { anyhow::bail!("不能回退") }
-        async fn stream(&self, _: ChatRequest, _: tokio::sync::mpsc::UnboundedSender<StreamDelta>) -> anyhow::Result<ChatResponse> {
+        fn name(&self) -> &'static str {
+            "uncommitted-tool"
+        }
+        async fn chat(&self, _: ChatRequest) -> anyhow::Result<ChatResponse> {
+            anyhow::bail!("不能回退")
+        }
+        async fn stream(
+            &self,
+            _: ChatRequest,
+            _: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+        ) -> anyhow::Result<ChatResponse> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             std::fs::create_dir_all(&self.blocked_usage)?;
-            Ok(ChatResponse { content: r#"{"tool":"terminal","args":{"command":"echo must-not-run"}}"#.into(),
-                prompt_tokens: 7, completion_tokens: 3, ..Default::default() })
+            Ok(ChatResponse {
+                content: r#"{"tool":"terminal","args":{"command":"echo must-not-run"}}"#.into(),
+                prompt_tokens: 7,
+                completion_tokens: 3,
+                ..Default::default()
+            })
         }
     }
 
     #[async_trait::async_trait]
     impl LlmProvider for ReportUsageFailureProvider {
-        fn name(&self) -> &'static str { "report-usage-failure" }
+        fn name(&self) -> &'static str {
+            "report-usage-failure"
+        }
         async fn chat(&self, _request: ChatRequest) -> anyhow::Result<ChatResponse> {
             anyhow::bail!("用量提交未知后不得进入非流式回退")
         }
-        async fn stream(&self, _request: ChatRequest, _tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>) -> anyhow::Result<ChatResponse> {
-            let call = self.streams.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async fn stream(
+            &self,
+            _request: ChatRequest,
+            _tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+        ) -> anyhow::Result<ChatResponse> {
+            let call = self
+                .streams
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if call == 0 {
-                return Ok(ChatResponse { content: "尚待收束，非有效SyncReport".into(), prompt_tokens: 2, completion_tokens: 1, ..Default::default() });
+                return Ok(ChatResponse {
+                    content: "尚待收束，非有效SyncReport".into(),
+                    prompt_tokens: 2,
+                    completion_tokens: 1,
+                    ..Default::default()
+                });
             }
             assert_eq!(call, 1, "不得继续请求或切换候选");
             // 首回执已独立落账，保存原证据后注入下一次提交失败，不删除已知用量。
-            std::fs::rename(&self.blocked_usage, self.blocked_usage.with_extension("jsonl.confirmed"))?;
+            std::fs::rename(
+                &self.blocked_usage,
+                self.blocked_usage.with_extension("jsonl.confirmed"),
+            )?;
             std::fs::create_dir_all(&self.blocked_usage)?;
-            Ok(ChatResponse { prompt_tokens: 7, completion_tokens: 3, ..Default::default() })
+            Ok(ChatResponse {
+                prompt_tokens: 7,
+                completion_tokens: 3,
+                ..Default::default()
+            })
         }
     }
 
@@ -441,10 +531,11 @@ mod timeout_tests {
             .chat_execute_with_context_budget_outcome(
                 &def_with(),
                 "system prompt".into(),
-                vec![ChatMessage::user(format!(
-                    "目标：修复脚本。验收：npm test 必须通过。\n{}",
-                    "large-script-output ".repeat(2_000)
-                ))],
+                vec![
+                    ChatMessage::user("目标：修复脚本。验收：npm test 必须通过。"),
+                    ChatMessage::assistant("large-script-output ".repeat(2_000)),
+                    ChatMessage::user("继续核对结果"),
+                ],
                 "bounded-chat",
                 "bounded-chat",
                 crate::provider::ModelChain {
@@ -469,7 +560,42 @@ mod timeout_tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(prompt.contains("npm test 必须通过"));
-        assert!(crate::runtime::context::bound_round_context(&requests[0], &[], budget).is_ok());
+        assert!(prompt.contains("继续核对结果"));
+        assert!(prompt.contains("历史内容已裁剪"));
+        assert!(crate::runtime::context::request_chars(&requests[0], &[]).unwrap() <= budget);
+    }
+
+    #[tokio::test]
+    async fn oversized_current_request_is_never_truncated_or_sent() {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn LlmProvider> = Arc::new(BoundedPromptProvider {
+            observed: observed.clone(),
+        });
+        let runtime = runtime_with(provider.clone());
+        let result = runtime
+            .chat_execute_with_context_budget_outcome(
+                &def_with(),
+                "system prompt".into(),
+                vec![ChatMessage::user(format!(
+                    "目标：修复脚本。验收：npm test 必须通过。\n{}",
+                    "large-script-output ".repeat(2_000)
+                ))],
+                "oversized-chat",
+                "oversized-chat",
+                crate::provider::ModelChain {
+                    candidates: vec![("test".into(), provider, "test-model".into())],
+                    failover: Arc::new(FailoverState::default()),
+                },
+                false,
+                ToolScope::Chat,
+                false,
+                Some(2_400),
+                |_| {},
+            )
+            .await;
+        let error = result.expect_err("完整的当前输入放不下必须受阻");
+        assert!(error.to_string().contains("预算"), "{error:#}");
+        assert!(observed.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -479,17 +605,29 @@ mod timeout_tests {
             observed: observed.clone(),
         });
         let runtime = runtime_with(provider.clone());
-        runtime
-            .registry
-            .write_skill(&crate::types::SkillDef {
-                id: "direct-chat-check".into(),
-                name: "直接对话验收技能".into(),
-                description: "匹配直接对话请求".into(),
-                triggers: vec!["browser task".into()],
-                instructions: "DIRECT_CHAT_SKILL_BODY".into(),
-                ..Default::default()
-            })
-            .unwrap();
+        // Discovery reads existing skills. Provision a standard file in the
+        // isolated fixture even on hosts without a durable publication backend.
+        let skill = crate::types::SkillDef {
+            id: "direct-chat-check".into(),
+            name: "直接对话验收技能".into(),
+            description: "匹配直接对话请求".into(),
+            triggers: vec!["browser task".into()],
+            instructions: "DIRECT_CHAT_SKILL_BODY".into(),
+            version: 1,
+            ..Default::default()
+        };
+        let root = std::path::PathBuf::from(runtime.tools.store.root());
+        let dir = root
+            .parent()
+            .unwrap()
+            .join("entities/skills")
+            .join(&skill.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            crate::registry::render_skill_md(&skill),
+        )
+        .unwrap();
         let _ = runtime
             .chat_execute_with_context_budget_outcome(
                 &def_with(),
@@ -521,8 +659,8 @@ mod timeout_tests {
         assert!(prompt.contains("[来源：技能 direct-chat-check v1]"));
     }
 
-    #[test]
-    fn configured_round_context_budget_trims_and_records_evidence() {
+    #[tokio::test]
+    async fn configured_round_context_budget_trims_and_records_evidence() {
         let runtime = runtime_with(Arc::new(ImmediateAnswerProvider));
         let mut call = ChatMessage::assistant("");
         call.tool_calls = vec![ToolCall {
@@ -538,7 +676,7 @@ mod timeout_tests {
             ),
         );
         result.name = Some("terminal".into());
-        let mut messages = vec![
+        let messages = vec![
             ChatMessage::system("system"),
             ChatMessage::user("目标：修复并验证。验收：npm test 必须通过。"),
             call,
@@ -551,9 +689,29 @@ mod timeout_tests {
             parameters: serde_json::json!({"type": "object"}),
         }];
 
-        runtime
-            .enforce_context_budget("context-budget", &mut messages, &tools, Some(1_700))
+        let mut context =
+            crate::orchestrator::request_context::RequestContext::with_limit(Some(1_700));
+        let candidate = (
+            String::new(),
+            runtime.provider_clone(),
+            "test-model".to_owned(),
+        );
+        let prepared = context
+            .prepare(
+                None,
+                &runtime.tools,
+                "context-budget",
+                &candidate,
+                &messages,
+                &tools,
+            )
+            .await
             .unwrap();
+        assert!(
+            messages[3].content.contains(&"log ".repeat(900)),
+            "预算裁剪不能改变源记录"
+        );
+        let messages = prepared.messages;
         let measured =
             crate::runtime::context::bound_round_context(&messages, &tools, 1_700).unwrap();
         assert!(measured.retained_chars <= 1_700);
@@ -758,37 +916,100 @@ mod timeout_tests {
     #[tokio::test]
     async fn 空流回退保留两次真实用量_回退失败也不丢原回执() {
         for fallback in [Some("fallback answer"), Some(""), None] {
-            let provider = Arc::new(MeteredEmptyStreamProvider { streams: Default::default(), chats: Default::default(), fallback });
+            let provider = Arc::new(MeteredEmptyStreamProvider {
+                streams: Default::default(),
+                chats: Default::default(),
+                fallback,
+            });
             let runtime = runtime_with(provider.clone());
-            let session = runtime.tools.store.create_session("metered empty stream", "exmachina").unwrap();
+            let session = runtime
+                .tools
+                .store
+                .create_session("metered empty stream", "exmachina")
+                .unwrap();
             let chain = crate::provider::ModelChain {
                 candidates: vec![("metered".into(), provider.clone(), "fallback-model".into())],
                 failover: Arc::new(FailoverState::default()),
             };
-            let response = runtime.call_llm(&session.id, &[ChatMessage::user("hello")], &None, &chain, &[], None, &mut |_| {}).await;
+            let response = runtime
+                .call_llm(
+                    &session.id,
+                    &[ChatMessage::user("hello")],
+                    &None,
+                    &chain,
+                    &[],
+                    None,
+                    &mut |_| {},
+                )
+                .await;
             if fallback == Some("fallback answer") {
                 let (_, _, usage, model) = response.unwrap();
-                assert_eq!(usage, (5, 4)); assert_eq!(model, "fallback-model");
-            } else { assert!(response.is_err()); }
-            assert_eq!(runtime.tools.store.usage_total_checked(&session.id).unwrap(),
-                if fallback.is_some() { (12, 7, 2) } else { (7, 3, 1) });
-            assert_eq!(provider.streams.load(std::sync::atomic::Ordering::SeqCst), 1);
+                assert_eq!(usage, (5, 4));
+                assert_eq!(model, "fallback-model");
+            } else {
+                assert!(response.is_err());
+            }
+            assert_eq!(
+                runtime
+                    .tools
+                    .store
+                    .usage_total_checked(&session.id)
+                    .unwrap(),
+                if fallback.is_some() {
+                    (12, 7, 2)
+                } else {
+                    (7, 3, 1)
+                }
+            );
+            assert_eq!(
+                provider.streams.load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
             assert_eq!(provider.chats.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
     }
 
     #[tokio::test]
     async fn 空流用量提交未知即停止_不发送备用请求也不换候选() {
-        let provider = Arc::new(MeteredEmptyStreamProvider { streams: Default::default(), chats: Default::default(), fallback: Some("must not send") });
+        let provider = Arc::new(MeteredEmptyStreamProvider {
+            streams: Default::default(),
+            chats: Default::default(),
+            fallback: Some("must not send"),
+        });
         let runtime = runtime_with(provider.clone());
-        let session = runtime.tools.store.create_session("blocked usage", "exmachina").unwrap();
-        let blocked = std::path::PathBuf::from(runtime.tools.store.root()).join("usage").join(format!("{}.jsonl", session.id));
+        let session = runtime
+            .tools
+            .store
+            .create_session("blocked usage", "exmachina")
+            .unwrap();
+        let blocked = std::path::PathBuf::from(runtime.tools.store.root())
+            .join("usage")
+            .join(format!("{}.jsonl", session.id));
         std::fs::create_dir_all(&blocked).unwrap();
-        let chain = crate::provider::ModelChain { candidates: vec![("metered".into(), provider.clone(), "fallback-model".into())],
-            failover: Arc::new(FailoverState::default()) };
-        let error = runtime.call_llm(&session.id, &[ChatMessage::user("hello")], &None, &chain, &[], None, &mut |_| {}).await.unwrap_err();
-        assert!(error.is::<crate::tools::ModelUsageCommitUnconfirmed>(), "{error:#}");
-        assert_eq!(provider.streams.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let chain = crate::provider::ModelChain {
+            candidates: vec![("metered".into(), provider.clone(), "fallback-model".into())],
+            failover: Arc::new(FailoverState::default()),
+        };
+        let error = runtime
+            .call_llm(
+                &session.id,
+                &[ChatMessage::user("hello")],
+                &None,
+                &chain,
+                &[],
+                None,
+                &mut |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.is::<crate::tools::ModelUsageCommitUnconfirmed>(),
+            "{error:#}"
+        );
+        assert_eq!(
+            provider.streams.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
         assert_eq!(provider.chats.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(blocked.is_dir(), "不移走未知原证据来重建零用量");
     }
@@ -796,38 +1017,103 @@ mod timeout_tests {
     #[tokio::test]
     async fn provider携带的类型化费用错误也不能被共享引擎字符串化后换候选() {
         let runtime = runtime_with(Arc::new(ImmediateAnswerProvider));
-        let later = Arc::new(MeteredEmptyStreamProvider { streams: Default::default(), chats: Default::default(), fallback: Some("must not send") });
+        let later = Arc::new(MeteredEmptyStreamProvider {
+            streams: Default::default(),
+            chats: Default::default(),
+            fallback: Some("must not send"),
+        });
         let failover = Arc::new(FailoverState::default());
-        let chain = crate::provider::ModelChain { candidates: vec![
-            ("unconfirmed".into(), Arc::new(TypedUsageFailureProvider), "first".into()),
-            ("later".into(), later.clone(), "second".into()),
-        ], failover: failover.clone() };
-        let error = runtime.call_llm("typed-unconfirmed-fixture", &[ChatMessage::user("hello")], &None, &chain, &[], None, &mut |_| {}).await.unwrap_err();
-        assert!(error.is::<crate::tools::ModelUsageCommitUnconfirmed>(), "{error:#}");
+        let chain = crate::provider::ModelChain {
+            candidates: vec![
+                (
+                    "unconfirmed".into(),
+                    Arc::new(TypedUsageFailureProvider),
+                    "first".into(),
+                ),
+                ("later".into(), later.clone(), "second".into()),
+            ],
+            failover: failover.clone(),
+        };
+        let error = runtime
+            .call_llm(
+                "typed-unconfirmed-fixture",
+                &[ChatMessage::user("hello")],
+                &None,
+                &chain,
+                &[],
+                None,
+                &mut |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.is::<crate::tools::ModelUsageCommitUnconfirmed>(),
+            "{error:#}"
+        );
         assert_eq!(later.streams.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(later.chats.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(!failover.cooling("unconfirmed"), "宿主费用错误不是端点故障冷却证据");
+        assert!(
+            !failover.cooling("unconfirmed"),
+            "宿主费用错误不是端点故障冷却证据"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn 取消与同步回执竞争仍等原worker记账_未知错误优先且不交付正文() {
         for blocked in [false, true] {
             let runtime = runtime_with(Arc::new(ImmediateAnswerProvider));
-            let session = runtime.tools.store.create_session("cancel receipt fixture", "exmachina").unwrap();
-            let usage = std::path::PathBuf::from(runtime.tools.store.root()).join("usage").join(format!("{}.jsonl", session.id));
-            if blocked { std::fs::create_dir_all(&usage).unwrap(); }
-            let provider = Arc::new(CancelWhileReturningReceiptProvider { session: session.id.clone() });
-            let chain = crate::provider::ModelChain { candidates: vec![("original".into(), provider, "receipt-model".into())],
-                failover: Arc::new(FailoverState::default()) };
-            crate::round_trace::begin(&session.id); let mut deltas = Vec::new();
-            let error = tokio::time::timeout(Duration::from_secs(3), runtime.call_llm(&session.id,
-                &[ChatMessage::user("hello")], &None, &chain, &[], None, &mut |delta| deltas.push(delta))).await.unwrap().unwrap_err();
+            let session = runtime
+                .tools
+                .store
+                .create_session("cancel receipt fixture", "exmachina")
+                .unwrap();
+            let usage = std::path::PathBuf::from(runtime.tools.store.root())
+                .join("usage")
+                .join(format!("{}.jsonl", session.id));
+            if blocked {
+                std::fs::create_dir_all(&usage).unwrap();
+            }
+            let provider = Arc::new(CancelWhileReturningReceiptProvider {
+                session: session.id.clone(),
+            });
+            let chain = crate::provider::ModelChain {
+                candidates: vec![("original".into(), provider, "receipt-model".into())],
+                failover: Arc::new(FailoverState::default()),
+            };
+            crate::round_trace::begin(&session.id);
+            let mut deltas = Vec::new();
+            let error = tokio::time::timeout(
+                Duration::from_secs(3),
+                runtime.call_llm(
+                    &session.id,
+                    &[ChatMessage::user("hello")],
+                    &None,
+                    &chain,
+                    &[],
+                    None,
+                    &mut |delta| deltas.push(delta),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
             assert!(deltas.is_empty());
             if blocked {
-                assert!(error.is::<crate::tools::ModelUsageCommitUnconfirmed>(), "{error:#}"); assert!(usage.is_dir());
+                assert!(
+                    error.is::<crate::tools::ModelUsageCommitUnconfirmed>(),
+                    "{error:#}"
+                );
+                assert!(usage.is_dir());
             } else {
                 assert!(!error.is::<crate::tools::ModelUsageCommitUnconfirmed>());
-                assert_eq!(runtime.tools.store.usage_total_checked(&session.id).unwrap(), (7, 3, 1));
+                assert_eq!(
+                    runtime
+                        .tools
+                        .store
+                        .usage_total_checked(&session.id)
+                        .unwrap(),
+                    (7, 3, 1)
+                );
             }
             crate::round_trace::end(&session.id);
         }
@@ -836,89 +1122,255 @@ mod timeout_tests {
     #[tokio::test]
     async fn 普通流非让出式迟到回执先记真实用量_空流也不继续回退() {
         for empty in [false, true] {
-            let provider = Arc::new(NonYieldingReceiptProvider { empty, chats: Default::default() });
-            let runtime = runtime_with(provider.clone()); let session = runtime.tools.store.create_session("late receipt", "exmachina").unwrap();
-            let chain = crate::provider::ModelChain { candidates: vec![("late".into(), provider.clone(), "late-model".into())],
-                failover: Arc::new(FailoverState::default()) };
+            let provider = Arc::new(NonYieldingReceiptProvider {
+                empty,
+                chats: Default::default(),
+            });
+            let runtime = runtime_with(provider.clone());
+            let session = runtime
+                .tools
+                .store
+                .create_session("late receipt", "exmachina")
+                .unwrap();
+            let chain = crate::provider::ModelChain {
+                candidates: vec![("late".into(), provider.clone(), "late-model".into())],
+                failover: Arc::new(FailoverState::default()),
+            };
             let mut deltas = Vec::new();
-            let error = runtime.call_llm(&session.id, &[ChatMessage::user("hello")], &None, &chain, &[],
-                Some(std::time::Instant::now() + Duration::from_millis(30)), &mut |delta| deltas.push(delta)).await.unwrap_err();
-            assert!(error.to_string().contains("截止"), "{error:#}"); assert!(deltas.is_empty());
-            assert_eq!(runtime.tools.store.usage_total_checked(&session.id).unwrap(), (7, 3, 1));
+            let error = runtime
+                .call_llm(
+                    &session.id,
+                    &[ChatMessage::user("hello")],
+                    &None,
+                    &chain,
+                    &[],
+                    Some(std::time::Instant::now() + Duration::from_millis(30)),
+                    &mut |delta| deltas.push(delta),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("截止"), "{error:#}");
+            assert!(deltas.is_empty());
+            assert_eq!(
+                runtime
+                    .tools
+                    .store
+                    .usage_total_checked(&session.id)
+                    .unwrap(),
+                (7, 3, 1)
+            );
             assert_eq!(provider.chats.load(std::sync::atomic::Ordering::SeqCst), 0);
         }
     }
 
     #[tokio::test]
     async fn 兼容回退思考回调后旧轮次已替换_不继续正文或交付工具结果且费用只记一次() {
-        let provider: Arc<dyn LlmProvider> = Arc::new(EmptyStreamProvider); let runtime = runtime_with(provider.clone());
-        let session = runtime.tools.store.create_session("fallback fence", "exmachina").unwrap();
-        let chain = crate::provider::ModelChain { candidates: vec![("empty".into(), provider, "fallback-model".into())],
-            failover: Arc::new(FailoverState::default()) };
-        crate::round_trace::begin(&session.id); let original = crate::round_trace::execution_id(&session.id);
+        let provider: Arc<dyn LlmProvider> = Arc::new(EmptyStreamProvider);
+        let runtime = runtime_with(provider.clone());
+        let session = runtime
+            .tools
+            .store
+            .create_session("fallback fence", "exmachina")
+            .unwrap();
+        let chain = crate::provider::ModelChain {
+            candidates: vec![("empty".into(), provider, "fallback-model".into())],
+            failover: Arc::new(FailoverState::default()),
+        };
+        crate::round_trace::begin(&session.id);
+        let original = crate::round_trace::execution_id(&session.id);
         let mut deltas = Vec::new();
-        let result = runtime.call_llm(&session.id, &[ChatMessage::user("hello")], &None, &chain, &[], None, &mut |delta| {
-            if matches!(&delta, StreamDelta::Thinking(_)) {
-                crate::round_trace::end(&session.id); crate::round_trace::begin(&session.id);
-            }
-            deltas.push(delta);
-        }).await;
+        let result = runtime
+            .call_llm(
+                &session.id,
+                &[ChatMessage::user("hello")],
+                &None,
+                &chain,
+                &[],
+                None,
+                &mut |delta| {
+                    if matches!(&delta, StreamDelta::Thinking(_)) {
+                        crate::round_trace::end(&session.id);
+                        crate::round_trace::begin(&session.id);
+                    }
+                    deltas.push(delta);
+                },
+            )
+            .await;
         assert!(result.unwrap_err().to_string().contains("原模型请求轮次"));
-        assert_ne!(crate::round_trace::execution_id(&session.id), original); assert!(!crate::round_trace::is_cancelled(&session.id));
-        assert_eq!(deltas.len(), 1); assert!(matches!(&deltas[0], StreamDelta::Thinking(_)));
-        assert_eq!(runtime.tools.store.usage_total_checked(&session.id).unwrap(), (5, 4, 1));
+        assert_ne!(crate::round_trace::execution_id(&session.id), original);
+        assert!(!crate::round_trace::is_cancelled(&session.id));
+        assert_eq!(deltas.len(), 1);
+        assert!(matches!(&deltas[0], StreamDelta::Thinking(_)));
+        assert_eq!(
+            runtime
+                .tools
+                .store
+                .usage_total_checked(&session.id)
+                .unwrap(),
+            (5, 4, 1)
+        );
         crate::round_trace::end(&session.id);
     }
 
     #[tokio::test]
     async fn 步数耗尽收束的用量提交未知不能吞成合成报告() {
         let bootstrap = runtime_with(Arc::new(ImmediateAnswerProvider));
-        let session = bootstrap.tools.store.create_session("report usage fixture", "exmachina").unwrap();
-        let provider = Arc::new(ReportUsageFailureProvider { streams: Default::default(),
-            blocked_usage: std::path::PathBuf::from(bootstrap.tools.store.root()).join("usage").join(format!("{}.jsonl", session.id)) });
-        let runtime = AgentRuntime::new(bootstrap.registry.clone(), provider.clone(), bootstrap.tools.clone(), "fixture-model");
-        let mut order = order_with(60_000); order.constraints.max_steps = 1;
-        let chain = crate::provider::ModelChain { candidates: vec![("fixture".into(), provider.clone(), "fixture-model".into())],
-            failover: Arc::new(FailoverState::default()) };
-        let error = runtime.execute(&def_with(), &order, chain, &session.id, &session.id, false, ToolScope::Chat, |_| {}).await.unwrap_err();
-        assert!(error.is::<crate::tools::ModelUsageCommitUnconfirmed>(), "{error:#}");
-        assert_eq!(provider.streams.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let session = bootstrap
+            .tools
+            .store
+            .create_session("report usage fixture", "exmachina")
+            .unwrap();
+        let provider = Arc::new(ReportUsageFailureProvider {
+            streams: Default::default(),
+            blocked_usage: std::path::PathBuf::from(bootstrap.tools.store.root())
+                .join("usage")
+                .join(format!("{}.jsonl", session.id)),
+        });
+        let runtime = AgentRuntime::new(
+            bootstrap.registry.clone(),
+            provider.clone(),
+            bootstrap.tools.clone(),
+            "fixture-model",
+        );
+        let mut order = order_with(60_000);
+        order.constraints.max_steps = 1;
+        let chain = crate::provider::ModelChain {
+            candidates: vec![("fixture".into(), provider.clone(), "fixture-model".into())],
+            failover: Arc::new(FailoverState::default()),
+        };
+        let error = runtime
+            .execute(
+                &def_with(),
+                &order,
+                chain,
+                &session.id,
+                &session.id,
+                false,
+                ToolScope::Chat,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.is::<crate::tools::ModelUsageCommitUnconfirmed>(),
+            "{error:#}"
+        );
+        assert_eq!(
+            provider.streams.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
         assert!(provider.blocked_usage.is_dir());
     }
 
     #[tokio::test]
     async fn 首个工具候选回执必须先独立落账_未知不执行工具或下一模型请求() {
         let bootstrap = runtime_with(Arc::new(ImmediateAnswerProvider));
-        let session = bootstrap.tools.store.create_session("receipt admission", "exmachina").unwrap();
-        let trace = bootstrap.tools.store.create_session("receipt evidence", "exmachina").unwrap();
-        let provider = Arc::new(UncommittedToolProvider { calls: Default::default(),
-            blocked_usage: std::path::PathBuf::from(bootstrap.tools.store.root()).join("usage").join(format!("{}.jsonl", trace.id)) });
-        let runtime = AgentRuntime::new(bootstrap.registry.clone(), provider.clone(), bootstrap.tools.clone(), "fixture-model");
-        let mut order = order_with(60_000); order.constraints.max_steps = 3;
-        let chain = crate::provider::ModelChain { candidates: vec![("fixture".into(), provider.clone(), "fixture-model".into())],
-            failover: Arc::new(FailoverState::default()) };
-        let error = runtime.execute(&def_with(), &order, chain, &session.id, &trace.id, false, ToolScope::Tools, |_| {}).await.unwrap_err();
-        assert!(error.is::<crate::tools::ModelUsageCommitUnconfirmed>(), "{error:#}");
+        let session = bootstrap
+            .tools
+            .store
+            .create_session("receipt admission", "exmachina")
+            .unwrap();
+        let trace = bootstrap
+            .tools
+            .store
+            .create_session("receipt evidence", "exmachina")
+            .unwrap();
+        let provider = Arc::new(UncommittedToolProvider {
+            calls: Default::default(),
+            blocked_usage: std::path::PathBuf::from(bootstrap.tools.store.root())
+                .join("usage")
+                .join(format!("{}.jsonl", trace.id)),
+        });
+        let runtime = AgentRuntime::new(
+            bootstrap.registry.clone(),
+            provider.clone(),
+            bootstrap.tools.clone(),
+            "fixture-model",
+        );
+        let mut order = order_with(60_000);
+        order.constraints.max_steps = 3;
+        let chain = crate::provider::ModelChain {
+            candidates: vec![("fixture".into(), provider.clone(), "fixture-model".into())],
+            failover: Arc::new(FailoverState::default()),
+        };
+        let error = runtime
+            .execute(
+                &def_with(),
+                &order,
+                chain,
+                &session.id,
+                &trace.id,
+                false,
+                ToolScope::Tools,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.is::<crate::tools::ModelUsageCommitUnconfirmed>(),
+            "{error:#}"
+        );
         assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(crate::round_trace::tool_count(&trace.id), 0);
-        assert_eq!(runtime.tools.store.usage_total_checked(&session.id).unwrap(), (0, 0, 0));
+        assert_eq!(
+            runtime
+                .tools
+                .store
+                .usage_total_checked(&session.id)
+                .unwrap(),
+            (0, 0, 0)
+        );
         assert!(runtime.tools.store.usage_total_checked(&trace.id).is_err());
     }
 
     #[tokio::test]
     async fn 相邻模型回执按真实档案分别落账_返回前已提交且调用者不重复累记() {
         let runtime = runtime_with(Arc::new(ImmediateAnswerProvider));
-        let session = runtime.tools.store.create_session("per response accounting", "exmachina").unwrap();
-        for (profile, model) in [("first-profile", "first-model"), ("second-profile", "second-model")] {
-            let chain = crate::provider::ModelChain { candidates: vec![(profile.into(), Arc::new(ImmediateAnswerProvider), model.into())],
-                failover: Arc::new(FailoverState::default()) };
-            runtime.call_llm(&session.id, &[ChatMessage::user("hello")], &None, &chain, &[], None, &mut |_| {}).await.unwrap();
+        let session = runtime
+            .tools
+            .store
+            .create_session("per response accounting", "exmachina")
+            .unwrap();
+        for (profile, model) in [
+            ("first-profile", "first-model"),
+            ("second-profile", "second-model"),
+        ] {
+            let chain = crate::provider::ModelChain {
+                candidates: vec![(
+                    profile.into(),
+                    Arc::new(ImmediateAnswerProvider),
+                    model.into(),
+                )],
+                failover: Arc::new(FailoverState::default()),
+            };
+            runtime
+                .call_llm(
+                    &session.id,
+                    &[ChatMessage::user("hello")],
+                    &None,
+                    &chain,
+                    &[],
+                    None,
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
         }
         let db = crate::fsdb::FsDb::open(runtime.tools.store.root()).unwrap();
-        let rows: Vec<serde_json::Value> = db.read_lines_complete_bounded("usage", &session.id, 64 * 1024).unwrap();
-        assert_eq!(rows.len(), 2); assert_eq!(rows[0]["model"], "first-profile/first-model");
+        let rows: Vec<serde_json::Value> = db
+            .read_lines_complete_bounded("usage", &session.id, 64 * 1024)
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["model"], "first-profile/first-model");
         assert_eq!(rows[1]["model"], "second-profile/second-model");
-        assert_eq!(runtime.tools.store.usage_total_checked(&session.id).unwrap(), (6, 4, 2));
+        assert_eq!(
+            runtime
+                .tools
+                .store
+                .usage_total_checked(&session.id)
+                .unwrap(),
+            (6, 4, 2)
+        );
     }
 
     #[tokio::test]
@@ -1840,17 +2292,24 @@ mod tool_loop_tests {
             failover: Arc::new(FailoverState::default()),
         };
         std::fs::create_dir_all(fixture.project().join("output")).unwrap();
-        std::fs::write(fixture.project().join("output/report.txt"), b"verified local output").unwrap();
-        let source = runtime.tools.store.create_session_in("usage child", "exmachina", Some(fixture.project().display().to_string())).unwrap();
+        std::fs::write(
+            fixture.project().join("output/report.txt"),
+            b"verified local output",
+        )
+        .unwrap();
+        let source = runtime
+            .tools
+            .store
+            .create_session_in(
+                "usage child",
+                "exmachina",
+                Some(fixture.project().display().to_string()),
+            )
+            .unwrap();
         runtime
             .tools
             .store
-            .outbox_push(
-                &source.id,
-                "file",
-                "output/report.txt",
-                "verified output",
-            )
+            .outbox_push(&source.id, "file", "output/report.txt", "verified output")
             .unwrap();
         let report = runtime
             .execute(
@@ -2003,7 +2462,8 @@ mod tool_loop_tests {
                 false,
                 ToolScope::Computer,
             )
-            .await;
+            .await
+            .unwrap();
         let (ok_fb, fail_fb) = (&feedbacks[0].0, &feedbacks[1].0);
         assert!(
             ok_fb.contains("〔回执 model-call-check〕"),
@@ -2766,7 +3226,8 @@ mod tool_loop_tests {
                 false,
                 ToolScope::Computer,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(first_calls.load(Ordering::SeqCst), 1);
         assert_eq!(second_calls.load(Ordering::SeqCst), 0);
         assert!(feedback[1].0.contains("已被用户停止"));
@@ -3456,7 +3917,9 @@ mod meta_reflect_tests {
             "reflect-mock"
         }
         async fn chat(&self, req: ChatRequest) -> anyhow::Result<crate::provider::ChatResponse> {
-            self.state.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.state
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.state.fail.load(std::sync::atomic::Ordering::SeqCst) {
                 anyhow::bail!("反思通道不可用");
             }
@@ -3473,11 +3936,13 @@ mod meta_reflect_tests {
                 "工具循环正常回复".to_string()
             };
             if let Some(session) = self.state.replace_round.lock().unwrap().take() {
-                crate::round_trace::end(&session); crate::round_trace::begin(&session);
+                crate::round_trace::end(&session);
+                crate::round_trace::begin(&session);
             }
             Ok(crate::provider::ChatResponse {
                 content,
-                prompt_tokens: 7, completion_tokens: 3,
+                prompt_tokens: 7,
+                completion_tokens: 3,
                 ..Default::default()
             })
         }
@@ -3587,7 +4052,8 @@ mod meta_reflect_tests {
         crate::round_trace::begin("s-reflect-2");
         let hint = rt
             .meta_reflect("s-reflect-2", &2, &["terminal".into()])
-            .await.unwrap();
+            .await
+            .unwrap();
         assert!(hint.is_none(), "continue 不注入");
         let evts = rt.tools.store.list_events("s-reflect-2").unwrap();
         assert!(
@@ -3607,7 +4073,8 @@ mod meta_reflect_tests {
         crate::round_trace::begin("s-reflect-3");
         let hint = rt
             .meta_reflect("s-reflect-3", &2, &["terminal".into()])
-            .await.unwrap();
+            .await
+            .unwrap();
         assert!(hint.is_none(), "失败降级为 None");
         crate::round_trace::end("s-reflect-3");
         let _ = std::fs::remove_dir_all(&base);
@@ -3638,33 +4105,77 @@ mod meta_reflect_tests {
     #[tokio::test]
     async fn 反思回执独立结算到证据会话_未知不得降级为继续() {
         let (rt, base, state) = reflect_runtime("replan");
-        let session = "s-reflect-usage-root"; let trace = "s-reflect-usage-child";
+        let session = "s-reflect-usage-root";
+        let trace = "s-reflect-usage-child";
         crate::round_trace::begin(session);
-        let hint = crate::context_pruning::execution::scope("agent", session, trace,
-            rt.meta_reflect(session, &2, &["terminal".into()])).await.unwrap();
+        let hint = crate::context_pruning::execution::scope(
+            "agent",
+            session,
+            trace,
+            rt.meta_reflect(session, &2, &["terminal".into()]),
+        )
+        .await
+        .unwrap();
         assert!(hint.is_some());
-        assert_eq!(rt.tools.store.usage_total_checked(session).unwrap(), (0, 0, 0));
-        assert_eq!(rt.tools.store.usage_total_checked(trace).unwrap(), (7, 3, 1));
+        assert_eq!(
+            rt.tools.store.usage_total_checked(session).unwrap(),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            rt.tools.store.usage_total_checked(trace).unwrap(),
+            (7, 3, 1)
+        );
         let blocked = base.join("data/usage/s-reflect-unknown-child.jsonl");
         std::fs::create_dir_all(&blocked).unwrap();
-        let error = crate::context_pruning::execution::scope("agent", session, "s-reflect-unknown-child",
-            rt.meta_reflect(session, &2, &["terminal".into()])).await.unwrap_err();
-        assert!(error.is::<crate::tools::ModelUsageCommitUnconfirmed>(), "{error:#}");
+        let error = crate::context_pruning::execution::scope(
+            "agent",
+            session,
+            "s-reflect-unknown-child",
+            rt.meta_reflect(session, &2, &["terminal".into()]),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.is::<crate::tools::ModelUsageCommitUnconfirmed>(),
+            "{error:#}"
+        );
         assert_eq!(state.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert_eq!(rt.tools.store.list_events(session).unwrap().iter().filter(|event| event["payload"]["type"] == "meta.reflect").count(), 1);
+        assert_eq!(
+            rt.tools
+                .store
+                .list_events(session)
+                .unwrap()
+                .iter()
+                .filter(|event| event["payload"]["type"] == "meta.reflect")
+                .count(),
+            1
+        );
         crate::round_trace::end(session);
         let _ = std::fs::remove_dir_all(base);
     }
 
     #[tokio::test]
     async fn 反思迟到旧轮次先记费用_不发布策略也不吞为可继续() {
-        let (rt, base, state) = reflect_runtime("replan"); let session = "s-reflect-replaced";
+        let (rt, base, state) = reflect_runtime("replan");
+        let session = "s-reflect-replaced";
         crate::round_trace::begin(session);
         *state.replace_round.lock().unwrap() = Some(session.into());
-        let error = rt.meta_reflect(session, &2, &["terminal".into()]).await.unwrap_err();
+        let error = rt
+            .meta_reflect(session, &2, &["terminal".into()])
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("原模型请求轮次"), "{error:#}");
-        assert_eq!(rt.tools.store.usage_total_checked(session).unwrap(), (7, 3, 1));
-        assert!(!rt.tools.store.list_events(session).unwrap().iter().any(|event| event["payload"]["type"] == "meta.reflect"));
+        assert_eq!(
+            rt.tools.store.usage_total_checked(session).unwrap(),
+            (7, 3, 1)
+        );
+        assert!(!rt
+            .tools
+            .store
+            .list_events(session)
+            .unwrap()
+            .iter()
+            .any(|event| event["payload"]["type"] == "meta.reflect"));
         crate::round_trace::end(session);
         let _ = std::fs::remove_dir_all(base);
     }

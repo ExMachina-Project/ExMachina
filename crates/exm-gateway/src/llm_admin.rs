@@ -117,7 +117,10 @@ pub struct ModelEntryBody {
     #[serde(default)]
     pub auto_eligible: Option<bool>,
     /// 省略沿用该档案同名模型的旧策略；显式继承清除，null 不代表保留。
-    #[serde(default, deserialize_with = "exm_core::config::deserialize_compaction_trigger")]
+    #[serde(
+        default,
+        deserialize_with = "exm_core::config::deserialize_compaction_trigger"
+    )]
     pub compaction_trigger: Option<CompactionTrigger>,
 }
 
@@ -133,13 +136,18 @@ pub enum ApiKeyEntry {
 
 fn profile_revision_matches(existing: Option<&LlmProfile>, body: &LlmProfileBody) -> bool {
     match body.expected_revision.as_deref() {
-        Some(revision) => !revision.is_empty()
-            && existing.is_some_and(|profile| profile.revision == revision),
+        Some(revision) => {
+            !revision.is_empty() && existing.is_some_and(|profile| profile.revision == revision)
+        }
         None => {
             // 旧客户端省略新字段仍可局部更新；不能借此为显式策略重签读取基线。
-            !existing.is_some_and(|_| body.models.as_ref().is_some_and(|models| {
-                models.iter().any(|model| model.compaction_trigger.is_some())
-            }))
+            !existing.is_some_and(|_| {
+                body.models.as_ref().is_some_and(|models| {
+                    models
+                        .iter()
+                        .any(|model| model.compaction_trigger.is_some())
+                })
+            })
         }
     }
 }
@@ -156,21 +164,33 @@ fn validate_model_input(models: Option<&[ModelEntryBody]>) -> Result<(), &'stati
 fn config_write_error(error: anyhow::Error) -> axum::response::Response {
     if let Some(device) = error.downcast_ref::<exm_core::device::DeviceError>() {
         if device.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed {
-            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
-                "ok":false,"code":"device_commit_unconfirmed","requestId":device.request_id,
-                "commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
-                "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"
-            }))).into_response();
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ok":false,"code":"device_commit_unconfirmed","requestId":device.request_id,
+                    "commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
+                    "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"
+                })),
+            )
+                .into_response();
         }
     }
     if error.is::<exm_core::ConfigRevisionConflict>() {
-        return (StatusCode::CONFLICT, Json(json!({
-            "ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
-            "replayAllowed":false,"retryAutomatically":false,
-            "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"
-        }))).into_response();
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+                "replayAllowed":false,"retryAutomatically":false,
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"
+            })),
+        )
+            .into_response();
     }
-    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":error.to_string()}))).into_response()
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"error":error.to_string()})),
+    )
+        .into_response()
 }
 
 fn resolve_profile_input(existing: Option<&LlmProfile>, v: &LlmProfileBody) -> LlmProfile {
@@ -283,7 +303,12 @@ fn resolve_profile_input(existing: Option<&LlmProfile>, v: &LlmProfileBody) -> L
         models.insert(
             0,
             existing
-                .and_then(|profile| profile.models.iter().find(|model| model.model == model_name))
+                .and_then(|profile| {
+                    profile
+                        .models
+                        .iter()
+                        .find(|model| model.model == model_name)
+                })
                 .cloned()
                 .unwrap_or_else(|| ModelEntry {
                     model: model_name.clone(),
@@ -341,11 +366,15 @@ pub async fn save_profile(
         return config_write_error(error);
     }
     if !profile_revision_matches(existing, &b) {
-        return (StatusCode::CONFLICT, Json(json!({
-            "ok":false,"code":"llm_profile_revision_conflict",
-            "commitUnconfirmed":false,"replayAllowed":false,"retryAutomatically":false,
-            "error":"档案读取版本缺失或已变化；未写入，请显式重读后重新确认"
-        }))).into_response();
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok":false,"code":"llm_profile_revision_conflict",
+                "commitUnconfirmed":false,"replayAllowed":false,"retryAutomatically":false,
+                "error":"档案读取版本缺失或已变化；未写入，请显式重读后重新确认"
+            })),
+        )
+            .into_response();
     }
     if let Err(error) = validate_model_input(b.models.as_deref()) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response();
@@ -371,12 +400,20 @@ pub async fn save_profile(
     if let Err(error) = exm_core::config::validate_compaction_models(&profile.models) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response();
     }
-    if profile.models.iter().any(|model| model.compaction_trigger.is_some_and(|trigger| !trigger.is_inherit())) {
-        return (StatusCode::NOT_IMPLEMENTED, Json(json!({
-            "code":"compaction_trigger_unavailable",
-            "error":"逐模型触发的计数、发布与预算运行时尚未就绪，未保存覆盖",
-            "retryAutomatically":false
-        }))).into_response();
+    if profile.models.iter().any(|model| {
+        model
+            .compaction_trigger
+            .is_some_and(|trigger| !trigger.is_inherit())
+    }) {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "code":"compaction_trigger_unavailable",
+                "error":"逐模型触发的计数、发布与预算运行时尚未就绪，未保存覆盖",
+                "retryAutomatically":false
+            })),
+        )
+            .into_response();
     }
     if profile.models.len() > 1000
         || profile.models.iter().any(|m| {
@@ -422,10 +459,16 @@ pub async fn save_profile(
     cfg.use_mock = cfg.use_mock || exm_core::config::mock_enabled_from_env();
     match st.core.apply_config_snapshot_if_current(&expected, cfg) {
         Ok(committed) => {
-            let saved = committed.llm_profiles.iter().find(|saved| saved.id == profile.id)
+            let saved = committed
+                .llm_profiles
+                .iter()
+                .find(|saved| saved.id == profile.id)
                 .expect("本次配置发布保留了已验证的档案");
-            Json(json!({ "ok": true, "id": saved.id, "mock": committed.use_mock,
-                "revision":saved.revision })).into_response()
+            Json(
+                json!({ "ok": true, "id": saved.id, "mock": committed.use_mock,
+                "revision":saved.revision }),
+            )
+            .into_response()
         }
         Err(error) => config_write_error(error),
     }

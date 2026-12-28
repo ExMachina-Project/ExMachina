@@ -352,15 +352,25 @@ pub(crate) struct PartialTools {
 #[derive(Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PartialContextPruningLimits {
-    max_candidates: Option<usize>, max_calls: Option<u32>, timeout_ms: Option<u64>,
-    max_input_chars: Option<usize>, max_output_tokens: Option<u32>, cooldown_ms: Option<u64>,
+    max_candidates: Option<usize>,
+    max_calls: Option<u32>,
+    timeout_ms: Option<u64>,
+    max_input_chars: Option<usize>,
+    max_output_tokens: Option<u32>,
+    cooldown_ms: Option<u64>,
 }
 impl PartialContextPruningLimits {
-    fn merge(self, current: &exm_core::config::ContextPruningLimits) -> exm_core::config::ContextPruningLimits {
+    fn merge(
+        self,
+        current: &exm_core::config::ContextPruningLimits,
+    ) -> exm_core::config::ContextPruningLimits {
         exm_core::config::ContextPruningLimits {
-            max_candidates: self.max_candidates.unwrap_or(current.max_candidates), max_calls: self.max_calls.unwrap_or(current.max_calls),
-            timeout_ms: self.timeout_ms.unwrap_or(current.timeout_ms), max_input_chars: self.max_input_chars.unwrap_or(current.max_input_chars),
-            max_output_tokens: self.max_output_tokens.unwrap_or(current.max_output_tokens), cooldown_ms: self.cooldown_ms.unwrap_or(current.cooldown_ms),
+            max_candidates: self.max_candidates.unwrap_or(current.max_candidates),
+            max_calls: self.max_calls.unwrap_or(current.max_calls),
+            timeout_ms: self.timeout_ms.unwrap_or(current.timeout_ms),
+            max_input_chars: self.max_input_chars.unwrap_or(current.max_input_chars),
+            max_output_tokens: self.max_output_tokens.unwrap_or(current.max_output_tokens),
+            cooldown_ms: self.cooldown_ms.unwrap_or(current.cooldown_ms),
         }
     }
 }
@@ -369,15 +379,26 @@ impl PartialContextPruningLimits {
 #[derive(Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PartialInstructionMemoryLimits {
-    max_entries: Option<usize>, max_entry_chars: Option<usize>, max_total_chars: Option<usize>,
-    max_input_chars: Option<usize>, max_calls: Option<u32>, timeout_ms: Option<u64>, max_output_tokens: Option<u32>,
+    max_entries: Option<usize>,
+    max_entry_chars: Option<usize>,
+    max_total_chars: Option<usize>,
+    max_input_chars: Option<usize>,
+    max_calls: Option<u32>,
+    timeout_ms: Option<u64>,
+    max_output_tokens: Option<u32>,
 }
 impl PartialInstructionMemoryLimits {
-    fn merge(self, current: &exm_core::config::InstructionMemoryLimits) -> exm_core::config::InstructionMemoryLimits {
+    fn merge(
+        self,
+        current: &exm_core::config::InstructionMemoryLimits,
+    ) -> exm_core::config::InstructionMemoryLimits {
         exm_core::config::InstructionMemoryLimits {
-            max_entries: self.max_entries.unwrap_or(current.max_entries), max_entry_chars: self.max_entry_chars.unwrap_or(current.max_entry_chars),
-            max_total_chars: self.max_total_chars.unwrap_or(current.max_total_chars), max_input_chars: self.max_input_chars.unwrap_or(current.max_input_chars),
-            max_calls: self.max_calls.unwrap_or(current.max_calls), timeout_ms: self.timeout_ms.unwrap_or(current.timeout_ms),
+            max_entries: self.max_entries.unwrap_or(current.max_entries),
+            max_entry_chars: self.max_entry_chars.unwrap_or(current.max_entry_chars),
+            max_total_chars: self.max_total_chars.unwrap_or(current.max_total_chars),
+            max_input_chars: self.max_input_chars.unwrap_or(current.max_input_chars),
+            max_calls: self.max_calls.unwrap_or(current.max_calls),
+            timeout_ms: self.timeout_ms.unwrap_or(current.timeout_ms),
             max_output_tokens: self.max_output_tokens.unwrap_or(current.max_output_tokens),
         }
     }
@@ -611,7 +632,11 @@ pub(crate) async fn put_config(
 }
 
 /// 合并与提交共享原入站快照；不在锁竞争后用新配置为旧授权重新签名。
-async fn put_config_from_snapshot(st: AppState, body: ConfigBody, current: Arc<ExmConfig>) -> axum::response::Response {
+async fn put_config_from_snapshot(
+    st: AppState,
+    body: ConfigBody,
+    current: Arc<ExmConfig>,
+) -> axum::response::Response {
     let partial = body.llm.unwrap_or(PartialLlm {
         base_url: None,
         api_key: None,
@@ -1104,7 +1129,11 @@ async fn put_config_from_snapshot(st: AppState, body: ConfigBody, current: Arc<E
     next.use_mock = st.core.is_mock() || exm_core::config::mock_enabled_from_env();
     // 在修改运行期密钥池或档案前拒绝冲突，不能出现保存失败但旧有效配置已被局部改写。
     if let Err(error) = next.experiments.validate_context_policy() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"code":"context_policy_invalid","error":error.to_string()}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"code":"context_policy_invalid","error":error.to_string()})),
+        )
+            .into_response();
     }
     // 设置页对 llm 的修改同步回生效档案（避免档案切换时被旧值回退）。
     // Key 池污染修复：运行时池可能是「activate 时池空补主 Key」的产物（Key 轮换需要

@@ -431,7 +431,10 @@ pub(crate) fn dequeue_next_batch_for(session_id: &str, expected_batch: &str) -> 
     let state = q.get_mut(session_id)?;
     let task_ids = {
         let batch = state.batch.as_ref()?;
-        if batch.batch_id != expected_batch || !batch_is_active_status(&batch.status) || batch.stop_requested {
+        if batch.batch_id != expected_batch
+            || !batch_is_active_status(&batch.status)
+            || batch.stop_requested
+        {
             return None;
         }
         batch.task_ids.clone()
@@ -563,13 +566,24 @@ pub fn dequeue_next(session_id: &str) -> Option<QueuedTask> {
     let state = q.get_mut(session_id)?;
     // 普通轮次的收束钩子与显式run命令可能并发。它不能抢占专属批次，
     // 也不能在blocked/stopped之后以旧的单条自动执行口径绕过恢复授权。
-    if state.batch.as_ref().is_some_and(|batch| batch.status != "done") { return None; }
-    let protected = state.batch.as_ref().map(|batch| batch.task_ids.as_slice()).unwrap_or_default();
-    let slot = state
-        .items
-        .iter_mut()
-        .find(|t| t.status == "queued" && t.run_mode == "queued" && t.spawn_id.is_empty()
-            && !protected.iter().any(|id| id == &t.id))?;
+    if state
+        .batch
+        .as_ref()
+        .is_some_and(|batch| batch.status != "done")
+    {
+        return None;
+    }
+    let protected = state
+        .batch
+        .as_ref()
+        .map(|batch| batch.task_ids.as_slice())
+        .unwrap_or_default();
+    let slot = state.items.iter_mut().find(|t| {
+        t.status == "queued"
+            && t.run_mode == "queued"
+            && t.spawn_id.is_empty()
+            && !protected.iter().any(|id| id == &t.id)
+    })?;
     slot.status = "running".into();
     slot.revision += 1;
     Some(slot.clone())
@@ -1365,7 +1379,10 @@ mod tests {
         assert_eq!(get(sid, &second).unwrap().status, "queued");
         assert!(dequeue_next_batch(sid).is_none());
         enqueue(sid, "授权后新增，仍须单独授权", "queued", "").unwrap();
-        assert!(dequeue_next(sid).is_none(), "普通轮次收束不能绕过阻塞批次的恢复授权");
+        assert!(
+            dequeue_next(sid).is_none(),
+            "普通轮次收束不能绕过阻塞批次的恢复授权"
+        );
         clear(sid);
     }
 
@@ -1381,7 +1398,10 @@ mod tests {
         assert_ne!(old.batch_id, current.batch_id);
         assert!(dequeue_next_batch_for(&sid, &old.batch_id).is_none());
         assert_eq!(get(&sid, &task).unwrap().status, "queued");
-        assert_eq!(dequeue_next_batch_for(&sid, &current.batch_id).unwrap().id, task);
+        assert_eq!(
+            dequeue_next_batch_for(&sid, &current.batch_id).unwrap().id,
+            task
+        );
         clear(&sid);
     }
 }

@@ -73,6 +73,10 @@
 .nexus-panel :is(.nexus-link-row > b, .nexus-link-row > .mono, .nexus-endpoint) { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
 .nexus-panel .nexus-topo-detail { overflow-wrap: anywhere; }
 .nexus-panel .topo-detail-head { flex-wrap: wrap; }
+.nexus-panel .topo-edge-row { flex-wrap: wrap; }
+.nexus-panel .topo-edge-row > div { flex: 1 1 100px; min-width: 0; }
+.nexus-save-error { margin-block: 10px; overflow-wrap: anywhere; }
+.group-settings-page .nexus-binding-tag { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .nexus-panel .topo-node:focus-visible .topo-node-circle { stroke-width: 4; stroke: var(--text-hi); }
 .device-panel, .device-topology { margin-top: 20px; min-width: 0; }
 .device-panel, .device-topology, .device-dialog { overflow-wrap: anywhere; }

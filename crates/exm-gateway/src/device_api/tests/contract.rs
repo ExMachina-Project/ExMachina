@@ -19,27 +19,50 @@ fn assert_failure(value: &Value, code: &str) {
 async fn device_rejections_keep_receipts_through_gateway_middleware() {
     let f = Fixture::new(true, "isolated-key");
     let workspace = f.session.workspace.as_deref().unwrap();
-    let (status, failure) = f.request("GET", "", Value::Null, None, Some(workspace)).await;
+    let (status, failure) = f
+        .request("GET", "", Value::Null, None, Some(workspace))
+        .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_failure(&failure, "device_auth_required");
     for key in ["wrong", "isolated-key "] {
-        let (status, failure) = f.request("GET", "", Value::Null, Some(key), Some(workspace)).await;
+        let (status, failure) = f
+            .request("GET", "", Value::Null, Some(key), Some(workspace))
+            .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_failure(&failure, "device_auth_required");
     }
-    let response = f.app.clone().oneshot(Request::get(ROOT)
-        .header("authorization", "Bearer isolated-key")
-        .header("x-exm-workspace", workspace).body(Body::empty()).unwrap()).await.unwrap();
+    let response = f
+        .app
+        .clone()
+        .oneshot(
+            Request::get(ROOT)
+                .header("authorization", "Bearer isolated-key")
+                .header("x-exm-workspace", workspace)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let (status, failure) = f.request("GET", "", Value::Null, Some("isolated-key"), None).await;
+    let (status, failure) = f
+        .request("GET", "", Value::Null, Some("isolated-key"), None)
+        .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_failure(&failure, "invalid_request");
 
     for (content_type, data, expected) in [
         ("text/plain", "{}".to_string(), StatusCode::BAD_REQUEST),
         ("application/json", "{".to_string(), StatusCode::BAD_REQUEST),
-        ("application/json", "{}".to_string(), StatusCode::BAD_REQUEST),
-        ("application/json", " ".repeat(16 * 1024 + 1), StatusCode::PAYLOAD_TOO_LARGE),
+        (
+            "application/json",
+            "{}".to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "application/json",
+            " ".repeat(16 * 1024 + 1),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
     ] {
         let request = Request::post(format!("{ROOT}/discover"))
             .header("content-type", content_type)
@@ -50,13 +73,19 @@ async fn device_rejections_keep_receipts_through_gateway_middleware() {
         let response = f.app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), expected);
         let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
-        let code = if expected == StatusCode::PAYLOAD_TOO_LARGE { "limit_exceeded" } else { "invalid_request" };
+        let code = if expected == StatusCode::PAYLOAD_TOO_LARGE {
+            "limit_exceeded"
+        } else {
+            "invalid_request"
+        };
         assert_failure(&serde_json::from_slice(&bytes).unwrap(), code);
     }
     assert!(f.core.devices().candidates().is_empty());
     assert!(f.core.devices().audits().is_empty());
     let f = Fixture::new(true, "");
-    let (status, failure) = f.request("GET", "", Value::Null, None, f.session.workspace.as_deref()).await;
+    let (status, failure) = f
+        .request("GET", "", Value::Null, None, f.session.workspace.as_deref())
+        .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_failure(&failure, "device_auth_required");
 }
@@ -65,7 +94,13 @@ async fn device_rejections_keep_receipts_through_gateway_middleware() {
 async fn invalid_discovery_preserves_the_last_confirmed_candidate_snapshot() {
     let f = Fixture::new(true, "isolated-key");
     let valid = json!({"transport":"bluetooth", "scope":"http-fixture", "durationSecs":1});
-    let (status, _) = f.call("POST", "/discover", json!({"request":valid,"confirmed":true})).await;
+    let (status, _) = f
+        .call(
+            "POST",
+            "/discover",
+            json!({"request":valid,"confirmed":true}),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK);
     let service = f.core.devices();
     let original = service.candidates();
@@ -90,7 +125,13 @@ async fn invalid_discovery_preserves_the_last_confirmed_candidate_snapshot() {
     }
     let mut ids = BTreeSet::new();
     for request in invalid {
-        let (status, reply) = f.call("POST", "/discover", json!({"request":request,"confirmed":true})).await;
+        let (status, reply) = f
+            .call(
+                "POST",
+                "/discover",
+                json!({"request":request,"confirmed":true}),
+            )
+            .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{request}");
         assert_failure(&reply, "invalid_request");
         assert!(ids.insert(reply["requestId"].as_str().unwrap().to_owned()));
@@ -106,14 +147,27 @@ async fn invalid_discovery_preserves_the_last_confirmed_candidate_snapshot() {
 #[tokio::test]
 async fn live_device_routes_match_published_methods_inputs_and_responses() {
     let f = Fixture::new(false, "isolated-key");
-    let response = f.app.clone().oneshot(Request::get("/api/openapi.json").body(Body::empty()).unwrap()).await.unwrap();
+    let response = f
+        .app
+        .clone()
+        .oneshot(
+            Request::get("/api/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024).await.unwrap();
+    let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap();
     let doc: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(doc, crate::openapi::generate());
     let mut actual = BTreeSet::new();
     for (path, methods) in crate::openapi::router_paths(&f.app) {
-        if !path.starts_with(ROOT) { continue; }
+        if !path.starts_with(ROOT) {
+            continue;
+        }
         let normalized = path.replace(":id", "{id}").replace(":request", "{request}");
         for method in methods {
             assert!(actual.insert((method.to_lowercase(), normalized.clone())));
@@ -122,9 +176,13 @@ async fn live_device_routes_match_published_methods_inputs_and_responses() {
     assert_eq!(actual.len(), 13);
     let mut listed = BTreeSet::new();
     for (path, item) in doc["paths"].as_object().unwrap() {
-        let Some(suffix) = path.strip_prefix(ROOT) else { continue };
+        let Some(suffix) = path.strip_prefix(ROOT) else {
+            continue;
+        };
         for (method, op) in item.as_object().unwrap() {
-            if method == "parameters" { continue; }
+            if method == "parameters" {
+                continue;
+            }
             listed.insert((method.clone(), path.clone()));
             assert_eq!(op["x-configured-auth-required"], true);
             assert_eq!(op["parameters"][0]["required"], true);
@@ -133,25 +191,42 @@ async fn live_device_routes_match_published_methods_inputs_and_responses() {
                 "/{id}/pair" | "/{id}/grants" => Some("DeviceGrantInput"),
                 "/{id}/camera-confirmation" => Some("DeviceCameraConfirmationInput"),
                 "/{id}/actions/audio-play" => Some("DeviceAudioInput"),
-                "/{id}/actions/camera-capture" | "/{id}/actions/{request}/cancel" => Some("DeviceSubjectInput"),
+                "/{id}/actions/camera-capture" | "/{id}/actions/{request}/cancel" => {
+                    Some("DeviceSubjectInput")
+                }
                 _ => None,
             };
             if let Some(name) = input {
                 assert_eq!(op["requestBody"]["required"], true);
                 let body = &op["requestBody"]["content"]["application/json"];
-                assert_eq!(body["schema"]["$ref"], format!("#/components/schemas/{name}"));
+                assert_eq!(
+                    body["schema"]["$ref"],
+                    format!("#/components/schemas/{name}")
+                );
                 let example = body["example"].clone();
                 match name {
-                    "DeviceDiscoverInput" => { serde_json::from_value::<DiscoverBody>(example).unwrap(); }
-                    "DeviceGrantInput" => { serde_json::from_value::<GrantBody>(example).unwrap(); }
-                    "DeviceCameraConfirmationInput" => { serde_json::from_value::<ConfirmBody>(example).unwrap(); }
-                    "DeviceAudioInput" => { serde_json::from_value::<AudioBody>(example).unwrap(); }
-                    _ => { serde_json::from_value::<SubjectBody>(example).unwrap(); }
+                    "DeviceDiscoverInput" => {
+                        serde_json::from_value::<DiscoverBody>(example).unwrap();
+                    }
+                    "DeviceGrantInput" => {
+                        serde_json::from_value::<GrantBody>(example).unwrap();
+                    }
+                    "DeviceCameraConfirmationInput" => {
+                        serde_json::from_value::<ConfirmBody>(example).unwrap();
+                    }
+                    "DeviceAudioInput" => {
+                        serde_json::from_value::<AudioBody>(example).unwrap();
+                    }
+                    _ => {
+                        serde_json::from_value::<SubjectBody>(example).unwrap();
+                    }
                 }
             } else {
                 assert!(op.get("requestBody").is_none(), "{path}");
             }
-            for code in ["200", "400", "401", "403", "404", "409", "413", "501", "503"] {
+            for code in [
+                "200", "400", "401", "403", "404", "409", "413", "501", "503",
+            ] {
                 let schema = &op["responses"][code]["content"]["application/json"]["schema"];
                 let name = match (code, suffix) {
                     ("200", "") => "DeviceDirectory",

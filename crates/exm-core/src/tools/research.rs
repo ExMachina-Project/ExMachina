@@ -680,6 +680,7 @@ mod research_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],
@@ -1488,6 +1489,19 @@ mod research_tool_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn 研究扇出复用共享spawn池且并发不超过统一上限() {
         let rig = rig_with_search(true);
+        // 同一调用者已为显式 spawn 绑定 CLI。研究内部只读检索仍须走原执行器，
+        // 否则下方六个真实的检索回执不会产生。
+        rig.gw
+            .registry
+            .update_agent(
+                "orch-1",
+                &crate::registry::AgentPatch {
+                    link: Some(Some("unused-cli".into())),
+                    link_mode: Some(crate::types::LinkMode::Subagent),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         rig.gw.set_research_llm(
             Arc::new(ScriptedProvider {
                 responses: vec![
@@ -1503,8 +1517,13 @@ mod research_tool_tests {
         let completed = Arc::new(AtomicUsize::new(0));
         let (active_copy, peak_copy, completed_copy) =
             (active.clone(), peak.clone(), completed.clone());
+        // 显式等到两项都已启动，不依赖 25ms 睡眠期间另一项恰好得到调度。
+        let arrivals = Arc::new(AtomicUsize::new(0));
+        let first_pair = Arc::new(tokio::sync::Barrier::new(2));
         rig.gw.set_spawn_executor(Arc::new(move |_, child, _, _| {
             let child = child.to_string();
+            let arrivals = arrivals.clone();
+            let first_pair = first_pair.clone();
             let (active, peak, completed) = (
                 active_copy.clone(),
                 peak_copy.clone(),
@@ -1513,26 +1532,59 @@ mod research_tool_tests {
             Box::pin(async move {
                 let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                if arrivals.fetch_add(1, Ordering::SeqCst) < 2 {
+                    first_pair.wait().await;
+                }
+                let result =
+                    fixture_search_call(&child, "https://example.test/source", "事实").await;
                 active.fetch_sub(1, Ordering::SeqCst);
                 completed.fetch_add(1, Ordering::SeqCst);
-                fixture_search_call(&child, "https://example.test/source", "事实").await
+                result
             })
         }));
         let session = rig.store.create_session("fanout fixture", "t").unwrap().id;
         let result = rig
             .gw
             .tool_research_report_bounded(
-                "t",
+                "orch-1",
                 &session,
                 &serde_json::json!({"topic":"bounded fanout", "depth":"deep"}),
-                std::time::Duration::from_secs(5),
+                // 此处只给并发断言设看门时限。总期限取消由下一个用例单独覆盖。
+                std::time::Duration::from_secs(30),
             )
             .await;
-        assert!(result.ok, "{}", result.error.unwrap_or_default());
         assert_eq!(completed.load(Ordering::SeqCst), 6);
         assert!(peak.load(Ordering::SeqCst) <= super::super::gateway::MAX_SPAWN_CONCURRENCY);
         assert!(peak.load(Ordering::SeqCst) > 1, "检索子任务应实际并行");
+        #[cfg(unix)]
+        assert!(result.ok, "{}", result.error.unwrap_or_default());
+        #[cfg(not(unix))]
+        {
+            // 平台尚无耐久来源证明，不能把已完成的检索和本地报告冒充成功交付。
+            assert!(!result.ok);
+            let error = result.error.unwrap();
+            assert!(
+                error.starts_with("发件箱登记失败：session_source_unsupported:"),
+                "{error}"
+            );
+            let reports = std::fs::read_dir(rig.dir.join(".exmachina/outbox"))
+                .unwrap()
+                .map(|file| file.unwrap().path())
+                .collect::<Vec<_>>();
+            assert_eq!(reports.len(), 1);
+            assert!(std::fs::read_to_string(&reports[0])
+                .unwrap()
+                .contains("https://example.test/source"));
+            assert!(!rig
+                .store
+                .list_events(&session)
+                .unwrap()
+                .iter()
+                .any(|event| matches!(
+                    event["payload"]["type"].as_str(),
+                    Some("research.finished" | "research.partial")
+                )));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

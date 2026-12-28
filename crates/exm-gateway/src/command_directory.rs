@@ -142,6 +142,10 @@ fn context_for_request(
     })
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "The HTTP boundary preserves the Axum response returned by request validation"
+)]
 async fn command_directory(
     st: &AppState,
     params: &DirectoryParams,
@@ -176,16 +180,36 @@ async fn command_directory(
         let query = context.directory_query(scope, params.include_deprecated);
         let mut directory = registry.query(&query);
         if let Ok(instructions) = st.core.instruction_memory_directory(&context) {
-            directory.entries.retain(|entry| !entry.descriptor.name.starts_with("instructions."));
-            directory.entries.extend(instructions.entries.into_iter().filter(|entry| scope.is_none_or(|scope| entry.descriptor.scope == scope)));
+            directory
+                .entries
+                .retain(|entry| !entry.descriptor.name.starts_with("instructions."));
+            directory.entries.extend(
+                instructions
+                    .entries
+                    .into_iter()
+                    .filter(|entry| scope.is_none_or(|scope| entry.descriptor.scope == scope)),
+            );
         }
         if let Ok(pruning) = st.core.context_pruning_directory(&context) {
-            directory.entries.retain(|entry| !entry.descriptor.name.starts_with("context.prune."));
-            directory.entries.extend(pruning.entries.into_iter().filter(|entry| scope.is_none_or(|scope| entry.descriptor.scope == scope)));
+            directory
+                .entries
+                .retain(|entry| !entry.descriptor.name.starts_with("context.prune."));
+            directory.entries.extend(
+                pruning
+                    .entries
+                    .into_iter()
+                    .filter(|entry| scope.is_none_or(|scope| entry.descriptor.scope == scope)),
+            );
         }
         if let Ok(peer) = st.core.peer_command_directory(&context) {
-            directory.entries.retain(|entry| !entry.descriptor.name.starts_with("peer."));
-            directory.entries.extend(peer.entries.into_iter().filter(|entry| scope.is_none_or(|scope| entry.descriptor.scope == scope)));
+            directory
+                .entries
+                .retain(|entry| !entry.descriptor.name.starts_with("peer."));
+            directory.entries.extend(
+                peer.entries
+                    .into_iter()
+                    .filter(|entry| scope.is_none_or(|scope| entry.descriptor.scope == scope)),
+            );
         }
 
         // 动态技能/插件目录每次从 Core 事实源重建；依赖失效不保留旧命令。

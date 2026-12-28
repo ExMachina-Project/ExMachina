@@ -32,6 +32,7 @@ mod knowledge_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],
@@ -68,12 +69,30 @@ mod knowledge_tool_tests {
     fn 模型用量耐久写入失败返回错误_不静默继续为已结算() {
         let rig = rig();
         let session = rig.gw.store.create_session("usage fixture", "t").unwrap();
-        rig.gw.record_usage(&session.id, 3, 2, "fixture/model").unwrap();
-        assert_eq!(rig.gw.store.usage_total_checked(&session.id).unwrap(), (3, 2, 1));
+        rig.gw
+            .record_usage(&session.id, 3, 2, "fixture/model")
+            .unwrap();
+        assert_eq!(
+            rig.gw.store.usage_total_checked(&session.id).unwrap(),
+            (3, 2, 1)
+        );
+        rig.gw
+            .record_usage(&session.id, 4, 1, "fixture/other")
+            .unwrap();
+        let reopened = Store::open(rig.gw.store.root()).unwrap();
+        assert_eq!(
+            reopened.usage_total_checked(&session.id).unwrap(),
+            (7, 3, 2)
+        );
         let blocked = rig.gw.store.create_session("blocked usage", "t").unwrap();
-        let path = std::path::PathBuf::from(rig.gw.store.root()).join("usage").join(format!("{}.jsonl", blocked.id));
+        let path = std::path::PathBuf::from(rig.gw.store.root())
+            .join("usage")
+            .join(format!("{}.jsonl", blocked.id));
         std::fs::create_dir_all(&path).unwrap();
-        let error = rig.gw.record_usage(&blocked.id, 3, 2, "fixture/model").unwrap_err();
+        let error = rig
+            .gw
+            .record_usage(&blocked.id, 3, 2, "fixture/model")
+            .unwrap_err();
         assert!(error.to_string().contains("耐久提交待核验"));
         assert!(path.is_dir(), "不得删除未知证据目录或重建为零用量");
         assert!(rig.gw.store.usage_total_checked(&blocked.id).is_err());
@@ -245,6 +264,7 @@ mod image_gen_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],
@@ -380,6 +400,7 @@ mod chart_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],
@@ -542,6 +563,7 @@ mod memory_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],
@@ -555,12 +577,22 @@ mod memory_tool_tests {
         );
         registry.set_primary("t", "orch-1").unwrap();
         registry.set_active_group("t").unwrap();
-        let mut unit = registry.agents_in_group("t").into_iter().find(|agent| agent.identifier == "orch-1").unwrap();
-        unit.identifier = "unit-1".into(); unit.name = "unit-1".into(); unit.tier = Tier::Unit;
+        let mut unit = registry
+            .agents_in_group("t")
+            .into_iter()
+            .find(|agent| agent.identifier == "orch-1")
+            .unwrap();
+        unit.identifier = "unit-1".into();
+        unit.name = "unit-1".into();
+        unit.tier = Tier::Unit;
         registry.upsert_agent("t", unit, None).unwrap();
         // 旧工具用例也使用真实的冻结会话；不存在的session不再借激活组读取或写入。
-        let mut session = store.create_session("工具夹具会话", "t").unwrap(); session.id = "test-session".into();
-        crate::fsdb::FsDb::open(dir.join("data")).unwrap().put("sessions", &session.id, &session).unwrap();
+        let mut session = store.create_session("工具夹具会话", "t").unwrap();
+        session.id = "test-session".into();
+        crate::fsdb::FsDb::open(dir.join("data"))
+            .unwrap()
+            .put("sessions", &session.id, &session)
+            .unwrap();
         let (events, _rx) = tokio::sync::broadcast::channel(64);
         let memory = Arc::new(crate::memory::MemoryStore::open(dir.join("data")).unwrap());
         let gw = ToolGateway::new(&dir, store, registry, events, SecurityConfig::default())
@@ -574,30 +606,93 @@ mod memory_tool_tests {
     async fn 图外发owner缺失时仅登记待处理且派生工具只计一次根预算() {
         use crate::memory::graph::*;
         let mut r = rig();
-        r.gw.security.tool_call_budget = crate::config::ToolCallBudget { per_turn: 4, per_session: 8, per_window: 0, window_secs: 0 };
+        r.gw.security.tool_call_budget = crate::config::ToolCallBudget {
+            per_turn: 4,
+            per_session: 8,
+            per_window: 0,
+            window_secs: 0,
+        };
         assert!(r.gw.memory_graph_egress.read().is_none());
         let root = r.gw.store.create_session("根会话", "t").unwrap();
         let child = r.gw.store.create_session("派生证据会话", "t").unwrap();
         let _binding = r.gw.bind_child_budget(&root.id, &child.id);
-        let args = serde_json::json!({"kind":"fact","title":"批准数据库来源","body":"项目A使用数据库B"});
-        let write = r.gw.execute("orch-1", &child.id, &[ToolName::MemoryWrite], ToolName::MemoryWrite, &args).await;
+        let args =
+            serde_json::json!({"kind":"fact","title":"批准数据库来源","body":"项目A使用数据库B"});
+        let write =
+            r.gw.execute(
+                "orch-1",
+                &child.id,
+                &[ToolName::MemoryWrite],
+                ToolName::MemoryWrite,
+                &args,
+            )
+            .await;
         assert!(write.ok, "{:?}", write.error);
-        assert!(write.output.contains("缺少独立材料外发/硬费用预算owner，未选择或调用模型"), "{}", write.output);
+        assert!(
+            write
+                .output
+                .contains("缺少独立材料外发/硬费用预算owner，未选择或调用模型"),
+            "{}",
+            write.output
+        );
         let budget = r.gw.tool_budget_snapshot(&root.id);
-        assert_eq!(budget["turnUsed"], 1); assert_eq!(budget["sessionUsed"], 1);
-        assert_eq!(r.gw.tool_budget_snapshot(&child.id), budget, "没有新开子预算桶");
+        assert_eq!(budget["turnUsed"], 1);
+        assert_eq!(budget["sessionUsed"], 1);
+        assert_eq!(
+            r.gw.tool_budget_snapshot(&child.id),
+            budget,
+            "没有新开子预算桶"
+        );
         struct Scope;
-        impl GraphManagementAuthority for Scope { fn can_read_domain(&self, _: &GraphDomain) -> anyhow::Result<bool> { Ok(true) } }
+        impl GraphManagementAuthority for Scope {
+            fn can_read_domain(&self, _: &GraphDomain) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+        }
         let memory = r.gw.memory.as_ref().unwrap();
-        assert_eq!(memory.graph_processing_counts(&Scope).unwrap(), GraphProcessingCounts { pending: 1, running: 0, complete: 0, failed: 0 });
+        assert_eq!(
+            memory.graph_processing_counts(&Scope).unwrap(),
+            GraphProcessingCounts {
+                pending: 1,
+                running: 0,
+                complete: 0,
+                failed: 0
+            }
+        );
         let context = GraphAgentContext::for_session(&child, Some("orch-1")).unwrap();
-        let graph = memory.graph_query_agent(&context, &GraphQuery { seeds: vec![], seed_scores: Default::default(), search: Some("项目A".into()),
-            include_inactive: false, at_ms: 100, limits: GraphQueryLimits::default() }).unwrap();
-        assert!(graph.entities.is_empty() && graph.assertions.is_empty(), "pending不伪造事实");
-        let read = r.gw.execute("orch-1", &child.id, &[ToolName::MemoryRead], ToolName::MemoryRead,
-            &serde_json::json!({"query":"数据库"})).await;
-        assert!(read.ok); assert_eq!(r.gw.tool_budget_snapshot(&root.id)["turnUsed"], 2);
-        assert_eq!(memory.graph_processing_counts(&Scope).unwrap().pending, 1, "读取不触发抽取或改变状态");
+        let graph = memory
+            .graph_query_agent(
+                &context,
+                &GraphQuery {
+                    seeds: vec![],
+                    seed_scores: Default::default(),
+                    search: Some("项目A".into()),
+                    include_inactive: false,
+                    at_ms: 100,
+                    limits: GraphQueryLimits::default(),
+                },
+            )
+            .unwrap();
+        assert!(
+            graph.entities.is_empty() && graph.assertions.is_empty(),
+            "pending不伪造事实"
+        );
+        let read =
+            r.gw.execute(
+                "orch-1",
+                &child.id,
+                &[ToolName::MemoryRead],
+                ToolName::MemoryRead,
+                &serde_json::json!({"query":"数据库"}),
+            )
+            .await;
+        assert!(read.ok);
+        assert_eq!(r.gw.tool_budget_snapshot(&root.id)["turnUsed"], 2);
+        assert_eq!(
+            memory.graph_processing_counts(&Scope).unwrap().pending,
+            1,
+            "读取不触发抽取或改变状态"
+        );
         assert_eq!(r.gw.store.usage_total(&child.id), (0, 0, 0));
     }
 
@@ -744,6 +839,7 @@ mod memory_tool_tests {
             description: "测试个体".into(),
             capabilities: vec![],
             link: None,
+            link_mode: Default::default(),
             max_steps: None,
             tools: tools.to_vec(),
             when_to_call: String::new(),
@@ -1038,15 +1134,14 @@ mod memory_tool_tests {
             &mk("redis 持久化教训", "redis 未开 AOF 重启丢数据"),
         );
         // 群体共享条目（无个体归属）：来源应标 "组:t"
-        let mut shared = crate::memory::MemoryDraft::new(crate::memory::MemoryKind::Fact, "redis 端口约定", "统一用 6379").group("t");
+        let mut shared = crate::memory::MemoryDraft::new(
+            crate::memory::MemoryKind::Fact,
+            "redis 端口约定",
+            "统一用 6379",
+        )
+        .group("t");
         shared.scope = "global".into();
-        r.gw.memory
-            .as_ref()
-            .unwrap()
-            .remember(
-                &shared,
-            )
-            .unwrap();
+        r.gw.memory.as_ref().unwrap().remember(&shared).unwrap();
 
         let out = r.gw.tool_memory_read(
             "orch-1",
@@ -1056,7 +1151,10 @@ mod memory_tool_tests {
         assert!(out.ok, "{}", out.error.unwrap_or_default());
         let text = out.output;
         assert!(text.contains("redis 部署手册"), "标题命中应排前：{text}");
-        assert!(!text.contains("redis 持久化教训"), "主智能体不是管理投影，不读取另一个体的私有来源：{text}");
+        assert!(
+            !text.contains("redis 持久化教训"),
+            "主智能体不是管理投影，不读取另一个体的私有来源：{text}"
+        );
         assert!(text.contains("redis 端口约定"), "共享来源可见：{text}");
         // 个体视角：只见自己私有 + 群体，不见他体私有
         let unit_view = r.gw.tool_memory_read(
@@ -1083,7 +1181,12 @@ mod memory_tool_tests {
             .create_group(Some("other".into()), "他组", "")
             .is_ok());
         r.gw.registry.set_active_group("other").unwrap();
-        let agent = r.gw.registry.agents_in_group("t").into_iter().find(|agent| agent.identifier == "orch-1").unwrap();
+        let agent =
+            r.gw.registry
+                .agents_in_group("t")
+                .into_iter()
+                .find(|agent| agent.identifier == "orch-1")
+                .unwrap();
         r.gw.registry.upsert_agent("other", agent, None).unwrap();
         let other = r.gw.store.create_session("其他组会话", "other").unwrap();
         let out = r.gw.tool_memory_read(
@@ -1097,7 +1200,11 @@ mod memory_tool_tests {
             out.output
         );
         // 即使激活组已切换，旧会话仍读取自己的来源。
-        let frozen = r.gw.tool_memory_read("orch-1", "test-session", &serde_json::json!({"query":"机密暗号 xyzzy"}));
+        let frozen = r.gw.tool_memory_read(
+            "orch-1",
+            "test-session",
+            &serde_json::json!({"query":"机密暗号 xyzzy"}),
+        );
         assert!(frozen.ok && frozen.output.contains("机密暗号"));
         // 新组写入只能使用其自己的会话，不能借侧栏改旧会话归属。
         let w2 = r.gw.tool_memory_write(
@@ -1180,9 +1287,19 @@ mod memory_tool_tests {
             .create_group(Some("elsewhere".into()), "他组", "")
             .is_ok());
         r.gw.registry.set_active_group("elsewhere").unwrap();
-        let agent = r.gw.registry.agents_in_group("t").into_iter().find(|agent| agent.identifier == "orch-1").unwrap();
-        r.gw.registry.upsert_agent("elsewhere", agent, None).unwrap();
-        let elsewhere = r.gw.store.create_session("其他组会话", "elsewhere").unwrap();
+        let agent =
+            r.gw.registry
+                .agents_in_group("t")
+                .into_iter()
+                .find(|agent| agent.identifier == "orch-1")
+                .unwrap();
+        r.gw.registry
+            .upsert_agent("elsewhere", agent, None)
+            .unwrap();
+        let elsewhere =
+            r.gw.store
+                .create_session("其他组会话", "elsewhere")
+                .unwrap();
         let c =
             r.gw.tool_memory_write("orch-1", &elsewhere.id, &mk("他组条目", "other 组的决策"));
         r.gw.registry.set_active_group("exmachina").unwrap();
@@ -2333,6 +2450,8 @@ mod terminal_gate_tests {
             .unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].status, "done");
+        let profiles = gateway.effective_root().join(".exmachina/browser");
+        assert_eq!(std::fs::read_dir(profiles).unwrap().count(), 0);
         let _ = gateway.close_browser_session(&records[0].child_session_id);
     }
 
@@ -3234,93 +3353,28 @@ mod terminal_gate_tests {
         );
     }
 
-    /// 动态压缩执行：装配压缩器后调用成功落库摘要；未装配时明确报错
     #[tokio::test]
-    async fn 动态压缩_装配后执行并落库() {
-        use crate::provider::{ChatRequest, LlmProvider};
-        struct OkCompacter;
-        #[async_trait::async_trait]
-        impl LlmProvider for OkCompacter {
-            fn name(&self) -> &'static str {
-                "test-compacter"
-            }
-            async fn chat(
-                &self,
-                _req: ChatRequest,
-            ) -> anyhow::Result<crate::provider::ChatResponse> {
-                Ok(crate::provider::ChatResponse {
-                    content: "目标 X 已完成；结论 Y；未决 Z".into(),
-                    reasoning: String::new(),
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    tool_calls: Vec::new(),
-                })
-            }
-            async fn stream(
-                &self,
-                _req: ChatRequest,
-                _tx: tokio::sync::mpsc::UnboundedSender<crate::provider::StreamDelta>,
-            ) -> anyhow::Result<crate::provider::ChatResponse> {
-                anyhow::bail!("测试替身不支持流式")
-            }
-        }
-
+    async fn 动态压缩_只有工具授权而无实验路由时拒绝() {
         let gw = gw_with_approval("off", 0);
-        // 造 6 条历史，keep=2 → 压 4 条
         let sid = gw.store.create_session("压缩测试", "g1").unwrap().id;
-        for i in 0..6 {
-            gw.store
-                .add_message(
-                    &sid,
-                    crate::types::MessageRole::User,
-                    None,
-                    vec![crate::types::Statement::new(
-                        crate::types::SpeechTag::要求,
-                        format!("第 {i} 条"),
-                    )],
-                )
-                .unwrap();
-        }
-        // 未装配：明确报错（不是静默失败）
-        let r = gw
+        let result = gw
             .execute(
                 "a1",
                 &sid,
-                &[],
+                &[ToolName::ContextCompact],
                 ToolName::ContextCompact,
-                &serde_json::json!({ "keepRecent": 2 }),
+                &serde_json::json!({"keepRecent": 2}),
             )
             .await;
-        assert!(!r.ok);
-
-        // 装配后：压缩成功 + 会话滚动摘要落库
-        gw.set_compactor(Arc::new(OkCompacter), "test-model".into());
-        let r = gw
-            .execute(
-                "a1",
-                &sid,
-                &[],
-                ToolName::ContextCompact,
-                &serde_json::json!({ "keepRecent": 2, "note": "进入长任务阶段" }),
-            )
-            .await;
-        assert!(r.ok, "压缩应成功: {:?}", r.error);
-        let s = gw.store.get_session(&sid).unwrap().unwrap();
-        assert_eq!(s.summary_upto, Some(4), "摘要应覆盖前 4 条");
-        assert!(s.rolling_summary.is_some());
-
-        // 幂等：窗口外已全部压过 → 无可压缩说明
-        let r2 = gw
-            .execute(
-                "a1",
-                &sid,
-                &[],
-                ToolName::ContextCompact,
-                &serde_json::json!({ "keepRecent": 2 }),
-            )
-            .await;
-        assert!(r2.ok);
-        assert!(r2.output.contains("无需压缩"), "二次压缩应报无可压缩");
+        assert!(!result.ok);
+        assert!(result.error.unwrap().contains("动态压缩"));
+        assert!(gw
+            .store
+            .get_session(&sid)
+            .unwrap()
+            .unwrap()
+            .rolling_summary
+            .is_none());
     }
 
     // ---------------- 插件声明式工具（T1：命名空间接入 custom 执行链）
@@ -4476,6 +4530,7 @@ mod schedule_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],
@@ -4621,6 +4676,7 @@ mod speech_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],

@@ -9,7 +9,10 @@ pub(crate) enum MediaAction {
     /// 有界回读并核对真实字节，输出摘要，不自动播放或打开程序
     Preview { path: String },
     /// 将核对后的原字节复制到明确输出文件；拒绝覆盖现有文件
-    Download { path: String, output: std::path::PathBuf },
+    Download {
+        path: String,
+        output: std::path::PathBuf,
+    },
     /// 严格的op JSON：propose/decide/dispatch/verify；未装配owner不外发
     Manage { json: String },
 }
@@ -29,19 +32,29 @@ pub(crate) async fn run(core: &Core, session: &str, action: MediaAction) -> anyh
             let (artifact, bytes) = core.media_preview(&context, &path)?;
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
-            #[cfg(unix)] {
+            #[cfg(unix)]
+            {
                 use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+                options
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
             }
             let mut file = options.open(&output)?;
-            file.write_all(&bytes)?; file.sync_all()?;
-            println!("{}", serde_json::to_string_pretty(&serde_json::json!({"schemaVersion":1,
-                "artifact":artifact,"output":output,"observed":false,"played":false,"published":false}))?);
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({"schemaVersion":1,
+                "artifact":artifact,"output":output,"observed":false,"played":false,"published":false}))?
+            );
             return Ok(());
         }
     };
     match core.manage_media_entered(&context, command, entered).await {
-        Ok(value) => { println!("{}", serde_json::to_string_pretty(&value)?); Ok(()) }
+        Ok(value) => {
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }
         Err(error) => Err(anyhow::anyhow!(serde_json::to_string(&error)?)),
     }
 }

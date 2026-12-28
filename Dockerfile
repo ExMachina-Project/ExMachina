@@ -4,7 +4,7 @@
 #   3) 运行时镜像：仅二进制 + 静态资源 + 数据卷
 # 部署语言：EXM_LANG=zh（默认）| en —— en 时指挥体提示词装载 exmachina-orchestrator.en.md
 
-# 共享 crate 由 Cargo.toml 的 Git rev 和 Cargo.lock 固定；无需相邻源码或额外构建上下文。
+# 模型协议与执行引擎包含在 crates/ 中，构建仅需本仓源码和常规包源。
 
 # ---------- 1) WebUI ----------
 FROM node:22-bookworm-slim AS webui-builder
@@ -32,7 +32,6 @@ COPY .cargo/config.toml .cargo/config.toml
 COPY crates ./crates
 # vendor 的时区依赖（chrono-tz 等，路径依赖，必须随源码进构建上下文）
 COPY third_party ./third_party
-# Cargo 从 HTTPS 获取锁定的共享库提交；不可达即失败，不回落宿主源码或浮动分支。
 # Registry 依赖使用官方 crates.io，不强制改写为额外的第三方下载镜像。
 # 使用基础镜像已安装的版本，避免仓库的 stable 配置触发不确定的远程工具链更新。
 RUN RUSTUP_TOOLCHAIN=1.92.0 cargo build --locked --release -j 1 -p exm-cli -p exm-gateway

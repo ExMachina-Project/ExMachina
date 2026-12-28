@@ -2,45 +2,160 @@
 use super::{error_response, Endpoint};
 use serde_json::{json, Value};
 
-fn reference() -> Value { json!({"type":"string","pattern":"^[A-Za-z0-9_:-]{1,128}$"}) }
-fn integer(minimum: u64) -> Value { json!({"type":"integer","minimum":minimum,"maximum":9_007_199_254_740_991u64}) }
-fn nullable(schema: Value) -> Value { json!({"anyOf":[schema,{"type":"null"}]}) }
-fn array(items: Value, max: usize) -> Value { json!({"type":"array","items":items,"maxItems":max}) }
+fn reference() -> Value {
+    json!({"type":"string","pattern":"^[A-Za-z0-9_:-]{1,128}$"})
+}
+fn integer(minimum: u64) -> Value {
+    json!({"type":"integer","minimum":minimum,"maximum":9_007_199_254_740_991u64})
+}
+fn nullable(schema: Value) -> Value {
+    json!({"anyOf":[schema,{"type":"null"}]})
+}
+fn array(items: Value, max: usize) -> Value {
+    json!({"type":"array","items":items,"maxItems":max})
+}
 fn object(fields: &[(&str, Value)], required: &[&str]) -> Value {
     json!({"type":"object","additionalProperties":false,"properties":fields.iter().map(|(name,value)|((*name).to_string(),value.clone())).collect::<serde_json::Map<_,_>>(),"required":required})
 }
 fn control(action: &str, fields: &[(&str, Value)]) -> Value {
-    let mut properties = vec![("action",json!({"const":action}))]; properties.extend_from_slice(fields);
-    let required: Vec<_> = properties.iter().map(|(name,_)| *name).collect(); object(&properties, &required)
+    let mut properties = vec![("action", json!({"const":action}))];
+    properties.extend_from_slice(fields);
+    let required: Vec<_> = properties.iter().map(|(name, _)| *name).collect();
+    object(&properties, &required)
 }
 pub(super) fn schemas() -> Value {
     let string = json!({"type":"string"});
     let digest = json!({"type":"string","pattern":"^[a-f0-9]{64}$"});
     let resolution = json!({"type":"string","enum":["confirmed_applied","confirmed_not_applied"]});
-    let summary = object(&[
-        ("id",reference()),("sessionId",reference()),("groupId",reference()),("revision",integer(1)),
-        ("status",json!({"enum":["active","completed","partial","blocked","cancelled","interrupted"]})),
-        ("objective",string.clone()),("reporter",reference()),("reporterReason",string.clone()),
-        ("startedAtMs",integer(1)),("deadlineAtMs",integer(1)),("modelCalls",json!({"type":"integer","minimum":0,"maximum":64})),
-        ("knownTokens",json!({"type":"integer","minimum":0,"maximum":262144})),("reservedTokens",json!({"type":"integer","minimum":0,"maximum":262144})),("taskCount",json!({"type":"integer","minimum":1,"maximum":128})),
-    ], &["id","sessionId","groupId","revision","status","objective","reporter","reporterReason","startedAtMs","deadlineAtMs","modelCalls","knownTokens","reservedTokens","taskCount"]);
-    let task = object(&[
-        ("id",reference()),("revision",integer(1)),("objective",string.clone()),("acceptance",array(string.clone(),16)),
-        ("dependencies",array(reference(),32)),("owner",nullable(reference())),("proposedBy",nullable(reference())),("suggestedOwner",nullable(reference())),
-        ("status",json!({"enum":["proposed","ready","claimed","running","review","done","blocked","cancelled","interrupted"]})),
-        ("transfers",json!({"type":"integer","minimum":0,"maximum":4})),
-        ("transfer",nullable(object(&[("to",reference()),("proposedAtRevision",integer(1))], &["to","proposedAtRevision"]))),
-        ("evidence",array(string.clone(),32)),("blockers",array(string.clone(),16)),("result",nullable(string.clone())),
-        ("completionReason",nullable(json!({"enum":["completed","in_progress","blocked","awaiting_decision","cancelled","timed_out","failed"]}))),
-        ("userAccepted",json!({"type":"boolean"})),
-    ], &["id","revision","objective","acceptance","dependencies","owner","proposedBy","suggestedOwner","status","transfers","transfer","evidence","blockers","result","completionReason","userAccepted"]);
+    let summary = object(
+        &[
+            ("id", reference()),
+            ("sessionId", reference()),
+            ("groupId", reference()),
+            ("revision", integer(1)),
+            (
+                "status",
+                json!({"enum":["active","completed","partial","blocked","cancelled","interrupted"]}),
+            ),
+            ("objective", string.clone()),
+            ("reporter", reference()),
+            ("reporterReason", string.clone()),
+            ("startedAtMs", integer(1)),
+            ("deadlineAtMs", integer(1)),
+            (
+                "modelCalls",
+                json!({"type":"integer","minimum":0,"maximum":64}),
+            ),
+            (
+                "knownTokens",
+                json!({"type":"integer","minimum":0,"maximum":262144}),
+            ),
+            (
+                "reservedTokens",
+                json!({"type":"integer","minimum":0,"maximum":262144}),
+            ),
+            (
+                "taskCount",
+                json!({"type":"integer","minimum":1,"maximum":128}),
+            ),
+        ],
+        &[
+            "id",
+            "sessionId",
+            "groupId",
+            "revision",
+            "status",
+            "objective",
+            "reporter",
+            "reporterReason",
+            "startedAtMs",
+            "deadlineAtMs",
+            "modelCalls",
+            "knownTokens",
+            "reservedTokens",
+            "taskCount",
+        ],
+    );
+    let task = object(
+        &[
+            ("id", reference()),
+            ("revision", integer(1)),
+            ("objective", string.clone()),
+            ("acceptance", array(string.clone(), 16)),
+            ("dependencies", array(reference(), 32)),
+            ("owner", nullable(reference())),
+            ("proposedBy", nullable(reference())),
+            ("suggestedOwner", nullable(reference())),
+            (
+                "status",
+                json!({"enum":["proposed","ready","claimed","running","review","done","blocked","cancelled","interrupted"]}),
+            ),
+            (
+                "transfers",
+                json!({"type":"integer","minimum":0,"maximum":4}),
+            ),
+            (
+                "transfer",
+                nullable(object(
+                    &[("to", reference()), ("proposedAtRevision", integer(1))],
+                    &["to", "proposedAtRevision"],
+                )),
+            ),
+            ("evidence", array(string.clone(), 32)),
+            ("blockers", array(string.clone(), 16)),
+            ("result", nullable(string.clone())),
+            (
+                "completionReason",
+                nullable(
+                    json!({"enum":["completed","in_progress","blocked","awaiting_decision","cancelled","timed_out","failed"]}),
+                ),
+            ),
+            ("userAccepted", json!({"type":"boolean"})),
+        ],
+        &[
+            "id",
+            "revision",
+            "objective",
+            "acceptance",
+            "dependencies",
+            "owner",
+            "proposedBy",
+            "suggestedOwner",
+            "status",
+            "transfers",
+            "transfer",
+            "evidence",
+            "blockers",
+            "result",
+            "completionReason",
+            "userAccepted",
+        ],
+    );
     let mut run = summary.clone();
     let extras = [
-        ("instances",array(json!({"$ref":"#/components/schemas/PeerInstance"}),8)),("tasks",array(json!({"$ref":"#/components/schemas/PeerTask"}),128)),
-        ("messages",array(json!({"$ref":"#/components/schemas/PeerMessage"}),256)),("blockers",array(string.clone(),256)),
-        ("report",nullable(string.clone())),("projectWrite",nullable(json!({"$ref":"#/components/schemas/PeerProjectWrite"}))),
+        (
+            "instances",
+            array(json!({"$ref":"#/components/schemas/PeerInstance"}), 8),
+        ),
+        (
+            "tasks",
+            array(json!({"$ref":"#/components/schemas/PeerTask"}), 128),
+        ),
+        (
+            "messages",
+            array(json!({"$ref":"#/components/schemas/PeerMessage"}), 256),
+        ),
+        ("blockers", array(string.clone(), 256)),
+        ("report", nullable(string.clone())),
+        (
+            "projectWrite",
+            nullable(json!({"$ref":"#/components/schemas/PeerProjectWrite"})),
+        ),
     ];
-    for (name,schema) in extras { run["properties"][name] = schema; run["required"].as_array_mut().unwrap().push(json!(name)); }
+    for (name, schema) in extras {
+        run["properties"][name] = schema;
+        run["required"].as_array_mut().unwrap().push(json!(name));
+    }
     json!({
         "GroupType":{"type":"string","enum":["hierarchical","peer"],"default":"hierarchical","description":"未知值拒绝；缺省仅兼容旧层级组，不自动转换。"},
         "PeerStartOptions":object(&[("instances",array(reference(),8)),("reporterIndex",integer(0))],&[]),
@@ -89,12 +204,22 @@ pub(super) fn decorate_operation(method: &str, path: &str, operation: &mut Value
         operation["parameters"] = json!([{"name":"X-Exm-Workspace","in":"header","required":true,"schema":{"type":"string"},"description":"原会话冻结的绝对工作区，按encodeURIComponent编码；不是侧栏当前目录。"}]);
         operation["x-required-feature"] = json!("peer-agent-groups-v1");
         operation["x-configured-auth-required"] = json!(true);
-        for (status,description) in [("400","参数/状态非法，未自动重放"),("403","缺少配置的管理密钥或可信用户身份"),("404","原会话/项目/根归属不符"),("409","原根/事项/项目版本或动作摘要冲突；先显式重读"),("413","请求体超过16KiB"),("503","存储或审计回执未知；可能已提交，禁止自动重放")] {
+        for (status, description) in [
+            ("400", "参数/状态非法，未自动重放"),
+            ("403", "缺少配置的管理密钥或可信用户身份"),
+            ("404", "原会话/项目/根归属不符"),
+            ("409", "原根/事项/项目版本或动作摘要冲突；先显式重读"),
+            ("413", "请求体超过16KiB"),
+            ("503", "存储或审计回执未知；可能已提交，禁止自动重放"),
+        ] {
             operation["responses"][status] = error_response(description);
         }
         if method == "get" && path.ends_with("/peer-runs") {
             operation["responses"]["200"]["content"] = json!({"application/json":{"schema":array(json!({"$ref":"#/components/schemas/PeerRunSummary"}),256)}});
-        } else { operation["responses"]["200"]["content"] = json!({"application/json":{"schema":{"$ref":"#/components/schemas/PeerRun"}}}); }
+        } else {
+            operation["responses"]["200"]["content"] =
+                json!({"application/json":{"schema":{"$ref":"#/components/schemas/PeerRun"}}});
+        }
     }
     if path == "/api/groups/:id/type" {
         operation["description"] = json!("须配置且匹配管理密钥；运行中、内置组、旧会话损坏/冻结失败及提交未知均拒绝。expectedType做CAS，旧会话保留快照；转回hierarchical须明确primary。PUT组编辑不能暗改类型，省略类型不重置。");
@@ -103,7 +228,8 @@ pub(super) fn decorate_operation(method: &str, path: &str, operation: &mut Value
         operation["responses"]["409"] = error_response("转换冲突或提交未知；重新读取，不自动重放");
     }
     if path == "/api/groups" && method == "post" {
-        operation["responses"]["201"] = json!({"description":"显式peer组创建成功；未启动模型/工具，也未切换全局目标"});
+        operation["responses"]["201"] =
+            json!({"description":"显式peer组创建成功；未启动模型/工具，也未切换全局目标"});
         operation["responses"]["403"] = error_response("创建peer组需要已配置且匹配的管理密钥");
     }
     if path == "/api/sessions/:id/chat" && method == "post" {
@@ -116,12 +242,29 @@ mod tests {
     #[test]
     fn peer_contract_keeps_scope_cas_and_no_replay_visible() {
         let doc = super::super::generate();
-        for path in ["/api/sessions/{session}/peer-runs", "/api/sessions/{session}/peer-runs/{run}"] {
-            assert_eq!(doc["paths"][path]["get"]["x-configured-auth-required"], true);
+        for path in [
+            "/api/sessions/{session}/peer-runs",
+            "/api/sessions/{session}/peer-runs/{run}",
+        ] {
+            assert_eq!(
+                doc["paths"][path]["get"]["x-configured-auth-required"],
+                true
+            );
             assert_eq!(doc["paths"][path]["get"]["parameters"][0]["required"], true);
         }
-        assert_eq!(doc["components"]["schemas"]["PeerControlInput"]["additionalProperties"], false);
-        assert!(doc["components"]["schemas"]["PeerControl"]["oneOf"].as_array().unwrap().iter().any(|schema| schema["properties"]["action"]["const"] == "verify_project_write"));
-        assert!(doc["paths"]["/api/sessions/{session}/peer-runs/{run}/control"]["post"]["responses"]["503"].is_object());
+        assert_eq!(
+            doc["components"]["schemas"]["PeerControlInput"]["additionalProperties"],
+            false
+        );
+        assert!(doc["components"]["schemas"]["PeerControl"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|schema| schema["properties"]["action"]["const"] == "verify_project_write"));
+        assert!(
+            doc["paths"]["/api/sessions/{session}/peer-runs/{run}/control"]["post"]["responses"]
+                ["503"]
+                .is_object()
+        );
     }
 }

@@ -118,6 +118,7 @@ impl ToolGateway {
                         model_hint: None,
                         model_routing: None,
                         link: None,
+                        link_mode: Default::default(),
                         max_steps: None,
                     },
                 };

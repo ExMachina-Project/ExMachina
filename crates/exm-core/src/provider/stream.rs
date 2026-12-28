@@ -83,7 +83,7 @@ impl<'a> StreamAssembler<'a> {
                     for part in parts {
                         if let Some(fc) = part.get("functionCall") {
                             self.gemini_calls.push(ToolCall {
-                                id: format!("gem_{}", self.gemini_calls.len()),
+                                id: compat::tool_call_id(fc.get("id").and_then(|x| x.as_str())),
                                 name: fc
                                     .get("name")
                                     .and_then(|n| n.as_str())
@@ -197,14 +197,9 @@ impl<'a> StreamAssembler<'a> {
         let mut tool_calls: Vec<ToolCall> = self
             .call_frags
             .into_iter()
-            .enumerate()
-            .filter(|(_, (_, name, _))| !name.is_empty())
-            .map(|(i, (id, name, args))| ToolCall {
-                id: if id.is_empty() {
-                    format!("call_{i}")
-                } else {
-                    id
-                },
+            .filter(|(_, name, _)| !name.is_empty())
+            .map(|(id, name, args)| ToolCall {
+                id: compat::tool_call_id(Some(&id)),
                 name,
                 // 分片 JSON 拼装失败（模型产出残缺参数）不应让整次响应报废：
                 // 回退空对象，调用方按「参数不全」走工具侧报错，循环可继续自纠

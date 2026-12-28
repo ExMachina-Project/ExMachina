@@ -50,6 +50,7 @@ pub const MAX_CATALOG_PAGE_LIMIT: usize = 200;
 pub const MAX_CATALOG_SEARCH_BYTES: usize = 256;
 pub const CATALOG_CURSOR_TTL_MS: u64 = 5 * 60 * 1000;
 pub const MAX_CATALOG_CURSOR_STATES: usize = 1024;
+#[cfg(test)]
 const MAX_CONTEXT_ID_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -90,6 +91,7 @@ pub struct CatalogScope {
 }
 
 impl CatalogScope {
+    #[cfg(test)]
     pub(crate) fn from_authenticated_host(
         instance_id: String,
         actor_id: String,
@@ -140,6 +142,7 @@ impl CatalogScope {
     }
 }
 
+#[cfg(test)]
 fn valid_context_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_CONTEXT_ID_BYTES
@@ -215,6 +218,7 @@ pub struct HostCatalogAccess {
 
 impl HostCatalogAccess {
     /// 当前来源 owner 没有可用 ACL 时的唯一默认值；没有任何隐式管理者例外。
+    #[cfg(test)]
     pub(crate) fn deny_all(scope: CatalogScope, acl_revision: u64) -> CatalogResult<Self> {
         Self::evaluated_by_owner(
             scope,
@@ -228,6 +232,7 @@ impl HostCatalogAccess {
 
     /// 只供宿主来源/身份 owner 在完成当前范围的权限判断后调用；不是外部请求 DTO。
     /// ACL revision 必须反映该调用范围的权限变化，不应反映无关隐藏对象增删。
+    #[cfg(test)]
     pub(crate) fn evaluated_by_owner(
         scope: CatalogScope,
         acl_revision: u64,
@@ -294,6 +299,7 @@ pub struct CatalogEntry {
 }
 
 impl CatalogEntry {
+    #[cfg(test)]
     pub(crate) fn new(
         registration: ConnectionRegistration,
         capabilities: Vec<CapabilitySnapshot>,
@@ -333,6 +339,7 @@ pub struct CatalogSnapshot<'a> {
 }
 
 impl<'a> CatalogSnapshot<'a> {
+    #[cfg(test)]
     pub(crate) fn from_current_entries(
         entries: &'a [CatalogEntry],
         relations: &'a [ConnectionRelation],
@@ -2875,7 +2882,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_state_is_bounded_and_eviction_never_falls_back_to_a_client_offset() {
+    fn cursor_state_is_bounded_and_eviction_never_falls_back_to_aclient_offset() {
         let owner = scope();
         let entries = vec![entry(0), entry(1)];
         let access = allow(&owner, &entries, &[]);

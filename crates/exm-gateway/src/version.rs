@@ -192,6 +192,7 @@ async fn version_check_image(mut out: serde_json::Value) -> serde_json::Value {
 }
 
 /// 用 File::try_clone 复制日志文件(stderr 与 stdout 同一落点,互不抢所有权)
+#[cfg(unix)]
 fn dup_log(f: &std::fs::File) -> Option<std::fs::File> {
     f.try_clone().ok()
 }
@@ -321,6 +322,7 @@ pub(crate) async fn version_apply() -> impl IntoResponse {
 
 /// 写更新状态文件(spawn 前网关写入初始值;脚本运行期只推进 phase——
 /// 读-改-写保留 pid/startedAt/exitCode,不整文件覆写;phase 用枚举序列化小写)
+#[cfg(unix)]
 pub(crate) fn write_update_state(phase: UpdatePhase) -> std::io::Result<()> {
     let raw = std::fs::read_to_string(UPDATE_STATE_FILE).unwrap_or_default();
     let mut f: UpdateStateFile = serde_json::from_str(&raw).unwrap_or(UpdateStateFile {

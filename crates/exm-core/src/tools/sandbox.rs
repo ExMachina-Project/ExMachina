@@ -259,14 +259,6 @@ pub(crate) fn bwrap_available() -> bool {
         .unwrap_or(false)
 }
 
-/// Windows：无 bubblewrap（沙箱走作业对象/环境净化），恒不可用。
-/// 保留函数形状使跨平台调用方（tools/mod.rs re-export、sandbox_helpers）
-/// 无需逐处 cfg——「能力探测统一返回 false」比条件编译分散更不易漏。
-#[cfg(target_os = "windows")]
-pub(crate) fn bwrap_available() -> bool {
-    false
-}
-
 // ---------------------------------------------------------------- Windows 作业对象
 
 /// Windows 作业对象（Job Object）：把子进程收进作业，由内核强制
@@ -287,6 +279,89 @@ unsafe impl Sync for WinJob {}
 
 #[cfg(target_os = "windows")]
 impl WinJob {
+    fn create(memory_mb: usize, max_processes: u32) -> std::io::Result<Self> {
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        };
+        // A null security descriptor creates a non-inheritable, unnamed handle.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let job = Self { handle };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let mut flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if memory_mb > 0 {
+            let bytes = memory_mb.saturating_mul(1024 * 1024);
+            flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY;
+            info.ProcessMemoryLimit = bytes;
+            info.JobMemoryLimit = bytes;
+        }
+        if max_processes > 0 {
+            flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            info.BasicLimitInformation.ActiveProcessLimit = max_processes;
+        }
+        info.BasicLimitInformation.LimitFlags = flags;
+        // SAFETY: the job owns the handle and info matches the information class.
+        let set = unsafe {
+            SetInformationJobObject(
+                job.handle,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&info).cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        };
+        if set == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+
+    fn assign(&self, process: std::os::windows::io::BorrowedHandle<'_>) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        // SAFETY: both handles remain valid for the duration of the call.
+        if unsafe { AssignProcessToJobObject(self.handle, process.as_raw_handle().cast()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// 请求终止整个进程树，调用方保留句柄直到确认所有进程都已退出。
+    pub(crate) fn terminate(&self) -> std::io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: self owns the live job handle for the entire call.
+        if unsafe { TerminateJobObject(self.handle, 1) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn active_processes(&self) -> std::io::Result<u32> {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicAccountingInformation, QueryInformationJobObject,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        };
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: the buffer type and length match the requested information class.
+        let result = unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if result == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(info.ActiveProcesses)
+    }
+
     /// 建作业 → 设限 → 把子进程收进去；任一步失败返回 None（调用方继续按无作业执行）
     ///
     /// # Safety
@@ -296,49 +371,12 @@ impl WinJob {
         memory_mb: usize,
         max_processes: u32,
     ) -> Option<WinJob> {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-        };
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if job.is_null() {
-                return None;
-            }
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            let mut flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if memory_mb > 0 {
-                let bytes = memory_mb * 1024 * 1024;
-                flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY;
-                info.ProcessMemoryLimit = bytes;
-                info.JobMemoryLimit = bytes;
-            }
-            if max_processes > 0 {
-                flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-                info.BasicLimitInformation.ActiveProcessLimit = max_processes;
-            }
-            info.BasicLimitInformation.LimitFlags = flags;
-            let sized = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
-            let set = SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                &info as *const _ as *const core::ffi::c_void,
-                sized,
-            );
-            if set == 0 {
-                CloseHandle(job);
-                return None;
-            }
-            // 子进程可能已在别的作业里（嵌套作业需 Windows 8+ 且外层允许）——失败即降级
-            if AssignProcessToJobObject(job, process) == 0 {
-                CloseHandle(job);
-                return None;
-            }
-            Some(WinJob { handle: job })
-        }
+        use std::os::windows::io::BorrowedHandle;
+        let job = Self::create(memory_mb, max_processes).ok()?;
+        // SAFETY: the caller owns the live process handle throughout this call.
+        job.assign(unsafe { BorrowedHandle::borrow_raw(process.cast()) })
+            .ok()?;
+        Some(job)
     }
 }
 
@@ -377,14 +415,89 @@ pub(crate) fn attach_job(child: &tokio::process::Child, opts: &ShellOpts) -> Opt
     unsafe { WinJob::attach(handle, opts.memory_mb, opts.max_processes) }
 }
 
-/// Put a native browser process in a kill-on-close Job Object too. Browser
-/// helpers are descendants of the browser and must not outlive its session.
+/// Start the browser suspended so its helpers inherit the job from their first instruction.
 #[cfg(windows)]
-pub(crate) fn attach_browser_job(child: &std::process::Child) -> Option<WinJob> {
-    use std::os::windows::io::AsRawHandle;
-    let handle = child.as_raw_handle();
-    // SAFETY: this handle is owned by the live std child and only forwarded to Win32.
-    unsafe { WinJob::attach(handle.cast(), 0, 0) }
+pub(crate) fn spawn_browser_in_job(
+    command: &mut std::process::Command,
+) -> std::io::Result<(std::process::Child, WinJob)> {
+    use std::os::windows::{io::AsHandle, process::CommandExt};
+    use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+    let job = WinJob::create(0, 0)?;
+    let mut child = command.creation_flags(CREATE_SUSPENDED).spawn()?;
+    if let Err(error) = job
+        .assign(child.as_handle())
+        .and_then(|()| resume_browser_thread(child.id()))
+    {
+        drop(job);
+        let _ = child.kill();
+        return Err(error);
+    }
+    Ok((child, job))
+}
+
+#[cfg(windows)]
+fn resume_browser_thread(pid: u32) -> std::io::Result<()> {
+    use std::io::Error;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
+        THREAD_SUSPEND_RESUME,
+    };
+
+    // Stable std::process::Child exposes the process handle. The suspended process has
+    // exactly one thread, and the caller keeps the process handle alive while we find it.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: this is a new snapshot handle, now closed by OwnedHandle.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot.cast()) };
+    let mut entry = THREADENTRY32::default();
+    let entry_size = std::mem::size_of_val(&entry) as u32;
+    entry.dwSize = entry_size;
+    let mut found = None;
+    let mut result = unsafe { Thread32First(snapshot.as_raw_handle().cast(), &mut entry) };
+    while result != 0 {
+        if entry.dwSize < (std::mem::offset_of!(THREADENTRY32, th32OwnerProcessID) + 4) as u32 {
+            return Err(Error::other("Windows 线程快照缺少进程标识"));
+        }
+        if entry.th32OwnerProcessID == pid && found.replace(entry.th32ThreadID).is_some() {
+            return Err(Error::other("挂起的浏览器有多个线程"));
+        }
+        entry.dwSize = entry_size;
+        result = unsafe { Thread32Next(snapshot.as_raw_handle().cast(), &mut entry) };
+    }
+    let error = Error::last_os_error();
+    if error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
+        return Err(error);
+    }
+    let tid = found.ok_or_else(|| Error::other("找不到挂起的浏览器线程"))?;
+    let thread = unsafe {
+        OpenThread(
+            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME,
+            0,
+            tid,
+        )
+    };
+    if thread.is_null() {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: OpenThread returned an owned handle for the lifetime of this function.
+    let thread = unsafe { OwnedHandle::from_raw_handle(thread.cast()) };
+    let handle = thread.as_raw_handle().cast();
+    if unsafe { GetProcessIdOfThread(handle) } != pid {
+        return Err(Error::other("挂起的浏览器线程归属发生变化"));
+    }
+    match unsafe { ResumeThread(handle) } {
+        1 => Ok(()),
+        u32::MAX => Err(Error::last_os_error()),
+        _ => Err(Error::other("挂起的浏览器线程状态发生变化")),
+    }
 }
 
 /// 作业对象是否可用（沙箱加固自检 / 测试用）：建一个空作业即关闭
@@ -451,10 +564,24 @@ pub(crate) async fn execute_shell_for_session(
     execute_shell_managed(workspace_root, cmd, timeout_secs, opts, cancellation, None).await
 }
 
-pub(super) async fn execute_shell_for_session_evidenced(workspace_root: &Path, cmd: &str, timeout_secs: u64,
-    opts: &ShellOpts, session_id: &str, evidence: Option<super::terminal_jobs::ForegroundTerminalEvidence>) -> ToolResult {
+pub(super) async fn execute_shell_for_session_evidenced(
+    workspace_root: &Path,
+    cmd: &str,
+    timeout_secs: u64,
+    opts: &ShellOpts,
+    session_id: &str,
+    evidence: Option<super::terminal_jobs::ForegroundTerminalEvidence>,
+) -> ToolResult {
     let cancellation = crate::round_trace::subscribe_cancel(session_id);
-    execute_shell_managed(workspace_root, cmd, timeout_secs, opts, cancellation, evidence).await
+    execute_shell_managed(
+        workspace_root,
+        cmd,
+        timeout_secs,
+        opts,
+        cancellation,
+        evidence,
+    )
+    .await
 }
 
 async fn execute_shell_managed(
@@ -495,7 +622,9 @@ async fn execute_shell_managed(
         .await;
     if let Some(evidence) = evidence {
         if evidence.finish(&outcome).is_err() {
-            return ToolResult::err("命令runner已经执行，但原终态/回执保存未确认；不是测试通过证明，禁止自动重跑补证");
+            return ToolResult::err(
+                "命令runner已经执行，但原终态/回执保存未确认；不是测试通过证明，禁止自动重跑补证",
+            );
         }
     }
     let out_buf = out_buf.into_inner();

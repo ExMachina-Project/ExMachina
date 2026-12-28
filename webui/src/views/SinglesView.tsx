@@ -2,8 +2,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Card, Dropdown, Form, Input, Modal, Select, Spin, Tag, message } from "antd";
 import { ArrowRightOutlined, MoreOutlined, PlusOutlined, ReloadOutlined, SearchOutlined, SettingOutlined, TeamOutlined, UserOutlined } from "@ant-design/icons";
-import { api, type GroupMeta, type LlmProfile, type NexusLink, type TemplateInfo } from "../api";
+import { api, type GroupMeta, type LlmProfile, type TemplateInfo } from "../api";
 import { AgentSettingsDialog, type SettingsAgent } from "../components/AgentSettingsDialog";
+import { NexusBindingEditor } from "../components/NexusBindingEditor";
 import { GroupSettingsDialog } from "../components/GroupSettingsDialog";
 import { BrandEmpty } from "../components/BrandEmpty";
 import { PageHeader } from "../components/PageHeader";
@@ -22,7 +23,6 @@ export function SinglesView({ active = true }: { active?: boolean } = {}) {
   const groupList = groups ?? [];
   const [singles, setSingles] = useState<SettingsAgent[]>([]);
   const [profiles, setProfiles] = useState<LlmProfile[]>([]);
-  const [links, setLinks] = useState<NexusLink[]>([]);
   const [templates, setTemplates] = useState<TemplateInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [hasSnapshot, setHasSnapshot] = useState(false);
@@ -42,7 +42,7 @@ export function SinglesView({ active = true }: { active?: boolean } = {}) {
   const loadSequence = useRef(0);
   const submitPending = useRef(false);
   const values = Form.useWatch((all) => all, { form, preserve: true });
-  const createDirty = !!create && Object.entries(values || {}).some(([key, value]) => key !== "groupType" && (typeof value === "string" ? !!value.trim() : Array.isArray(value) && !!value.length));
+  const createDirty = !!create && (!!values?.binding?.link || Object.entries(values || {}).some(([key, value]) => key !== "groupType" && (typeof value === "string" ? !!value.trim() : Array.isArray(value) && !!value.length)));
   useUnsavedChanges(createDirty, !!create && saving);
 
   const load = useCallback(async () => {
@@ -58,7 +58,6 @@ export function SinglesView({ active = true }: { active?: boolean } = {}) {
   }, [loadGroups]);
   useEffect(() => { if (active) void load(); return () => { ++loadSequence.current; }; }, [load, active]);
   useEffect(() => {
-    void api.nexusLinks().then((result) => setLinks(result.links || [])).catch(() => undefined);
     void api.listTemplates().then((result) => setTemplates(result.templates || [])).catch(() => undefined);
   }, []);
 
@@ -77,7 +76,7 @@ export function SinglesView({ active = true }: { active?: boolean } = {}) {
         message.success(t("groups.created", { name: group.name }));
         setCreate(null); await load(); setEnteredGroup(group.id);
       } else {
-        await api.createSingle({ name: value.name.trim(), identifier: value.identifier.trim(), description: value.description.trim(), prompt: value.prompt || undefined, link: value.link || undefined });
+        await api.createSingle({ name: value.name.trim(), identifier: value.identifier.trim(), description: value.description.trim(), prompt: value.prompt || undefined, ...(value.binding?.link ? value.binding : {}) });
         message.success(t("singles.created", { id: value.identifier })); setCreate(null); await load();
       }
       form.resetFields();
@@ -134,6 +133,7 @@ export function SinglesView({ active = true }: { active?: boolean } = {}) {
           <div className="agent-directory">{shownSingles.map((agent) => <Card id={`directory-single-${agent.identifier}`} key={agent.identifier} size="small" className={`hud agent-directory-card${operation?.kind === "single" && operation.id === agent.identifier ? " directory-selected" : ""}`}>
             <div className="agent-directory-heading"><span className="settings-object-icon"><UserOutlined /></span><div><h3>{agent.name}</h3><code>{agent.identifier}</code></div><Dropdown menu={{ items: singleMenu(agent) }} trigger={["click"]}><Button type="text" icon={<MoreOutlined />} aria-label={t("singles.cardMenu")} /></Dropdown></div>
             <p className="agent-directory-description">{agent.description || t("ux.noDescription")}</p>
+            {agent.link && <div className="agent-model-summary"><span>{t("nexus.mode." + (agent.linkMode ?? "delegate"))}</span><strong>{agent.link}</strong></div>}
             <div className="agent-model-summary"><span>{t("routing.default")}</span><strong>{routingLabel(agent.modelRouting, agent.modelHint)}</strong></div>
              <div className="agent-directory-actions"><Button type="primary" ghost icon={<SettingOutlined />} onClick={() => setTarget({ agent, section: "general" })}>{t("ux.configureAgent")}</Button></div>
           </Card>)}</div>
@@ -168,7 +168,7 @@ export function SinglesView({ active = true }: { active?: boolean } = {}) {
         <Form.Item name="description" label={t("singles.f.desc")} rules={[{ required: create === "single", whitespace: true }]}><Input.TextArea rows={2} placeholder={t("singles.f.descPh")} /></Form.Item>
         {create === "single" ? <>
           <Form.Item name="prompt" label={t("singles.f.prompt")}><Input.TextArea rows={4} placeholder={t("singles.f.promptPh")} /></Form.Item>
-          <Form.Item name="link" label={t("agents.f.link")} extra={t("agents.f.linkExtra")}><Select allowClear options={links.map((link) => ({ value: link.id, label: `${link.name} (${link.id})`, disabled: !link.enabled }))} placeholder={t("agents.f.linkPh")} /></Form.Item>
+          <Form.Item name="binding" noStyle><NexusBindingEditor target="createSingle" /></Form.Item>
         </> : <>
           <Form.Item name="groupType" label={t("peer.type")}><Select aria-label={t("peer.type")} options={[{ value: "hierarchical", label: t("peer.hierarchical") }, { value: "peer", label: t("peer.peer") }]} /></Form.Item>
           {values?.groupType === "peer" ? <><Form.Item name="members" label={t("peer.members")} rules={[{ required: true, type: "array", min: 2, max: 64 }]}>

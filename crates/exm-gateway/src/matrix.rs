@@ -11,7 +11,9 @@
 //! token 失效（M_UNKNOWN_TOKEN）上报错误后指数退避重试。
 //! 监督循环每 5 秒对账：新增账号拉起轮询，删除/停用/凭证变更的账号回收任务。
 
-use crate::channel_util::{builtin_command_inbound as builtin_command, first_seen, media_placeholder};
+use crate::channel_util::{
+    builtin_command_inbound as builtin_command, first_seen, media_placeholder,
+};
 use crate::platform::{
     admit_inbound, caps, report_status, spawn_reply, Channel, ChannelRun, GateDecision, InboundCtx,
     MediaItem,
@@ -219,7 +221,12 @@ async fn poll_loop(core: Arc<Core>, ch: Channel) {
                             }
                             // 入站媒体（组 6.4）：标记行解析 → mxc 下载 → 注入
                             let mut saved: Vec<(String, String, String)> = Vec::new();
-                            let destination = crate::platform::freeze_inbound_input(core.as_ref(), &ch, &room, &raw_text);
+                            let destination = crate::platform::freeze_inbound_input(
+                                core.as_ref(),
+                                &ch,
+                                &room,
+                                &raw_text,
+                            );
                             let mut text: String = if let Some((kind, mxc)) =
                                 parse_media_marker(&raw_text)
                             {
@@ -231,17 +238,49 @@ async fn poll_loop(core: Arc<Core>, ch: Channel) {
                                 // 纯媒体消息占位正文：曾给空串导致整条被下方空文本检查丢弃——
                                 // 「只发一张图」在 matrix 通道完全石沉大海
                                 let mut text = media_placeholder(&[&kind]);
-                                let ext = if kind == "image" { "png" } else if kind == "voice" { "ogg" } else { "bin" };
+                                let ext = if kind == "image" {
+                                    "png"
+                                } else if kind == "voice" {
+                                    "ogg"
+                                } else {
+                                    "bin"
+                                };
                                 let name = format!("matrix-{}.{ext}", exm_core::types::now_ms());
                                 if destination.is_some() {
-                                    if let Some(bytes) = crate::platform::download_bound_inbound(core.as_ref(), destination.as_ref(), &dl, Some(&token)).await {
-                                        if let Some(path) = crate::platform::save_inbound_media(core.as_ref(), destination.as_ref(), &name, bytes).await {
+                                    if let Some(bytes) = crate::platform::download_bound_inbound(
+                                        core.as_ref(),
+                                        destination.as_ref(),
+                                        &dl,
+                                        Some(&token),
+                                    )
+                                    .await
+                                    {
+                                        if let Some(path) = crate::platform::save_inbound_media(
+                                            core.as_ref(),
+                                            destination.as_ref(),
+                                            &name,
+                                            bytes,
+                                        )
+                                        .await
+                                        {
                                             saved.push((kind.to_string(), path, name.clone()));
-                                            if kind == "voice" { text.push_str(&crate::channel_util::voice_transcript_note(core.as_ref(), &ch, Vec::new(), &name).await); }
+                                            if kind == "voice" {
+                                                text.push_str(
+                                                    &crate::channel_util::voice_transcript_note(
+                                                        core.as_ref(),
+                                                        &ch,
+                                                        Vec::new(),
+                                                        &name,
+                                                    )
+                                                    .await,
+                                                );
+                                            }
                                         }
                                     }
                                 }
-                                if saved.is_empty() { saved.push(crate::platform::unavailable_inbound_media(&name)); }
+                                if saved.is_empty() {
+                                    saved.push(crate::platform::unavailable_inbound_media(&name));
+                                }
                                 text
                             } else {
                                 raw_text
@@ -272,7 +311,9 @@ async fn poll_loop(core: Arc<Core>, ch: Channel) {
                                 flow_name: None,
                                 media: &[],
                             };
-                            match admit_inbound(core.as_ref(), &ch, &gate_ctx, destination.as_ref()).await {
+                            match admit_inbound(core.as_ref(), &ch, &gate_ctx, destination.as_ref())
+                                .await
+                            {
                                 GateDecision::Allow(clean, _proactive) => {
                                     text = clean;
                                 }
@@ -282,24 +323,44 @@ async fn poll_loop(core: Arc<Core>, ch: Channel) {
                                     let hs2 = hs.clone();
                                     let token2 = token.clone();
                                     let room2 = room.clone();
-                                    let reply_core = core.clone(); let channel_owner = ch.id.clone();
+                                    let reply_core = core.clone();
+                                    let channel_owner = ch.id.clone();
                                     tokio::spawn(async move {
-                                        if crate::channel_util::inbound_reply_current(&reply_core, &channel_owner, &room2, destination.as_ref(), &text, &reply) {
-                                            send_message(&client2, &hs2, &token2, &room2, &reply).await;
+                                        if crate::channel_util::inbound_reply_current(
+                                            &reply_core,
+                                            &channel_owner,
+                                            &room2,
+                                            destination.as_ref(),
+                                            &text,
+                                            &reply,
+                                        ) {
+                                            send_message(&client2, &hs2, &token2, &room2, &reply)
+                                                .await;
                                         }
                                     });
                                     continue;
                                 }
                             }
                             // 内置命令（/new /status）：闸门放行后、进入会话执行前拦截
-                            if let Some(reply) = builtin_command(&core, &ch, &room, &text, destination.as_ref()).await {
+                            if let Some(reply) =
+                                builtin_command(&core, &ch, &room, &text, destination.as_ref())
+                                    .await
+                            {
                                 let client2 = client.clone();
                                 let hs2 = hs.clone();
                                 let token2 = token.clone();
                                 let room2 = room.clone();
-                                let reply_core = core.clone(); let channel_owner = ch.id.clone();
+                                let reply_core = core.clone();
+                                let channel_owner = ch.id.clone();
                                 tokio::spawn(async move {
-                                    if crate::channel_util::inbound_reply_current(&reply_core, &channel_owner, &room2, destination.as_ref(), &text, &reply) {
+                                    if crate::channel_util::inbound_reply_current(
+                                        &reply_core,
+                                        &channel_owner,
+                                        &room2,
+                                        destination.as_ref(),
+                                        &text,
+                                        &reply,
+                                    ) {
                                         send_message(&client2, &hs2, &token2, &room2, &reply).await;
                                     }
                                 });
@@ -311,7 +372,9 @@ async fn poll_loop(core: Arc<Core>, ch: Channel) {
                             if crate::platform::is_quick_directive(&text) {
                                 let reply = crate::platform::quick_directive_inbound(
                                     &core,
-                                    &ch, &room, destination.as_ref(),
+                                    &ch,
+                                    &room,
+                                    destination.as_ref(),
                                     Some(&sender),
                                     &text,
                                 )
@@ -321,9 +384,17 @@ async fn poll_loop(core: Arc<Core>, ch: Channel) {
                                 let hs2 = hs.clone();
                                 let token2 = token.clone();
                                 let room2 = room.clone();
-                                let reply_core = core.clone(); let channel_owner = ch.id.clone();
+                                let reply_core = core.clone();
+                                let channel_owner = ch.id.clone();
                                 tokio::spawn(async move {
-                                    if destination.as_ref().is_some_and(|input| input.matches_input(&reply_core, &channel_owner, &room2, None)) {
+                                    if destination.as_ref().is_some_and(|input| {
+                                        input.matches_input(
+                                            &reply_core,
+                                            &channel_owner,
+                                            &room2,
+                                            None,
+                                        )
+                                    }) {
                                         send_message(&client2, &hs2, &token2, &room2, &reply).await;
                                     }
                                 });
@@ -528,7 +599,8 @@ async fn handle_message(
             .await;
     }
     // 会话键用房间 id，房间内多人共享同一会话（Matrix 房间即群）
-    let Some((run, rx)) = ChannelRun::begin_inbound(core, ch, room, destination, None, None).await else {
+    let Some((run, rx)) = ChannelRun::begin_inbound(core, ch, room, destination, None, None).await
+    else {
         return;
     };
     core.stamp_session_origin(

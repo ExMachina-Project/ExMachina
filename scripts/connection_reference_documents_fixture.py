@@ -21,6 +21,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from uuid import UUID, uuid4
 
+from connection_reference_storage import write_atomic
+
 
 MAX_BODY_BYTES = 400 * 1024
 MAX_DOCUMENT_BYTES = 64 * 1024
@@ -102,20 +104,7 @@ class ReferenceDocumentsFixture:
             return {"state": stored, "requests": self._requests, "reads": self._reads, "writes": self._writes}
 
     def _persist(self, state: dict[str, Any]) -> None:
-        temporary = self.root / f".state-{uuid4()}.tmp"
-        try:
-            with temporary.open("xb") as output:
-                output.write(_encode(state))
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temporary, self._path)
-            directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-        finally:
-            temporary.unlink(missing_ok=True)
+        write_atomic(self._path, _encode(state))
 
     def _invoke(self, operation_id: str, request_id: str, body: Any) -> tuple[int, dict[str, Any], bool]:
         if not isinstance(body, dict):

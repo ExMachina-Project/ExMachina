@@ -6,7 +6,12 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum DocumentResultKind { Document, Replaced, Conflict, NotFound }
+pub(crate) enum DocumentResultKind {
+    Document,
+    Replaced,
+    Conflict,
+    NotFound,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -21,12 +26,25 @@ pub(super) struct DocumentResultRecord {
 }
 impl DocumentResultRecord {
     pub fn validate(&self) -> Result<()> {
-        uuid_ref(&self.record_ref)?; uuid_ref(&self.response_ref)?;
-        ensure!(self.recorded_at_ms > 0 && self.private_tag != [0; 32], "文档结果记录无效");
-        ensure!(self.activity_completed == self.completion_evidence_ref.is_some(), "同步完成缺少原宿主保证证据");
+        uuid_ref(&self.record_ref)?;
+        uuid_ref(&self.response_ref)?;
+        ensure!(
+            self.recorded_at_ms > 0 && self.private_tag != [0; 32],
+            "文档结果记录无效"
+        );
+        ensure!(
+            self.activity_completed == self.completion_evidence_ref.is_some(),
+            "同步完成缺少原宿主保证证据"
+        );
         if let Some(reference) = &self.completion_evidence_ref {
-            ensure!(!reference.is_empty() && reference.len() <= 128 && reference.bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte)), "同步完成保证引用无效");
+            ensure!(
+                !reference.is_empty()
+                    && reference.len() <= 128
+                    && reference
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte)),
+                "同步完成保证引用无效"
+            );
         }
         Ok(())
     }
@@ -41,7 +59,8 @@ pub(super) struct DocumentReadbackLink {
 }
 impl DocumentReadbackLink {
     pub fn validate(&self) -> Result<()> {
-        uuid_ref(&self.original_operation_id)?; uuid_ref(&self.original_result_ref)
+        uuid_ref(&self.original_operation_id)?;
+        uuid_ref(&self.original_result_ref)
     }
 }
 
@@ -55,7 +74,9 @@ pub(super) struct DocumentVerificationRecord {
 }
 impl DocumentVerificationRecord {
     pub fn validate(&self) -> Result<()> {
-        uuid_ref(&self.record_ref)?; uuid_ref(&self.readback_operation_id)?; uuid_ref(&self.readback_result_ref)?;
+        uuid_ref(&self.record_ref)?;
+        uuid_ref(&self.readback_operation_id)?;
+        uuid_ref(&self.readback_result_ref)?;
         ensure!(self.recorded_at_ms > 0, "文档核验时钟无效");
         Ok(())
     }
@@ -63,6 +84,9 @@ impl DocumentVerificationRecord {
 
 fn uuid_ref(value: &str) -> Result<()> {
     let id = uuid::Uuid::parse_str(value)?;
-    ensure!(!id.is_nil() && id.to_string() == value, "文档记录需要规范的非空宿主引用");
+    ensure!(
+        !id.is_nil() && id.to_string() == value,
+        "文档记录需要规范的非空宿主引用"
+    );
     Ok(())
 }

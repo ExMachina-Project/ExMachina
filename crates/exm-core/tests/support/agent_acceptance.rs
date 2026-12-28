@@ -17,14 +17,26 @@ pub struct IsolatedProject {
 
 impl IsolatedProject {
     pub fn new(label: &str) -> Self {
-        let parent = Path::new(FIXTURE_ROOT);
-        std::fs::create_dir_all(parent).expect("create approved acceptance fixture root");
-        let parent = parent.canonicalize().expect("canonicalize fixture root");
-        assert_eq!(
-            parent,
-            Path::new(FIXTURE_ROOT),
-            "fixture root must not follow a symlink outside the approved tmp tree"
-        );
+        // Canonicalize only the volume root. On Windows this accounts for the
+        // drive and verbatim prefix without trusting a redirect inside /tmp.
+        let approved = std::path::absolute(FIXTURE_ROOT).expect("resolve fixture drive");
+        let volume = approved.ancestors().last().expect("absolute root");
+        let mut parent = volume.canonicalize().expect("canonicalize fixture drive");
+        for component in approved.strip_prefix(volume).unwrap().components() {
+            parent.push(component);
+            match std::fs::create_dir(&parent) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => panic!("create approved acceptance fixture root: {err}"),
+            }
+            assert_eq!(
+                parent
+                    .canonicalize()
+                    .expect("canonicalize fixture component"),
+                parent,
+                "fixture root must not follow a symlink outside the approved tmp tree"
+            );
+        }
         let safe_label = label
             .chars()
             .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-')

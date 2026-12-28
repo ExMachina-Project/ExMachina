@@ -1,27 +1,192 @@
-//! Bound the in-round tool transcript while keeping provider-native call/result
-//! batches structurally valid and retaining compact task/evidence references.
+//! Validate the actual wire copy. Never alter the transcript used for another
+//! candidate, the current user request or provider-native call/result pairs.
 
 use crate::provider::{ChatMessage, ToolSpec};
-use std::collections::{HashSet, VecDeque};
-
-const MAX_CONTEXT_LEDGER_CHARS: usize = 8_192;
-const MAX_CONTEXT_LEDGER_LINES: usize = 48;
-const MAX_PRESERVED_LINE_CHARS: usize = 280;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug)]
 pub(crate) struct BoundedRoundContext {
     pub messages: Vec<ChatMessage>,
+    #[cfg(test)]
     pub original_chars: usize,
     pub retained_chars: usize,
-    pub removed_messages: usize,
+    pub shortened_messages: usize,
     pub preserved_references: usize,
 }
 
-#[derive(Debug, Clone)]
-struct Unit {
-    start: usize,
-    messages: Vec<ChatMessage>,
-    paired_tool_batch: bool,
+/// Includes escaped content, image data, call IDs and arguments, results and schemas.
+pub(crate) fn request_chars(messages: &[ChatMessage], tools: &[ToolSpec]) -> anyhow::Result<usize> {
+    let schemas = serde_json::to_string(tools)?.chars().count();
+    // wire_chars measures individual objects. Count both brackets and all
+    // separators without serializing a second full copy of large attachments.
+    Ok(crate::context_pruning::wire_chars(messages)
+        .saturating_add(2)
+        .saturating_add(messages.len().saturating_sub(1))
+        .saturating_add(schemas))
+}
+
+/// Verify batches even if the request fits. An incomplete batch cannot be fixed
+/// by dropping a receipt, inventing a result or replacing call arguments.
+pub(crate) fn validate_batches(messages: &[ChatMessage]) -> anyhow::Result<()> {
+    let mut seen = HashSet::new();
+    let mut pending = HashMap::new();
+    for message in messages {
+        if message.role == "tool" {
+            let id = message.tool_call_id.as_deref().unwrap_or_default();
+            let name = pending
+                .remove(id)
+                .ok_or_else(|| anyhow::anyhow!("工具回执缺失对应调用或重复，未发送业务请求"))?;
+            anyhow::ensure!(
+                message
+                    .name
+                    .as_deref()
+                    .is_none_or(|supplied| supplied == name)
+                    && message.tool_calls.is_empty(),
+                "工具回执名称与调用不符或混入新调用，未发送业务请求"
+            );
+            continue;
+        }
+        anyhow::ensure!(
+            pending.is_empty() && message.tool_call_id.is_none(),
+            "工具交互组缺少回执，未发送业务请求"
+        );
+        for call in &message.tool_calls {
+            anyhow::ensure!(
+                message.role == "assistant"
+                    && !call.id.trim().is_empty()
+                    && !call.name.trim().is_empty()
+                    && seen.insert(call.id.as_str()),
+                "工具调用的身份无效或重复，未发送业务请求"
+            );
+            pending.insert(call.id.as_str(), call.name.as_str());
+        }
+    }
+    anyhow::ensure!(pending.is_empty(), "工具交互组缺少回执，未发送业务请求");
+    Ok(())
+}
+
+/// Refuse an ambiguous batch before executing a tool with side effects. Waiting
+/// until the next model request would leave a receipt that cannot be reconciled.
+pub(crate) fn validate_next_calls(
+    messages: &[ChatMessage],
+    calls: &[crate::provider::ToolCall],
+) -> anyhow::Result<()> {
+    let mut seen = messages
+        .iter()
+        .flat_map(|message| &message.tool_calls)
+        .map(|call| call.id.as_str())
+        .collect::<HashSet<_>>();
+    for call in calls {
+        anyhow::ensure!(
+            !call.name.trim().is_empty()
+                && !call.id.trim().is_empty()
+                && seen.insert(call.id.as_str()),
+            "工具调用的身份无效或重复，整批未执行"
+        );
+    }
+    Ok(())
+}
+
+fn protected_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    [
+        "验收",
+        "未完成",
+        "未验证",
+        "未收束",
+        "未确认",
+        "待处理",
+        "审批",
+        "回执",
+        "证据",
+        "产物",
+        "失败",
+        "冲突",
+        "禁止",
+        "不得",
+        "必须",
+        "约束",
+        "acceptance",
+        "blocker",
+        "pending",
+        "approval",
+        "unknown",
+        "failed",
+        "error",
+        "test_result",
+        "artifact",
+        "evidence",
+        "receipt",
+        "taskid",
+        "task_id",
+        "task id",
+        "jobid",
+        "job_id",
+    ]
+    .iter()
+    .any(|key| lower.contains(key))
+}
+
+const TRIM_MARK: &str = "…[历史内容已裁剪]…";
+
+/// Shrink only unprotected text. Preserve every evidence line in its own role
+/// and position, even when the original response contains many such lines.
+fn shorten_body(body: &str, need: usize) -> (String, usize) {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut offset = 0;
+    for line in body.split_inclusive('\n') {
+        if protected_line(line) {
+            if start < offset {
+                lines.push(&body[start..offset]);
+            }
+            lines.push(line);
+            start = offset + line.len();
+        }
+        offset += line.len();
+    }
+    if start < body.len() {
+        lines.push(&body[start..]);
+    }
+    let mut candidates = Vec::new();
+    let mut retained = 0;
+    let mut replacements = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if protected_line(line) {
+            retained += 1;
+        } else {
+            candidates.push((index, line.chars().count()));
+        }
+    }
+    candidates.sort_by_key(|(_, len)| std::cmp::Reverse(*len));
+    let mut remaining = need;
+    for (index, len) in candidates {
+        if remaining == 0 {
+            break;
+        }
+        // Keep both status and trailing context and make loss explicit.
+        let keep = len.saturating_sub(remaining).max(96);
+        if keep >= len {
+            continue;
+        }
+        let text = lines[index];
+        let visible = keep - TRIM_MARK.chars().count();
+        let start = text.char_indices().nth(visible / 2).unwrap().0;
+        let end = text
+            .char_indices()
+            .nth(len - visible.div_ceil(2))
+            .unwrap()
+            .0;
+        replacements.push((
+            index,
+            format!("{}{TRIM_MARK}{}", &text[..start], &text[end..]),
+        ));
+        remaining = remaining.saturating_sub(len - keep);
+    }
+    for (index, value) in &replacements {
+        lines[*index] = value;
+    }
+    (lines.concat(), retained)
 }
 
 pub(crate) fn bound_round_context(
@@ -29,504 +194,91 @@ pub(crate) fn bound_round_context(
     tools: &[ToolSpec],
     max_chars: usize,
 ) -> anyhow::Result<BoundedRoundContext> {
-    let tool_chars = serde_json::to_string(tools)
-        .map(|json| json.chars().count())
-        .unwrap_or(0);
-    anyhow::ensure!(
-        tool_chars < max_chars,
-        "工具定义已占满本轮上下文预算，无法安全装配工具对话"
-    );
-    let available_chars = max_chars - tool_chars;
-    let original_chars = messages.iter().map(message_chars).sum::<usize>() + tool_chars;
-    if original_chars <= max_chars {
-        return Ok(BoundedRoundContext {
-            messages: messages.to_vec(),
-            original_chars,
-            retained_chars: original_chars,
-            removed_messages: 0,
-            preserved_references: 0,
-        });
-    }
-
-    let units = collect_units(messages);
-    let system_indices: Vec<usize> = units
-        .iter()
-        .enumerate()
-        .filter_map(|(index, unit)| {
-            unit.messages
-                .iter()
-                .all(|message| message.role == "system")
-                .then_some(index)
-        })
-        .collect();
-    let user_indices: Vec<usize> = units
-        .iter()
-        .enumerate()
-        .filter_map(|(index, unit)| {
-            unit.messages
-                .iter()
-                .any(|message| message.role == "user")
-                .then_some(index)
-        })
-        .collect();
-    let first_user = user_indices.first().copied();
-    let latest_user = user_indices.last().copied();
-
-    let (ledger, preserved_references) = context_ledger(messages);
-    let ledger_message = (!ledger.is_empty()).then(|| {
-        ChatMessage::user(format!(
-            "【从本轮既有历史保留的验收与引用】以下是历史摘录，只用于继续核对任务和定位材料；引用不代表任务已完成，也不改变当前权限：\n{ledger}"
-        ))
-    });
-
-    let mut pinned: Vec<(u8, Option<usize>, Unit)> = Vec::new();
-    for index in &system_indices {
-        pinned.push((0, Some(*index), units[*index].clone()));
-    }
-    if let Some(index) = first_user {
-        pinned.push((2, Some(index), units[index].clone()));
-    }
-    if let Some(index) = latest_user {
-        if Some(index) != first_user {
-            pinned.push((1, Some(index), units[index].clone()));
-        }
-    }
-    if let Some(message) = ledger_message {
-        pinned.push((
-            3,
-            None,
-            Unit {
-                start: system_indices
-                    .last()
-                    .map(|index| units[*index].start + units[*index].messages.len())
-                    .unwrap_or(0),
-                messages: vec![message],
-                paired_tool_batch: false,
-            },
-        ));
-    }
-    pinned.sort_by_key(|(priority, index, unit)| (*priority, index.unwrap_or(unit.start)));
-
-    // Preserve system framing first, then the current request, then the original task
-    // anchor and extracted receipts/acceptance lines. If the fixed material alone is
-    // oversized, shorten lower-priority text before touching the system message.
-    let mut fixed_cost: usize = pinned.iter().map(|(_, _, unit)| unit_chars(unit)).sum();
-    if fixed_cost > available_chars {
-        let mut excess = fixed_cost - available_chars;
-        for (_, _, unit) in pinned.iter_mut().filter(|entry| entry.0 >= 1) {
-            if excess == 0 {
-                break;
-            }
-            let before = unit_chars(unit);
-            compact_unit_to_cost(unit, before.saturating_sub(excess));
-            let after = unit_chars(unit);
-            excess = excess.saturating_sub(before - after);
-        }
-        if excess > 0 {
-            for (_, _, unit) in pinned.iter_mut().filter(|entry| entry.0 == 0) {
-                if excess == 0 {
-                    break;
-                }
-                let before = unit_chars(unit);
-                compact_unit_to_cost(unit, before.saturating_sub(excess));
-                let after = unit_chars(unit);
-                excess = excess.saturating_sub(before - after);
-            }
-        }
-        fixed_cost = pinned.iter().map(|(_, _, unit)| unit_chars(unit)).sum();
-        anyhow::ensure!(
-            fixed_cost <= available_chars,
-            "系统提示与当前任务锚点超过模型上下文预算"
-        );
-    }
-
-    let pinned_indices: HashSet<usize> = pinned.iter().filter_map(|(_, index, _)| *index).collect();
-    let mut selected: Vec<Unit> = pinned.iter().map(|(_, _, unit)| unit.clone()).collect();
-    let mut retained = fixed_cost;
-    let mut recent_indices: Vec<usize> = (0..units.len())
-        .filter(|index| !pinned_indices.contains(index) && !system_indices.contains(index))
-        .collect();
-    recent_indices.reverse();
-
-    for index in recent_indices {
-        let unit = &units[index];
-        if unit.messages.iter().any(|message| message.role == "tool") && !unit.paired_tool_batch {
-            continue;
-        }
-        let remaining = available_chars.saturating_sub(retained);
-        if remaining == 0 {
-            break;
-        }
-        let mut candidate = unit.clone();
-        if unit_chars(&candidate) > remaining {
-            compact_unit_to_cost(&mut candidate, remaining);
-        }
-        let cost = unit_chars(&candidate);
-        if cost > remaining || cost == 0 {
-            // The rest of the history is older still. A compact reference ledger
-            // carries critical IDs even when this complete unit cannot fit.
-            break;
-        }
-        retained += cost;
-        selected.push(candidate);
-    }
-
-    selected.sort_by_key(|unit| unit.start);
-    let mut bounded = Vec::new();
-    // System messages remain first. The history ledger is a user-role quotation,
-    // not a new system instruction.
-    for unit in &selected {
-        if unit.messages.iter().all(|message| message.role == "system") {
-            bounded.extend(unit.messages.clone());
-        }
-    }
-    for unit in &selected {
-        if unit.messages.len() == 1
-            && unit.messages[0].role == "user"
-            && unit.messages[0]
-                .content
-                .starts_with("【从本轮既有历史保留的验收与引用】")
-        {
-            bounded.extend(unit.messages.clone());
-        }
-    }
-    for unit in &selected {
-        let is_system = unit.messages.iter().all(|message| message.role == "system");
-        let is_reference_ledger = unit.messages.len() == 1
-            && unit.messages[0].role == "user"
-            && unit.messages[0]
-                .content
-                .starts_with("【从本轮既有历史保留的验收与引用】");
-        if !(is_system || is_reference_ledger) {
-            bounded.extend(unit.messages.clone());
-        }
-    }
-
-    let retained_chars = bounded.iter().map(message_chars).sum::<usize>() + tool_chars;
-    anyhow::ensure!(
-        retained_chars <= max_chars,
-        "上下文裁剪未能满足配置预算（{retained_chars}>{max_chars}）"
-    );
-    Ok(BoundedRoundContext {
-        removed_messages: messages.len().saturating_sub(bounded.len()),
-        messages: bounded,
+    validate_batches(messages)?;
+    let original_chars = request_chars(messages, tools)?;
+    let mut bounded = BoundedRoundContext {
+        messages: messages.to_vec(),
+        #[cfg(test)]
         original_chars,
-        retained_chars,
-        preserved_references,
-    })
-}
-
-fn collect_units(messages: &[ChatMessage]) -> Vec<Unit> {
-    let mut units = Vec::new();
-    let mut index = 0;
-    while index < messages.len() {
-        let message = &messages[index];
-        if message.role == "system" {
-            units.push(Unit {
-                start: index,
-                messages: vec![message.clone()],
-                paired_tool_batch: false,
-            });
-            index += 1;
-            continue;
-        }
-        if message.role == "assistant" && !message.tool_calls.is_empty() {
-            let ids: HashSet<&str> = message
-                .tool_calls
-                .iter()
-                .map(|call| call.id.as_str())
-                .collect();
-            let mut seen = HashSet::new();
-            let mut batch = vec![message.clone()];
-            let mut end = index + 1;
-            while end < messages.len() && messages[end].role == "tool" {
-                if let Some(call_id) = messages[end].tool_call_id.as_deref() {
-                    if ids.contains(call_id) && seen.insert(call_id.to_string()) {
-                        batch.push(messages[end].clone());
-                        end += 1;
-                        continue;
-                    }
-                }
-                break;
-            }
-            let paired_tool_batch =
-                !ids.is_empty() && ids.len() == message.tool_calls.len() && seen.len() == ids.len();
-            while paired_tool_batch
-                && end < messages.len()
-                && messages[end].role == "user"
-                && !messages[end].images.is_empty()
-            {
-                batch.push(messages[end].clone());
-                end += 1;
-            }
-            if paired_tool_batch {
-                units.push(Unit {
-                    start: index,
-                    messages: batch,
-                    paired_tool_batch,
-                });
-            }
-            index = end.max(index + 1);
-            continue;
-        }
-        if message.role != "tool" {
-            units.push(Unit {
-                start: index,
-                messages: vec![message.clone()],
-                paired_tool_batch: false,
-            });
-        }
-        // A tool message without a preceding matching assistant call is omitted;
-        // it must never become an orphan provider message after trimming.
-        index += 1;
+        retained_chars: original_chars,
+        shortened_messages: 0,
+        preserved_references: 0,
+    };
+    if original_chars <= max_chars {
+        return Ok(bounded);
     }
-    units
-}
-
-fn unit_chars(unit: &Unit) -> usize {
-    unit.messages.iter().map(message_chars).sum()
-}
-
-fn message_chars(message: &ChatMessage) -> usize {
-    let calls = message
-        .tool_calls
+    // Only an older image followed by a completed assistant reply may be
+    // omitted. Later steering and tool feedback do not retire current input.
+    let last_answer = messages
         .iter()
-        .map(|call| {
-            call.id.chars().count()
-                + call.name.chars().count()
-                + serde_json::to_string(&call.arguments)
-                    .map(|json| json.chars().count())
-                    .unwrap_or(0)
-        })
-        .sum::<usize>();
-    message.role.chars().count()
-        + message.content.chars().count()
-        + message
-            .name
-            .as_deref()
-            .map(|name| name.chars().count())
-            .unwrap_or(0)
-        + message
-            .tool_call_id
-            .as_deref()
-            .map(|id| id.chars().count())
-            .unwrap_or(0)
-        + message
+        .rposition(|m| m.role == "assistant" && m.tool_calls.is_empty());
+    for (index, message) in bounded.messages.iter_mut().enumerate() {
+        if bounded.retained_chars <= max_chars {
+            break;
+        }
+        if message.images.is_empty()
+            || message.role != "user"
+            || last_answer.is_none_or(|answer| index >= answer)
+            || !messages[index + 1..]
+                .iter()
+                .any(|m| m.role == "user" && m.images.is_empty())
+            || index
+                .checked_sub(1)
+                .is_some_and(|i| messages[i].role == "tool")
+        {
+            continue;
+        }
+        let before = crate::context_pruning::wire_chars(std::slice::from_ref(message));
+        let notice = format!("\n【上下文预算】历史中的 {} 张图像附件未随本次请求发送，需要图像证据时请重新观察或截图。", message.images.len());
+        if message
             .images
             .iter()
-            .map(|image| image.chars().count())
+            .map(|img| img.chars().count())
             .sum::<usize>()
-        + calls
-        + 24
-}
-
-fn compact_unit_to_cost(unit: &mut Unit, target: usize) {
-    if unit_chars(unit) <= target {
-        return;
+            <= notice.chars().count()
+        {
+            continue;
+        }
+        message.images.clear();
+        message.content.push_str(&notice);
+        let after = crate::context_pruning::wire_chars(std::slice::from_ref(message));
+        bounded.retained_chars = bounded
+            .retained_chars
+            .saturating_sub(before)
+            .saturating_add(after);
+        bounded.shortened_messages += 1;
     }
-    for index in 0..unit.messages.len() {
-        if unit_chars(unit) <= target {
-            return;
-        }
-        let image_count = unit.messages[index].images.len();
-        if image_count > 0 {
-            unit.messages[index].images.clear();
-            unit.messages[index].content.push_str(&format!(
-                "\n【上下文预算】历史中的 {image_count} 张图像附件未随本次请求发送；需要图像证据时请重新观察或截图。"
-            ));
-        }
-    }
-    // Tool output keeps both ends: status/first facts at the start and receipt or
-    // job references commonly returned at the end. Exact critical references are
-    // independently retained in the compact ledger.
-    for role in ["tool", "assistant", "user", "system"] {
-        for index in 0..unit.messages.len() {
-            if unit_chars(unit) <= target {
-                return;
-            }
-            if unit.messages[index].role != role {
-                continue;
-            }
-            let excess = unit_chars(unit).saturating_sub(target);
-            let current = unit.messages[index].content.chars().count();
-            let keep = current.saturating_sub(excess);
-            if keep < current {
-                unit.messages[index].content =
-                    truncate_preserving_ends(&unit.messages[index].content, keep);
-            }
-        }
-    }
-    // If the call arguments themselves consume the remaining budget, replace only
-    // their old payload with valid JSON; function name and call ID remain intact.
-    for index in 0..unit.messages.len() {
-        if unit_chars(unit) <= target {
-            return;
-        }
-        for call in &mut unit.messages[index].tool_calls {
-            call.arguments = serde_json::json!({"_historyTrimmed": true});
-        }
-    }
-    for index in 0..unit.messages.len() {
-        if unit_chars(unit) <= target {
-            return;
-        }
-        let excess = unit_chars(unit).saturating_sub(target);
-        let current = unit.messages[index].content.chars().count();
-        if current > 0 {
-            let keep = current.saturating_sub(excess);
-            unit.messages[index].content =
-                truncate_preserving_ends(&unit.messages[index].content, keep);
-        }
-    }
-}
-
-fn truncate_preserving_ends(text: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max_chars {
-        return text.to_string();
-    }
-    if max_chars == 0 {
-        return String::new();
-    }
-    let marker = "…[历史内容已裁剪]…";
-    let marker_len = marker.chars().count();
-    if max_chars <= marker_len {
-        return chars.into_iter().take(max_chars).collect();
-    }
-    let content_len = max_chars - marker_len;
-    let head_len = content_len / 3;
-    let tail_len = content_len - head_len;
-    let head: String = chars.iter().take(head_len).collect();
-    let tail: String = chars.iter().skip(chars.len() - tail_len).collect();
-    format!("{head}{marker}{tail}")
-}
-
-fn context_ledger(messages: &[ChatMessage]) -> (String, usize) {
-    let mut lines = VecDeque::new();
-    let mut seen = HashSet::new();
-    let mut add = |line: String| {
-        let line = truncate_preserving_ends(&line, MAX_PRESERVED_LINE_CHARS);
-        if !line.is_empty() && seen.insert(line.clone()) && lines.len() < MAX_CONTEXT_LEDGER_LINES {
-            lines.push_back(line);
-        }
-    };
-
-    for message in messages.iter().rev() {
-        for line in message.content.lines().rev() {
-            let lower = line.to_ascii_lowercase();
-            if [
-                "验收",
-                "acceptance",
-                "未完成",
-                "未验证",
-                "未收束",
-                "blocker",
-                "test_result",
-                "artifact_file",
-                "证据引用",
-            ]
-            .iter()
-            .any(|needle| lower.contains(needle) || line.contains(needle))
-            {
-                add(format!("验收/证据摘录：{line}"));
-            }
-        }
-
-        let mut sources = vec![message.content.clone()];
-        sources.extend(
-            message
-                .tool_calls
-                .iter()
-                .filter_map(|call| serde_json::to_string(&call.arguments).ok()),
-        );
-        for source in &sources {
-            for key in ["taskid", "task_id", "task id", "jobid", "job_id"] {
-                if let Some(value) = labeled_value(source, key) {
-                    add(format!("后台作业标识（未确认终态）：{value}"));
-                }
-            }
-            if let Some(receipt) = between(source, "〔回执", "〕") {
-                add(format!("工具回执引用（不是完成判定）：{}", receipt.trim()));
-            }
-            if let Some(reference) = between(source, "artifact_file:", "\n")
-                .or_else(|| between(source, "evidence_ref:", "\n"))
-            {
-                add(format!("产物/证据引用：{}", reference.trim()));
-            }
-        }
-    }
-
-    let mut lines: Vec<String> = lines.into_iter().collect();
-    lines.reverse();
-    let mut ledger = String::new();
-    for line in &lines {
-        let remaining = MAX_CONTEXT_LEDGER_CHARS.saturating_sub(ledger.chars().count());
-        if remaining == 0 {
+    let mut candidates = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| matches!(message.role.as_str(), "assistant" | "tool"))
+        .map(|(index, message)| (index, message.content.chars().count()))
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|(_, len)| std::cmp::Reverse(*len));
+    for (index, _) in candidates {
+        if bounded.retained_chars <= max_chars {
             break;
         }
-        let line = truncate_preserving_ends(line, remaining.saturating_sub(1));
-        if line.is_empty() {
-            break;
+        let message = &mut bounded.messages[index];
+        let before = crate::context_pruning::wire_chars(std::slice::from_ref(message));
+        let (body, references) = shorten_body(&message.content, bounded.retained_chars - max_chars);
+        if body == message.content {
+            continue;
         }
-        ledger.push_str(&line);
-        ledger.push('\n');
+        message.content = body;
+        let after = crate::context_pruning::wire_chars(std::slice::from_ref(message));
+        bounded.retained_chars = bounded
+            .retained_chars
+            .saturating_sub(before)
+            .saturating_add(after);
+        bounded.shortened_messages += 1;
+        bounded.preserved_references += references;
     }
-    (ledger, lines.len())
-}
-
-fn labeled_value(source: &str, key: &str) -> Option<String> {
-    let lower = source.to_ascii_lowercase();
-    let start = lower.find(key)? + key.len();
-    let tail = source.get(start..)?;
-    let tail = tail.trim_start_matches(|c: char| {
-        c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\'' | '`')
-    });
-    let value: String = tail
-        .chars()
-        .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | ',' | '}' | ']' | '`'))
-        .take(128)
-        .collect();
-    (!value.is_empty()).then_some(value)
-}
-
-fn between(source: &str, start: &str, end: &str) -> Option<String> {
-    let start_at = source.find(start)? + start.len();
-    let tail = source.get(start_at..)?;
-    let end_at = tail.find(end)?;
-    Some(tail[..end_at].to_string())
-}
-
-impl super::AgentRuntime {
-    pub(super) fn enforce_context_budget(
-        &self,
-        session_id: &str,
-        messages: &mut Vec<ChatMessage>,
-        tools: &[ToolSpec],
-        max_chars: Option<usize>,
-    ) -> anyhow::Result<()> {
-        // 新模式在call_llm发送检查点投影副本；这里不破坏可恢复的原始轮内wire。
-        if self.experiments.context_pruning { return Ok(()); }
-        let Some(max_chars) = max_chars else {
-            return Ok(());
-        };
-        let bounded = bound_round_context(messages, tools, max_chars)?;
-        if bounded.retained_chars < bounded.original_chars {
-            self.tools.emit_and_persist(crate::types::CoreEvent {
-                kind: "context.trim".into(),
-                session_id: session_id.to_string(),
-                payload: serde_json::json!({
-                    "source": "round_tool_context",
-                    "maxChars": max_chars,
-                    "beforeChars": bounded.original_chars,
-                    "afterChars": bounded.retained_chars,
-                    "removedMessages": bounded.removed_messages,
-                    "preservedReferences": bounded.preserved_references,
-                }),
-            });
-            *messages = bounded.messages;
-        }
-        Ok(())
-    }
+    bounded.retained_chars = request_chars(&bounded.messages, tools)?;
+    anyhow::ensure!(bounded.retained_chars <= max_chars,
+        "受保护的系统指令、用户输入、验收或工具交互仍超出模型上下文预算（{}>{max_chars}），未发送业务请求",
+        bounded.retained_chars);
+    Ok(bounded)
 }
 
 #[cfg(test)]
@@ -586,7 +338,9 @@ mod tests {
             .filter_map(|message| message.tool_call_id.clone())
             .collect();
         assert_eq!(calls, results, "必须完整保留工具调用/结果配对");
-        assert!(bounded.removed_messages > 0 || joined.contains("历史内容已裁剪"));
+        assert_eq!(bounded.shortened_messages, 1);
+        assert!(joined.contains("历史内容已裁剪"));
+        assert!(calls.contains("call-build"));
     }
 
     #[test]
@@ -598,20 +352,30 @@ mod tests {
             ChatMessage::assistant("noise ".repeat(1_000)),
             ChatMessage::user("latest"),
         ];
-        let bounded = bound_round_context(&messages, &[], 900).unwrap();
-        assert!(bounded.retained_chars <= 900);
-        assert!(bounded
-            .messages
-            .iter()
-            .all(|message| message.role != "tool"));
+        for budget in [900, 90_000] {
+            let error = bound_round_context(&messages, &[], budget).unwrap_err();
+            assert!(error.to_string().contains("工具回执"));
+        }
     }
 
     #[test]
     fn omitted_image_history_is_explicitly_reported() {
         let mut image = ChatMessage::user("检查当前页面");
         image.images = vec![format!("data:image/png;base64,{}", "A".repeat(4_000))];
-        let bounded =
-            bound_round_context(&[ChatMessage::system("system"), image], &[], 900).unwrap();
+        assert!(
+            bound_round_context(&[ChatMessage::system("system"), image.clone()], &[], 900).is_err()
+        );
+        let bounded = bound_round_context(
+            &[
+                ChatMessage::system("system"),
+                image,
+                ChatMessage::assistant("已检查"),
+                ChatMessage::user("下一个请求"),
+            ],
+            &[],
+            900,
+        )
+        .unwrap();
         assert!(bounded.retained_chars <= 900);
         assert!(bounded
             .messages
@@ -621,5 +385,85 @@ mod tests {
             .messages
             .iter()
             .all(|message| message.images.is_empty()));
+    }
+    #[test]
+    fn oversized_protected_messages_and_tool_envelopes_always_block() {
+        for protected in [
+            ChatMessage::system("规则".repeat(2_000)),
+            ChatMessage::user("完整输入".repeat(2_000)),
+            ChatMessage::assistant(format!("验收：{}", "完整条件".repeat(2_000))),
+        ] {
+            let messages = [
+                ChatMessage::system("system"),
+                protected,
+                ChatMessage::user("steering"),
+            ];
+            assert!(bound_round_context(&messages, &[], 700).is_err());
+        }
+        let mut call = ChatMessage::assistant("");
+        call.tool_calls.push(ToolCall {
+            id: "call-a".into(),
+            name: "terminal".into(),
+            arguments: serde_json::json!({"input":"full".repeat(700)}),
+        });
+        assert!(bound_round_context(&[call.clone()], &[], 90_000).is_err());
+        let receipt = tool_message("call-a", "verified".to_owned());
+        assert!(bound_round_context(&[call.clone(), receipt.clone()], &[], 700).is_err());
+        assert!(bound_round_context(
+            &[call.clone(), receipt.clone(), receipt.clone()],
+            &[],
+            90_000
+        )
+        .is_err());
+        assert!(validate_batches(&[call.clone(), receipt.clone()]).is_ok());
+        assert!(
+            validate_batches(&[call.clone(), receipt.clone(), call.clone(), receipt.clone()])
+                .is_err()
+        );
+        assert!(validate_next_calls(&[call.clone(), receipt.clone()], &call.tool_calls).is_err());
+        assert!(validate_next_calls(&[], &call.tool_calls).is_ok());
+        let repeated = vec![call.tool_calls[0].clone(), call.tool_calls[0].clone()];
+        assert!(validate_next_calls(&[], &repeated).is_err());
+        let mut renamed = receipt;
+        renamed.name = Some("different".to_owned());
+        assert!(validate_batches(&[call, renamed]).is_err());
+    }
+
+    #[test]
+    fn wire_budget_counts_array_delimiters_escaping_and_tool_schema() {
+        let messages = [ChatMessage::system("中文\n\""), ChatMessage::user("goal")];
+        let tools = [ToolSpec {
+            name: "read".into(),
+            description: "读取".into(),
+            parameters: serde_json::json!({"type":"object"}),
+        }];
+        for rows in [&messages[..0], &messages[..1], &messages[..]] {
+            let expected = serde_json::to_string(rows).unwrap().chars().count()
+                + serde_json::to_string(&tools).unwrap().chars().count();
+            assert_eq!(request_chars(rows, &tools).unwrap(), expected);
+            assert!(bound_round_context(rows, &tools, expected).is_ok());
+            assert!(bound_round_context(rows, &tools, expected - 1).is_err());
+        }
+    }
+
+    #[test]
+    fn retained_evidence_is_complete_in_the_original_role_and_wire_is_measured() {
+        let evidence = format!("验收未完成 {} END", "长".repeat(350));
+        let log = "line\n".repeat(1200);
+        let messages = [
+            ChatMessage::user("keep"),
+            ChatMessage::assistant(format!("{log}{evidence}\n{log}")),
+        ];
+        let bounded = bound_round_context(&messages, &[], 1_200).unwrap();
+        assert!(bounded.messages[1].content.contains(&evidence));
+        assert_eq!(bounded.messages[0].content, "keep");
+        assert_eq!(bounded.messages[1].role, "assistant");
+        assert!(bounded.retained_chars <= 1_200);
+        assert_eq!(
+            bounded.retained_chars,
+            request_chars(&bounded.messages, &[]).unwrap()
+        );
+        assert_eq!(bounded.preserved_references, 1);
+        assert!(messages[1].content.starts_with(&log));
     }
 }

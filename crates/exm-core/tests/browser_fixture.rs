@@ -5,7 +5,9 @@ mod browser_fixture;
 
 use browser_fixture::{BrowserFixture, Snapshot};
 use exm_core::browser::{find_browser, BrowserSession};
-use exm_core::config::{BrowserConfig, ExmConfig};
+use exm_core::config::BrowserConfig;
+#[cfg(target_os = "linux")]
+use exm_core::config::ExmConfig;
 use exm_core::registry::LocalRegistry;
 use exm_core::store::Store;
 use exm_core::tools::ToolGateway;
@@ -13,6 +15,7 @@ use exm_core::types::ToolName;
 use reqwest::{multipart, Client, StatusCode};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

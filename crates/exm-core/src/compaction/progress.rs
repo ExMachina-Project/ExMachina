@@ -13,7 +13,7 @@ pub enum CompletionHistoryUnavailable {
     Backend,
     #[error("completion_history_unavailable: 原会话没有耐久来源证明")]
     Source,
-    #[error("completion_history_unavailable: 分支继承的完成问答依据尚未接线")]
+    #[error("completion_history_unavailable: 分支缺少可核验的继承问答依据")]
     Inherited,
     #[error("completion_history_unavailable: 没有可核验的周期基线，不能按零轮继续")]
     Baseline,
@@ -34,6 +34,25 @@ pub(crate) struct CompletedSnapshot {
     pub snapshot_id: String,
     pub attempt_id: String,
     pub message_count: usize,
+    /// 保留实际完成问答的原快照 ID。只有受管分叉才能将该依据绑定到子分支。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_by: Option<String>,
+}
+
+impl CompletedSnapshot {
+    pub(crate) fn belongs_to(&self, session: &str) -> bool {
+        match &self.inherited_by {
+            Some(branch) => branch == session,
+            None => self.snapshot_id.starts_with(&format!("{session}:")),
+        }
+    }
+
+    pub(crate) fn inherited(&self, branch: &str) -> Self {
+        Self {
+            inherited_by: Some(branch.to_owned()),
+            ..self.clone()
+        }
+    }
 }
 
 /// 只能从已核验视图领取的临时位置；故意不实现反序列化，不接纳调用方补造的基线。
@@ -88,7 +107,8 @@ impl CompletionHistory {
             let mut previous_count = 0;
             for position in &completed {
                 ensure!(
-                    snapshots.insert(&position.snapshot_id)
+                    position.belongs_to(&scope.session_id)
+                        && snapshots.insert(&position.snapshot_id)
                         && attempts.insert(&position.attempt_id)
                         && position.message_count > previous_count,
                     "完整问答快照、尝试或原文游标重复/倒退"
@@ -177,6 +197,26 @@ impl CompletionHistory {
         Ok(self.baseline_cursor()?.completed)
     }
 
+    /// 仅筛选已经通过输入、最终答复和快照核对的条目。游标不产生新的完成证据。
+    pub(crate) fn inherited_prefix(&self, branch: &str, end: usize) -> Vec<CompletedSnapshot> {
+        self.completed
+            .iter()
+            .filter_map(|cursor| cursor.completed.as_ref())
+            .take_while(|position| position.message_count <= end)
+            .map(|position| position.inherited(branch))
+            .collect()
+    }
+
+    /// 只在一份已核验的完整答复之后切分，不把本轮输入、工具交互或未完成的问答切成两段。
+    pub(crate) fn completed_boundary(&self, limit: usize) -> Option<usize> {
+        self.completed
+            .iter()
+            .rev()
+            .filter_map(|cursor| cursor.completed.as_ref())
+            .map(|position| position.message_count)
+            .find(|&count| count <= limit)
+    }
+
     /// 只供已核验耐久周期owner恢复位置；本函数本身不证明该位置曾经发布。
     pub(crate) fn restore_position(
         &self,
@@ -200,6 +240,7 @@ impl CompletionHistory {
 pub enum CycleBaselineSource {
     NewSession,
     Upgrade,
+    Governance,
 }
 
 /// 仅表示Store中已确认保存的周期基线及其读取进度，不表示本次治理已发生。

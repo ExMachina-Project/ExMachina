@@ -14,8 +14,15 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
+mod completion_history;
+use completion_history::SqliteHistory;
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS completion_sources (
+    session_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -117,12 +124,11 @@ mod completion_history_tests;
 
 /// 旧库平滑升级：列不存在时补建（CREATE TABLE IF NOT EXISTS 不覆盖已存表结构）
 fn add_column_if_missing(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
-    let exists: bool = conn
-        .query_row(
-            &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name='{column}'"),
-            [],
-            |r| r.get::<_, i64>(0).map(|n| n > 0),
-        )?;
+    let exists: bool = conn.query_row(
+        &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name='{column}'"),
+        [],
+        |r| r.get::<_, i64>(0).map(|n| n > 0),
+    )?;
     if !exists {
         conn.execute(
             &format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}"),
@@ -145,7 +151,8 @@ impl SqliteStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         std::fs::create_dir_all(&root)?;
-        let mut conn = Connection::open(root.join("store.sqlite")).context("打开 store.sqlite 失败")?;
+        let mut conn =
+            Connection::open(root.join("store.sqlite")).context("打开 store.sqlite 失败")?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
         )?;
@@ -159,14 +166,21 @@ impl SqliteStore {
             ("sessions", "collaboration_id", "TEXT"),
             ("sessions", "memory_partition", "TEXT"),
             ("sessions", "summary_cursor", "TEXT"),
-            ("sessions", "group_type", "TEXT NOT NULL DEFAULT 'hierarchical'"),
+            (
+                "sessions",
+                "group_type",
+                "TEXT NOT NULL DEFAULT 'hierarchical'",
+            ),
             ("sessions", "group_snapshot", "TEXT"),
             ("messages", "turn", "INTEGER"),
             ("messages", "steps", "TEXT NOT NULL DEFAULT '[]'"),
             ("messages", "attachments", "TEXT NOT NULL DEFAULT '[]'"),
+            ("turn_snapshots", "completion_seal", "TEXT"),
             ("sync_reports", "session_id", "TEXT"),
             ("sync_reports", "execution_id", "TEXT"),
-        ] { add_column_if_missing(&schema, table, column, ddl)?; }
+        ] {
+            add_column_if_missing(&schema, table, column, ddl)?;
+        }
         schema.execute(
             "CREATE INDEX IF NOT EXISTS idx_reports_scope
              ON sync_reports(session_id, execution_id, node_id, created_at DESC)",
@@ -198,50 +212,101 @@ impl SqliteStore {
 
     fn migrate_from_fsdb(&self) -> Result<usize> {
         let mut connection = self.conn.lock();
-        let conn = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let migrated: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE k='migrated' AND v='1')", [], |r| r.get(0))?;
+        let conn =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let migrated: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE k='migrated' AND v='1')",
+            [],
+            |r| r.get(0),
+        )?;
         let legacy = &self.fsdb;
         // 已标migrated的库也不能忽略同根后来出现的受管周期后自动降级。
-        for collection in ["compaction_cycles", "compaction_cycle_receipts", "compaction_cycle_archives"] {
-            anyhow::ensure!(legacy.list_strict_bounded::<serde_json::Value>(collection, 16 * 1024, 1, 16 * 1024)?.is_empty(),
-                "SQLite尚不支持导入受管压缩周期；保留原存储并核验隔离副本");
+        for collection in [
+            "compaction_cycles",
+            "compaction_cycle_receipts",
+            "compaction_cycle_archives",
+        ] {
+            anyhow::ensure!(
+                legacy
+                    .list_strict_bounded::<serde_json::Value>(collection, 16 * 1024, 1, 16 * 1024)?
+                    .is_empty(),
+                "SQLite尚不支持导入受管压缩周期；保留原存储并核验隔离副本"
+            );
         }
-        if migrated { return Ok(0); }
+        if migrated {
+            SqliteHistory::upgrade_sources(&conn)?;
+            conn.commit()?;
+            return Ok(0);
+        }
         // 新轮次头、退休证据和待核验标记都不能按无证明的旧快照导入。
-        for collection in ["turn_heads", "turn_head_receipts", "turn_retired_ids", "turn_recovery"] {
-            anyhow::ensure!(legacy.list_strict_bounded::<serde_json::Value>(collection, 4096, 1, 4096)?.is_empty(),
-                "SQLite旧格式导入不支持受管轮次或未核验历史；须保留原存储并先核验隔离副本");
+        for collection in [
+            "turn_heads",
+            "turn_head_receipts",
+            "turn_retired_ids",
+            "turn_recovery",
+        ] {
+            anyhow::ensure!(
+                legacy
+                    .list_strict_bounded::<serde_json::Value>(collection, 4096, 1, 4096)?
+                    .is_empty(),
+                "SQLite旧格式导入不支持受管轮次或未核验历史；须保留原存储并先核验隔离副本"
+            );
         }
         let mut n = 0usize;
         let mut sessions = std::collections::BTreeSet::new();
-        for (key, s) in legacy.list_strict_bounded::<Session>("sessions", 2 * 1024 * 1024, 8192, 64 * 1024 * 1024)? {
-            anyhow::ensure!(key == s.id && sessions.insert(s.id.clone()) && !crate::media_delivery::sources::retired(legacy, &s.id)?,
-                "旧会话身份不符或已退役，拒绝导入");
+        for (key, s) in legacy.list_strict_bounded::<Session>(
+            "sessions",
+            2 * 1024 * 1024,
+            8192,
+            64 * 1024 * 1024,
+        )? {
+            anyhow::ensure!(
+                key == s.id
+                    && sessions.insert(s.id.clone())
+                    && !crate::media_delivery::sources::retired(legacy, &s.id)?,
+                "旧会话身份不符或已退役，拒绝导入"
+            );
             crate::store::ensure_history_ready(legacy, &s.id)?;
-            anyhow::ensure!(Self::get_session_conn(&conn, &s.id)?.is_none(), "SQLite已有同名会话，不覆盖");
+            anyhow::ensure!(
+                Self::get_session_conn(&conn, &s.id)?.is_none(),
+                "SQLite已有同名会话，不覆盖"
+            );
             Self::insert_session_conn(&conn, &s)?;
             n += 1;
             for (collection, archived) in [("messages", false), ("message_archive", true)] {
-                let rows = legacy.read_lines_complete_bounded::<ChatMessage>(collection, &s.id, 16 * 1024 * 1024)?;
+                let rows = legacy.read_lines_complete_bounded::<ChatMessage>(
+                    collection,
+                    &s.id,
+                    16 * 1024 * 1024,
+                )?;
                 for (i, m) in rows.iter().enumerate() {
-                    anyhow::ensure!(m.session_id == s.id && !m.id.is_empty(), "导入消息缺少身份或不属于原会话");
+                    anyhow::ensure!(
+                        m.session_id == s.id && !m.id.is_empty(),
+                        "导入消息缺少身份或不属于原会话"
+                    );
                     Self::insert_message_conn(&conn, &s.id, (i + 1) as i64, m, archived)?;
                     n += 1;
                 }
             }
         }
-        for (_, g) in legacy.list_strict_bounded::<TaskGraph>("graphs", 16 * 1024 * 1024, 8192, 64 * 1024 * 1024)? {
+        for (_, g) in legacy.list_strict_bounded::<TaskGraph>(
+            "graphs",
+            16 * 1024 * 1024,
+            8192,
+            64 * 1024 * 1024,
+        )? {
             conn.execute(
                 "INSERT INTO graphs(session_id, graph, updated_at) VALUES(?1,?2,?3)",
-                rusqlite::params![
-                    g.session_id,
-                    serde_json::to_string(&g)?,
-                    now_iso()
-                ],
+                rusqlite::params![g.session_id, serde_json::to_string(&g)?, now_iso()],
             )?;
             n += 1;
         }
-        for (key, v) in legacy.list_strict_bounded::<serde_json::Value>("sync_reports", 4 * 1024 * 1024, 8192, 64 * 1024 * 1024)? {
+        for (key, v) in legacy.list_strict_bounded::<serde_json::Value>(
+            "sync_reports",
+            4 * 1024 * 1024,
+            8192,
+            64 * 1024 * 1024,
+        )? {
             let id = v["id"].as_str().context("回流缺少身份")?;
             anyhow::ensure!(id == key, "回流身份不符");
             let node = v["taskNodeId"].as_str().context("回流缺少节点")?;
@@ -255,19 +320,32 @@ impl SqliteStore {
             n += 1;
         }
         // 快照
-        for (key, snap) in legacy.list_strict_bounded::<TurnSnapshot>("turn_snapshots", 4 * 1024 * 1024, 8192, 64 * 1024 * 1024)? {
-            anyhow::ensure!(!crate::store::validate_snapshot(&snap)? && key == crate::fsdb::sanitize(&snap.id)
-                && sessions.contains(&snap.session_id), "不能降级受管轮次或导入孤立快照");
+        for (key, snap) in legacy.list_strict_bounded::<TurnSnapshot>(
+            "turn_snapshots",
+            4 * 1024 * 1024,
+            8192,
+            64 * 1024 * 1024,
+        )? {
+            anyhow::ensure!(
+                !crate::store::validate_snapshot(&snap)?
+                    && key == crate::fsdb::sanitize(&snap.id)
+                    && sessions.contains(&snap.session_id),
+                "不能降级受管轮次或导入孤立快照"
+            );
             Self::put_snapshot_conn(&conn, &snap)?;
             n += 1;
         }
         for id in sessions {
             let turns = Self::turns_conn(&conn, &id)?;
             let count = Self::instruction_messages_conn(&conn, &id)?.len();
-            anyhow::ensure!(turns.last().is_none_or(|turn| turn.message_count <= count), "迁移缺失快照所需的原消息");
+            anyhow::ensure!(
+                turns.last().is_none_or(|turn| turn.message_count <= count),
+                "迁移缺失快照所需的原消息"
+            );
             Self::save_turn_head(&conn, &id, &turns)?;
         }
         conn.execute("INSERT INTO meta(k,v) VALUES('migrated','1')", [])?;
+        SqliteHistory::upgrade_sources(&conn)?;
         conn.commit()?;
         Ok(n)
     }
@@ -305,8 +383,18 @@ impl SqliteStore {
 
     fn row_session(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         Ok(Session {
-            group_snapshot: row.get::<_, Option<String>>("group_snapshot")?.map(|json| serde_json::from_str(&json).map_err(|error|
-                rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error)))).transpose()?,
+            group_snapshot: row
+                .get::<_, Option<String>>("group_snapshot")?
+                .map(|json| {
+                    serde_json::from_str(&json).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })
+                })
+                .transpose()?,
             group_type: match row.get::<_, String>("group_type")?.as_str() {
                 "hierarchical" => crate::types::GroupType::Hierarchical,
                 "peer" => crate::types::GroupType::Peer,
@@ -329,8 +417,13 @@ impl SqliteStore {
             pinned: row.get::<_, i64>("pinned").unwrap_or(0) != 0,
             archived_at: row.get("archived_at")?,
             message_count: None,
-            ledger: serde_json::from_str(&row.get::<_, String>("ledger")?).map_err(|error|
-                rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error)))?,
+            ledger: serde_json::from_str(&row.get::<_, String>("ledger")?).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?,
             created_at: row.get("created_at")?,
             updated_at: row.get("updated_at")?,
             last_message_preview: None,
@@ -370,8 +463,15 @@ impl SqliteStore {
             created_at: now.clone(),
             updated_at: now,
         };
-        let conn = self.conn.lock();
-        Self::insert_session_conn(&conn, &s)?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            Self::get_session_conn(&tx, &s.id)?.is_none(),
+            "SQLite会话身份已存在"
+        );
+        Self::insert_session_conn(&tx, &s)?;
+        SqliteHistory::register(&tx, &s, true)?;
+        tx.commit()?;
         Ok(s)
     }
 
@@ -434,14 +534,22 @@ impl SqliteStore {
     where
         F: FnOnce(&mut SessionLedger),
     {
-        let conn = self.conn.lock();
-        let mut session = Self::get_session_conn(&conn, session_id)?
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        crate::store::ensure_history_ready(&self.fsdb, session_id)?;
+        let mut session = Self::get_session_conn(&tx, session_id)?
             .ok_or_else(|| anyhow::anyhow!("会话不存在: {session_id}"))?;
         f(&mut session.ledger);
-        session.updated_at = now_iso();
-        let ledger = session.ledger.clone();
-        Self::insert_session_conn(&conn, &session)?;
-        Ok(ledger)
+        tx.execute(
+            "UPDATE sessions SET ledger=?2, updated_at=?3 WHERE id=?1",
+            rusqlite::params![
+                session_id,
+                serde_json::to_string(&session.ledger)?,
+                now_iso()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(session.ledger)
     }
 
     pub fn ledger_of(&self, session_id: &str) -> Result<SessionLedger> {
@@ -477,8 +585,13 @@ impl SqliteStore {
         upto: usize,
         cursor: Option<&str>,
     ) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        crate::store::ensure_history_ready(&self.fsdb, session_id)?;
+        if let Some(history) = SqliteHistory::load(&tx, session_id)? {
+            history.require_legacy_compaction()?;
+        }
+        tx.execute(
             "UPDATE sessions SET rolling_summary=?2, summary_upto=?3, summary_cursor=?4, updated_at=?5 WHERE id=?1",
             rusqlite::params![
                 session_id,
@@ -492,6 +605,7 @@ impl SqliteStore {
                 now_iso()
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -559,20 +673,39 @@ impl SqliteStore {
     // 指令来源和inputHead不能沿用列表的容错解码：坏role不能变成User，坏JSON不能变为空正文。
     fn row_instruction_message(r: &rusqlite::Row) -> rusqlite::Result<ChatMessage> {
         fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> rusqlite::Result<T> {
-            serde_json::from_str(raw).map_err(|error| rusqlite::Error::FromSqlConversionFailure(
-                0, rusqlite::types::Type::Text, Box::new(error)))
+            serde_json::from_str(raw).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
         }
         let role: String = r.get("role")?;
         Ok(ChatMessage {
-            id: r.get("id")?, session_id: r.get("session_id")?,
-            role: decode(&serde_json::to_string(&role).map_err(|error| rusqlite::Error::FromSqlConversionFailure(
-                0, rusqlite::types::Type::Text, Box::new(error)))?)?,
-            agent_id: r.get("agent_id")?, statements: decode(&r.get::<_, String>("statements")?)?,
-            created_at: r.get("created_at")?, turn: r.get("turn")?,
-            token_usage: r.get::<_, Option<String>>("token_usage")?.map(|raw| decode(&raw)).transpose()?,
-            thinking: r.get("thinking")?, tool_calls: decode(&r.get::<_, String>("tool_calls")?)?,
-            steps: decode(&r.get::<_, String>("steps")?)?, attachments: decode(&r.get::<_, String>("attachments")?)?,
-            last_message_preview: None, last_active_at: None,
+            id: r.get("id")?,
+            session_id: r.get("session_id")?,
+            role: decode(&serde_json::to_string(&role).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?)?,
+            agent_id: r.get("agent_id")?,
+            statements: decode(&r.get::<_, String>("statements")?)?,
+            created_at: r.get("created_at")?,
+            turn: r.get("turn")?,
+            token_usage: r
+                .get::<_, Option<String>>("token_usage")?
+                .map(|raw| decode(&raw))
+                .transpose()?,
+            thinking: r.get("thinking")?,
+            tool_calls: decode(&r.get::<_, String>("tool_calls")?)?,
+            steps: decode(&r.get::<_, String>("steps")?)?,
+            attachments: decode(&r.get::<_, String>("attachments")?)?,
+            last_message_preview: None,
+            last_active_at: None,
         })
     }
 
@@ -588,12 +721,24 @@ impl SqliteStore {
 
     /// SQLite后端的已认证原输入适配；同一任务局部permit与FsDb写入屏障共用，
     /// 不以role/origin替代宿主控制权，也不为旧消息自动回填指令。
-    pub fn add_user_input(&self, context: &crate::command_service::CommandTransportContext, text: &str, origin: Option<&str>) -> Result<ChatMessage> {
+    pub fn add_user_input(
+        &self,
+        context: &crate::command_service::CommandTransportContext,
+        text: &str,
+        origin: Option<&str>,
+    ) -> Result<ChatMessage> {
         let session = context.session.as_deref().context("缺少原会话")?;
         let original = self.get_session(session)?.context("原会话不存在")?;
-        let authority = crate::instruction_memory::authority::Authority::from_session(context, &original)?;
-        crate::instruction_memory::authority::with_permit(authority, text, ||
-            self.add_message(session, MessageRole::User, origin, vec![Statement::new(SpeechTag::要求, text)]))?
+        let authority =
+            crate::instruction_memory::authority::Authority::from_session(context, &original)?;
+        crate::instruction_memory::authority::with_permit(authority, text, || {
+            self.add_message(
+                session,
+                MessageRole::User,
+                origin,
+                vec![Statement::new(SpeechTag::要求, text)],
+            )
+        })?
     }
 
     /// 严格来源读取，不采用普通列表的损坏行过滤语义。
@@ -603,52 +748,115 @@ impl SqliteStore {
     }
 
     fn instruction_messages_conn(conn: &Connection, session: &str) -> Result<Vec<ChatMessage>> {
-        let mut statement = conn.prepare("SELECT * FROM messages WHERE session_id=?1 AND archived=0 ORDER BY seq")?;
-        let rows = statement.query_map(rusqlite::params![session], |row| Ok((row.get::<_, usize>("seq")?, Self::row_instruction_message(row)?)))?;
-        let mut messages = Vec::new(); let mut bytes = 0usize; let mut ids = std::collections::BTreeSet::new();
+        let mut statement =
+            conn.prepare("SELECT * FROM messages WHERE session_id=?1 AND archived=0 ORDER BY seq")?;
+        let rows = statement.query_map(rusqlite::params![session], |row| {
+            Ok((
+                row.get::<_, usize>("seq")?,
+                Self::row_instruction_message(row)?,
+            ))
+        })?;
+        let mut messages = Vec::new();
+        let mut bytes = 0usize;
+        let mut ids = std::collections::BTreeSet::new();
         for row in rows {
             let (seq, message) = row?;
-            anyhow::ensure!(seq == messages.len() + 1 && !message.id.is_empty(), "SQLite原消息序号不连续或缺少身份");
+            anyhow::ensure!(
+                seq == messages.len() + 1 && !message.id.is_empty(),
+                "SQLite原消息序号不连续或缺少身份"
+            );
             bytes = bytes.saturating_add(serde_json::to_vec(&message)?.len());
-            anyhow::ensure!(bytes <= 16 * 1024 * 1024 && message.session_id == session && ids.insert(message.id.clone()), "SQLite指令原消息超过上限、归属错误或重复");
+            anyhow::ensure!(
+                bytes <= 16 * 1024 * 1024
+                    && message.session_id == session
+                    && ids.insert(message.id.clone()),
+                "SQLite指令原消息超过上限、归属错误或重复"
+            );
             messages.push(message);
         }
         Ok(messages)
     }
 
     /// 与FsDb复用同一账本和来源验证；调用者仍须走上层命令审计，不因后端切换取得权限。
-    pub fn instruction_memory_snapshot(&self, context: &crate::command_service::CommandTransportContext, history: bool) -> Result<serde_json::Value> {
+    pub fn instruction_memory_snapshot(
+        &self,
+        context: &crate::command_service::CommandTransportContext,
+        history: bool,
+    ) -> Result<serde_json::Value> {
         let session = context.session.as_deref().context("缺少原会话")?;
-        anyhow::ensure!(!crate::media_delivery::sources::retired(&self.fsdb, session)?, "指令原会话已退役");
+        anyhow::ensure!(
+            !crate::media_delivery::sources::retired(&self.fsdb, session)?,
+            "指令原会话已退役"
+        );
         let original = self.get_session(session)?.context("原会话不存在")?;
-        let authority = crate::instruction_memory::authority::Authority::from_session(context, &original)?;
+        let authority =
+            crate::instruction_memory::authority::Authority::from_session(context, &original)?;
         let service = crate::instruction_memory::InstructionStore::open_root(&self.root)?;
-        let state = service.read(session, &authority.project)?; let mode = service.mode()?;
-        let messages = self.instruction_messages(session)?; state.verify_sources(&messages)?;
-        let head = crate::context_pruning::digest(&messages.iter().map(|row| (&row.id, &row.role, &row.agent_id, &row.statements)).collect::<Vec<_>>())?;
+        let state = service.read(session, &authority.project)?;
+        let mode = service.mode()?;
+        let messages = self.instruction_messages(session)?;
+        state.verify_sources(&messages)?;
+        let head = crate::context_pruning::digest(
+            &messages
+                .iter()
+                .map(|row| (&row.id, &row.role, &row.agent_id, &row.statements))
+                .collect::<Vec<_>>(),
+        )?;
         crate::instruction_memory::service::view_state(&state, &mode, head, history)
     }
 
-    pub fn control_instruction_memory(&self, context: &crate::command_service::CommandTransportContext,
-        request: &crate::instruction_memory::ControlRequest, limits: &crate::config::InstructionMemoryLimits) -> Result<serde_json::Value> {
+    pub fn control_instruction_memory(
+        &self,
+        context: &crate::command_service::CommandTransportContext,
+        request: &crate::instruction_memory::ControlRequest,
+        limits: &crate::config::InstructionMemoryLimits,
+    ) -> Result<serde_json::Value> {
         let session = context.session.as_deref().context("缺少原会话")?;
         let original = self.get_session(session)?.context("原会话不存在")?;
-        let authority = crate::instruction_memory::authority::Authority::from_session(context, &original)?;
+        let authority =
+            crate::instruction_memory::authority::Authority::from_session(context, &original)?;
         let service = crate::instruction_memory::InstructionStore::open_root(&self.root)?;
-        service.read(session, &authority.project)?.verify_sources(&self.instruction_messages(session)?)?;
-        let manual = if let crate::instruction_memory::InstructionControl::Revise { text, .. } = &request.command {
-            Some(crate::instruction_memory::model::revision_source(session, text))
-        } else { None };
-        service.control(&authority, request, |state| {
-            let original = self.get_session(session)?.context("指令裁决原会话已删除")?;
-            authority.check_current_session(&original)?;
-            anyhow::ensure!(!crate::media_delivery::sources::retired(&self.fsdb, session)?, "指令裁决原会话已退役");
-            let messages = self.instruction_messages(session)?;
-            state.verify_sources(&messages)?;
-            crate::context_pruning::digest(&messages.iter().map(|row| (&row.id, &row.role, &row.agent_id, &row.statements)).collect::<Vec<_>>())
-        }, manual.as_ref(), limits, |message| {
-            self.persist_instruction_input(message, &authority, crate::instruction_memory::service::InputPersistence::Append { durable: true })
-        })?;
+        service
+            .read(session, &authority.project)?
+            .verify_sources(&self.instruction_messages(session)?)?;
+        let manual = if let crate::instruction_memory::InstructionControl::Revise { text, .. } =
+            &request.command
+        {
+            Some(crate::instruction_memory::model::revision_source(
+                session, text,
+            ))
+        } else {
+            None
+        };
+        service.control(
+            &authority,
+            request,
+            |state| {
+                let original = self.get_session(session)?.context("指令裁决原会话已删除")?;
+                authority.check_current_session(&original)?;
+                anyhow::ensure!(
+                    !crate::media_delivery::sources::retired(&self.fsdb, session)?,
+                    "指令裁决原会话已退役"
+                );
+                let messages = self.instruction_messages(session)?;
+                state.verify_sources(&messages)?;
+                crate::context_pruning::digest(
+                    &messages
+                        .iter()
+                        .map(|row| (&row.id, &row.role, &row.agent_id, &row.statements))
+                        .collect::<Vec<_>>(),
+                )
+            },
+            manual.as_ref(),
+            limits,
+            |message| {
+                self.persist_instruction_input(
+                    message,
+                    &authority,
+                    crate::instruction_memory::service::InputPersistence::Append { durable: true },
+                )
+            },
+        )?;
         self.instruction_memory_snapshot(context, true)
     }
 
@@ -661,67 +869,108 @@ impl SqliteStore {
         statements: Vec<Statement>,
         turn: Option<usize>,
     ) -> Result<ChatMessage> {
-        self.persist_message(crate::store::Store::new_message(session_id, role, agent_id, statements, turn))
+        self.persist_message(crate::store::Store::new_message(
+            session_id, role, agent_id, statements, turn,
+        ))
     }
 
     fn persist_message(&self, msg: ChatMessage) -> Result<ChatMessage> {
         let msg = crate::store::redact_chat_message(msg);
-        crate::instruction_memory::service::persist_message(&self.root, &msg, |authority, write| {
-            // 与附件/退役统一为outbox→conn；删除释放outbox后才拿指令协调锁。
-            if let Some(authority) = authority { return self.persist_instruction_input(&msg, authority, write); }
-            let _outbox = self.outbox_lock.lock();
-            let mut conn = self.conn.lock();
-            self.append_message(&mut conn, &msg, None)
-        })?;
+        crate::instruction_memory::service::persist_message(
+            &self.root,
+            &msg,
+            |authority, write| {
+                // 与附件/退役统一为outbox→conn；删除释放outbox后才拿指令协调锁。
+                if let Some(authority) = authority {
+                    return self.persist_instruction_input(&msg, authority, write);
+                }
+                let _outbox = self.outbox_lock.lock();
+                let mut conn = self.conn.lock();
+                self.append_message(&mut conn, &msg, None)
+            },
+        )?;
         Ok(msg)
     }
 
-    fn append_message(&self, conn: &mut Connection, message: &ChatMessage,
-        authority: Option<&crate::instruction_memory::authority::Authority>) -> Result<()> {
+    fn append_message(
+        &self,
+        conn: &mut Connection,
+        message: &ChatMessage,
+        authority: Option<&crate::instruction_memory::authority::Authority>,
+    ) -> Result<()> {
         let session = &message.session_id;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         crate::store::ensure_history_ready(&self.fsdb, session)?;
-        anyhow::ensure!(!crate::media_delivery::sources::retired(&self.fsdb, session)?, "消息原会话已退役");
+        anyhow::ensure!(
+            !crate::media_delivery::sources::retired(&self.fsdb, session)?,
+            "消息原会话已退役"
+        );
         if let Some(authority) = authority {
             let original = Self::get_session_conn(&tx, session)?.context("可信输入原会话已删除")?;
             authority.check_current_session(&original)?;
             let rows = Self::instruction_messages_conn(&tx, session)?;
-            anyhow::ensure!(serde_json::to_vec(&rows)?.len().saturating_add(serde_json::to_vec(message)?.len()) <= 16 * 1024 * 1024,
-                "SQLite可信输入超过完整读取上限");
+            anyhow::ensure!(
+                serde_json::to_vec(&rows)?
+                    .len()
+                    .saturating_add(serde_json::to_vec(message)?.len())
+                    <= 16 * 1024 * 1024,
+                "SQLite可信输入超过完整读取上限"
+            );
         }
         if let Some(turn) = message.turn {
-            anyhow::ensure!(turn == Self::turns_conn(&tx, session)?.len() + 1, "SQLite原消息轮次已变化");
+            anyhow::ensure!(
+                turn == Self::turns_conn(&tx, session)?.len() + 1,
+                "SQLite原消息轮次已变化"
+            );
         }
-        let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0)+1 FROM messages WHERE session_id=?1 AND archived=0",
-            rusqlite::params![session], |row| row.get(0))?;
+        let seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq),0)+1 FROM messages WHERE session_id=?1 AND archived=0",
+            rusqlite::params![session],
+            |row| row.get(0),
+        )?;
         Self::insert_message_conn(&tx, session, seq, message, false)?;
         tx.commit()?;
         Ok(())
     }
 
     /// 指令协调锁→outbox→conn；只读幂等不会补写丢失原文或沿用旧宿主凭证。
-    pub(crate) fn persist_instruction_input(&self, message: &ChatMessage,
+    pub(crate) fn persist_instruction_input(
+        &self,
+        message: &ChatMessage,
         authority: &crate::instruction_memory::authority::Authority,
-        write: crate::instruction_memory::service::InputPersistence) -> Result<()> {
-        use crate::instruction_memory::service::{InputPersistence, verify_existing_input};
+        write: crate::instruction_memory::service::InputPersistence,
+    ) -> Result<()> {
+        use crate::instruction_memory::service::{verify_existing_input, InputPersistence};
         let _outbox = self.outbox_lock.lock();
         let mut conn = self.conn.lock();
         let session = &message.session_id;
-        anyhow::ensure!(!crate::media_delivery::sources::retired(&self.fsdb, session)?, "可信输入原会话已退役，未追加或补造原文");
+        anyhow::ensure!(
+            !crate::media_delivery::sources::retired(&self.fsdb, session)?,
+            "可信输入原会话已退役，未追加或补造原文"
+        );
         let original = Self::get_session_conn(&conn, session)?.context("可信输入原会话已删除")?;
         authority.check_current_session(&original)?;
         authority.check_source(message)?;
         match write {
             InputPersistence::VerifyExisting => {
-                let existing = conn.query_row("SELECT * FROM messages WHERE id=?1 AND session_id=?2 AND archived=0",
-                    rusqlite::params![message.id, session], Self::row_instruction_message)?;
+                let existing = conn.query_row(
+                    "SELECT * FROM messages WHERE id=?1 AND session_id=?2 AND archived=0",
+                    rusqlite::params![message.id, session],
+                    Self::row_instruction_message,
+                )?;
                 verify_existing_input(message, &existing)
             }
             InputPersistence::Append { durable } => {
-                let count: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE id=?1", rusqlite::params![message.id], |row| row.get(0))?;
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM messages WHERE id=?1",
+                    rusqlite::params![message.id],
+                    |row| row.get(0),
+                )?;
                 anyhow::ensure!(count == 0, "可信输入原消息已存在，不覆盖或重复追加");
                 // FULL只强化此连接的持久保证，不把WAL checkpoint当作派生账本事务。
-                if durable { conn.execute_batch("PRAGMA synchronous=FULL;")?; }
+                if durable {
+                    conn.execute_batch("PRAGMA synchronous=FULL;")?;
+                }
                 self.append_message(&mut conn, message, Some(authority))
             }
         }
@@ -741,9 +990,13 @@ impl SqliteStore {
         steps: Vec<crate::round_trace::TraceStep>,
     ) -> Result<ChatMessage> {
         // 轮次标注：与 fsdb 实现同口径（本轮号 = 最新快照 + 1）
-        let turn = self.latest_turn_snapshot(session_id)?.map_or(0, |snapshot| snapshot.turn)
-            .checked_add(1).context("轮次耗尽")?;
-        let mut msg = crate::store::Store::new_message(session_id, role, agent_id, statements, Some(turn));
+        let turn = self
+            .latest_turn_snapshot(session_id)?
+            .map_or(0, |snapshot| snapshot.turn)
+            .checked_add(1)
+            .context("轮次耗尽")?;
+        let mut msg =
+            crate::store::Store::new_message(session_id, role, agent_id, statements, Some(turn));
         msg.thinking = thinking.filter(|s| !s.trim().is_empty());
         msg.tool_calls = tool_calls;
         msg.steps = steps;
@@ -757,19 +1010,36 @@ impl SqliteStore {
         message_id: &str,
         items: Vec<crate::types::InboundAttachment>,
     ) {
-        if self.attach_inbound_checked(session_id, message_id, items).is_err() {
+        if self
+            .attach_inbound_checked(session_id, message_id, items)
+            .is_err()
+        {
             eprintln!("[store] SQLite入站附件来源未能完整回填；不以丢失来源的缩略图冒充成功");
         }
     }
 
-    pub fn attach_inbound_checked(&self, session_id: &str, message_id: &str,
-        mut items: Vec<crate::types::InboundAttachment>) -> Result<()> {
-        if items.is_empty() { return Ok(()); }
+    pub fn attach_inbound_checked(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        mut items: Vec<crate::types::InboundAttachment>,
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
         let _outbox = self.outbox_lock.lock();
-        anyhow::ensure!(!crate::media_delivery::sources::retired(&self.fsdb, session_id)?, "原会话入站来源已退役，不能回填或恢复旧权");
+        anyhow::ensure!(
+            !crate::media_delivery::sources::retired(&self.fsdb, session_id)?,
+            "原会话入站来源已退役，不能回填或恢复旧权"
+        );
         anyhow::ensure!(self.get_session(session_id)?.is_some(), "入站原会话不存在");
         for item in &mut items {
-            anyhow::ensure!(item.source_session.as_deref().is_none_or(|source| source == session_id), "不能重新标记其他原会话附件");
+            anyhow::ensure!(
+                item.source_session
+                    .as_deref()
+                    .is_none_or(|source| source == session_id),
+                "不能重新标记其他原会话附件"
+            );
             item.source_session = Some(session_id.into());
         }
         let conn = self.conn.lock();
@@ -777,7 +1047,8 @@ impl SqliteStore {
         let original: String = conn.query_row(
             "SELECT attachments FROM messages WHERE session_id=?1 AND id=?2 AND role='user' AND archived=0",
             rusqlite::params![session_id, message_id], |row| row.get(0))?;
-        let mut attachments: Vec<crate::types::InboundAttachment> = serde_json::from_str(&original)?;
+        let mut attachments: Vec<crate::types::InboundAttachment> =
+            serde_json::from_str(&original)?;
         attachments.extend(items);
         let json = serde_json::to_string(&attachments)?;
         anyhow::ensure!(json.len() <= 16 * 1024 * 1024, "入站附件来源超过上限");
@@ -864,10 +1135,25 @@ impl SqliteStore {
     /// 截断活跃消息流:保留前 keep 条,被截断部分标记归档(可查)
     pub fn truncate_messages(&self, session_id: &str, keep: usize) -> Result<usize> {
         let mut connection = self.conn.lock();
-        let conn = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let conn =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         crate::store::ensure_history_ready(&self.fsdb, session_id)?;
-        anyhow::ensure!(Self::turns_conn(&conn, session_id)?.last().is_none_or(|turn| turn.message_count <= keep),
-            "不能单独截断已确认的SQLite轮次");
+        anyhow::ensure!(
+            Self::turns_conn(&conn, session_id)?
+                .last()
+                .is_none_or(|turn| turn.message_count <= keep),
+            "不能单独截断已确认的SQLite轮次"
+        );
+        let dropped: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND archived=0 AND seq>?2)",
+            rusqlite::params![session_id, keep],
+            |row| row.get(0),
+        )?;
+        if dropped {
+            if let Some(history) = SqliteHistory::load(&conn, session_id)? {
+                history.trim(&conn, &self.root, None, keep)?;
+            }
+        }
         let keep = i64::try_from(keep).context("截断游标越界")?;
         let n = conn.execute(
             "UPDATE messages SET archived=1 WHERE session_id=?1 AND archived=0 AND id NOT IN (
@@ -895,29 +1181,97 @@ impl SqliteStore {
         dst_session: &str,
         keep: usize,
     ) -> Result<usize> {
+        let projections = crate::context_pruning::ProjectionStore::open_root(&self.root)?;
+        let instructions = crate::instruction_memory::InstructionStore::open_root(&self.root)?;
+        let mut projection = projections.history();
+        let mut instruction = instructions.history();
         let _outbox = self.outbox_lock.lock();
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for session in [src_session, dst_session] {
             crate::store::ensure_history_ready(&self.fsdb, session)?;
-            anyhow::ensure!(!crate::media_delivery::sources::retired(&self.fsdb, session)?, "SQLite分支会话已退役");
+            anyhow::ensure!(
+                !crate::media_delivery::sources::retired(&self.fsdb, session)?,
+                "SQLite分支会话已退役"
+            );
         }
-        anyhow::ensure!(src_session != dst_session && Self::instruction_messages_conn(&tx, dst_session)?.is_empty()
-            && Self::turns_conn(&tx, dst_session)?.is_empty(), "SQLite分支目标已有历史，不可覆盖");
-        let mut prefix = Self::instruction_messages_conn(&tx, src_session)?;
-        anyhow::ensure!(keep <= prefix.len(), "SQLite分支所需原文不完整");
-        prefix.truncate(keep);
+        anyhow::ensure!(
+            src_session != dst_session
+                && Self::instruction_messages_conn(&tx, dst_session)?.is_empty()
+                && Self::turns_conn(&tx, dst_session)?.is_empty(),
+            "SQLite分支目标已有历史，不可覆盖"
+        );
+        let original = Self::instruction_messages_conn(&tx, src_session)?;
+        let mut prefix = original
+            .get(..keep)
+            .context("SQLite分支所需原文不完整")?
+            .to_vec();
+        let history = SqliteHistory::load(&tx, dst_session)?.context("SQLite分支目标会话不存在")?;
         for (i, copy) in prefix.iter_mut().enumerate() {
             copy.id = new_id(); // SQLite 的消息主键跨会话唯一，不移动原会话的消息。
             copy.session_id = dst_session.to_owned();
             for attachment in &mut copy.attachments {
-                if attachment.source_session.is_none() { attachment.source_session = Some(src_session.into()); }
+                if attachment.source_session.is_none() {
+                    attachment.source_session = Some(src_session.into());
+                }
             }
             Self::insert_message_conn(&tx, dst_session, (i + 1) as i64, copy, false)?;
         }
         let persisted = Self::instruction_messages_conn(&tx, dst_session)?;
-        anyhow::ensure!(crate::context_pruning::digest(&persisted)? == crate::context_pruning::digest(&prefix)?,
-            "SQLite分支前缀复制不完整");
+        anyhow::ensure!(
+            crate::context_pruning::digest(&persisted)? == crate::context_pruning::digest(&prefix)?,
+            "SQLite分支前缀复制不完整"
+        );
+        let checkpoint =
+            history.mark_copied(&tx, &self.root, src_session, &original, &persisted)?;
+        if let Some(checkpoint) = checkpoint {
+            let snapshot = checkpoint.snapshot.as_deref();
+            let sources = &original[..keep];
+            let mut instructions = instruction.prepare_restore(
+                src_session,
+                dst_session,
+                checkpoint.project.as_deref(),
+                snapshot,
+                checkpoint.instruction.as_ref(),
+                Some(sources),
+            )?;
+            let mut projections = projection.prepare_restore(
+                src_session,
+                dst_session,
+                snapshot,
+                checkpoint.projection.as_ref(),
+            )?;
+            // 先在原 ID 上验证时点与来源，随后才允许把检查点绑定给已读回的副本。
+            if let Some(plan) = &mut instructions {
+                plan.remap_copied_messages(sources, &persisted)?;
+            }
+            if let Some(plan) = &mut projections {
+                plan.remap_copied_messages(sources, &persisted)?;
+            }
+            if instructions.is_some() || projections.is_some() {
+                anyhow::ensure!(cfg!(unix), "当前平台不支持耐久跨文件分支");
+                if let Some(project) = checkpoint.project.as_deref() {
+                    crate::workspace::pinned(project)?;
+                }
+                crate::store::ensure_history_ready(&self.fsdb, src_session)?;
+                crate::store::publish_history(
+                    &self.fsdb,
+                    dst_session,
+                    "sqlite_fork",
+                    checkpoint.turn,
+                    || {
+                        instruction.publish(instructions)?;
+                        projection.publish(projections)?;
+                        tx.commit()?;
+                        Ok(())
+                    },
+                )?;
+                return Ok(prefix.len());
+            }
+        }
+        for session in [src_session, dst_session] {
+            crate::store::ensure_history_ready(&self.fsdb, session)?;
+        }
         tx.commit()?;
         Ok(prefix.len())
     }
@@ -945,10 +1299,23 @@ impl SqliteStore {
 
     pub fn insert_session(&self, session: &Session) -> Result<()> {
         let _guard = self.outbox_lock.lock();
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         crate::store::ensure_history_ready(&self.fsdb, &session.id)?;
-        anyhow::ensure!(!crate::media_delivery::sources::retired(&self.fsdb, &session.id)?, "SQLite已退役会话不能重用");
-        Self::insert_session_conn(&conn, session)
+        anyhow::ensure!(
+            !crate::media_delivery::sources::retired(&self.fsdb, &session.id)?,
+            "SQLite已退役会话不能重用"
+        );
+        let exists = Self::get_session_conn(&tx, &session.id)?.is_some();
+        if let Some(history) = SqliteHistory::load(&tx, &session.id)? {
+            history.check_replacement(&tx, session)?;
+        }
+        Self::insert_session_conn(&tx, session)?;
+        if !exists {
+            SqliteHistory::register(&tx, session, false)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     // ------------------------------------------------- 任务图
@@ -1110,8 +1477,11 @@ impl SqliteStore {
     }
 
     pub fn list_evidence_complete(&self, session_id: &str) -> Result<Vec<serde_json::Value>> {
-        crate::learning_candidates::validate_evidence_ledger(session_id,
-            self.fsdb.read_lines_complete_bounded("evidence", session_id, 4 * 1024 * 1024)?)
+        crate::learning_candidates::validate_evidence_ledger(
+            session_id,
+            self.fsdb
+                .read_lines_complete_bounded("evidence", session_id, 4 * 1024 * 1024)?,
+        )
     }
 
     // ------------------------------------------------- 工具审计(SQLite)
@@ -1318,7 +1688,8 @@ impl SqliteStore {
         }
         crate::instruction_memory::InstructionStore::open_root(&self.root)?.delete_session(id)?;
         let mut connection = self.conn.lock();
-        let conn = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let conn =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         conn.execute("INSERT INTO meta(k,v) SELECT 'retired-turn:' || id,session_id FROM turn_snapshots WHERE session_id=?1", [id])?;
         conn.execute("DELETE FROM sessions WHERE id=?1", rusqlite::params![id])?;
         conn.execute(
@@ -1337,7 +1708,11 @@ impl SqliteStore {
             "DELETE FROM turn_snapshots WHERE session_id=?1",
             rusqlite::params![id],
         )?;
-        conn.execute("DELETE FROM meta WHERE k='turn-head:' || ?1", [id])?;
+        conn.execute("DELETE FROM completion_sources WHERE session_id=?1", [id])?;
+        conn.execute(
+            "DELETE FROM meta WHERE k IN ('turn-head:' || ?1, 'completion-head:' || ?1)",
+            [id],
+        )?;
         conn.commit()?;
         drop(connection);
         // FsDb 侧(本批次保留的集合)
@@ -1388,8 +1763,15 @@ impl SqliteStore {
             session_id: r.get("session_id")?,
             turn: r.get("turn")?,
             message_count: r.get("message_count")?,
-            checkpoint_ids: serde_json::from_str(&r.get::<_, String>("checkpoint_ids")?)
-                .map_err(|error| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(error)))?,
+            checkpoint_ids: serde_json::from_str(&r.get::<_, String>("checkpoint_ids")?).map_err(
+                |error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        4,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                },
+            )?,
             prompt_tokens: r.get("prompt_tokens")?,
             completion_tokens: r.get("completion_tokens")?,
             status: r.get("status")?,
@@ -1408,36 +1790,80 @@ impl SqliteStore {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let session = &snap.session_id;
         crate::store::ensure_history_ready(&self.fsdb, session)?;
-        anyhow::ensure!(!crate::media_delivery::sources::retired(&self.fsdb, session)?, "SQLite原会话已退役");
-        let retired: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE k='retired-turn:' || ?1)",
-            [&snap.id], |row| row.get(0))?;
+        anyhow::ensure!(
+            !crate::media_delivery::sources::retired(&self.fsdb, session)?,
+            "SQLite原会话已退役"
+        );
+        let retired: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE k='retired-turn:' || ?1)",
+            [&snap.id],
+            |row| row.get(0),
+        )?;
         anyhow::ensure!(!retired, "SQLite已裁剪的轮次身份不可复用");
         let mut previous = Self::turns_conn(&tx, session)?;
-        anyhow::ensure!(previous.len() < 8192 && snap.turn == previous.len() + 1 && previous.last().is_none_or(|last| last.message_count <= snap.message_count),
-            "SQLite轮次不连续或游标倒退");
+        let mut history = SqliteHistory::load(&tx, session)?;
         if let Some(last) = previous.last() {
-            anyhow::ensure!(generated || !crate::store::validate_snapshot(last)?, "SQLite受管历史不得降级");
+            anyhow::ensure!(
+                generated || !crate::store::validate_snapshot(last)?,
+                "SQLite受管历史不得降级"
+            );
         }
         let source = Self::get_session_conn(&tx, session)?;
         let rows = Self::instruction_messages_conn(&tx, session)?;
         if generated {
-            anyhow::ensure!(source.as_ref().is_some_and(|s| s.archived_at.is_none()) && rows.len() == snap.message_count,
-                "SQLite原会话或消息游标不符");
+            anyhow::ensure!(
+                source.as_ref().is_some_and(|s| s.archived_at.is_none())
+                    && rows.len() == snap.message_count,
+                "SQLite原会话或消息游标不符"
+            );
         }
-        let instructions = source.and_then(|s| s.workspace)
-            .map(|project| instruction.prepare_checkpoint(session, &project, &snap.id, Some(&rows))).transpose()?.flatten();
+        let instructions = source
+            .and_then(|s| s.workspace)
+            .map(|project| instruction.prepare_checkpoint(session, &project, &snap.id, Some(&rows)))
+            .transpose()?
+            .flatten();
         let projections = projection.prepare_checkpoint(session, &snap.id)?;
+        if let Some(history) = &mut history {
+            if history.append(
+                &self.root,
+                &rows,
+                snap,
+                instructions.as_ref().map(|plan| plan.hash()),
+                projections.as_ref().map(|plan| plan.hash()),
+            )? {
+                return Ok(());
+            }
+        }
+        anyhow::ensure!(
+            previous.len() < 8192
+                && snap.turn == previous.len() + 1
+                && previous
+                    .last()
+                    .is_none_or(|last| last.message_count <= snap.message_count),
+            "SQLite轮次不连续或游标倒退"
+        );
         Self::put_snapshot_conn(&tx, snap)?;
+        if let Some(history) = history {
+            history.publish_snapshot(&tx, snap)?;
+        }
         previous.push(snap.clone());
         Self::save_turn_head(&tx, session, &previous)?;
+        crate::store::ensure_history_ready(&self.fsdb, session)?;
         if instructions.is_some() || projections.is_some() {
+            anyhow::ensure!(cfg!(unix), "当前平台不支持耐久跨文件检查点");
             // 预检和 SQL 拒绝在副本发布前回滚。跨数据库/文件发布一旦开始则须保留待核验标记。
-            return crate::store::publish_history(&self.fsdb, session, "sqlite_snapshot", snap.turn, || {
-                instruction.publish_checkpoint(session, instructions)?;
-                projection.publish_checkpoint(session, projections)?;
-                tx.commit()?;
-                Ok(())
-            });
+            return crate::store::publish_history(
+                &self.fsdb,
+                session,
+                "sqlite_snapshot",
+                snap.turn,
+                || {
+                    instruction.publish_checkpoint(session, instructions)?;
+                    projection.publish_checkpoint(session, projections)?;
+                    tx.commit()?;
+                    Ok(())
+                },
+            );
         }
         tx.commit()?;
         Ok(())
@@ -1453,9 +1879,15 @@ impl SqliteStore {
     }
 
     fn save_turn_head(conn: &Connection, session: &str, turns: &[TurnSnapshot]) -> Result<()> {
-        anyhow::ensure!(serde_json::to_vec(turns)?.len() <= 64 * 1024 * 1024, "SQLite完整快照超限");
+        anyhow::ensure!(
+            serde_json::to_vec(turns)?.len() <= 64 * 1024 * 1024,
+            "SQLite完整快照超限"
+        );
         let manifest = crate::context_pruning::digest(&(session, turns))?;
-        conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('turn-head:' || ?1,?2)", rusqlite::params![session, manifest])?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(k,v) VALUES('turn-head:' || ?1,?2)",
+            rusqlite::params![session, manifest],
+        )?;
         Ok(())
     }
 
@@ -1473,11 +1905,27 @@ impl SqliteStore {
             generated |= managed;
             anyhow::ensure!(turn.turn == index + 1, "SQLite轮次重复或缺失");
         }
-        anyhow::ensure!(turns.windows(2).all(|pair| pair[0].message_count <= pair[1].message_count), "SQLite游标倒退");
-        let manifest: Option<String> = conn.query_row("SELECT v FROM meta WHERE k='turn-head:' || ?1", [session_id], |r| r.get(0)).optional()?;
+        anyhow::ensure!(
+            turns
+                .windows(2)
+                .all(|pair| pair[0].message_count <= pair[1].message_count),
+            "SQLite游标倒退"
+        );
+        let manifest: Option<String> = conn
+            .query_row(
+                "SELECT v FROM meta WHERE k='turn-head:' || ?1",
+                [session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
         if let Some(manifest) = manifest {
-            anyhow::ensure!(manifest == crate::context_pruning::digest(&(session_id, &turns))?, "SQLite轮次清单不符");
-        } else { anyhow::ensure!(!generated, "SQLite轮次清单丢失"); }
+            anyhow::ensure!(
+                manifest == crate::context_pruning::digest(&(session_id, &turns))?,
+                "SQLite轮次清单不符"
+            );
+        } else {
+            anyhow::ensure!(!generated, "SQLite轮次清单丢失");
+        }
         Ok(turns)
     }
 
@@ -1485,25 +1933,15 @@ impl SqliteStore {
         Ok(self.list_turn_snapshots(session_id)?.pop())
     }
 
-    /// SQLite尚未持有完成问答的受管依据；不借FsDb视图、旧done或轮号推算。
-    /// 后续实现须在SQLite自身事务中绑定快照、来源和周期，当前明确失败关闭。
-    pub fn completed_exchange_history(
-        &self,
-        session_id: &str,
-    ) -> Result<crate::compaction::progress::CompletionHistory> {
-        crate::store::ensure_history_ready(&self.fsdb, session_id)?;
-        Err(crate::compaction::progress::CompletionHistoryUnavailable::Backend.into())
-    }
-
-    pub fn initialize_compaction_cycle(&self, expected: &crate::compaction::progress::CompletionHistory)
-        -> Result<crate::compaction::progress::CompactionCycleProgress> {
-        crate::store::ensure_history_ready(&self.fsdb, expected.session_id())?;
-        Err(crate::compaction::progress::CompletionHistoryUnavailable::Backend.into())
-    }
-
-    pub fn compaction_cycle_progress(&self, session: &str) -> Result<crate::compaction::progress::CompactionCycleProgress> {
-        crate::store::ensure_history_ready(&self.fsdb, session)?;
-        Err(crate::compaction::progress::CompletionHistoryUnavailable::Backend.into())
+    fn retire_snapshots(conn: &Connection, session_id: &str, kept: &[TurnSnapshot]) -> Result<()> {
+        let turn = i64::try_from(kept.len()).context("SQLite裁剪轮号越界")?;
+        conn.execute("INSERT INTO meta(k,v) SELECT 'retired-turn:' || id,session_id FROM turn_snapshots WHERE session_id=?1 AND turn>?2",
+            rusqlite::params![session_id, turn])?;
+        conn.execute(
+            "DELETE FROM turn_snapshots WHERE session_id=?1 AND turn>?2",
+            rusqlite::params![session_id, turn],
+        )?;
+        Self::save_turn_head(conn, session_id, kept)
     }
 
     pub fn prune_turn_snapshots_after(&self, session_id: &str, upto_turn: usize) -> Result<()> {
@@ -1511,16 +1949,15 @@ impl SqliteStore {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         crate::store::ensure_history_ready(&self.fsdb, session_id)?;
         let mut previous = Self::turns_conn(&tx, session_id)?;
-        if upto_turn >= previous.len() { return Ok(()); }
+        if upto_turn >= previous.len() {
+            return Ok(());
+        }
         previous.truncate(upto_turn);
-        let turn = i64::try_from(upto_turn).context("SQLite裁剪轮号越界")?;
-        tx.execute("INSERT INTO meta(k,v) SELECT 'retired-turn:' || id,session_id FROM turn_snapshots WHERE session_id=?1 AND turn>?2",
-            rusqlite::params![session_id, turn])?;
-        tx.execute(
-            "DELETE FROM turn_snapshots WHERE session_id=?1 AND turn>?2",
-            rusqlite::params![session_id, turn],
-        )?;
-        Self::save_turn_head(&tx, session_id, &previous)?;
+        if let Some(history) = SqliteHistory::load(&tx, session_id)? {
+            let keep = previous.last().map_or(0, |snap| snap.message_count);
+            history.trim(&tx, &self.root, Some(upto_turn), keep)?;
+        }
+        Self::retire_snapshots(&tx, session_id, &previous)?;
         tx.commit()?;
         Ok(())
     }
@@ -1558,9 +1995,18 @@ impl SqliteStore {
         caption: &str,
     ) -> Result<()> {
         let _guard = self.outbox_lock.lock();
-        let session = self.get_session(session_id)?.ok_or_else(|| anyhow::anyhow!("没有原会话，不能登记媒体来源"))?;
+        let session = self
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow::anyhow!("没有原会话，不能登记媒体来源"))?;
         anyhow::ensure!(session.id == session_id, "原会话引用不匹配");
-        crate::media_delivery::sources::push(&self.fsdb, session_id, Some(&session), kind, path, caption)
+        crate::media_delivery::sources::push(
+            &self.fsdb,
+            session_id,
+            Some(&session),
+            kind,
+            path,
+            caption,
+        )
     }
 
     pub fn outbox_drain(&self, session_id: &str) -> Result<Vec<serde_json::Value>> {
@@ -1643,7 +2089,9 @@ impl SqliteStore {
     // ---------------------------------------------------------------- 通道聊天流（chat flow）
 
     pub fn put_channel_flow(&self, flow: &ChannelFlow) -> Result<()> {
-        crate::store::channel_flow::with_flow(&self.flow_locks, &self.fsdb, &flow.id, |mutation| mutation.put(flow))
+        crate::store::channel_flow::with_flow(&self.flow_locks, &self.fsdb, &flow.id, |mutation| {
+            mutation.put(flow)
+        })
     }
 
     pub fn get_channel_flow(&self, id: &str) -> Result<Option<ChannelFlow>> {
@@ -1665,7 +2113,9 @@ impl SqliteStore {
     }
 
     pub fn delete_channel_flow(&self, id: &str) -> Result<()> {
-        crate::store::channel_flow::with_flow(&self.flow_locks, &self.fsdb, id, |mutation| mutation.delete())
+        crate::store::channel_flow::with_flow(&self.flow_locks, &self.fsdb, id, |mutation| {
+            mutation.delete()
+        })
     }
 
     pub fn put_event_trigger(&self, trigger: &EventTrigger) -> Result<()> {
@@ -1706,29 +2156,62 @@ mod store_tests {
     }
 
     #[test]
-    fn sqlite原生流写入与同根Store复合操作共锁_安全化冲突和元组歧义均拒绝() {
-        let root = PathBuf::from("/tmp/opencode").join(format!("sqlite-flow-lock-{}", new_id()));
+    fn sqlite原生流写入与同根_store复合操作共锁_安全化冲突和元组歧义均拒绝() {
+        let root = std::env::temp_dir().join(format!("sqlite-flow-lock-{}", new_id()));
         let native = Store::open(&root).unwrap();
         let sqlite = SqliteStore::open(root.join(".")).unwrap();
-        let flow = ChannelFlow { id: crate::Core::flow_id("account", "chat:one"), channel_id: "account".into(), chat_key: "chat:one".into(),
-            active_session: None, display_name: "原流".into(), is_group: false, last_message: String::new(),
-            last_active_at: String::new(), created_at: now_iso() };
+        let flow = ChannelFlow {
+            id: crate::Core::flow_id("account", "chat:one"),
+            channel_id: "account".into(),
+            chat_key: "chat:one".into(),
+            active_session: None,
+            display_name: "原流".into(),
+            is_group: false,
+            last_message: String::new(),
+            last_active_at: String::new(),
+            created_at: now_iso(),
+        };
         native.with_channel_flow(&flow.id, |mutation| {
-            let lock = sqlite.flow_locks.lock().get(&crate::fsdb::sanitize(&flow.id)).cloned().unwrap();
-            assert!(lock.try_lock().is_none(), "SQLite直写须等待同根Store已持有的确切流锁");
+            let lock = sqlite
+                .flow_locks
+                .lock()
+                .get(&crate::fsdb::sanitize(&flow.id))
+                .cloned()
+                .unwrap();
+            assert!(
+                lock.try_lock().is_none(),
+                "SQLite直写须等待同根Store已持有的确切流锁"
+            );
             mutation.put(&flow).unwrap();
         });
-        let mut updated = flow.clone(); updated.display_name = "SQLite原生更新".into();
+        let mut updated = flow.clone();
+        updated.display_name = "SQLite原生更新".into();
         sqlite.put_channel_flow(&updated).unwrap();
-        assert_eq!(native.get_channel_flow_for("account", "chat:one").unwrap().unwrap().display_name, updated.display_name);
-        let conflicting = ChannelFlow { id: crate::Core::flow_id("account", "chat_one"), chat_key: "chat_one".into(), ..flow.clone() };
+        assert_eq!(
+            native
+                .get_channel_flow_for("account", "chat:one")
+                .unwrap()
+                .unwrap()
+                .display_name,
+            updated.display_name
+        );
+        let conflicting = ChannelFlow {
+            id: crate::Core::flow_id("account", "chat_one"),
+            chat_key: "chat_one".into(),
+            ..flow.clone()
+        };
         assert!(sqlite.put_channel_flow(&conflicting).is_err());
         assert!(sqlite.get_channel_flow(&conflicting.id).is_err());
         assert!(sqlite.delete_channel_flow(&conflicting.id).is_err());
-        assert!(sqlite.get_channel_flow_for("account:chat", "one").is_err(), "相同拼接id不能授予另一原元组读取权");
+        assert!(
+            sqlite.get_channel_flow_for("account:chat", "one").is_err(),
+            "相同拼接id不能授予另一原元组读取权"
+        );
         sqlite.delete_channel_flow(&flow.id).unwrap();
         assert!(native.get_channel_flow(&flow.id).unwrap().is_none());
-        drop(sqlite); drop(native); std::fs::remove_dir_all(root).unwrap();
+        drop(sqlite);
+        drop(native);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn sync_report(node: &str, summary: &str) -> SyncReport {

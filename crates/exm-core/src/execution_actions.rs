@@ -130,8 +130,16 @@ fn validate_journal(journal: &Journal, session_id: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         journal.records.len() <= MAX_ACTIONS_PER_SESSION
             && journal.records.iter().all(|r| r.session_id == session_id
-                && r.node.as_ref().is_none_or(|node| node.session_id == session_id && node.execution_id == r.execution_id))
-            && journal.records.iter().map(|r| &r.id).collect::<std::collections::BTreeSet<_>>().len() == journal.records.len(),
+                && r.node.as_ref().is_none_or(
+                    |node| node.session_id == session_id && node.execution_id == r.execution_id
+                ))
+            && journal
+                .records
+                .iter()
+                .map(|r| &r.id)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == journal.records.len(),
         "动作记录归属无效"
     );
     Ok(())
@@ -143,8 +151,12 @@ pub(crate) fn read(db: &FsDb, session_id: &str) -> anyhow::Result<Vec<ToolAction
 
 /// 只用于有界保护证明；不改变既有动作日志的写入、恢复和保留策略。
 pub(crate) fn read_bounded(db: &FsDb, session_id: &str) -> anyhow::Result<Vec<ToolActionRecord>> {
-    let journal = db.get_bounded::<Journal>("execution_actions", session_id, 8 * 1024 * 1024)?
-        .unwrap_or_else(|| Journal { session_id: session_id.into(), records: Vec::new() });
+    let journal = db
+        .get_bounded::<Journal>("execution_actions", session_id, 8 * 1024 * 1024)?
+        .unwrap_or_else(|| Journal {
+            session_id: session_id.into(),
+            records: Vec::new(),
+        });
     validate_journal(&journal, session_id)?;
     Ok(journal.records)
 }
@@ -153,7 +165,10 @@ pub(crate) fn write(db: &FsDb, record: &ToolActionRecord, insert: bool) -> anyho
     let mut journal = read_journal(db, &record.session_id)?;
     if insert {
         while journal.records.len() >= MAX_ACTIONS_PER_SESSION {
-            anyhow::ensure!(crate::peer::current().is_none(), "平级根证据达到会话保留上限；禁止裁掉旧失败/验收依据，须显式创建新会话");
+            anyhow::ensure!(
+                crate::peer::current().is_none(),
+                "平级根证据达到会话保留上限；禁止裁掉旧失败/验收依据，须显式创建新会话"
+            );
             let Some(index) = journal
                 .records
                 .iter()
@@ -187,7 +202,9 @@ pub(crate) fn write(db: &FsDb, record: &ToolActionRecord, insert: bool) -> anyho
     }
     if crate::peer::current().is_some() || (record.tool == "terminal" && cfg!(unix)) {
         db.put_durable("execution_actions", &record.session_id, &journal)
-    } else { db.put("execution_actions", &record.session_id, &journal) }
+    } else {
+        db.put("execution_actions", &record.session_id, &journal)
+    }
 }
 
 pub(crate) fn recover(db: &FsDb, session_id: &str) -> anyhow::Result<Vec<ToolActionRecord>> {
@@ -234,6 +251,7 @@ pub(crate) struct ActionGuard {
 }
 
 impl ActionGuard {
+    #[cfg(test)]
     pub(crate) fn begin(
         store: Arc<Store>,
         session_id: &str,
@@ -245,38 +263,69 @@ impl ActionGuard {
     }
 
     /// 仅由宿主ToolGateway传递已冻结的同根预算归属；不是工具参数或可重放凭据。
-    pub(crate) fn begin_rooted(store: Arc<Store>, session_id: &str, call_id: &str, name: &str,
-        effect: ActionEffect, root: Option<(String, String)>) -> anyhow::Result<Self> {
+    pub(crate) fn begin_rooted(
+        store: Arc<Store>,
+        session_id: &str,
+        call_id: &str,
+        name: &str,
+        effect: ActionEffect,
+        root: Option<(String, String)>,
+    ) -> anyhow::Result<Self> {
         let node = CURRENT_NODE.try_with(Clone::clone).ok();
         if let (Some(node), Some((owner, execution))) = (&node, &root) {
-            anyhow::ensure!(&node.session_id == owner && &node.execution_id == execution, "动作根与原宿主节点归属冲突，未执行");
+            anyhow::ensure!(
+                &node.session_id == owner && &node.execution_id == execution,
+                "动作根与原宿主节点归属冲突，未执行"
+            );
         }
         if let Some((owner, execution)) = &root {
-            anyhow::ensure!(!owner.trim().is_empty() && !execution.trim().is_empty() && owner.len() <= 256 && execution.len() <= 256,
-                "宿主动作根身份无效，未执行");
+            anyhow::ensure!(
+                !owner.trim().is_empty()
+                    && !execution.trim().is_empty()
+                    && owner.len() <= 256
+                    && execution.len() <= 256,
+                "宿主动作根身份无效，未执行"
+            );
             if owner != session_id {
-                let parent = store.get_session(owner)?.ok_or_else(|| anyhow::anyhow!("动作原根不存在"))?;
-                let mut child = store.get_session(session_id)?.ok_or_else(|| anyhow::anyhow!("动作原证据会话不存在"))?;
+                let parent = store
+                    .get_session(owner)?
+                    .ok_or_else(|| anyhow::anyhow!("动作原根不存在"))?;
+                let mut child = store
+                    .get_session(session_id)?
+                    .ok_or_else(|| anyhow::anyhow!("动作原证据会话不存在"))?;
                 store.check_learning_session(&parent)?;
                 let mut visited = std::collections::BTreeSet::new();
                 while child.id != *owner {
                     store.check_learning_session(&child)?;
-                    anyhow::ensure!(visited.len() < 32 && visited.insert(child.id.clone())
-                        && child.parent_upto.is_none() && child.collaboration_id == parent.collaboration_id
-                        && child.workspace == parent.workspace && child.group_id == parent.group_id && child.group_type == parent.group_type,
-                        "动作证据链不属于宿主冻结根；不借独立fork、循环或另一项目接管");
-                    let next = child.parent_session.as_deref().ok_or_else(|| anyhow::anyhow!("证据会话没有原执行祖先"))?;
-                    child = store.get_session(next)?.ok_or_else(|| anyhow::anyhow!("动作原证据祖先已删除"))?;
+                    anyhow::ensure!(
+                        visited.len() < 32
+                            && visited.insert(child.id.clone())
+                            && child.parent_upto.is_none()
+                            && child.collaboration_id == parent.collaboration_id
+                            && child.workspace == parent.workspace
+                            && child.group_id == parent.group_id
+                            && child.group_type == parent.group_type,
+                        "动作证据链不属于宿主冻结根；不借独立fork、循环或另一项目接管"
+                    );
+                    let next = child
+                        .parent_session
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("证据会话没有原执行祖先"))?;
+                    child = store
+                        .get_session(next)?
+                        .ok_or_else(|| anyhow::anyhow!("动作原证据祖先已删除"))?;
                 }
             }
         }
-        let owner = root.as_ref().map(|(owner, _)| owner.as_str()).or_else(|| node
+        let owner = root
             .as_ref()
-            .map(|b| b.session_id.as_str()))
+            .map(|(owner, _)| owner.as_str())
+            .or_else(|| node.as_ref().map(|b| b.session_id.as_str()))
             .unwrap_or(session_id);
-        let execution_id = root.as_ref().map(|(_, execution)| execution.clone()).or_else(|| node
+        let execution_id = root
             .as_ref()
-            .map(|b| b.execution_id.clone()))
+            .map(|(_, execution)| execution.clone())
+            .or_else(|| node.as_ref().map(|b| b.execution_id.clone()))
             .or_else(|| crate::round_trace::execution_id(session_id))
             .unwrap_or_else(|| format!("exec-{}", new_id()));
         let record = ToolActionRecord {
@@ -346,20 +395,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rooted_actions_follow_bounded_real_ancestry_without_treating_a_fork_as_delegation() {
-        let path = std::path::PathBuf::from("/tmp/opencode").join(format!("action-delegation-{}", new_id()));
+    fn rooted_actions_follow_bounded_real_ancestry_without_treating_afork_as_delegation() {
+        let path = std::path::PathBuf::from("/tmp/opencode")
+            .join(format!("action-delegation-{}", new_id()));
         let store = Arc::new(Store::open(&path).unwrap());
         let root = store.create_session("root", "fixture").unwrap();
         let child = store.create_child_session(&root.id, "child").unwrap();
         let grandchild = store.create_child_session(&child.id, "grandchild").unwrap();
-        let mut action = ActionGuard::begin_rooted(store.clone(), &grandchild.id, "nested-read", "read", ActionEffect::ReadOnly,
-            Some((root.id.clone(), "frozen-original-execution".into()))).unwrap();
+        let mut action = ActionGuard::begin_rooted(
+            store.clone(),
+            &grandchild.id,
+            "nested-read",
+            "read",
+            ActionEffect::ReadOnly,
+            Some((root.id.clone(), "frozen-original-execution".into())),
+        )
+        .unwrap();
         action.finish(true).unwrap();
-        let saved = store.bounded_tool_actions(&root.id).unwrap(); assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0].evidence_session_id, grandchild.id); assert!(saved[0].node.is_none());
-        let mut fork = child.clone(); fork.parent_upto = Some(1); store.insert_session(&fork).unwrap();
-        assert!(ActionGuard::begin_rooted(store.clone(), &grandchild.id, "nested-fork-denied", "read", ActionEffect::ReadOnly,
-            Some((root.id.clone(), "frozen-original-execution".into()))).is_err());
+        let saved = store.bounded_tool_actions(&root.id).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].evidence_session_id, grandchild.id);
+        assert!(saved[0].node.is_none());
+        let mut fork = child.clone();
+        fork.parent_upto = Some(1);
+        store.insert_session(&fork).unwrap();
+        assert!(ActionGuard::begin_rooted(
+            store.clone(),
+            &grandchild.id,
+            "nested-fork-denied",
+            "read",
+            ActionEffect::ReadOnly,
+            Some((root.id.clone(), "frozen-original-execution".into()))
+        )
+        .is_err());
         assert_eq!(store.bounded_tool_actions(&root.id).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(path);
     }
@@ -432,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn action_list_does_not_mark_a_live_action_interrupted() {
+    fn action_list_does_not_mark_alive_action_interrupted() {
         let root = std::env::temp_dir().join(format!("exm-action-live-{}", new_id()));
         let store = Arc::new(Store::open(&root).unwrap());
         let _guard = ActionGuard::begin(

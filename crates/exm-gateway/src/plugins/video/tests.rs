@@ -857,7 +857,10 @@ mod watch_switch_tests {
         let error = tools::execute_act_payload(&core, &manual.to_string())
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("media_delivery_owner_missing"), "{error}");
+        assert!(
+            error.to_string().contains("media_delivery_owner_missing"),
+            "{error}"
+        );
         assert_eq!(
             VideoState::load(&core, "watch-switch-youtube").actions_today,
             0

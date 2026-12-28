@@ -1,6 +1,44 @@
 //! provider 域测试（自 provider.rs 迁出，纯搬移）。
 
 use super::*;
+
+#[test]
+fn openai_wire_preserves_images_and_strict_tool_result_shape() {
+    let provider =
+        OpenAiCompatibleProvider::with_format("http://fixture.invalid", vec![], "openai");
+    let mut user = ChatMessage::user("图片");
+    user.images.push("data:image/png;base64,eA==".into());
+    let mut invocation = ChatMessage::assistant("");
+    invocation.tool_calls.push(ToolCall {
+        id: "call-7".into(),
+        name: "read_file".into(),
+        arguments: serde_json::json!({"path": "a"}),
+    });
+    let mut result = ChatMessage::tool_result("call-7", "内容");
+    result.name = Some("read_file".into());
+    let request = ChatRequest::new("m", vec![user, invocation, result]);
+    for stream in [true, false] {
+        let wire = provider.body(&request, stream);
+        let rows = &wire["messages"];
+        assert_eq!(rows[0]["content"][0]["text"], "图片");
+        assert_eq!(
+            rows[0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,eA=="
+        );
+        assert_eq!(rows[1]["role"], "assistant");
+        assert_eq!(rows[1]["content"], serde_json::Value::Null);
+        assert_eq!(rows[1]["tool_calls"][0]["id"], "call-7");
+        assert_eq!(
+            rows[1]["tool_calls"][0]["function"]["arguments"],
+            r#"{"path":"a"}"#
+        );
+        assert_eq!(
+            rows[2],
+            serde_json::json!({"role": "tool", "tool_call_id": "call-7", "content": "内容"})
+        );
+    }
+}
+
 #[cfg(test)]
 mod reasoning_effort_tests {
     use super::*;
@@ -22,6 +60,30 @@ mod reasoning_effort_tests {
         set_reasoning_effort(None);
         let req = ChatRequest::new("m", vec![ChatMessage::user("hi")]);
         assert!(p.body(&req, false).get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn reasoning_cannot_expand_an_explicit_window_reservation() {
+        let anthropic = OpenAiCompatibleProvider::with_format("http://x", vec![], "anthropic");
+        let gemini = OpenAiCompatibleProvider::with_format("http://x", vec![], "gemini");
+        for cap in [256u32, 1024, 2048, 4096, 20_000] {
+            let mut request = ChatRequest::new("fixture", vec![ChatMessage::user("input")]);
+            request.reasoning = Some("high".into());
+            request.max_tokens = Some(cap);
+            let body = anthropic.body(&request, false);
+            assert_eq!(body["max_tokens"], cap);
+            let budget = body["thinking"]["budget_tokens"].as_u64().unwrap_or(0);
+            assert!(budget < u64::from(cap));
+            assert_eq!(budget > 0, cap >= 2048);
+            let body = gemini.body(&request, false);
+            assert_eq!(body["generationConfig"]["maxOutputTokens"], cap);
+            assert!(
+                body["generationConfig"]["thinkingConfig"]["thinkingBudget"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    < u64::from(cap)
+            );
+        }
     }
 
     /// 推理预算硬上限（anti-runaway-thinking）：OpenAI 兼容端点必写 max_tokens
@@ -236,46 +298,112 @@ mod transport_tests {
 
     // 编写后留待统一测试：只启动回环HTTP夹具，不接真实模型/生产凭据。
     #[tokio::test]
-    async fn 单次图抽取传输不因限额轮换Key也不在同一额度内重发() {
-        let (address, seen, server) = raw_server(Some(http_response("429 Too Many Requests", "application/json", r#"{"error":{"message":"quota exceeded"}}"#))).await;
-        let provider = OpenAiCompatibleProvider::new(format!("http://{address}/v1"), vec!["fixture-one".into(), "fixture-two".into()]);
-        let request = ChatRequest::new("fixture-model", vec![ChatMessage::user("bounded-source-canary")]);
-        let result = super::super::bounded::chat_single_attempt(&provider, request,
-            tokio::time::Instant::now() + Duration::from_secs(3), 4096).await;
-        server.abort(); assert!(result.is_err()); assert_eq!(seen.lock().len(), 1, "限额不是第二次发送许可");
+    async fn 单次图抽取传输不因限额轮换_key也不在同一额度内重发() {
+        let (address, seen, server) = raw_server(Some(http_response(
+            "429 Too Many Requests",
+            "application/json",
+            r#"{"error":{"message":"quota exceeded"}}"#,
+        )))
+        .await;
+        let provider = OpenAiCompatibleProvider::new(
+            format!("http://{address}/v1"),
+            vec!["fixture-one".into(), "fixture-two".into()],
+        );
+        let request = ChatRequest::new(
+            "fixture-model",
+            vec![ChatMessage::user("bounded-source-canary")],
+        );
+        let result = super::super::bounded::chat_single_attempt(
+            &provider,
+            request,
+            tokio::time::Instant::now() + Duration::from_secs(3),
+            4096,
+        )
+        .await;
+        server.abort();
+        assert!(result.is_err());
+        assert_eq!(seen.lock().len(), 1, "限额不是第二次发送许可");
     }
 
     #[tokio::test]
     async fn 单次图抽取拒绝重定向且不向第二端点发送材料() {
-        let (destination, sink, sink_server) = raw_server(Some(http_response("200 OK", "application/json", r#"{"choices":[{"message":{"content":"unexpected"}}]}"#))).await;
+        let (destination, sink, sink_server) = raw_server(Some(http_response(
+            "200 OK",
+            "application/json",
+            r#"{"choices":[{"message":{"content":"unexpected"}}]}"#,
+        )))
+        .await;
         let redirect = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{destination}/sink\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         let (address, seen, server) = raw_server(Some(redirect)).await;
-        let provider = OpenAiCompatibleProvider::new(format!("http://{address}/v1"), vec!["fixture-one".into()]);
-        let result = super::super::bounded::chat_single_attempt(&provider,
-            ChatRequest::new("fixture-model", vec![ChatMessage::user("private-source-canary")]),
-            tokio::time::Instant::now() + Duration::from_secs(3), 4096).await;
-        server.abort(); sink_server.abort(); assert!(result.is_err());
-        assert_eq!(seen.lock().len(), 1); assert!(sink.lock().is_empty(), "材料不能随307转发");
+        let provider = OpenAiCompatibleProvider::new(
+            format!("http://{address}/v1"),
+            vec!["fixture-one".into()],
+        );
+        let result = super::super::bounded::chat_single_attempt(
+            &provider,
+            ChatRequest::new(
+                "fixture-model",
+                vec![ChatMessage::user("private-source-canary")],
+            ),
+            tokio::time::Instant::now() + Duration::from_secs(3),
+            4096,
+        )
+        .await;
+        server.abort();
+        sink_server.abort();
+        assert!(result.is_err());
+        assert_eq!(seen.lock().len(), 1);
+        assert!(sink.lock().is_empty(), "材料不能随307转发");
     }
 
     #[tokio::test]
-    async fn 单次图抽取对JSON及流响应和等待首响应统一有界() {
-        for body in [Some(http_response("200 OK", "application/json", &"x".repeat(2048))), None] {
+    async fn 单次图抽取对_json及流响应和等待首响应统一有界() {
+        for body in [
+            Some(http_response(
+                "200 OK",
+                "application/json",
+                &"x".repeat(2048),
+            )),
+            None,
+        ] {
             let (address, seen, server) = raw_server(body).await;
-            let provider = OpenAiCompatibleProvider::new(format!("http://{address}/v1"), vec!["fixture-one".into()]);
-            let result = super::super::bounded::chat_single_attempt(&provider,
+            let provider = OpenAiCompatibleProvider::new(
+                format!("http://{address}/v1"),
+                vec!["fixture-one".into()],
+            );
+            let result = super::super::bounded::chat_single_attempt(
+                &provider,
                 ChatRequest::new("fixture-model", vec![ChatMessage::user("source")]),
-                tokio::time::Instant::now() + Duration::from_millis(500), 256).await;
-            server.abort(); assert!(result.is_err()); assert!(seen.lock().len() <= 1);
+                tokio::time::Instant::now() + Duration::from_millis(500),
+                256,
+            )
+            .await;
+            server.abort();
+            assert!(result.is_err());
+            assert!(seen.lock().len() <= 1);
         }
         let body = format!("data: {}\n\n", "x".repeat(2048));
-        let (address, seen, server) = raw_server(Some(http_response("200 OK", "text/event-stream", &body))).await;
-        let provider = OpenAiCompatibleProvider::new(format!("http://{address}/v1"), vec!["fixture-one".into()])
-            .with_client_identity(&crate::config::ClientIdentity { preset: crate::config::ClientIdentityPreset::Codex, ..Default::default() }).unwrap();
-        let result = super::super::bounded::chat_single_attempt(&provider,
+        let (address, seen, server) =
+            raw_server(Some(http_response("200 OK", "text/event-stream", &body))).await;
+        let provider = OpenAiCompatibleProvider::new(
+            format!("http://{address}/v1"),
+            vec!["fixture-one".into()],
+        )
+        .with_client_identity(&crate::config::ClientIdentity {
+            preset: crate::config::ClientIdentityPreset::Codex,
+            ..Default::default()
+        })
+        .unwrap();
+        let result = super::super::bounded::chat_single_attempt(
+            &provider,
             ChatRequest::new("fixture-model", vec![ChatMessage::user("source")]),
-            tokio::time::Instant::now() + Duration::from_secs(3), 256).await;
-        server.abort(); assert!(result.is_err()); assert_eq!(seen.lock().len(), 1);
+            tokio::time::Instant::now() + Duration::from_secs(3),
+            256,
+        )
+        .await;
+        server.abort();
+        assert!(result.is_err());
+        assert_eq!(seen.lock().len(), 1);
     }
 
     #[tokio::test]
@@ -518,6 +646,52 @@ mod transport_tests {
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+
+    #[test]
+    fn provider_tool_ids_survive_repeated_steps_without_reusing_synthetic_ids() {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let cases = [
+            (
+                "gemini",
+                serde_json::json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"read"}}]}}]}),
+            ),
+            (
+                "anthropic",
+                serde_json::json!({"type":"content_block_start","content_block":{"type":"tool_use","name":"read"},
+                "content":[{"type":"tool_use","name":"read"}]}),
+            ),
+            (
+                "openai",
+                serde_json::json!({"choices":[{"message":{"tool_calls":[{"function":{"name":"read"}}]},
+                "delta":{"tool_calls":[{"index":0,"function":{"name":"read"}}]}}]}),
+            ),
+        ];
+        for (protocol, frame) in cases {
+            let provider =
+                OpenAiCompatibleProvider::with_format("http://fixture", vec![], protocol);
+            let mut ids = std::collections::HashSet::new();
+            for _ in 0..2 {
+                let mut assembler = StreamAssembler::new(&provider);
+                assembler.frame(&frame, &tx);
+                for calls in [
+                    assembler.finish(&tx).tool_calls,
+                    provider.parse_tool_calls(&frame),
+                ] {
+                    assert_eq!(calls.len(), 1, "{protocol}");
+                    assert!(
+                        !calls[0].id.is_empty() && ids.insert(calls[0].id.clone()),
+                        "{protocol}"
+                    );
+                }
+            }
+        }
+        let provider = OpenAiCompatibleProvider::with_format("http://fixture", vec![], "gemini");
+        let frame = serde_json::json!({"candidates":[{"content":{"parts":[{"functionCall":{"id":"native-7","name":"read"}}]}}]});
+        let mut assembler = StreamAssembler::new(&provider);
+        assembler.frame(&frame, &tx);
+        assert_eq!(assembler.finish(&tx).tool_calls[0].id, "native-7");
+        assert_eq!(provider.parse_tool_calls(&frame)[0].id, "native-7");
+    }
 
     /// 半包与多字节字符：SSE 帧按任意字节位置切块，内容必须完整无损（回归：逐 chunk
     /// from_utf8_lossy 在 chunk 边界切断中文时产生 U+FFFD）

@@ -15,19 +15,19 @@ use futures_util::StreamExt;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, watch};
 
-mod media;
-mod management;
 mod lifecycle;
+mod management;
+mod media;
 mod recovery;
 pub use recovery::DeviceRecoveryVerification;
-#[cfg(test)]
-mod safety_tests;
 #[cfg(all(test, unix))]
 mod integration_tests;
+#[cfg(test)]
+mod safety_tests;
 pub use management::DeviceManagement;
-pub(crate) use media::{audio_duration_ms, capture_byte_limit, validate_capture};
-pub(crate) use media::read_audio_asset;
 pub(crate) use media::persist_capture;
+pub(crate) use media::read_audio_asset;
+pub(crate) use media::{audio_duration_ms, capture_byte_limit, validate_capture};
 
 tokio::task_local! { pub(crate) static DEVICE_REQUEST_ID: String; }
 
@@ -229,7 +229,9 @@ pub struct DeviceRequestContext {
 impl DeviceRequestContext {
     pub fn new(actor: impl Into<String>, session_id: Option<String>) -> Self {
         Self {
-            request_id: DEVICE_REQUEST_ID.try_with(Clone::clone).unwrap_or_else(|_| crate::types::new_id()),
+            request_id: DEVICE_REQUEST_ID
+                .try_with(Clone::clone)
+                .unwrap_or_else(|_| crate::types::new_id()),
             actor: actor.into(),
             session_id,
         }
@@ -371,11 +373,16 @@ pub trait DeviceAdapter: Send + Sync {
 
     /// 未实现地址绑定契约的网络后端默认不准入；此检查不解析 DNS、不发请求。
     fn approves_record(&self, record: &DeviceRecord) -> bool {
-        !matches!(record.transport, DeviceTransport::WifiHttpJpeg | DeviceTransport::OnvifSnapshot)
+        !matches!(
+            record.transport,
+            DeviceTransport::WifiHttpJpeg | DeviceTransport::OnvifSnapshot
+        )
     }
 
     /// 独立宿主声明：返回成功时不会留下后台播放/采集。未知后端默认不具备。
-    fn synchronous_actions(&self) -> bool { false }
+    fn synchronous_actions(&self) -> bool {
+        false
+    }
 
     fn probe(&self) -> DeviceAdapterProbe {
         DeviceAdapterProbe {
@@ -427,7 +434,10 @@ pub trait DeviceAdapter: Send + Sync {
     }
 
     async fn cancel(&self, _request_id: &str) -> Result<(), DeviceError> {
-        Err(DeviceError::new(DeviceErrorCategory::Unsupported, "适配器无法确认动作已停止"))
+        Err(DeviceError::new(
+            DeviceErrorCategory::Unsupported,
+            "适配器无法确认动作已停止",
+        ))
     }
 }
 
@@ -454,7 +464,11 @@ pub(crate) struct DeviceRequestGuard<'a> {
 impl Drop for DeviceRequestGuard<'_> {
     fn drop(&mut self) {
         let store = self.service.audit_store.read().clone();
-        if store.is_some_and(|store| store.pending_devices().map_or(true, |pending| pending.contains(&self.request))) {
+        if store.is_some_and(|store| {
+            store
+                .pending_devices()
+                .map_or(true, |pending| pending.contains(&self.request))
+        }) {
             self.service.close_admission();
         }
     }
@@ -480,7 +494,9 @@ impl Drop for DeviceActionLease {
     fn drop(&mut self) {
         if !self.settled.load(std::sync::atomic::Ordering::SeqCst) {
             self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(store) = &self.audit_store { let _ = store.device_pending("admission-closed", true); }
+            if let Some(store) = &self.audit_store {
+                let _ = store.device_pending("admission-closed", true);
+            }
         }
     }
 }
@@ -584,12 +600,22 @@ impl DeviceService {
     }
 
     pub fn validate_records(records: &[DeviceRecord]) -> Result<(), DeviceError> {
-        if records.len() > 256 { return Err(DeviceError::new(DeviceErrorCategory::LimitExceeded, "登记设备超过上限")); }
+        if records.len() > 256 {
+            return Err(DeviceError::new(
+                DeviceErrorCategory::LimitExceeded,
+                "登记设备超过上限",
+            ));
+        }
         let mut ids = HashSet::new();
         for record in records {
-            if record.id.trim().is_empty() || record.name.trim().is_empty()
-                || record.id.len() > 256 || record.name.len() > 256 || record.grants.len() > 256
-                || record.id.chars().any(char::is_control) || record.name.chars().any(char::is_control) {
+            if record.id.trim().is_empty()
+                || record.name.trim().is_empty()
+                || record.id.len() > 256
+                || record.name.len() > 256
+                || record.grants.len() > 256
+                || record.id.chars().any(char::is_control)
+                || record.name.chars().any(char::is_control)
+            {
                 return Err(DeviceError::new(
                     DeviceErrorCategory::InvalidRequest,
                     "设备 id 与名称不能为空",
@@ -603,12 +629,28 @@ impl DeviceService {
             }
             validate_endpoint(record.transport, record.endpoint.as_deref())?;
             if record.approved_addresses.len() > 64
-                || !record.approved_addresses.iter().all(|ip| is_private_lan_ip(*ip, false))
-                || !record.approved_addresses.is_empty() && !matches!(record.transport, DeviceTransport::WifiHttpJpeg | DeviceTransport::OnvifSnapshot) {
-                return Err(DeviceError::new(DeviceErrorCategory::Forbidden, "设备批准地址必须是至多64个明确私网地址，不能扩成任意网段"));
+                || !record
+                    .approved_addresses
+                    .iter()
+                    .all(|ip| is_private_lan_ip(*ip, false))
+                || !record.approved_addresses.is_empty()
+                    && !matches!(
+                        record.transport,
+                        DeviceTransport::WifiHttpJpeg | DeviceTransport::OnvifSnapshot
+                    )
+            {
+                return Err(DeviceError::new(
+                    DeviceErrorCategory::Forbidden,
+                    "设备批准地址必须是至多64个明确私网地址，不能扩成任意网段",
+                ));
             }
-            if record.adapter_id.as_ref().is_some_and(|id| id.is_empty() || id.len() > 128 || id.chars().any(char::is_control)) {
-                return Err(DeviceError::new(DeviceErrorCategory::InvalidRequest, "设备适配器绑定无效"));
+            if record.adapter_id.as_ref().is_some_and(|id| {
+                id.is_empty() || id.len() > 128 || id.chars().any(char::is_control)
+            }) {
+                return Err(DeviceError::new(
+                    DeviceErrorCategory::InvalidRequest,
+                    "设备适配器绑定无效",
+                ));
             }
             let mut grant_ids = HashSet::new();
             for grant in &record.grants {
@@ -636,21 +678,36 @@ impl DeviceService {
     }
 
     pub fn enabled(&self) -> bool {
-        !self.is_closed() && self.pending_disconnects.lock().is_empty() && self.config.read().enabled
+        !self.is_closed()
+            && self.pending_disconnects.lock().is_empty()
+            && self.config.read().enabled
     }
 
-    pub fn is_closed(&self) -> bool { self.closed.load(std::sync::atomic::Ordering::SeqCst) }
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
 
     pub(crate) fn bind_audit_store(&self, store: Arc<crate::store::Store>) {
-        if self.audit_store.read().is_some() { self.close_admission(); return; }
+        if self.audit_store.read().is_some() {
+            self.close_admission();
+            return;
+        }
         let lease = recovery::acquire_owner(&store);
         let owns = lease.is_ok();
         *self.owner_lease.lock() = lease.ok();
-        let healthy = store.pending_devices().is_ok_and(|pending| pending.is_empty()) && store.device_audits().is_ok();
+        let healthy = store
+            .pending_devices()
+            .is_ok_and(|pending| pending.is_empty())
+            && store.device_audits().is_ok();
         #[cfg(windows)]
         // 绑定前有活动时不允许例外。绑定后的普通会话停止也会置 runtime_touched，
         // 此时设备准入始终关闭，停止空会话本身没有提交或回收设备的动作。
-        if !owns && !self.is_closed() && !self.runtime_touched.load(std::sync::atomic::Ordering::SeqCst) {
+        if !owns
+            && !self.is_closed()
+            && !self
+                .runtime_touched
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
             *self.unused_device_root.lock() = self.unused_root(&store);
         }
         *self.audit_store.write() = Some(store);
@@ -659,7 +716,9 @@ impl DeviceService {
             self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
             return;
         }
-        if !owns || !healthy { self.close_admission(); }
+        if !owns || !healthy {
+            self.close_admission();
+        }
     }
 
     /// 只接受两个设备目录都明确不存在。旧账本、空目录、链接、拒绝访问都须保持未知。
@@ -671,7 +730,9 @@ impl DeviceService {
         }
         let root = store.root();
         // Store::root 返回显示字符串，路径若有损转换则不能据此认定目录不存在。
-        if root.contains(char::REPLACEMENT_CHARACTER) { return None; }
+        if root.contains(char::REPLACEMENT_CHARACTER) {
+            return None;
+        }
         let metadata = std::fs::symlink_metadata(&root).ok()?;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
         if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -680,7 +741,8 @@ impl DeviceService {
         let root = std::fs::canonicalize(root).ok()?;
         for directory in ["device_admission", "device_audit"] {
             if !matches!(std::fs::symlink_metadata(root.join(directory)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            {
                 return None;
             }
         }
@@ -688,32 +750,49 @@ impl DeviceService {
     }
 
     pub(crate) fn has_unconfirmed_config_commit(&self, store: &crate::store::Store) -> bool {
-        if self.has_pending_connection_reclaims() { return true; }
-        if !self.is_closed() { return false; }
+        if self.has_pending_connection_reclaims() {
+            return true;
+        }
+        if !self.is_closed() {
+            return false;
+        }
         #[cfg(windows)]
         {
             let mut unused = self.unused_device_root.lock();
             if let Some(original) = unused.as_ref() {
-                if self.audit_store.read().as_deref().is_some_and(|bound| std::ptr::eq(bound, store))
-                    && self.unused_root(store).as_ref() == Some(original) {
+                if self
+                    .audit_store
+                    .read()
+                    .as_deref()
+                    .is_some_and(|bound| std::ptr::eq(bound, store))
+                    && self.unused_root(store).as_ref() == Some(original)
+                {
                     return false;
                 }
                 // 观察到证据或核验失败后，删回原路径也不能恢复本进程的例外。
                 *unused = None;
             }
         }
-        store.pending_devices().map_or(true, |pending| !pending.is_empty())
+        store
+            .pending_devices()
+            .map_or(true, |pending| !pending.is_empty())
     }
 
     fn journal(&self, request: &str, pending: bool) -> Result<(), DeviceError> {
         let store = self.audit_store.read().clone();
         if let Some(store) = store {
             if self.owner_lease.lock().is_none() {
-                return Err(DeviceError::new(DeviceErrorCategory::CommitUnconfirmed, "未持有设备目录独占写宿主；不写入、不清除预留"));
+                return Err(DeviceError::new(
+                    DeviceErrorCategory::CommitUnconfirmed,
+                    "未持有设备目录独占写宿主；不写入、不清除预留",
+                ));
             }
             if store.device_pending(request, pending).is_err() {
                 self.close_admission();
-                return Err(DeviceError::new(DeviceErrorCategory::CommitUnconfirmed, "设备耐久准入记录写入未知"));
+                return Err(DeviceError::new(
+                    DeviceErrorCategory::CommitUnconfirmed,
+                    "设备耐久准入记录写入未知",
+                ));
             }
         }
         Ok(())
@@ -725,9 +804,13 @@ impl DeviceService {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         // 故障可能发生在准入持锁期间，不能重入同一把锁。
         if let Some(active) = self.active.try_lock() {
-            for entry in active.values() { entry.cancellation.send_replace(true); }
+            for entry in active.values() {
+                entry.cancellation.send_replace(true);
+            }
         }
-        if let Some(mut confirmations) = self.capture_confirmations.try_lock() { confirmations.clear(); }
+        if let Some(mut confirmations) = self.capture_confirmations.try_lock() {
+            confirmations.clear();
+        }
         let store = self.audit_store.read().clone();
         if let Some(store) = store.filter(|_| self.owner_lease.lock().is_some()) {
             let _ = store.device_pending("admission-closed", true);
@@ -736,46 +819,93 @@ impl DeviceService {
 
     fn confirmed_commit(&self) -> Result<(), DeviceError> {
         let persisted = self.audit_store.read().is_some();
-        let owned = !persisted || self.owner_lease.lock().as_ref().is_some_and(|owner| owner.check().is_ok());
-        if !owned { self.closed.store(true, std::sync::atomic::Ordering::SeqCst); }
-        if self.is_closed() { Err(DeviceError::new(DeviceErrorCategory::CommitUnconfirmed, "设备提交或审计结果未知；停止准入，不自动重放；重启不会清除耐久未知预留，须离线核验")) } else { Ok(()) }
+        let owned = !persisted
+            || self
+                .owner_lease
+                .lock()
+                .as_ref()
+                .is_some_and(|owner| owner.check().is_ok());
+        if !owned {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if self.is_closed() {
+            Err(DeviceError::new(DeviceErrorCategory::CommitUnconfirmed, "设备提交或审计结果未知；停止准入，不自动重放；重启不会清除耐久未知预留，须离线核验"))
+        } else {
+            Ok(())
+        }
     }
 
     pub fn config(&self) -> crate::config::DeviceConnectivityConfig {
         self.config.read().clone()
     }
 
-    pub(crate) fn generation(&self) -> u64 { self.generation.load(std::sync::atomic::Ordering::SeqCst) }
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
 
     pub(crate) fn publication_version(&self, session: &str) -> (u64, u64) {
-        (self.generation(), self.session_generations.lock().get(session).copied().unwrap_or(0))
+        (
+            self.generation(),
+            self.session_generations
+                .lock()
+                .get(session)
+                .copied()
+                .unwrap_or(0),
+        )
     }
 
     pub(crate) fn guard_request(&self, request: &str) -> DeviceRequestGuard<'_> {
-        DeviceRequestGuard { service: self, request: request.to_owned() }
+        DeviceRequestGuard {
+            service: self,
+            request: request.to_owned(),
+        }
     }
 
-    pub(crate) fn begin_config_commit(&self, ctx: &DeviceRequestContext) -> Result<(), DeviceError> {
+    pub(crate) fn begin_config_commit(
+        &self,
+        ctx: &DeviceRequestContext,
+    ) -> Result<(), DeviceError> {
         self.confirmed_commit()?;
         self.journal(&ctx.request_id, true)
     }
 
-    pub(crate) fn complete_config_commit(&self, ctx: &DeviceRequestContext) -> Result<(), DeviceError> {
+    pub(crate) fn complete_config_commit(
+        &self,
+        ctx: &DeviceRequestContext,
+    ) -> Result<(), DeviceError> {
         self.confirmed_commit()?;
         if self.has_pending_connection_reclaims() {
-            return Err(DeviceError::new(DeviceErrorCategory::CommitUnconfirmed, "设备配置已退休，但生命周期 owner 尚未确认旧连接回收；不清除耐久预留"));
+            return Err(DeviceError::new(
+                DeviceErrorCategory::CommitUnconfirmed,
+                "设备配置已退休，但生命周期 owner 尚未确认旧连接回收；不清除耐久预留",
+            ));
         }
         self.journal(&ctx.request_id, false)
     }
 
-    pub(crate) fn publish_authorized<T>(&self, ctx: &DeviceRequestContext, expected: &DeviceRecord, generation: (u64, u64),
-        capability: DeviceCapability, publish: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    pub(crate) fn publish_authorized<T>(
+        &self,
+        ctx: &DeviceRequestContext,
+        expected: &DeviceRecord,
+        generation: (u64, u64),
+        capability: DeviceCapability,
+        publish: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let _transition = self.transition.lock();
         self.confirmed_commit()?;
-        anyhow::ensure!(self.enabled() && self.publication_version(ctx.session_id.as_deref().unwrap_or_default()) == generation && self.record(&expected.id).as_ref() == Some(expected)
-            && expected.enabled && expected.grants.iter().any(|grant| grant.allows_for(
-                &ctx.actor, ctx.session_id.as_deref().unwrap_or_default(), capability)),
-            "cancelled: 设备/授权已变化，结果未交付");
+        anyhow::ensure!(
+            self.enabled()
+                && self.publication_version(ctx.session_id.as_deref().unwrap_or_default())
+                    == generation
+                && self.record(&expected.id).as_ref() == Some(expected)
+                && expected.enabled
+                && expected.grants.iter().any(|grant| grant.allows_for(
+                    &ctx.actor,
+                    ctx.session_id.as_deref().unwrap_or_default(),
+                    capability
+                )),
+            "cancelled: 设备/授权已变化，结果未交付"
+        );
         publish()
     }
 
@@ -831,17 +961,32 @@ impl DeviceService {
         self.audits.lock().clone()
     }
 
-    pub(crate) fn record_visual_ready(&self, ctx: &DeviceRequestContext, device: &str) -> Result<(), DeviceError> {
-        self.audit_success(ctx, "camera.visual_ready", Some(device), "单帧已通过原会话视觉读取验证；不表示模型已经观察画面");
+    pub(crate) fn record_visual_ready(
+        &self,
+        ctx: &DeviceRequestContext,
+        device: &str,
+    ) -> Result<(), DeviceError> {
+        self.audit_success(
+            ctx,
+            "camera.visual_ready",
+            Some(device),
+            "单帧已通过原会话视觉读取验证；不表示模型已经观察画面",
+        );
         self.confirmed_commit()
     }
 
     pub fn active_requests(&self) -> Vec<serde_json::Value> {
-        self.active.lock().iter().map(|(id, entry)| serde_json::json!({
-            "requestId":id,"deviceId":entry.device_id,"agentId":entry.agent_id,
-            "sessionId":entry.session_id,"capability":entry.capability,
-            "cancellationRequested":*entry.cancellation.borrow()
-        })).collect()
+        self.active
+            .lock()
+            .iter()
+            .map(|(id, entry)| {
+                serde_json::json!({
+                    "requestId":id,"deviceId":entry.device_id,"agentId":entry.agent_id,
+                    "sessionId":entry.session_id,"capability":entry.capability,
+                    "cancellationRequested":*entry.cancellation.borrow()
+                })
+            })
+            .collect()
     }
 
     pub fn snapshots(&self) -> Vec<DeviceSnapshot> {
@@ -874,7 +1019,9 @@ impl DeviceService {
                         .any(|grant| grant.allows_for(agent_id, session_id, capability))
                     && self.adapter_for(record).is_some_and(|adapter| {
                         let probe = adapter.probe();
-                        probe.available && probe.capabilities.contains(&capability) && adapter.approves_record(record)
+                        probe.available
+                            && probe.capabilities.contains(&capability)
+                            && adapter.approves_record(record)
                     })
             })
             .map(|record| record.id.clone())
@@ -960,10 +1107,12 @@ impl DeviceService {
 
     pub fn end_session(&self, session_id: &str) {
         let _transition = self.transition.lock();
-        self.runtime_touched.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.runtime_touched
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut versions = self.session_generations.lock();
         if versions.len() >= 4096 && !versions.contains_key(session_id) {
-            self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             versions.clear();
         }
         let version = versions.entry(session_id.to_owned()).or_default();
@@ -1002,11 +1151,17 @@ impl DeviceService {
         };
         match result {
             Ok(capture) if !lease.is_cancelled() => {
-                if !adapter.synchronous_actions() || !capture.receipt.activity_complete
-                    || capture.receipt.request_id != ctx.request_id || capture.receipt.device_id != device_id
-                    || capture.receipt.status != DeviceStatus::Connected || capture.receipt.bytes != Some(capture.bytes.len()) {
-                    self.confirm_adapter_stopped(adapter.as_ref(), ctx, device_id).await?;
-                    let error = DeviceError::new(DeviceErrorCategory::InvalidMedia, "缺少完整采集结束证据");
+                if !adapter.synchronous_actions()
+                    || !capture.receipt.activity_complete
+                    || capture.receipt.request_id != ctx.request_id
+                    || capture.receipt.device_id != device_id
+                    || capture.receipt.status != DeviceStatus::Connected
+                    || capture.receipt.bytes != Some(capture.bytes.len())
+                {
+                    self.confirm_adapter_stopped(adapter.as_ref(), ctx, device_id)
+                        .await?;
+                    let error =
+                        DeviceError::new(DeviceErrorCategory::InvalidMedia, "缺少完整采集结束证据");
                     self.finish_action(ctx, &lease, Err(error.clone()))?;
                     return Err(error);
                 }
@@ -1019,14 +1174,16 @@ impl DeviceService {
                 Ok(capture)
             }
             Ok(_) => {
-                self.confirm_adapter_stopped(adapter.as_ref(), ctx, device_id).await?;
+                self.confirm_adapter_stopped(adapter.as_ref(), ctx, device_id)
+                    .await?;
                 let error = DeviceError::new(DeviceErrorCategory::Cancelled, "摄像头采集已取消");
                 self.finish_action(ctx, &lease, Err(error.clone()))?;
                 Err(error)
             }
             Err(error) => {
                 let error = safe_error(error);
-                self.confirm_adapter_stopped(adapter.as_ref(), ctx, device_id).await?;
+                self.confirm_adapter_stopped(adapter.as_ref(), ctx, device_id)
+                    .await?;
                 self.finish_action(ctx, &lease, Err(error.clone()))?;
                 Err(error)
             }
@@ -1041,11 +1198,17 @@ impl DeviceService {
     ) -> Result<DeviceActionReceipt, DeviceError> {
         let config = self.config();
         if audio.len() as u64 > config.max_audio_bytes {
-            return Err(DeviceError::new(DeviceErrorCategory::LimitExceeded, "音频大小超过设备上限"));
+            return Err(DeviceError::new(
+                DeviceErrorCategory::LimitExceeded,
+                "音频大小超过设备上限",
+            ));
         }
         let duration_ms = audio_duration_ms(audio)?;
         if duration_ms > config.max_audio_duration_secs.saturating_mul(1000) {
-            return Err(DeviceError::new(DeviceErrorCategory::LimitExceeded, "音频时长超过设备上限"));
+            return Err(DeviceError::new(
+                DeviceErrorCategory::LimitExceeded,
+                "音频时长超过设备上限",
+            ));
         }
         let mut lease = self.begin_action(ctx, device_id, DeviceCapability::AudioOutput)?;
         let record = lease.record.clone();
@@ -1058,11 +1221,19 @@ impl DeviceService {
         };
         match result {
             Ok(mut receipt) if !lease.is_cancelled() => {
-                if receipt.request_id != ctx.request_id || receipt.device_id != device_id
-                    || receipt.status != DeviceStatus::Connected || receipt.bytes != Some(audio.len())
-                    || !receipt.activity_complete || !adapter.synchronous_actions() {
-                    self.confirm_adapter_stopped(adapter.as_ref(), ctx, device_id).await?;
-                    let error = DeviceError::new(DeviceErrorCategory::InvalidMedia, "适配器未返回匹配的完整播放回执");
+                if receipt.request_id != ctx.request_id
+                    || receipt.device_id != device_id
+                    || receipt.status != DeviceStatus::Connected
+                    || receipt.bytes != Some(audio.len())
+                    || !receipt.activity_complete
+                    || !adapter.synchronous_actions()
+                {
+                    self.confirm_adapter_stopped(adapter.as_ref(), ctx, device_id)
+                        .await?;
+                    let error = DeviceError::new(
+                        DeviceErrorCategory::InvalidMedia,
+                        "适配器未返回匹配的完整播放回执",
+                    );
                     self.finish_action(ctx, &lease, Err(error.clone()))?;
                     return Err(error);
                 }
@@ -1071,14 +1242,16 @@ impl DeviceService {
                 Ok(receipt)
             }
             Ok(_) => {
-                self.confirm_adapter_stopped(adapter.as_ref(), ctx, device_id).await?;
+                self.confirm_adapter_stopped(adapter.as_ref(), ctx, device_id)
+                    .await?;
                 let error = DeviceError::new(DeviceErrorCategory::Cancelled, "音频播放已取消");
                 self.finish_action(ctx, &lease, Err(error.clone()))?;
                 Err(error)
             }
             Err(error) => {
                 let error = safe_error(error);
-                self.confirm_adapter_stopped(adapter.as_ref(), ctx, device_id).await?;
+                self.confirm_adapter_stopped(adapter.as_ref(), ctx, device_id)
+                    .await?;
                 self.finish_action(ctx, &lease, Err(error.clone()))?;
                 Err(error)
             }
@@ -1095,10 +1268,14 @@ impl DeviceService {
         self.validate_context(ctx)?;
         Self::validate_records(&records)?;
         if self.has_pending_connection_reclaims() {
-            return Err(DeviceError::new(DeviceErrorCategory::Conflict, "旧设备连接尚待显式回收；不能覆盖原适配器或重复配置"));
+            return Err(DeviceError::new(
+                DeviceErrorCategory::Conflict,
+                "旧设备连接尚待显式回收；不能覆盖原适配器或重复配置",
+            ));
         }
         let config = media::bounded_config(config);
-        self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let was_enabled = self.config.read().enabled;
         let enabled = config.enabled;
         let next_records: BTreeMap<String, DeviceRecord> = records
@@ -1110,9 +1287,14 @@ impl DeviceService {
         self.cancel_all_active();
         let mut runtimes = self.runtimes.write();
         let pending = self.pending_disconnects.lock();
-        runtimes.retain(|device_id, _| next_records.contains_key(device_id) || pending.contains_key(device_id));
+        runtimes.retain(|device_id, _| {
+            next_records.contains_key(device_id) || pending.contains_key(device_id)
+        });
         for (device_id, record) in &next_records {
-            if !pending.contains_key(device_id) && (self.record(device_id).as_ref() != Some(record) || !runtimes.contains_key(device_id)) {
+            if !pending.contains_key(device_id)
+                && (self.record(device_id).as_ref() != Some(record)
+                    || !runtimes.contains_key(device_id))
+            {
                 runtimes.insert(device_id.clone(), DeviceRuntimeState::default());
             }
         }
@@ -1131,16 +1313,32 @@ impl DeviceService {
                 runtime.status = DeviceStatus::Unknown;
                 runtime.updated_at = crate::types::now_iso();
             }
-            self.audit_success(ctx, "disable", None, "设备实验已关闭，已请求取消活动；外部停止状态待确认");
+            self.audit_success(
+                ctx,
+                "disable",
+                None,
+                "设备实验已关闭，已请求取消活动；外部停止状态待确认",
+            );
         } else {
             self.audit_success(ctx, "configure", None, "设备配置已更新");
         }
         self.confirmed_commit()
     }
 
-    async fn confirm_adapter_stopped(&self, adapter: &dyn DeviceAdapter, ctx: &DeviceRequestContext, device: &str) -> Result<(), DeviceError> {
-        if !matches!(tokio::time::timeout(Duration::from_secs(2), adapter.cancel(&ctx.request_id)).await, Ok(Ok(()))) {
-            let error = DeviceError::new(DeviceErrorCategory::CommitUnconfirmed, "取消/超时后设备活动未知；保留设备槽，不自动重放");
+    async fn confirm_adapter_stopped(
+        &self,
+        adapter: &dyn DeviceAdapter,
+        ctx: &DeviceRequestContext,
+        device: &str,
+    ) -> Result<(), DeviceError> {
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(2), adapter.cancel(&ctx.request_id)).await,
+            Ok(Ok(()))
+        ) {
+            let error = DeviceError::new(
+                DeviceErrorCategory::CommitUnconfirmed,
+                "取消/超时后设备活动未知；保留设备槽，不自动重放",
+            );
             self.audit_error(ctx, "action_unconfirmed", Some(device), &error);
             self.close_admission();
             return Err(error);
@@ -1194,7 +1392,10 @@ impl DeviceService {
         let mut last_backend_error = None;
         for adapter in adapters {
             if !adapter.probe().available {
-                last_backend_error = Some(DeviceError::new(DeviceErrorCategory::Unsupported, "设备发现后端未就绪"));
+                last_backend_error = Some(DeviceError::new(
+                    DeviceErrorCategory::Unsupported,
+                    "设备发现后端未就绪",
+                ));
                 continue;
             }
             self.journal(&ctx.request_id, true)?;
@@ -1271,7 +1472,10 @@ impl DeviceService {
             .collect();
         let _transition = self.transition.lock();
         if self.generation() != generation {
-            return Err(DeviceError::new(DeviceErrorCategory::Cancelled, "设备配置在发现期间变化，未发布候选"));
+            return Err(DeviceError::new(
+                DeviceErrorCategory::Cancelled,
+                "设备配置在发现期间变化，未发布候选",
+            ));
         }
         self.ensure_enabled(ctx, "discover_publish", None)?;
         *self.candidates.write() = result
@@ -1331,7 +1535,10 @@ impl DeviceService {
             return Err(error);
         }
         if self.records.read().len() >= 256 {
-            return Err(DeviceError::new(DeviceErrorCategory::LimitExceeded, "登记设备已达上限，未调用配对后端"));
+            return Err(DeviceError::new(
+                DeviceErrorCategory::LimitExceeded,
+                "登记设备已达上限，未调用配对后端",
+            ));
         }
         let adapter_id = match self.candidate_adapters.read().get(candidate_id).cloned() {
             Some(adapter_id) => adapter_id,
@@ -1372,10 +1579,17 @@ impl DeviceService {
         };
         let _transition = self.transition.lock();
         // 不用一次迟到配对覆盖撤销，也不向不匹配的适配器记录自动发解绑补偿。
-        if !self.enabled() || self.generation() != generation || self.candidates.read().get(candidate_id) != Some(&candidate)
-            || record.id != candidate.id || self.records.read().contains_key(candidate_id) {
+        if !self.enabled()
+            || self.generation() != generation
+            || self.candidates.read().get(candidate_id) != Some(&candidate)
+            || record.id != candidate.id
+            || self.records.read().contains_key(candidate_id)
+        {
             self.close_admission();
-            return Err(DeviceError::new(DeviceErrorCategory::CommitUnconfirmed, "配对返回后配置/候选变化或标识不匹配；关闭准入，核验外部设备，不自动补偿/重放"));
+            return Err(DeviceError::new(
+                DeviceErrorCategory::CommitUnconfirmed,
+                "配对返回后配置/候选变化或标识不匹配；关闭准入，核验外部设备，不自动补偿/重放",
+            ));
         }
         record.id = candidate.id.clone();
         record.name = candidate.name.clone();
@@ -1439,9 +1653,13 @@ impl DeviceService {
         {
             let _transition = self.transition.lock();
             self.journal(&ctx.request_id, true)?;
-            if let Some(current) = self.records.write().get_mut(device_id) { current.enabled = false; }
+            if let Some(current) = self.records.write().get_mut(device_id) {
+                current.enabled = false;
+            }
             self.cancel_device_actions(device_id);
-            self.capture_confirmations.lock().retain(|_, item| item.device_id != device_id);
+            self.capture_confirmations
+                .lock()
+                .retain(|_, item| item.device_id != device_id);
         }
         if let Some(adapter) = self.adapter_for(&record) {
             if let Err(error) = adapter.unpair(&record).await {
@@ -1452,7 +1670,12 @@ impl DeviceService {
         }
         self.records.write().remove(device_id);
         self.runtimes.write().remove(device_id);
-        self.audit_success(ctx, "unpair", Some(device_id), "设备已解绑，已请求取消活动；停止状态由动作宿主确认");
+        self.audit_success(
+            ctx,
+            "unpair",
+            Some(device_id),
+            "设备已解绑，已请求取消活动；停止状态由动作宿主确认",
+        );
         Ok(())
     }
 
@@ -1485,9 +1708,17 @@ impl DeviceService {
                 return Err(error);
             }
         };
-        if !adapter.probe().available { return Err(DeviceError::new(DeviceErrorCategory::Unsupported, "设备连接后端未就绪")); }
+        if !adapter.probe().available {
+            return Err(DeviceError::new(
+                DeviceErrorCategory::Unsupported,
+                "设备连接后端未就绪",
+            ));
+        }
         if !adapter.approves_record(&record) {
-            let error = DeviceError::new(DeviceErrorCategory::Forbidden, "旧网络登记缺少原批准地址绑定；须解绑后重新确认发现/配对");
+            let error = DeviceError::new(
+                DeviceErrorCategory::Forbidden,
+                "旧网络登记缺少原批准地址绑定；须解绑后重新确认发现/配对",
+            );
             self.audit_error(ctx, "connect", Some(device_id), &error);
             return Err(error);
         }
@@ -1495,9 +1726,15 @@ impl DeviceService {
         self.set_runtime(device_id, DeviceStatus::Connecting, None, Some(ctx));
         let result = adapter.connect(&record).await;
         let _transition = self.transition.lock();
-        if !self.enabled() || self.generation() != generation || self.record(device_id).as_ref() != Some(&record) {
+        if !self.enabled()
+            || self.generation() != generation
+            || self.record(device_id).as_ref() != Some(&record)
+        {
             self.close_admission();
-            return Err(DeviceError::new(DeviceErrorCategory::CommitUnconfirmed, "连接返回后授权/配置已变化；核验外部连接，未发布成功"));
+            return Err(DeviceError::new(
+                DeviceErrorCategory::CommitUnconfirmed,
+                "连接返回后授权/配置已变化；核验外部连接，未发布成功",
+            ));
         }
         match result {
             Ok(DeviceStatus::Connected) => {
@@ -1569,7 +1806,10 @@ impl DeviceService {
                 }
             }
         } else {
-            return Err(DeviceError::new(DeviceErrorCategory::Unsupported, "无适配器，不能确认物理断开"));
+            return Err(DeviceError::new(
+                DeviceErrorCategory::Unsupported,
+                "无适配器，不能确认物理断开",
+            ));
         };
         match status {
             DeviceStatus::Disconnected => {
@@ -1608,23 +1848,30 @@ impl DeviceService {
                     let generation = self.generation();
                     let result = adapter.status(&record).await;
                     let _transition = self.transition.lock();
-                    if !self.enabled() || self.generation() != generation || self.record(device_id).as_ref() != Some(&record) {
-                        return Err(DeviceError::new(DeviceErrorCategory::Cancelled, "状态读取期间设备或配置变化，未发布旧状态"));
+                    if !self.enabled()
+                        || self.generation() != generation
+                        || self.record(device_id).as_ref() != Some(&record)
+                    {
+                        return Err(DeviceError::new(
+                            DeviceErrorCategory::Cancelled,
+                            "状态读取期间设备或配置变化，未发布旧状态",
+                        ));
                     }
                     match result {
-                    Ok(status) => self.set_runtime(device_id, status, None, Some(ctx)),
-                    Err(error) => {
-                        let error = safe_error(error);
-                        self.set_runtime(
-                            device_id,
-                            DeviceStatus::Unavailable,
-                            Some(error.clone()),
-                            Some(ctx),
-                        );
-                        self.audit_error(ctx, "status", Some(device_id), &error);
-                        return Err(error);
+                        Ok(status) => self.set_runtime(device_id, status, None, Some(ctx)),
+                        Err(error) => {
+                            let error = safe_error(error);
+                            self.set_runtime(
+                                device_id,
+                                DeviceStatus::Unavailable,
+                                Some(error.clone()),
+                                Some(ctx),
+                            );
+                            self.audit_error(ctx, "status", Some(device_id), &error);
+                            return Err(error);
+                        }
                     }
-                } },
+                }
                 None => {
                     let error =
                         DeviceError::new(DeviceErrorCategory::Unsupported, "设备适配器已不可用");
@@ -1682,7 +1929,10 @@ impl DeviceService {
             return Err(error);
         }
         if record.grants.len() >= 256 {
-            return Err(DeviceError::new(DeviceErrorCategory::LimitExceeded, "设备授权历史已达上限"));
+            return Err(DeviceError::new(
+                DeviceErrorCategory::LimitExceeded,
+                "设备授权历史已达上限",
+            ));
         }
         self.journal(&ctx.request_id, true)?;
         record.grants.push(DeviceGrant {
@@ -1719,9 +1969,16 @@ impl DeviceService {
             }
         };
         let now = crate::types::now_iso();
-        let matches = record.grants.iter().any(|grant| grant.is_active()
-            && capabilities.is_none_or(|wanted| !grant.capabilities.is_disjoint(wanted)));
-        if !matches { return Err(DeviceError::new(DeviceErrorCategory::Conflict, "设备没有匹配的活动授权")); }
+        let matches = record.grants.iter().any(|grant| {
+            grant.is_active()
+                && capabilities.is_none_or(|wanted| !grant.capabilities.is_disjoint(wanted))
+        });
+        if !matches {
+            return Err(DeviceError::new(
+                DeviceErrorCategory::Conflict,
+                "设备没有匹配的活动授权",
+            ));
+        }
         self.journal(&ctx.request_id, true)?;
         let mut revoked = false;
         let mut revoked_capabilities = BTreeSet::new();
@@ -1754,7 +2011,9 @@ impl DeviceService {
         let snapshot = self.snapshot_for(record);
         drop(records);
         self.cancel_device_actions_for(device_id, Some(&revoked_capabilities));
-        self.capture_confirmations.lock().retain(|_, item| item.device_id != device_id);
+        self.capture_confirmations
+            .lock()
+            .retain(|_, item| item.device_id != device_id);
         self.audit_success(
             ctx,
             "revoke",
@@ -1820,7 +2079,10 @@ impl DeviceService {
         let _transition = self.transition.lock();
         self.ensure_enabled(ctx, "action", Some(device_id))?;
         if self.management.try_lock().is_err() {
-            return Err(DeviceError::new(DeviceErrorCategory::Conflict, "设备管理/耐久发布进行中，动作尚未下发"));
+            return Err(DeviceError::new(
+                DeviceErrorCategory::Conflict,
+                "设备管理/耐久发布进行中，动作尚未下发",
+            ));
         }
         let record = match self.record(device_id) {
             Some(record) => record,
@@ -1865,7 +2127,11 @@ impl DeviceService {
             }
         };
         let probe = adapter.probe();
-        if !probe.available || !probe.capabilities.contains(&capability) || !adapter.capabilities().contains(&capability) || !adapter.approves_record(&record) {
+        if !probe.available
+            || !probe.capabilities.contains(&capability)
+            || !adapter.capabilities().contains(&capability)
+            || !adapter.approves_record(&record)
+        {
             let error =
                 DeviceError::new(DeviceErrorCategory::Unsupported, "适配器未声明该设备动作");
             self.audit_error(ctx, "action", Some(device_id), &error);
@@ -1873,7 +2139,12 @@ impl DeviceService {
         }
         let (cancellation_sender, cancellation_receiver) = watch::channel(false);
         let mut active = self.active.lock();
-        if active.len() >= 256 { return Err(DeviceError::new(DeviceErrorCategory::LimitExceeded, "活动设备动作已达上限")); }
+        if active.len() >= 256 {
+            return Err(DeviceError::new(
+                DeviceErrorCategory::LimitExceeded,
+                "活动设备动作已达上限",
+            ));
+        }
         if active.contains_key(&ctx.request_id)
             || active.values().any(|action| action.device_id == device_id)
         {
@@ -1887,18 +2158,22 @@ impl DeviceService {
         }
         if capability == DeviceCapability::ImageCapture {
             let now = Instant::now();
-            if self.last_capture.lock().get(device_id).is_some_and(|last|
-                now.duration_since(*last) < Duration::from_secs(self.config().capture_interval_secs)) {
-                return Err(DeviceError::new(DeviceErrorCategory::LimitExceeded, "摄像头采集频率超过上限"));
+            if self.last_capture.lock().get(device_id).is_some_and(|last| {
+                now.duration_since(*last) < Duration::from_secs(self.config().capture_interval_secs)
+            }) {
+                return Err(DeviceError::new(
+                    DeviceErrorCategory::LimitExceeded,
+                    "摄像头采集频率超过上限",
+                ));
             }
             if !self.consume_camera_confirmation(ctx, device_id) {
-            drop(active);
-            let error = DeviceError::new(
-                DeviceErrorCategory::Forbidden,
-                "缺少当前设备/会话/Agent 的一次性用户确认",
-            );
-            self.audit_error(ctx, "action", Some(device_id), &error);
-            return Err(error);
+                drop(active);
+                let error = DeviceError::new(
+                    DeviceErrorCategory::Forbidden,
+                    "缺少当前设备/会话/Agent 的一次性用户确认",
+                );
+                self.audit_error(ctx, "action", Some(device_id), &error);
+                return Err(error);
             }
             self.last_capture.lock().insert(device_id.to_owned(), now);
         }
@@ -1947,36 +2222,74 @@ impl DeviceService {
             return Err(error);
         }
         self.confirmed_commit()?;
-        let authorized = self.enabled() && self.publication_version(ctx.session_id.as_deref().unwrap_or_default()) == lease.generation && self.record(&lease.device_id).is_some_and(|record|
-            record == lease.record && record.enabled && record.grants.iter().any(|grant| grant.allows_for(
-                &ctx.actor, ctx.session_id.as_deref().unwrap_or_default(), lease.capability)));
-        let exact = self.active.lock().get(&lease.request_id).is_some_and(|entry|
-            entry.device_id == lease.device_id && entry.agent_id == ctx.actor
-                && entry.session_id == ctx.session_id && entry.capability == lease.capability);
-        if !exact { return Err(DeviceError::new(DeviceErrorCategory::Conflict, "设备动作句柄已失效")); }
+        let authorized = self.enabled()
+            && self.publication_version(ctx.session_id.as_deref().unwrap_or_default())
+                == lease.generation
+            && self.record(&lease.device_id).is_some_and(|record| {
+                record == lease.record
+                    && record.enabled
+                    && record.grants.iter().any(|grant| {
+                        grant.allows_for(
+                            &ctx.actor,
+                            ctx.session_id.as_deref().unwrap_or_default(),
+                            lease.capability,
+                        )
+                    })
+            });
+        let exact = self
+            .active
+            .lock()
+            .get(&lease.request_id)
+            .is_some_and(|entry| {
+                entry.device_id == lease.device_id
+                    && entry.agent_id == ctx.actor
+                    && entry.session_id == ctx.session_id
+                    && entry.capability == lease.capability
+            });
+        if !exact {
+            return Err(DeviceError::new(
+                DeviceErrorCategory::Conflict,
+                "设备动作句柄已失效",
+            ));
+        }
         if lease.is_cancelled() || !authorized {
-            let error = DeviceError::new(DeviceErrorCategory::Cancelled, "设备动作已取消或授权变化，结果不交付");
+            let error = DeviceError::new(
+                DeviceErrorCategory::Cancelled,
+                "设备动作已取消或授权变化，结果不交付",
+            );
             self.audit_error(ctx, "action_cancelled", Some(&lease.device_id), &error);
             self.confirmed_commit()?;
             self.journal(&ctx.request_id, false)?;
             self.active.lock().remove(&lease.request_id);
             self.action_settled.notify_waiters();
-            lease.settled.store(true, std::sync::atomic::Ordering::SeqCst);
+            lease
+                .settled
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             return Err(error);
         }
         match result {
             Ok(()) => {
                 self.audit_success(
                     ctx,
-                    if lease.capability == DeviceCapability::ImageCapture { "capture_finished" } else { "action_finished" },
+                    if lease.capability == DeviceCapability::ImageCapture {
+                        "capture_finished"
+                    } else {
+                        "action_finished"
+                    },
                     Some(&lease.device_id),
-                    if lease.capability == DeviceCapability::ImageCapture { "物理单帧采集已结束；视觉交付尚待确认" } else { "设备动作已完成" },
+                    if lease.capability == DeviceCapability::ImageCapture {
+                        "物理单帧采集已结束；视觉交付尚待确认"
+                    } else {
+                        "设备动作已完成"
+                    },
                 );
                 self.confirmed_commit()?;
                 self.journal(&ctx.request_id, false)?;
                 self.active.lock().remove(&lease.request_id);
                 self.action_settled.notify_waiters();
-                lease.settled.store(true, std::sync::atomic::Ordering::SeqCst);
+                lease
+                    .settled
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(())
             }
             Err(error) => {
@@ -1986,7 +2299,9 @@ impl DeviceService {
                 self.journal(&ctx.request_id, false)?;
                 self.active.lock().remove(&lease.request_id);
                 self.action_settled.notify_waiters();
-                lease.settled.store(true, std::sync::atomic::Ordering::SeqCst);
+                lease
+                    .settled
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 Err(error)
             }
         }
@@ -2001,12 +2316,20 @@ impl DeviceService {
         self.validate_context(ctx)?;
         self.confirmed_commit()?;
         if self.has_pending_connection_reclaims() {
-            let error = DeviceError::new(DeviceErrorCategory::CommitUnconfirmed, "旧设备连接待生命周期 owner 显式回收；物理状态尚未确认，不准入新动作");
+            let error = DeviceError::new(
+                DeviceErrorCategory::CommitUnconfirmed,
+                "旧设备连接待生命周期 owner 显式回收；物理状态尚未确认，不准入新动作",
+            );
             self.audit_error(ctx, action, device_id, &error);
             return Err(error);
         }
         if self.enabled() {
-            self.audit_success(ctx, &format!("{action}.admitted"), device_id, "动作准入已记录，尚未执行");
+            self.audit_success(
+                ctx,
+                &format!("{action}.admitted"),
+                device_id,
+                "动作准入已记录，尚未执行",
+            );
             self.confirmed_commit()
         } else {
             let error = DeviceError::new(DeviceErrorCategory::Forbidden, "物理设备连接实验未启用");
@@ -2035,7 +2358,8 @@ impl DeviceService {
                 "设备请求上下文超出长度上限",
             ));
         }
-        self.runtime_touched.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.runtime_touched
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 
@@ -2129,11 +2453,31 @@ impl DeviceService {
         let payload = serde_json::to_value(&audit).unwrap_or(serde_json::Value::Null);
         let store = self.audit_store.read().clone();
         if let Some(store) = store {
-            if self.owner_lease.lock().is_none() { self.close_admission(); return; }
-            if store.append_device_audit(&audit).is_err() { self.close_admission(); return; }
-            let event = crate::types::CoreEvent { kind: "device.audit".into(), session_id: audit.session_id.clone().unwrap_or_default(), payload: payload.clone() };
-            let envelope = crate::types::Envelope::new(format!("session.{}.events", event.session_id), "devices", "broadcast", "event", event.session_id.clone(), serde_json::to_value(event).unwrap_or(serde_json::Value::Null));
-            if store.append_event(&envelope).is_err() { self.close_admission(); return; }
+            if self.owner_lease.lock().is_none() {
+                self.close_admission();
+                return;
+            }
+            if store.append_device_audit(&audit).is_err() {
+                self.close_admission();
+                return;
+            }
+            let event = crate::types::CoreEvent {
+                kind: "device.audit".into(),
+                session_id: audit.session_id.clone().unwrap_or_default(),
+                payload: payload.clone(),
+            };
+            let envelope = crate::types::Envelope::new(
+                format!("session.{}.events", event.session_id),
+                "devices",
+                "broadcast",
+                "event",
+                event.session_id.clone(),
+                serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+            );
+            if store.append_event(&envelope).is_err() {
+                self.close_admission();
+                return;
+            }
         }
         let mut audits = self.audits.lock();
         if audits.len() == MAX_AUDIT_EVENTS {
@@ -2160,7 +2504,7 @@ impl DeviceService {
         device_id: &str,
         capabilities: Option<&BTreeSet<DeviceCapability>>,
     ) {
-        if capabilities.map_or(true, |caps| caps.contains(&DeviceCapability::ImageCapture)) {
+        if capabilities.is_none_or(|caps| caps.contains(&DeviceCapability::ImageCapture)) {
             self.capture_confirmations
                 .lock()
                 .retain(|_, item| item.device_id != device_id);
@@ -2280,9 +2624,18 @@ impl WifiEndpointAllowlist {
         let mut allowed = BTreeMap::new();
         for endpoint in endpoints {
             let normalized = normalize_wifi_endpoint(&endpoint)?;
-            let url = reqwest::Url::parse(&normalized).map_err(|_| DeviceError::new(DeviceErrorCategory::InvalidRequest, "设备 endpoint URL 无效"))?;
+            let url = reqwest::Url::parse(&normalized).map_err(|_| {
+                DeviceError::new(
+                    DeviceErrorCategory::InvalidRequest,
+                    "设备 endpoint URL 无效",
+                )
+            })?;
             // URL 明确写出的 IP 本身就是精确目标；域名不能从 URL-only 构造器取得任意私网许可。
-            let addresses = url.host_str().and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok()).into_iter().collect();
+            let addresses = url
+                .host_str()
+                .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+                .into_iter()
+                .collect();
             allowed.insert(normalized, addresses);
         }
         Ok(Self { endpoints: allowed })
@@ -2290,15 +2643,26 @@ impl WifiEndpointAllowlist {
 
     /// 仅回装已持久确认的精确地址集合，不执行 DNS，不填充旧记录。
     pub fn with_approved_addresses<I>(endpoints: I) -> Result<Self, DeviceError>
-    where I: IntoIterator<Item = (String, BTreeSet<IpAddr>)> {
+    where
+        I: IntoIterator<Item = (String, BTreeSet<IpAddr>)>,
+    {
         let mut allowed = BTreeMap::new();
         for (endpoint, addresses) in endpoints {
             let normalized = normalize_wifi_endpoint(&endpoint)?;
             if addresses.len() > 64 || addresses.iter().any(|ip| !is_private_lan_ip(*ip, false)) {
-                return Err(DeviceError::new(DeviceErrorCategory::Forbidden, "设备批准地址集合无效"));
+                return Err(DeviceError::new(
+                    DeviceErrorCategory::Forbidden,
+                    "设备批准地址集合无效",
+                ));
             }
-            if allowed.get(&normalized).is_some_and(|old| old != &addresses) {
-                return Err(DeviceError::new(DeviceErrorCategory::Conflict, "同一端点存在不同批准地址集合；须用户重新确认，不能合并扩大"));
+            if allowed
+                .get(&normalized)
+                .is_some_and(|old| old != &addresses)
+            {
+                return Err(DeviceError::new(
+                    DeviceErrorCategory::Conflict,
+                    "同一端点存在不同批准地址集合；须用户重新确认，不能合并扩大",
+                ));
             }
             allowed.insert(normalized, addresses);
         }
@@ -2306,25 +2670,45 @@ impl WifiEndpointAllowlist {
     }
 
     /// 只能从已取得用户范围确认的管理操作调用；只解析，不采集媒体。
-    pub async fn approve_endpoint(endpoint: &str, timeout: Duration) -> Result<BTreeSet<IpAddr>, DeviceError> {
+    pub async fn approve_endpoint(
+        endpoint: &str,
+        timeout: Duration,
+    ) -> Result<BTreeSet<IpAddr>, DeviceError> {
         let normalized = normalize_wifi_endpoint(endpoint)?;
-        let url = reqwest::Url::parse(&normalized).map_err(|_| DeviceError::new(DeviceErrorCategory::InvalidRequest, "设备 endpoint URL 无效"))?;
-        tokio::time::timeout(timeout.min(Duration::from_secs(30)), resolve_wifi_addresses(&url, false)).await
-            .map_err(|_| DeviceError::new(DeviceErrorCategory::Unavailable, "设备批准地址解析超时"))
-            .and_then(|result| result.map(|addresses| addresses.into_iter().map(|address| address.ip()).collect()))
+        let url = reqwest::Url::parse(&normalized).map_err(|_| {
+            DeviceError::new(
+                DeviceErrorCategory::InvalidRequest,
+                "设备 endpoint URL 无效",
+            )
+        })?;
+        tokio::time::timeout(
+            timeout.min(Duration::from_secs(30)),
+            resolve_wifi_addresses(&url, false),
+        )
+        .await
+        .map_err(|_| DeviceError::new(DeviceErrorCategory::Unavailable, "设备批准地址解析超时"))
+        .and_then(|result| {
+            result.map(|addresses| addresses.into_iter().map(|address| address.ip()).collect())
+        })
     }
 
     pub fn allows(&self, endpoint: &str) -> bool {
         normalize_wifi_endpoint(endpoint)
             .ok()
-            .is_some_and(|normalized| self.endpoints.get(&normalized).is_some_and(|addresses| !addresses.is_empty()))
+            .is_some_and(|normalized| {
+                self.endpoints
+                    .get(&normalized)
+                    .is_some_and(|addresses| !addresses.is_empty())
+            })
     }
 
     pub fn endpoints(&self) -> Vec<String> {
         self.endpoints.keys().cloned().collect()
     }
 
-    fn approved_addresses(&self, endpoint: &str) -> Option<&BTreeSet<IpAddr>> { self.endpoints.get(endpoint) }
+    fn approved_addresses(&self, endpoint: &str) -> Option<&BTreeSet<IpAddr>> {
+        self.endpoints.get(endpoint)
+    }
 }
 
 /// Wi-Fi HTTP/JPEG 与 ONVIF snapshot 共用的受限网络适配器。
@@ -2399,12 +2783,16 @@ impl WifiSnapshotAdapter {
         endpoint: &str,
     ) -> Result<(reqwest::Url, std::net::SocketAddr), DeviceError> {
         let normalized = normalize_wifi_endpoint(endpoint)?;
-        let approved = self.allowlist.approved_addresses(&normalized).filter(|addresses| !addresses.is_empty()).ok_or_else(|| {
-            DeviceError::new(
-                DeviceErrorCategory::Forbidden,
-                "设备 endpoint 缺少用户批准的精确地址绑定；须重新确认发现/配对",
-            )
-        })?;
+        let approved = self
+            .allowlist
+            .approved_addresses(&normalized)
+            .filter(|addresses| !addresses.is_empty())
+            .ok_or_else(|| {
+                DeviceError::new(
+                    DeviceErrorCategory::Forbidden,
+                    "设备 endpoint 缺少用户批准的精确地址绑定；须重新确认发现/配对",
+                )
+            })?;
         let url = reqwest::Url::parse(&normalized).map_err(|_| {
             DeviceError::new(
                 DeviceErrorCategory::InvalidRequest,
@@ -2415,15 +2803,17 @@ impl WifiSnapshotAdapter {
         let allow_loopback = self.allow_loopback_for_tests;
         #[cfg(not(test))]
         let allow_loopback = false;
-        let resolved_address =
-            tokio::time::timeout(self.timeout, validate_resolved_host(&url, approved, allow_loopback))
-                .await
-                .map_err(|_| {
-                    DeviceError::new(
-                        DeviceErrorCategory::Unavailable,
-                        "设备 endpoint DNS 校验超时",
-                    )
-                })??;
+        let resolved_address = tokio::time::timeout(
+            self.timeout,
+            validate_resolved_host(&url, approved, allow_loopback),
+        )
+        .await
+        .map_err(|_| {
+            DeviceError::new(
+                DeviceErrorCategory::Unavailable,
+                "设备 endpoint DNS 校验超时",
+            )
+        })??;
         Ok((url, resolved_address))
     }
 
@@ -2542,7 +2932,9 @@ fn stable_endpoint_hash(bytes: &[u8]) -> u64 {
 
 #[async_trait]
 impl DeviceAdapter for WifiSnapshotAdapter {
-    fn synchronous_actions(&self) -> bool { true }
+    fn synchronous_actions(&self) -> bool {
+        true
+    }
 
     fn id(&self) -> &str {
         &self.id
@@ -2557,9 +2949,15 @@ impl DeviceAdapter for WifiSnapshotAdapter {
     }
 
     fn approves_record(&self, record: &DeviceRecord) -> bool {
-        record.transport == self.transport && !record.approved_addresses.is_empty()
-            && record.endpoint.as_deref().and_then(|endpoint| normalize_wifi_endpoint(endpoint).ok())
-                .is_some_and(|endpoint| self.allowlist.approved_addresses(&endpoint) == Some(&record.approved_addresses))
+        record.transport == self.transport
+            && !record.approved_addresses.is_empty()
+            && record
+                .endpoint
+                .as_deref()
+                .and_then(|endpoint| normalize_wifi_endpoint(endpoint).ok())
+                .is_some_and(|endpoint| {
+                    self.allowlist.approved_addresses(&endpoint) == Some(&record.approved_addresses)
+                })
     }
 
     async fn discover(
@@ -2592,8 +2990,16 @@ impl DeviceAdapter for WifiSnapshotAdapter {
             ));
         }
         let (url, _) = self.validate_request_endpoint(endpoint).await?;
-        let approved_addresses = self.allowlist.approved_addresses(url.as_str()).cloned().ok_or_else(||
-            DeviceError::new(DeviceErrorCategory::Forbidden, "摄像头候选缺少原批准地址集合"))?;
+        let approved_addresses = self
+            .allowlist
+            .approved_addresses(url.as_str())
+            .cloned()
+            .ok_or_else(|| {
+                DeviceError::new(
+                    DeviceErrorCategory::Forbidden,
+                    "摄像头候选缺少原批准地址集合",
+                )
+            })?;
         Ok(DeviceRecord {
             id: expected.id,
             adapter_id: Some(self.id.clone()),
@@ -2613,7 +3019,12 @@ impl DeviceAdapter for WifiSnapshotAdapter {
     }
 
     async fn connect(&self, record: &DeviceRecord) -> Result<DeviceStatus, DeviceError> {
-        if !self.approves_record(record) { return Err(DeviceError::new(DeviceErrorCategory::Forbidden, "设备缺少匹配的批准地址绑定")); }
+        if !self.approves_record(record) {
+            return Err(DeviceError::new(
+                DeviceErrorCategory::Forbidden,
+                "设备缺少匹配的批准地址绑定",
+            ));
+        }
         let endpoint = record.endpoint.as_deref().ok_or_else(|| {
             DeviceError::new(DeviceErrorCategory::InvalidRequest, "摄像头缺少 endpoint")
         })?;
@@ -2641,7 +3052,12 @@ impl DeviceAdapter for WifiSnapshotAdapter {
         ctx: &DeviceRequestContext,
         record: &DeviceRecord,
     ) -> Result<DeviceCapture, DeviceError> {
-        if !self.approves_record(record) { return Err(DeviceError::new(DeviceErrorCategory::Forbidden, "设备缺少匹配的批准地址绑定；须重新确认配对")); }
+        if !self.approves_record(record) {
+            return Err(DeviceError::new(
+                DeviceErrorCategory::Forbidden,
+                "设备缺少匹配的批准地址绑定；须重新确认配对",
+            ));
+        }
         let endpoint = record.endpoint.as_deref().ok_or_else(|| {
             DeviceError::new(DeviceErrorCategory::InvalidRequest, "摄像头缺少 endpoint")
         })?;
@@ -2662,7 +3078,10 @@ impl DeviceAdapter for WifiSnapshotAdapter {
 
     async fn cancel(&self, _request_id: &str) -> Result<(), DeviceError> {
         // 本地无后台拉帧不代表远端HTTP处理器已停止；没有独立取消协议。
-        Err(DeviceError::new(DeviceErrorCategory::Unsupported, "snapshot后端不能独立确认远端停止；保留未知活动，需离线核验"))
+        Err(DeviceError::new(
+            DeviceErrorCategory::Unsupported,
+            "snapshot后端不能独立确认远端停止；保留未知活动，需离线核验",
+        ))
     }
 }
 
@@ -2683,22 +3102,42 @@ async fn validate_resolved_host(
     approved: &BTreeSet<IpAddr>,
     allow_loopback_for_tests: bool,
 ) -> Result<std::net::SocketAddr, DeviceError> {
-    select_approved_address(resolve_wifi_addresses(url, allow_loopback_for_tests).await?, approved, allow_loopback_for_tests)
+    select_approved_address(
+        resolve_wifi_addresses(url, allow_loopback_for_tests).await?,
+        approved,
+        allow_loopback_for_tests,
+    )
 }
 
-fn select_approved_address(addresses: impl IntoIterator<Item = std::net::SocketAddr>, approved: &BTreeSet<IpAddr>,
-    allow_loopback_for_tests: bool) -> Result<std::net::SocketAddr, DeviceError> {
+fn select_approved_address(
+    addresses: impl IntoIterator<Item = std::net::SocketAddr>,
+    approved: &BTreeSet<IpAddr>,
+    allow_loopback_for_tests: bool,
+) -> Result<std::net::SocketAddr, DeviceError> {
     let mut selected = None;
     for address in addresses {
         if !is_private_lan_ip(address.ip(), allow_loopback_for_tests) {
-            return Err(DeviceError::new(DeviceErrorCategory::Forbidden, "设备解析包含非批准局域网类别的地址"));
+            return Err(DeviceError::new(
+                DeviceErrorCategory::Forbidden,
+                "设备解析包含非批准局域网类别的地址",
+            ));
         }
-        if approved.contains(&address.ip()) { selected.get_or_insert(address); }
+        if approved.contains(&address.ip()) {
+            selected.get_or_insert(address);
+        }
     }
-    selected.ok_or_else(|| DeviceError::new(DeviceErrorCategory::Forbidden, "设备当前解析地址与原批准集合无交集；拒绝私网扩张，须重新确认"))
+    selected.ok_or_else(|| {
+        DeviceError::new(
+            DeviceErrorCategory::Forbidden,
+            "设备当前解析地址与原批准集合无交集；拒绝私网扩张，须重新确认",
+        )
+    })
 }
 
-async fn resolve_wifi_addresses(url: &reqwest::Url, allow_loopback_for_tests: bool) -> Result<Vec<std::net::SocketAddr>, DeviceError> {
+async fn resolve_wifi_addresses(
+    url: &reqwest::Url,
+    allow_loopback_for_tests: bool,
+) -> Result<Vec<std::net::SocketAddr>, DeviceError> {
     let host = url.host_str().ok_or_else(|| {
         DeviceError::new(
             DeviceErrorCategory::InvalidRequest,
@@ -2711,12 +3150,29 @@ async fn resolve_wifi_addresses(url: &reqwest::Url, allow_loopback_for_tests: bo
             "设备 endpoint 缺少端口",
         )
     })?;
-    let addresses: Vec<_> = if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() { vec![std::net::SocketAddr::new(ip, port)] }
-    else { tokio::net::lookup_host((host, port)).await.map_err(|_| {
-        DeviceError::new(DeviceErrorCategory::Unavailable, "设备 endpoint 无法解析")
-    })?.take(65).collect() };
-    if addresses.len() > 64 { return Err(DeviceError::new(DeviceErrorCategory::LimitExceeded, "设备解析地址超过上限")); }
-    if addresses.is_empty() { return Err(DeviceError::new(DeviceErrorCategory::Unavailable, "设备 endpoint 没有可用地址")); }
+    let addresses: Vec<_> = if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        vec![std::net::SocketAddr::new(ip, port)]
+    } else {
+        tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|_| {
+                DeviceError::new(DeviceErrorCategory::Unavailable, "设备 endpoint 无法解析")
+            })?
+            .take(65)
+            .collect()
+    };
+    if addresses.len() > 64 {
+        return Err(DeviceError::new(
+            DeviceErrorCategory::LimitExceeded,
+            "设备解析地址超过上限",
+        ));
+    }
+    if addresses.is_empty() {
+        return Err(DeviceError::new(
+            DeviceErrorCategory::Unavailable,
+            "设备 endpoint 没有可用地址",
+        ));
+    }
     for address in &addresses {
         if !is_private_lan_ip(address.ip(), allow_loopback_for_tests) {
             return Err(DeviceError::new(
@@ -2749,7 +3205,9 @@ fn looks_like_jpeg(bytes: &[u8]) -> bool {
 pub trait BluetoothBackend: Send + Sync {
     fn id(&self) -> &str;
 
-    fn synchronous_actions(&self) -> bool { false }
+    fn synchronous_actions(&self) -> bool {
+        false
+    }
 
     fn capabilities(&self) -> BTreeSet<DeviceCapability> {
         [DeviceCapability::AudioOutput].into_iter().collect()
@@ -2835,7 +3293,9 @@ impl BluetoothAdapter {
 #[async_trait]
 impl DeviceAdapter for BluetoothAdapter {
     fn synchronous_actions(&self) -> bool {
-        self.backend.as_ref().is_some_and(|backend| backend.synchronous_actions())
+        self.backend
+            .as_ref()
+            .is_some_and(|backend| backend.synchronous_actions())
     }
 
     fn id(&self) -> &str {
@@ -3015,7 +3475,9 @@ impl SimulatedAdapter {
     }
 
     /// 契约夹具的调用计数，不含媒体正文，不代表生产硬件验收。
-    pub fn action_calls(&self) -> Vec<(String, DeviceCapability)> { self.action_calls.lock().clone() }
+    pub fn action_calls(&self) -> Vec<(String, DeviceCapability)> {
+        self.action_calls.lock().clone()
+    }
 
     fn supports(&self, capability: DeviceCapability) -> bool {
         match self.transport {
@@ -3042,12 +3504,18 @@ impl SimulatedAdapter {
 
 #[async_trait]
 impl DeviceAdapter for SimulatedAdapter {
-    fn synchronous_actions(&self) -> bool { true }
+    fn synchronous_actions(&self) -> bool {
+        true
+    }
 
     // 纯内存契约夹具没有网络端点访问；不能据此认定生产后端也满足地址绑定。
-    fn approves_record(&self, _record: &DeviceRecord) -> bool { true }
+    fn approves_record(&self, _record: &DeviceRecord) -> bool {
+        true
+    }
 
-    async fn cancel(&self, _request_id: &str) -> Result<(), DeviceError> { Ok(()) }
+    async fn cancel(&self, _request_id: &str) -> Result<(), DeviceError> {
+        Ok(())
+    }
 
     fn id(&self) -> &str {
         &self.id
@@ -3149,7 +3617,9 @@ impl DeviceAdapter for SimulatedAdapter {
         record: &DeviceRecord,
         audio: &[u8],
     ) -> Result<DeviceActionReceipt, DeviceError> {
-        self.action_calls.lock().push((record.id.clone(), DeviceCapability::AudioOutput));
+        self.action_calls
+            .lock()
+            .push((record.id.clone(), DeviceCapability::AudioOutput));
         if !self.supports(DeviceCapability::AudioOutput) {
             return Err(DeviceError::new(
                 DeviceErrorCategory::Unsupported,
@@ -3173,7 +3643,9 @@ impl DeviceAdapter for SimulatedAdapter {
         ctx: &DeviceRequestContext,
         record: &DeviceRecord,
     ) -> Result<DeviceCapture, DeviceError> {
-        self.action_calls.lock().push((record.id.clone(), DeviceCapability::ImageCapture));
+        self.action_calls
+            .lock()
+            .push((record.id.clone(), DeviceCapability::ImageCapture));
         if !self.supports(DeviceCapability::ImageCapture) {
             return Err(DeviceError::new(
                 DeviceErrorCategory::Unsupported,
@@ -3206,7 +3678,9 @@ impl DeviceAdapter for SimulatedAdapter {
 /// 它仍只访问内存状态，不扫描宿主蓝牙或网络。
 #[async_trait]
 impl BluetoothBackend for SimulatedAdapter {
-    fn synchronous_actions(&self) -> bool { true }
+    fn synchronous_actions(&self) -> bool {
+        true
+    }
     fn id(&self) -> &str {
         &self.id
     }
@@ -3704,7 +4178,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wifi_discovery_and_status_never_fetch_a_snapshot() {
+    async fn wifi_discovery_and_status_never_fetch_asnapshot() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/snapshot.jpg", listener.local_addr().unwrap());
         let adapter = WifiSnapshotAdapter::new_for_loopback_fixture(
@@ -3770,7 +4244,14 @@ mod tests {
             transport: DeviceTransport::WifiHttpJpeg,
             kind: DeviceKind::Camera,
             endpoint: Some(endpoint.into()),
-            approved_addresses: reqwest::Url::parse(endpoint).unwrap().host_str().unwrap().trim_matches(['[', ']']).parse::<IpAddr>().into_iter().collect(),
+            approved_addresses: reqwest::Url::parse(endpoint)
+                .unwrap()
+                .host_str()
+                .unwrap()
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .into_iter()
+                .collect(),
             capabilities: [DeviceCapability::ImageCapture].into_iter().collect(),
             grants: Vec::new(),
             enabled: true,
@@ -3934,11 +4415,7 @@ mod tests {
 
         let config_ctx = DeviceRequestContext::new("admin", None);
         service
-            .apply_config(
-                &config_ctx,
-                Default::default(),
-                service.records(),
-            )
+            .apply_config(&config_ctx, Default::default(), service.records())
             .unwrap();
         assert!(lease.is_cancelled());
         assert!(service.candidates().is_empty());
@@ -3950,7 +4427,10 @@ mod tests {
                 .category,
             DeviceErrorCategory::Cancelled
         );
-        service.reclaim_config_connections(&config_ctx).await.unwrap();
+        service
+            .reclaim_config_connections(&config_ctx)
+            .await
+            .unwrap();
         let error = service
             .discover(
                 &ctx,

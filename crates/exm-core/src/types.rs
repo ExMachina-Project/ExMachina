@@ -691,7 +691,11 @@ pub struct TemplateInfo {
 /// 缺省只兼容旧层级组；未知类型必须反序列化失败，不能降格执行。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum GroupType { #[default] Hierarchical, Peer }
+pub enum GroupType {
+    #[default]
+    Hierarchical,
+    Peer,
+}
 
 /// 智能体组元数据：组是隔离与切换的基本单位（docs/09）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -731,10 +735,26 @@ pub struct GroupMeta {
 impl GroupMeta {
     pub fn validate_members(&self, members: &[AgentDefinition]) -> anyhow::Result<()> {
         if self.group_type == GroupType::Peer {
-            anyhow::ensure!(!self.builtin && self.primary.is_none(), "平级组不能是内置组或设置固定primary");
-            let ids: std::collections::BTreeSet<_> = members.iter().map(|member| &member.identifier).collect();
-            anyhow::ensure!(members.len() >= 2 && ids.len() == members.len(), "平级组须至少两位不重复成员");
-            anyhow::ensure!(!self.self_optimize_enabled(), "平级协作不授予自动修改编成权");
+            anyhow::ensure!(
+                !self.builtin && self.primary.is_none(),
+                "平级组不能是内置组或设置固定primary"
+            );
+            let ids: std::collections::BTreeSet<_> =
+                members.iter().map(|member| &member.identifier).collect();
+            anyhow::ensure!(
+                members.len() >= 2 && ids.len() == members.len(),
+                "平级组须至少两位不重复成员"
+            );
+            anyhow::ensure!(
+                !self.self_optimize_enabled(),
+                "平级协作不授予自动修改编成权"
+            );
+            anyhow::ensure!(
+                members
+                    .iter()
+                    .all(|member| member.link_mode == LinkMode::Delegate),
+                "平级协作不支持 CLI 后台或子代理"
+            );
         }
         Ok(())
     }
@@ -757,6 +777,22 @@ pub struct AgentIoSchema {
     pub required: Vec<String>,
     #[serde(default)]
     pub optional: Vec<String>,
+}
+
+/// 同一智能连结在不同个体上的用途。旧定义的 link 只接收外派任务。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkMode {
+    #[default]
+    Delegate,
+    Subagent,
+    Backend,
+}
+
+impl LinkMode {
+    fn is_delegate(&self) -> bool {
+        *self == Self::Delegate
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -788,11 +824,11 @@ pub struct AgentDefinition {
     pub model_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_routing: Option<crate::model_routing::ModelRouting>,
-    /// 连结体代理声明（智能连结网络，实验性）：该个体是外部连结体的代理——
-    /// 派发到此个体的任务节点转交连结体执行，其回报作为本节点回流。
-    /// 值 = nexus.links 中的连结体 id。
+    /// 引用 nexus.links 中的连结体，配置和密钥只由智能连结持有。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "LinkMode::is_delegate")]
+    pub link_mode: LinkMode,
     /// 单智能体对话循环工具步数上限覆盖（None = 用全局默认 security.chatMaxSteps；
     /// 组派发路径不受此项影响，仍取派发约束 unitMaxSteps）
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1414,7 +1450,16 @@ pub struct LearningAgentScope {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "binding", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    content = "binding",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Preserve the public owned-payload API without adding an allocation to every record."
+)]
 pub enum SkillVisibility {
     /// 仅显式全局治理批准的学习候选使用；不是由空agents推断。
     Global,

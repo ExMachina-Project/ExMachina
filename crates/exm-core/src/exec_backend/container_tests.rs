@@ -570,13 +570,13 @@ async fn original_registration_weak_borrow_does_not_leak_reaped_holder_or_stop_o
     let (raw, record, handle, _) = fake_launcher(runtime.clone()); let launcher = Arc::new(raw);
     let weak_owner = Arc::downgrade(&launcher.owner); let erased: Arc<dyn BackendLauncher> = launcher.clone();
     let verifier = Arc::new(FixtureHostVerifier { launcher: Arc::downgrade(&erased), descriptor: launcher.descriptor().clone(),
-        root: core.store.root().canonicalize().unwrap() });
+        root: PathBuf::from(core.store.root()).canonicalize().unwrap() });
     let lease = core.register_execution_backend(launcher.descriptor().clone(), erased.clone(), verifier,
         "fixture:weak-holder", Duration::from_secs(60)).unwrap();
     let binding = core.execution_backends().bindings.get("container").unwrap().clone();
     let weak_binding = Arc::downgrade(&binding);
     record.lock().await.host_binding = Some(weak_binding.clone());
-    assert!(launcher.owner.execution_current(&record.lock().await).is_ok());
+    assert!(launcher.owner.execution_current(&*record.lock().await).is_ok());
     drop(binding); drop(lease); drop(core);
     assert!(weak_binding.upgrade().is_none(), "The record must not retain its original registration, which itself owns the launcher");
     assert!(matches!(launcher.poll(&handle).await, BackendJobPoll::Disconnected { .. }));

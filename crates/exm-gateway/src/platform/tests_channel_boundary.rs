@@ -55,17 +55,32 @@ mod channel_boundary_tests {
         use sha2::{Digest, Sha256};
         let requested = c.memory_partition(&s.group_id).unwrap();
         let project = s.workspace.as_deref().expect("新通道会话须冻结项目");
-        let expected = format!("project-channel-{:x}", Sha256::digest(serde_json::to_vec(&(&s.group_id, project, &requested)).unwrap()));
-        assert_eq!(
-            s.memory_partition.as_deref(),
-            Some(expected.as_str())
+        let expected = format!(
+            "project-channel-{:x}",
+            Sha256::digest(serde_json::to_vec(&(&s.group_id, project, &requested)).unwrap())
         );
-        run.core.store.set_session_memory_partition(&s.id, None).unwrap();
+        assert_eq!(s.memory_partition.as_deref(), Some(expected.as_str()));
+        run.core
+            .store
+            .set_session_memory_partition(&s.id, None)
+            .unwrap();
         let project_only = run.core.store.get_session(&s.id).unwrap().unwrap();
-        assert_eq!(project_only.workspace, s.workspace, "关闭通道细分不清除项目绑定");
-        let group_project_hash = s.group_id.bytes().chain([0]).chain(project.bytes())
-            .fold(0xcbf29ce484222325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3));
-        assert_eq!(project_only.memory_partition.as_deref(), Some(format!("project-{group_project_hash:016x}").as_str()));
+        assert_eq!(
+            project_only.workspace, s.workspace,
+            "关闭通道细分不清除项目绑定"
+        );
+        let group_project_hash = s
+            .group_id
+            .bytes()
+            .chain([0])
+            .chain(project.bytes())
+            .fold(0xcbf29ce484222325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+            });
+        assert_eq!(
+            project_only.memory_partition.as_deref(),
+            Some(format!("project-{group_project_hash:016x}").as_str())
+        );
     }
 
     #[test]

@@ -29,6 +29,7 @@
     "test:visible-polling": "node --import tsx --test scripts/visible-polling.test.ts",
     "test:model-compaction": "node --import tsx --test scripts/model-compaction.test.ts",
     "test:model-profile-api": "node --import tsx --test scripts/model-profile-api.test.ts",
+    "test:nexus-cli": "node --import tsx --test scripts/nexus-cli.test.ts",
     "test:connection-directory": "tsx scripts/connection-directory-ui.ts",
     "test:connection-fixtures": "python3 -B -m unittest discover -s scripts -p 'test_connection_reference_*.py'",
     "test:peer-contract": "tsx scripts/test_peer_contract.ts",

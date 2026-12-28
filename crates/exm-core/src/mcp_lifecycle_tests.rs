@@ -4,6 +4,7 @@ use super::*;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(target_os = "linux")]
 use crate::acceptance_fixture;
 
 fn http_config(id: &str, address: std::net::SocketAddr) -> McpServerConfig {

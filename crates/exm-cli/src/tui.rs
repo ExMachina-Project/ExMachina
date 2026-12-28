@@ -742,7 +742,9 @@ async fn handle_chat_key(
                 let sid = tui.session_id.clone();
                 let tx = evt_tx.clone();
                 tokio::spawn(async move {
-                    let r = core.chat_local_user(&sid, &text, exm_core::command::CommandEntry::Tui).await;
+                    let r = core
+                        .chat_local_user(&sid, &text, exm_core::command::CommandEntry::Tui)
+                        .await;
                     let _ = tx.send(TuiEvent::RoundDone(sid.clone())).await;
                     if let Err(e) = r {
                         let _ = tx
@@ -816,7 +818,7 @@ async fn decide_approval(core: &Arc<exm_core::Core>, tui: &mut Tui, approve: boo
         if let Some(row) = tui.approvals.get(i) {
             let id = row.id.clone();
             tui.approval_note = "审批处理中…".into();
-            match core.approval_decide(&id, approve).await {
+            match crate::command_future(|| core.approval_decide(&id, approve)).await {
                 Ok(r) => {
                     tui.approval_note = if approve {
                         format!("已批准：{}", r.command)
@@ -864,7 +866,7 @@ async fn handle_approval_key(
             let ids: Vec<String> = tui.approvals.iter().map(|r| r.id.clone()).collect();
             let n = ids.len();
             for id in ids {
-                let _ = core.approval_decide(&id, true).await;
+                let _ = crate::command_future(|| core.approval_decide(&id, true)).await;
             }
             tui.approval_note = format!("已批量批准 {n} 条");
             refresh_approvals(core, tui).await;
@@ -873,7 +875,7 @@ async fn handle_approval_key(
             let ids: Vec<String> = tui.approvals.iter().map(|r| r.id.clone()).collect();
             let n = ids.len();
             for id in ids {
-                let _ = core.approval_decide(&id, false).await;
+                let _ = crate::command_future(|| core.approval_decide(&id, false)).await;
             }
             tui.approval_note = format!("已批量拒绝 {n} 条");
             refresh_approvals(core, tui).await;
@@ -1082,7 +1084,9 @@ mod platform_impl {
     }
 
     thread_local! {
+        #[allow(clippy::missing_const_for_thread_local, reason = "Rust 1.92 Windows GNU expands this const initializer through a non-const std TLS wrapper")]
         static READ_FD: std::cell::Cell<i32> = const { std::cell::Cell::new(-1) };
+        #[allow(clippy::missing_const_for_thread_local, reason = "Rust 1.92 Windows GNU expands this const initializer through a non-const std TLS wrapper")]
         static WRITE_FD: std::cell::Cell<i32> = const { std::cell::Cell::new(-1) };
     }
 }

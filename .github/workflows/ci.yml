@@ -77,7 +77,8 @@ jobs:
 
   webui:
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    # 完整浏览器矩阵之后还要运行独立的连接目录回归。
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -103,6 +104,7 @@ jobs:
           npm run test:visible-polling
           npm run test:model-compaction
           npm run test:model-profile-api
+          npm run test:nexus-cli
           npm run test:peer-contract
           npm run test:context-pruning-contract
           npm run test:instruction-memory-contract
@@ -157,12 +159,12 @@ jobs:
           if available < minimum:
               raise SystemExit(f"工作台构建未执行：可用磁盘 {available} bytes，至少需要 {minimum} bytes；不会清理未知缓存")
           PY
-      - name: Require pinned shared crate dependency
+      - name: Verify workspace engine sources and lockfile
         run: |
           python -B scripts/workbench_source.py --project .
       - name: Build disposable browser workbench
         run: >-
-          timeout --kill-after=30s 30m docker build --target workbench
+          timeout --kill-after=30s 50m docker build --target workbench
           --tag exmachina-workbench:acceptance .
       - name: Native browser container acceptance
         run: python scripts/workbench_browser_acceptance.py --image exmachina-workbench:acceptance --timeout-seconds 360

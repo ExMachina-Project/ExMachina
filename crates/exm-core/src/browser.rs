@@ -298,11 +298,56 @@ impl BrowserProfile {
         anyhow::bail!("无法分配独占浏览器 profile")
     }
 
+    fn remove_owned_dir(path: &Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{
+                ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+            };
+            // Chromium 和系统文件过滤器可能在进程退出后短暂持有句柄。
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut delay = Duration::from_millis(10);
+            loop {
+                // The normal case for the separate temporary directory is empty. A direct
+                // removal skips the enumeration handle required by remove_dir_all on Windows.
+                let result = match std::fs::remove_dir(path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                        std::fs::remove_dir_all(path)
+                    }
+                    result => result,
+                };
+                match result {
+                    Err(error)
+                        if matches!(
+                            error.raw_os_error().map(|code| code as u32),
+                            Some(
+                                ERROR_SHARING_VIOLATION
+                                    | ERROR_LOCK_VIOLATION
+                                    | ERROR_DIR_NOT_EMPTY
+                            )
+                        ) =>
+                    {
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            return Err(error);
+                        }
+                        std::thread::sleep(delay.min(remaining));
+                        delay = (delay * 2).min(Duration::from_millis(100));
+                    }
+                    result => return result,
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        std::fs::remove_dir_all(path)
+    }
+
     fn cleanup(&mut self) -> std::io::Result<()> {
         if self.owned {
             let mut first_error = None;
             for path in [&self.path, &self.temp_path] {
-                match std::fs::remove_dir_all(path) {
+                match Self::remove_owned_dir(path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) if first_error.is_none() => first_error = Some(error),
@@ -820,7 +865,7 @@ fn put_in_process_group(cmd: &mut Command) {
     cmd.process_group(0);
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
 fn put_in_process_group(_cmd: &mut Command) {}
 
 #[cfg(unix)]
@@ -853,11 +898,43 @@ fn browser_child_exited(child: &mut Child) -> std::io::Result<bool> {
     child.try_wait().map(|status| status.is_some())
 }
 
+#[cfg(windows)]
 fn kill_process_tree(child: &mut Child, job: &mut Option<BrowserJob>) -> std::io::Result<()> {
-    #[cfg(windows)]
-    drop(job.take());
-    #[cfg(not(windows))]
-    let _ = job;
+    // 先发终止请求，再同时核对主进程与作业。作业清空的瞬间主句柄未必已发信号，
+    // 清理时也不能只等主进程而遗漏持有 profile 文件的 Chromium 辅助进程。
+    let job = job.take();
+    if let Some(job) = &job {
+        if let Err(error) = job.terminate() {
+            let _ = child.kill();
+            return Err(error);
+        }
+    } else {
+        child.kill()?;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let exited = child.try_wait()?.is_some();
+        let active = job
+            .as_ref()
+            .map(BrowserJob::active_processes)
+            .transpose()?
+            .unwrap_or(0);
+        if exited && active == 0 {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("浏览器回收超时（主进程已退出={exited}，作业活动进程数={active}）"),
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+}
+
+#[cfg(not(windows))]
+fn kill_process_tree(child: &mut Child, _job: &mut Option<BrowserJob>) -> std::io::Result<()> {
     #[cfg(unix)]
     let mut group_error = None;
     #[cfg(unix)]
@@ -903,13 +980,15 @@ fn kill_process_tree(child: &mut Child, job: &mut Option<BrowserJob>) -> std::io
 }
 
 #[cfg(windows)]
-fn attach_browser_job(child: &Child) -> Option<BrowserJob> {
-    crate::tools::sandbox::attach_browser_job(child)
+fn spawn_browser(cmd: &mut Command) -> std::io::Result<(Child, Option<BrowserJob>)> {
+    let (child, job) = crate::tools::sandbox::spawn_browser_in_job(cmd)?;
+    Ok((child, Some(job)))
 }
 
 #[cfg(not(windows))]
-fn attach_browser_job(_child: &Child) -> Option<BrowserJob> {
-    None
+fn spawn_browser(cmd: &mut Command) -> std::io::Result<(Child, Option<BrowserJob>)> {
+    put_in_process_group(cmd);
+    Ok((cmd.spawn()?, None))
 }
 
 struct ChildGuard {
@@ -1458,6 +1537,17 @@ struct CdpDispatcher {
     request_policy: BrowserRequestPolicy,
 }
 
+fn increment_event_overflow(counter: &AtomicUsize) {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.saturating_add(1);
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 impl CdpDispatcher {
     fn new(
         socket: CdpSocket,
@@ -1567,11 +1657,7 @@ impl CdpDispatcher {
                     } else if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
                         events.try_send(message)
                     {
-                        let _ = event_overflow.fetch_update(
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                            |count| Some(count.saturating_add(1)),
-                        );
+                        increment_event_overflow(&event_overflow);
                     }
                 }
                 Some(Ok(Message::Close(frame))) => {
@@ -1632,6 +1718,10 @@ impl CdpDispatcher {
                 .get("sessionId")
                 .and_then(serde_json::Value::as_str)
                 .context("Target.attachedToTarget 缺少 sessionId")?;
+            let waiting_for_debugger = params
+                .get("waitingForDebugger")
+                .and_then(serde_json::Value::as_bool)
+                .context("Target.attachedToTarget 缺少 waitingForDebugger")?;
             let target_type = params
                 .pointer("/targetInfo/type")
                 .and_then(serde_json::Value::as_str)
@@ -1652,13 +1742,15 @@ impl CdpDispatcher {
                 Duration::from_secs(2),
             )
             .await?;
-            self.command(
-                "Runtime.runIfWaitingForDebugger",
-                serde_json::json!({}),
-                Some(session_id),
-                Duration::from_secs(2),
-            )
-            .await?;
+            if waiting_for_debugger {
+                self.command(
+                    "Runtime.runIfWaitingForDebugger",
+                    serde_json::json!({}),
+                    Some(session_id),
+                    Duration::from_secs(2),
+                )
+                .await?;
+            }
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -2139,21 +2231,7 @@ impl BrowserSession {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        put_in_process_group(&mut cmd);
-        let child = match cmd.spawn().context("启动浏览器进程失败") {
-            Ok(child) => child,
-            Err(error) => return Err(error),
-        };
-        let job = attach_browser_job(&child);
-        #[cfg(windows)]
-        if job.is_none() {
-            let mut child = child;
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(anyhow::anyhow!(
-                "无法将浏览器进程加入 kill-on-close Job Object"
-            ));
-        }
+        let (child, job) = spawn_browser(&mut cmd).context("启动受管浏览器进程失败")?;
         let request_policy = BrowserRequestPolicy {
             allow_network: policy.allow_network,
             workspace_root: profile.workspace_root.clone(),
@@ -2496,11 +2574,7 @@ impl BrowserSession {
         if deferred.len() < MAX_CDP_EVENTS {
             deferred.push_back(event);
         } else {
-            let _ = self.cdp.event_overflow.fetch_update(
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-                |count| Some(count.saturating_add(1)),
-            );
+            increment_event_overflow(&self.cdp.event_overflow);
         }
     }
 
@@ -2517,11 +2591,7 @@ impl BrowserSession {
                 if retained.len() < MAX_CDP_EVENTS {
                     retained.push_back(event);
                 } else {
-                    let _ = self.cdp.event_overflow.fetch_update(
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                        |count| Some(count.saturating_add(1)),
-                    );
+                    increment_event_overflow(&self.cdp.event_overflow);
                 }
             }
         }
@@ -3756,11 +3826,7 @@ impl BrowserSession {
                         if retained.len() < MAX_CDP_EVENTS {
                             retained.push_back(event);
                         } else {
-                            let _ = overflow.fetch_update(
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                                |count| Some(count.saturating_add(1)),
-                            );
+                            increment_event_overflow(&overflow);
                         }
                     }
                     _ = tokio::time::sleep_until(deadline) => {
@@ -4551,11 +4617,7 @@ impl BrowserSession {
                 if retained.len() < MAX_CDP_EVENTS {
                     retained.push_back(event);
                 } else {
-                    let _ = self.cdp.event_overflow.fetch_update(
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                        |count| Some(count.saturating_add(1)),
-                    );
+                    increment_event_overflow(&self.cdp.event_overflow);
                 }
             }
         };
@@ -4570,11 +4632,7 @@ impl BrowserSession {
             if bounded.len() < MAX_CDP_EVENTS {
                 bounded.push_back(event);
             } else {
-                let _ = self.cdp.event_overflow.fetch_update(
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                    |count| Some(count.saturating_add(1)),
-                );
+                increment_event_overflow(&self.cdp.event_overflow);
             }
         }
         *deferred_events = bounded;
@@ -4907,8 +4965,42 @@ impl BrowserSessions {
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     fn len(&self) -> usize {
         self.entries.lock().len()
+    }
+
+    /// Windows 上先让空闲的 Chromium 提交并关闭自己的文件。无论 CDP 是否
+    /// 应答，子任务的 finish/Drop 仍负责强制终止、核对作业和清理独占目录。
+    #[cfg(windows)]
+    pub(crate) async fn prepare_child_close(&self, session_id: &str) {
+        let Some(entry) = self.entries.lock().get(session_id).cloned() else {
+            return;
+        };
+        let Ok(mut guard) = entry.session.try_lock() else {
+            return;
+        };
+        let Some(session) = guard.as_mut() else {
+            return;
+        };
+        if entry.active_calls.load(Ordering::Acquire) != 0 || session.is_disconnected() {
+            return;
+        }
+        entry.close_requested.store(true, Ordering::Release);
+        let grace = Duration::from_secs(2);
+        let _ = tokio::time::timeout(grace, async {
+            let _ = session
+                .cdp
+                .command("Browser.close", serde_json::json!({}), None, grace)
+                .await;
+            while matches!(
+                session.process.child.as_mut().map(Child::try_wait),
+                Some(Ok(None))
+            ) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
     }
 
     /// Synchronous lifecycle hook used by Core::delete_session. An in-flight
@@ -5051,6 +5143,244 @@ impl Drop for BrowserSessions {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cdp_request_policy_tests {
+    use super::*;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::WebSocketStream;
+
+    async fn next_command(socket: &mut WebSocketStream<TcpStream>) -> serde_json::Value {
+        let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("CDP command deadline")
+            .expect("CDP stream open")
+            .expect("CDP command frame");
+        serde_json::from_str(message.to_text().unwrap()).unwrap()
+    }
+
+    async fn check_attach(waiting: bool, fetch_succeeds: bool) {
+        let workspace = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, mut socket) = tokio::join!(
+            async {
+                tokio_tungstenite::connect_async(format!("ws://{address}"))
+                    .await
+                    .unwrap()
+                    .0
+            },
+            async {
+                tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+                    .await
+                    .unwrap()
+            }
+        );
+        let cdp = CdpDispatcher::new(
+            client,
+            workspace.path().to_owned(),
+            BrowserRequestPolicy {
+                allow_network: false,
+                workspace_root: workspace.path().to_owned(),
+            },
+        );
+        let attach = tokio::spawn(
+            cdp.clone()
+                .configure_auto_attached_target(serde_json::json!({
+                    "params": {
+                        "sessionId": "attached-page",
+                        "waitingForDebugger": waiting,
+                        "targetInfo": { "type": "page" },
+                    },
+                })),
+        );
+
+        let fetch = next_command(&mut socket).await;
+        assert_eq!(fetch["method"], "Fetch.enable");
+        assert_eq!(fetch["sessionId"], "attached-page");
+        assert_eq!(fetch["params"]["patterns"][0]["requestStage"], "Request");
+        let reply = if fetch_succeeds {
+            serde_json::json!({ "id": fetch["id"], "result": {} })
+        } else {
+            serde_json::json!({ "id": fetch["id"], "error": {"code": -32000, "message": "fixture denied Fetch.enable"} })
+        };
+        socket.send(Message::Text(reply.to_string())).await.unwrap();
+
+        if waiting && fetch_succeeds {
+            let resume = next_command(&mut socket).await;
+            assert_eq!(resume["method"], "Runtime.runIfWaitingForDebugger");
+            assert_eq!(resume["sessionId"], "attached-page");
+            let reply = serde_json::json!({ "id": resume["id"], "result": {} });
+            socket.send(Message::Text(reply.to_string())).await.unwrap();
+        }
+
+        tokio::select! {
+            biased;
+            command = next_command(&mut socket) => panic!("unexpected CDP command: {command}"),
+            finished = attach => finished.unwrap(),
+        }
+        let disconnected = cdp.disconnected.borrow();
+        if fetch_succeeds {
+            assert!(disconnected.is_none(), "{disconnected:?}");
+        } else {
+            assert!(disconnected
+                .as_deref()
+                .unwrap()
+                .contains("fixture denied Fetch.enable"));
+        }
+    }
+
+    #[tokio::test]
+    async fn installs_request_policy_without_resuming_an_existing_target() {
+        check_attach(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn installs_request_policy_before_resuming_apaused_target() {
+        check_attach(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn request_policy_failure_disconnects_without_resuming_the_target() {
+        check_attach(true, false).await;
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_cleanup_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    fn lock_file(path: &Path) -> std::fs::File {
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .share_mode(0)
+            .open(path.join("locked"))
+            .unwrap()
+    }
+
+    #[test]
+    fn empty_temporary_directory_can_be_removed_with_shared_delete_access() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let mut profile = BrowserProfile::create(workspace.path()).unwrap();
+        let handle = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&profile.temp_path)
+            .unwrap();
+        profile.cleanup().unwrap();
+        drop(handle);
+        assert!(!profile.path.exists() && !profile.temp_path.exists());
+    }
+
+    #[test]
+    fn job_contains_immediate_descendants_and_cleans_up_after_leader_exit() {
+        let executable = std::env::current_exe().unwrap();
+        for already_exited in [false, true] {
+            let workspace = tempfile::tempdir().unwrap();
+            let mut profile = BrowserProfile::create(workspace.path()).unwrap();
+            let mut command = Command::new(&executable);
+            command
+                .args([
+                    "--exact",
+                    "browser::windows_cleanup_tests::job_child_fixture",
+                ])
+                .env("EXM_TEST_BROWSER_JOB_PROFILE", &profile.path)
+                .env("EXM_TEST_BROWSER_JOB_ROLE", "leader")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let (mut child, mut job) = spawn_browser(&mut command).unwrap();
+            let ready = profile.path.join("ready");
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !ready.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(ready.exists(), "浏览器测试子进程没有取得文件锁");
+            assert_eq!(job.as_ref().unwrap().active_processes().unwrap(), 2);
+            if already_exited {
+                assert!(child.wait().unwrap().success());
+                assert_eq!(job.as_ref().unwrap().active_processes().unwrap(), 1);
+            }
+            kill_process_tree(&mut child, &mut job).unwrap();
+            assert!(job.is_none());
+            assert!(child.try_wait().unwrap().is_some());
+            profile.cleanup().unwrap();
+            assert!(!profile.path.exists() && !profile.temp_path.exists());
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::zombie_processes,
+        reason = "The leader must exit before its descendant to verify Job Object cleanup of the remaining process tree."
+    )]
+    fn job_child_fixture() {
+        let Some(profile) = std::env::var_os("EXM_TEST_BROWSER_JOB_PROFILE") else {
+            return;
+        };
+        match std::env::var("EXM_TEST_BROWSER_JOB_ROLE").as_deref() {
+            Ok("leader") => {
+                let _descendant = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "browser::windows_cleanup_tests::job_child_fixture",
+                    ])
+                    .env("EXM_TEST_BROWSER_JOB_ROLE", "descendant")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                // Child::wait closes the test's pipe, so the leader may exit first.
+                let _ = std::io::stdin().read(&mut [0u8; 1]);
+            }
+            Ok("descendant") => {
+                let profile = Path::new(&profile);
+                let _lock = lock_file(profile);
+                std::fs::write(profile.join("ready"), b"").unwrap();
+                // Keep the lock until termination, with a deadline if containment regresses.
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            _ => panic!("浏览器测试子进程缺少角色"),
+        }
+    }
+
+    #[test]
+    fn transient_locks_release_without_removing_another_sessions_profile() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut profile = BrowserProfile::create(workspace.path()).unwrap();
+        let other = BrowserProfile::create(workspace.path()).unwrap();
+        let lock = lock_file(&profile.path);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(lock);
+        });
+        profile.cleanup().unwrap();
+        release.join().unwrap();
+        profile.cleanup().unwrap();
+        assert!(!profile.path.exists() && !profile.temp_path.exists());
+        assert!(other.path.is_dir() && other.temp_path.is_dir());
+    }
+
+    #[test]
+    fn persistent_lock_is_reported_and_cleanup_can_be_retried() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut profile = BrowserProfile::create(workspace.path()).unwrap();
+        let lock = lock_file(&profile.temp_path);
+        let error = profile.cleanup().unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(32));
+        assert!(profile.owned && profile.temp_path.is_dir());
+        drop(lock);
+        profile.cleanup().unwrap();
+        assert!(!profile.path.exists() && !profile.temp_path.exists());
     }
 }
 

@@ -4,7 +4,7 @@ use crate::mcp::McpServerConfig;
 use crate::store::Store;
 use crate::types::{CoreEvent, MessageRole, ToolName};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 const CANARY: &str = "opaque-synthetic-canary-2-10";
@@ -12,7 +12,7 @@ const CANARY: &str = "opaque-synthetic-canary-2-10";
 struct Rig {
     gateway: Arc<ToolGateway>,
     receiver: tokio::sync::broadcast::Receiver<CoreEvent>,
-    root: PathBuf,
+    root: tempfile::TempDir,
 }
 
 impl Rig {
@@ -21,16 +21,17 @@ impl Rig {
     }
 
     fn with_hooks(hooks: crate::config::HooksConfig) -> Self {
-        let base = Path::new("/tmp/opencode/agent-practical-workbench/redaction-tests");
-        std::fs::create_dir_all(base).unwrap();
-        let root = base.join(format!("exm-redaction-{}", crate::types::new_id()));
-        std::fs::create_dir_all(root.join("data")).unwrap();
-        let store = Arc::new(Store::open(root.join("data")).unwrap());
+        let root = tempfile::Builder::new()
+            .prefix("exm-redaction-")
+            .tempdir()
+            .unwrap();
+        let project = root.path().canonicalize().unwrap();
+        let store = Arc::new(Store::open(project.join("data")).unwrap());
         let registry =
-            Arc::new(crate::registry::LocalRegistry::new(root.join("entities")).unwrap());
+            Arc::new(crate::registry::LocalRegistry::new(project.join("entities")).unwrap());
         let (events, receiver) = tokio::sync::broadcast::channel(256);
         let mut gateway = ToolGateway::new(
-            &root,
+            &project,
             store,
             registry,
             events,
@@ -135,13 +136,7 @@ impl Rig {
                 }
             }
         }
-        inspect(&self.root.join("data"));
-    }
-}
-
-impl Drop for Rig {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        inspect(&self.root.path().join("data"));
     }
 }
 

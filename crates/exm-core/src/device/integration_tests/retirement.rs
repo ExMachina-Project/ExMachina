@@ -19,11 +19,20 @@ async fn disabling_or_deleting_devices_retires_the_original_session_tools_and_co
         let old = f.core.orchestrator();
         let offered = old.tools.device_tool_specs(actor, session, &allowed);
         assert_eq!(offered.len(), 2);
-        for (tool, id) in [("device.audio.play", "speaker"), ("device.camera.capture", "camera")] {
+        for (tool, id) in [
+            ("device.audio.play", "speaker"),
+            ("device.camera.capture", "camera"),
+        ] {
             let spec = offered.iter().find(|spec| spec.name == tool).unwrap();
-            assert_eq!(spec.parameters["properties"]["deviceId"]["enum"], json!([id]));
+            assert_eq!(
+                spec.parameters["properties"]["deviceId"]["enum"],
+                json!([id])
+            );
         }
-        assert!(old.tools.device_tool_specs("another-agent", session, &allowed).is_empty());
+        assert!(old
+            .tools
+            .device_tool_specs("another-agent", session, &allowed)
+            .is_empty());
         assert!(old.tools.device_tool_specs(actor, session, &[]).is_empty());
 
         let mut next = (*f.core.config()).clone();
@@ -46,20 +55,34 @@ async fn disabling_or_deleting_devices_retires_the_original_session_tools_and_co
             assert!(service.runtimes.read().is_empty());
         } else {
             assert_eq!(service.records(), original);
-            assert!(service.snapshots().iter().all(|s| s.runtime.status == DeviceStatus::Disconnected));
+            assert!(service
+                .snapshots()
+                .iter()
+                .all(|s| s.runtime.status == DeviceStatus::Disconnected));
         }
         for (backend, record) in [(&f.audio, speaker), (&f.camera, camera)] {
-            let status = DeviceAdapter::status(backend.as_ref(), record).await.unwrap();
+            let status = DeviceAdapter::status(backend.as_ref(), record)
+                .await
+                .unwrap();
             assert_eq!(status, DeviceStatus::Disconnected);
         }
         let asset = f.asset();
         for host in [&old, &current] {
-            assert!(host.tools.device_tool_specs(actor, session, &allowed).is_empty());
+            assert!(host
+                .tools
+                .device_tool_specs(actor, session, &allowed)
+                .is_empty());
             for (tool, input) in [
-                (ToolName::DeviceAudioPlay, json!({"deviceId":"speaker","asset":asset})),
+                (
+                    ToolName::DeviceAudioPlay,
+                    json!({"deviceId":"speaker","asset":asset}),
+                ),
                 (ToolName::DeviceCameraCapture, json!({"deviceId":"camera"})),
             ] {
-                let result = host.tools.execute(actor, session, &allowed, tool, &input).await;
+                let result = host
+                    .tools
+                    .execute(actor, session, &allowed, tool, &input)
+                    .await;
                 assert!(!result.ok && result.images.is_empty());
             }
         }

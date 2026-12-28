@@ -33,7 +33,9 @@ pub(crate) async fn search_sessions(
 ) -> impl IntoResponse {
     let query = p.q.unwrap_or_default().trim().to_string();
     if let Some(target) = p.target.as_deref() {
-        if let Err(error) = crate::operation_scope::validate(&st.core, target) { return error.into_response(); }
+        if let Err(error) = crate::operation_scope::validate(&st.core, target) {
+            return error.into_response();
+        }
     }
     if query.is_empty() {
         return (
@@ -174,16 +176,29 @@ pub(crate) async fn chat(
     }
     if let Some(session) = &session {
         if session.group_type == exm_core::types::GroupType::Peer {
-            if (session.parent_session.is_some() && session.parent_upto.is_none()) || body.agent.is_some() || body.mode.is_some() || !body.images.is_empty() {
+            if (session.parent_session.is_some() && session.parent_upto.is_none())
+                || body.agent.is_some()
+                || body.mode.is_some()
+                || !body.images.is_empty()
+            {
                 return (StatusCode::BAD_REQUEST, Json(json!({"error":"平级根不接受成员直聊、层级规划模式或未绑定的图片输入；证据会话不能另起任务"}))).into_response();
             }
         } else if body.peer.is_some() {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error":"只有平级根会话接受本次实例/汇报者选择"}))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"只有平级根会话接受本次实例/汇报者选择"})),
+            )
+                .into_response();
         }
     }
     let input_context = if st.core.config().experiments.instruction_memory {
-        match crate::instruction_memory_api::context(&st, &headers, &id) { Ok(context) => Some(context), Err(response) => return response }
-    } else { None };
+        match crate::instruction_memory_api::context(&st, &headers, &id) {
+            Ok(context) => Some(context),
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
     // 202 受理，运行过程经 WS 推流（core.chat：会话串行 + followup/collect）
     let core = st.core.clone();
     let text = body.text.clone();
@@ -202,8 +217,10 @@ pub(crate) async fn chat(
     // 适配器的分流语义完全一致（session-steering spec「聊天通道消息立即引导」）。
     // 子代理直聊不分流（chat_with_agent 有独立的执行面）。
     if agent.is_none() {
-        let admission = match &input_context { Some(context) => st.core.admit_user_steering(context, &text, Some("webui")),
-            None => st.core.admit_steering(&id, &text, Some("webui")) };
+        let admission = match &input_context {
+            Some(context) => st.core.admit_user_steering(context, &text, Some("webui")),
+            None => st.core.admit_steering(&id, &text, Some("webui")),
+        };
         match admission {
             Ok(exm_core::SteeringAdmission::Running) => {
                 return (
@@ -228,17 +245,31 @@ pub(crate) async fn chat(
         }
     }
     tokio::spawn(async move {
-        let execute = async { match &agent {
-            // 子代理直聊：绕过编排，与该子个体单独对话（用户可见派发任务与传回内容，可直接追问）
-            Some(a) => core.chat_with_agent(&id, a, &text).await,
-            None => match peer {
-                Some(options) => core.chat_peer_scoped(&id, &text, exm_core::types::ToolScope::Computer, options).await,
-                None => core.chat(&id, &text).await,
-            },
-        } };
+        let execute = async {
+            match &agent {
+                // 子代理直聊：绕过编排，与该子个体单独对话（用户可见派发任务与传回内容，可直接追问）
+                Some(a) => core.chat_with_agent(&id, a, &text).await,
+                None => match peer {
+                    Some(options) => {
+                        core.chat_peer_scoped(
+                            &id,
+                            &text,
+                            exm_core::types::ToolScope::Computer,
+                            options,
+                        )
+                        .await
+                    }
+                    None => core.chat(&id, &text).await,
+                },
+            }
+        };
         let result = if let Some(context) = &input_context {
-            exm_core::instruction_memory::with_input_authority(&core.store, context, &text, execute).await.and_then(|result| result)
-        } else { execute.await };
+            exm_core::instruction_memory::with_input_authority(&core.store, context, &text, execute)
+                .await
+                .and_then(|result| result)
+        } else {
+            execute.await
+        };
         if let Err(e) = result {
             exm_core::types::broadcast_core_event(
                 &core.events,
@@ -573,9 +604,13 @@ fn history_error(error: anyhow::Error, fallback: StatusCode) -> axum::response::
         }))).into_response();
     }
     let message = error.to_string();
-    let code = if message.contains("处理中") { StatusCode::CONFLICT }
-        else if message.contains("会话不存在") || message.contains("快照不存在") { StatusCode::NOT_FOUND }
-        else { fallback };
+    let code = if message.contains("处理中") {
+        StatusCode::CONFLICT
+    } else if message.contains("会话不存在") || message.contains("快照不存在") {
+        StatusCode::NOT_FOUND
+    } else {
+        fallback
+    };
     (code, Json(json!({"error": message}))).into_response()
 }
 
@@ -816,7 +851,10 @@ pub(crate) async fn create_session(
         )
             .into_response();
     }
-    match st.core.create_session_for_target_in(&title, &scope, workspace) {
+    match st
+        .core
+        .create_session_for_target_in(&title, &scope, workspace)
+    {
         Ok(s) => Json(serde_json::to_value(s).unwrap_or(Value::Null)).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1369,10 +1407,17 @@ pub(crate) async fn steer_session(
             .into_response();
     }
     let input_context = if st.core.config().experiments.instruction_memory {
-        match crate::instruction_memory_api::context(&st, &headers, &id) { Ok(context) => Some(context), Err(response) => return response }
-    } else { None };
-    let admission = match match &input_context { Some(context) => st.core.admit_user_steering(context, &text, Some("http")),
-        None => st.core.admit_steering(&id, &text, Some("http")) } {
+        match crate::instruction_memory_api::context(&st, &headers, &id) {
+            Ok(context) => Some(context),
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
+    let admission = match match &input_context {
+        Some(context) => st.core.admit_user_steering(context, &text, Some("http")),
+        None => st.core.admit_steering(&id, &text, Some("http")),
+    } {
         Ok(admission) => admission,
         Err(error) => {
             return (
@@ -1396,8 +1441,12 @@ pub(crate) async fn steer_session(
     }
     let core = st.core.clone();
     tokio::spawn(async move {
-        let result = if let Some(context) = &input_context { core.chat_user_input(context, &text, exm_core::types::ToolScope::Computer, None).await }
-            else { core.chat(&id, &text).await };
+        let result = if let Some(context) = &input_context {
+            core.chat_user_input(context, &text, exm_core::types::ToolScope::Computer, None)
+                .await
+        } else {
+            core.chat(&id, &text).await
+        };
         if let Err(e) = result {
             exm_core::types::broadcast_core_event(
                 &core.events,
@@ -1644,22 +1693,43 @@ mod snapshot_tests {
 
     #[test]
     fn 快照预览_轮次对应与截断() {
-        let root = std::path::PathBuf::from("/tmp/opencode").join(format!("turn-preview-{}", exm_core::types::new_id()));
+        let root = std::path::PathBuf::from("/tmp/opencode")
+            .join(format!("turn-preview-{}", exm_core::types::new_id()));
         let store = exm_core::store::Store::open(&root).unwrap();
         let id = store.create_session("预览", "fixture").unwrap().id;
         assert!(store.turn_previews(&id).unwrap().is_empty());
         let long = "字".repeat(200);
-        for (index, text) in ["第一轮输入", "帮我重构压缩模块", "", long.as_str()].iter().enumerate() {
+        for (index, text) in ["第一轮输入", "帮我重构压缩模块", "", long.as_str()]
+            .iter()
+            .enumerate()
+        {
             let turn = index + 1;
             if !text.is_empty() {
-                store.add_message(&id, MessageRole::User, None, vec![Statement::report(*text)]).unwrap();
+                store
+                    .add_message(&id, MessageRole::User, None, vec![Statement::report(*text)])
+                    .unwrap();
             }
-            store.add_message(&id, MessageRole::User, Some("steer:local"), vec![Statement::report("更正")]).unwrap();
-            store.put_turn_snapshot(&TurnSnapshot {
-                id: format!("{id}:{turn}:{}", exm_core::types::new_id()), session_id: id.clone(), turn,
-                message_count: store.message_count(&id), checkpoint_ids: vec![], prompt_tokens: 0, completion_tokens: 0,
-                status: "done".into(), created_at: exm_core::types::now_iso(),
-            }).unwrap();
+            store
+                .add_message(
+                    &id,
+                    MessageRole::User,
+                    Some("steer:local"),
+                    vec![Statement::report("更正")],
+                )
+                .unwrap();
+            store
+                .put_turn_snapshot(&TurnSnapshot {
+                    id: format!("{id}:{turn}:{}", exm_core::types::new_id()),
+                    session_id: id.clone(),
+                    turn,
+                    message_count: store.message_count(&id),
+                    checkpoint_ids: vec![],
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    status: "done".into(),
+                    created_at: exm_core::types::now_iso(),
+                })
+                .unwrap();
         }
         let previews = store.turn_previews(&id).unwrap();
         assert_eq!(previews.len(), 4);

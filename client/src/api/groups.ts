@@ -3,6 +3,9 @@
 import type { RequestJson } from "./core";
 import type { AgentDefinition, GroupCapabilities, GroupMeta, GroupOverview, PersonaInfo, TemplateInfo, ModelRouting } from "./core";
 
+type AgentBinding = Pick<AgentDefinition, "link" | "linkMode">;
+type EditableAgent = Partial<Pick<AgentDefinition, "name" | "domain" | "description" | "capabilities" | "tools" | "modelHint">> & AgentBinding;
+
 export function isPeerGroup(group: GroupMeta): boolean {
   return group.groupType === "peer" && typeof group.id === "string" && !!group.id.trim()
     && group.primary == null && !group.builtin && !group.selfOptimize;
@@ -40,7 +43,7 @@ export function createGroupsApi(req: RequestJson) { return {
     prompt?: string;
     group?: string;
     template?: string;
-  }) => req<AgentDefinition>("/agents", { method: "POST", body: JSON.stringify(body) }),
+  } & AgentBinding) => req<AgentDefinition>("/agents", { method: "POST", body: JSON.stringify(body) }),
 
   removeAgent: (identifier: string) =>
     req<{ ok: boolean }>(`/agents/${identifier}`, { method: "DELETE" }),
@@ -94,7 +97,7 @@ export function createGroupsApi(req: RequestJson) { return {
   setTarget: (mode: "group" | "single", id?: string) =>
     req<{ ok: boolean }>("/target", { method: "PUT", body: JSON.stringify({ mode, id }) }),
 
-  listSingles: () => req<{ active?: string; singles: { identifier: string; name: string; description: string; domain: string; modelHint?: string | null; modelRouting?: ModelRouting | null }[] }>("/singles"),
+  listSingles: () => req<{ active?: string; singles: (Pick<AgentDefinition, "identifier" | "name" | "description" | "domain" | "modelHint" | "modelRouting"> & AgentBinding & { tools?: string[] })[] }>("/singles"),
 
   saveSingleRouting: (id: string, body: ModelRouting) => req<{ok: boolean}>(`/singles/${encodeURIComponent(id)}/model-routing`, { method: "PUT", body: JSON.stringify(body) }),
   saveGroupRouting: (group: string, body: ModelRouting) => req<{ok: boolean}>(`/groups/${encodeURIComponent(group)}/model-routing`, { method: "PUT", body: JSON.stringify(body) }),
@@ -112,13 +115,13 @@ export function createGroupsApi(req: RequestJson) { return {
 
   updateAgent: (
     identifier: string,
-    body: { name?: string; domain?: string; description?: string; capabilities?: string[]; tools?: string[]; modelHint?: string; link?: string },
+    body: EditableAgent & { target?: string },
   ) => req<AgentDefinition>(`/agents/${identifier}`, { method: "PUT", body: JSON.stringify(body) }),
   /** 更新智能体可编辑字段（同 updateAgent 字段集） */
 
   updateSingle: (
     id: string,
-    body: { name?: string; domain?: string; description?: string; capabilities?: string[]; tools?: string[]; modelHint?: string; link?: string },
+    body: EditableAgent,
   ) => req<AgentDefinition>(`/singles/${id}`, { method: "PUT", body: JSON.stringify(body) }),
 
   setGroupModel: (gid: string, model: string) =>
@@ -133,7 +136,7 @@ export function createGroupsApi(req: RequestJson) { return {
       body: JSON.stringify(body),
     }),
 
-  createSingle: (body: { name: string; identifier: string; description: string; domain?: string; prompt?: string; link?: string }) =>
+  createSingle: (body: { name: string; identifier: string; description: string; domain?: string; prompt?: string } & AgentBinding) =>
     req<AgentDefinition>("/singles", { method: "POST", body: JSON.stringify(body) }),
 
   deleteSingle: (id: string) => req<{ ok: boolean }>(`/singles/${id}`, { method: "DELETE" }),

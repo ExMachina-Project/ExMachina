@@ -20,10 +20,19 @@ use std::sync::OnceLock;
 
 /// 控制直答在实际发送任务中重验。/reset仅允许无旧正文的重置控制回执；
 /// 原输入冻结失败仍不能发送，其他直答不能越过调度等待跟随新绑定。
-pub(crate) fn inbound_reply_current(core: &Core, channel: &str, chat_key: &str,
-    destination: Option<&crate::platform::InboundMediaDestination>, input: &str, reply: &str) -> bool {
-    destination.is_some_and(|frozen| frozen.matches_input(core, channel, chat_key, None)
-        || (input.trim() == "/reset" && frozen.matches_reset_reply(core, channel, chat_key, reply)))
+pub(crate) fn inbound_reply_current(
+    core: &Core,
+    channel: &str,
+    chat_key: &str,
+    destination: Option<&crate::platform::InboundMediaDestination>,
+    input: &str,
+    reply: &str,
+) -> bool {
+    destination.is_some_and(|frozen| {
+        frozen.matches_input(core, channel, chat_key, None)
+            || (input.trim() == "/reset"
+                && frozen.matches_reset_reply(core, channel, chat_key, reply))
+    })
 }
 
 /// 内置命令识别结果（纯数据，便于单测）
@@ -58,11 +67,15 @@ pub(crate) async fn builtin_command_inbound(
 ) -> Option<String> {
     match parse_command(text) {
         Some(BuiltinCmd::Status) => {
-            let Some(input) = destination.filter(|input| input.matches_input(core, &ch.id, chat_key, None)) else {
+            let Some(input) =
+                destination.filter(|input| input.matches_input(core, &ch.id, chat_key, None))
+            else {
                 return Some("【报告】原状态查询绑定不可核验；未查询后来会话。".into());
             };
             let output = cmd_status(ch, input.original_session().as_ref());
-            if !input.matches_input(core, &ch.id, chat_key, None) { return Some("【报告】原状态查询绑定已变化，未交付旧结果。".into()); }
+            if !input.matches_input(core, &ch.id, chat_key, None) {
+                return Some("【报告】原状态查询绑定已变化，未交付旧结果。".into());
+            }
             Some(output)
         }
         Some(BuiltinCmd::New) | None => None,
@@ -70,14 +83,22 @@ pub(crate) async fn builtin_command_inbound(
 }
 
 #[cfg(test)]
-async fn builtin_command(core: &Arc<Core>, ch: &Channel, chat_key: &str, text: &str) -> Option<String> {
+async fn builtin_command(
+    core: &Arc<Core>,
+    ch: &Channel,
+    chat_key: &str,
+    text: &str,
+) -> Option<String> {
     let input = crate::platform::freeze_inbound_input(core, ch, chat_key, text);
     builtin_command_inbound(core, ch, chat_key, text, input.as_ref()).await
 }
 
 /// /status：通道身份、连接状态（适配器上报）、当前会话、白名单口径。
 fn cmd_status(ch: &Channel, original: Option<&exm_core::types::Session>) -> String {
-    let gid = original.map(|session| session.group_id.clone()).or_else(|| ch.group.clone()).unwrap_or_else(|| "尚未绑定对象（新会话建立时确定）".into());
+    let gid = original
+        .map(|session| session.group_id.clone())
+        .or_else(|| ch.group.clone())
+        .unwrap_or_else(|| "尚未绑定对象（新会话建立时确定）".into());
     let conn = match status_of(&ch.id) {
         Some(s) => {
             let mark = if s.state == "ok" { "✅" } else { "❌" };

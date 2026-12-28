@@ -200,7 +200,10 @@ struct ConfigFile {
     computer: Option<ComputerUseConfig>,
     #[serde(default)]
     automation: Option<AutomationFile>,
-    #[serde(default, deserialize_with = "compaction_trigger::deserialize_stored_profiles")]
+    #[serde(
+        default,
+        deserialize_with = "compaction_trigger::deserialize_stored_profiles"
+    )]
     llm_profiles: Option<Vec<LlmProfileFile>>,
     #[serde(default)]
     active_profile: Option<String>,
@@ -285,7 +288,10 @@ struct LlmProfileFile {
     #[serde(default)]
     fallback: Option<String>,
     /// 模型清单（模型名 + 视觉/语音能力开关）
-    #[serde(default, deserialize_with = "compaction_trigger::deserialize_stored_models")]
+    #[serde(
+        default,
+        deserialize_with = "compaction_trigger::deserialize_stored_models"
+    )]
     models: Option<Vec<ModelEntry>>,
     /// 历史遗留：档案级嵌入模型（现由「记忆」页的语义检索设置管理）
     #[serde(default)]
@@ -952,15 +958,25 @@ impl ExmConfig {
         let serialized = serde_json::to_string_pretty(&file)?;
         if durable {
             use std::io::Write;
-            let parent = self.config_path.parent().ok_or_else(|| anyhow::anyhow!("配置目录缺失"))?;
+            let parent = self
+                .config_path
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("配置目录缺失"))?;
             if let Ok(metadata) = std::fs::symlink_metadata(&self.config_path) {
-                anyhow::ensure!(metadata.is_file() && !metadata.file_type().is_symlink(), "设备配置不可为链接或特殊文件");
+                anyhow::ensure!(
+                    metadata.is_file() && !metadata.file_type().is_symlink(),
+                    "设备配置不可为链接或特殊文件"
+                );
             }
             let temporary = parent.join(format!(".device-config-{}.tmp", uuid::Uuid::new_v4()));
             let result = (|| -> anyhow::Result<()> {
                 let mut options = std::fs::OpenOptions::new();
                 options.write(true).create_new(true);
-                #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
                 let mut handle = options.open(&temporary)?;
                 handle.write_all(serialized.as_bytes())?;
                 handle.sync_all()?;
@@ -968,9 +984,13 @@ impl ExmConfig {
                 std::fs::File::open(parent)?.sync_all()?;
                 Ok(())
             })();
-            if result.is_err() { let _ = std::fs::remove_file(&temporary); }
+            if result.is_err() {
+                let _ = std::fs::remove_file(&temporary);
+            }
             result?;
-        } else { std::fs::write(&self.config_path, serialized)?; }
+        } else {
+            std::fs::write(&self.config_path, serialized)?;
+        }
         Ok(())
     }
 
@@ -1002,10 +1022,15 @@ fn migrate_file(mut file: ConfigFile, path: &Path) -> ConfigFile {
     if file.llm_profiles.as_ref().is_some_and(|profiles| {
         let mut ids = std::collections::HashSet::new();
         profiles.iter().any(|profile| {
-            !ids.insert(&profile.id) || profile.models.as_deref().is_some_and(|models| {
-                validate_compaction_models(models).is_err()
-                    || models.iter().any(|model| model.compaction_trigger.is_some_and(|trigger| !trigger.is_inherit()))
-            })
+            !ids.insert(&profile.id)
+                || profile.models.as_deref().is_some_and(|models| {
+                    validate_compaction_models(models).is_err()
+                        || models.iter().any(|model| {
+                            model
+                                .compaction_trigger
+                                .is_some_and(|trigger| !trigger.is_inherit())
+                        })
+                })
         })
     }) {
         return file;

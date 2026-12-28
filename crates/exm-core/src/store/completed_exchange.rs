@@ -39,7 +39,7 @@ struct InputReference {
 /// 只放进私有检查点seal，不新增API字段；唯一快照身份、来源和原文前缀由seal共同封存。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct CompletedExchange {
+pub(crate) struct CompletedExchange {
     attempt_id: String,
     before: usize,
     inputs: Vec<InputReference>,
@@ -48,14 +48,14 @@ pub(super) struct CompletedExchange {
 }
 
 /// 一次完整读取只建立一份引用索引，历史视图不按每份快照反复扫描整段原文。
-pub(super) struct EvidenceRows<'a> {
+pub(crate) struct EvidenceRows<'a> {
     session: &'a str,
     rows: &'a [ChatMessage],
     positions: BTreeMap<&'a str, usize>,
 }
 
 impl<'a> EvidenceRows<'a> {
-    pub(super) fn new(session: &'a str, rows: &'a [ChatMessage]) -> Result<Self> {
+    pub(crate) fn new(session: &'a str, rows: &'a [ChatMessage]) -> Result<Self> {
         let mut positions = BTreeMap::new();
         for (index, row) in rows.iter().enumerate() {
             ensure!(
@@ -80,15 +80,15 @@ impl<'a> EvidenceRows<'a> {
 }
 
 impl CompletedExchange {
-    pub(super) fn attempt_id(&self) -> &str {
+    pub(crate) fn attempt_id(&self) -> &str {
         &self.attempt_id
     }
 
-    pub(super) fn before(&self) -> usize {
+    pub(crate) fn before(&self) -> usize {
         self.before
     }
 
-    pub(super) fn validate(&self, snapshot: &TurnSnapshot) -> Result<()> {
+    pub(crate) fn validate(&self, snapshot: &TurnSnapshot) -> Result<()> {
         ensure!(
             snapshot.status == "done" && self.before < snapshot.message_count,
             "完整问答缺少成功收束或新增消息"
@@ -124,14 +124,14 @@ impl CompletedExchange {
         Ok(())
     }
 
-    pub(super) fn verify_rows(&self, snapshot: &TurnSnapshot, rows: &[ChatMessage]) -> Result<()> {
+    pub(crate) fn verify_rows(&self, snapshot: &TurnSnapshot, rows: &[ChatMessage]) -> Result<()> {
         let rows = rows
             .get(..snapshot.message_count)
             .context("完整问答所需的原文前缀缺失")?;
         self.verify_index(snapshot, &EvidenceRows::new(&snapshot.session_id, rows)?)
     }
 
-    pub(super) fn verify_index(
+    pub(crate) fn verify_index(
         &self,
         snapshot: &TurnSnapshot,
         index: &EvidenceRows<'_>,
@@ -172,19 +172,19 @@ impl CompletedExchange {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct ExchangeStart {
-    pub(super) root: PathBuf,
-    pub(super) session: String,
-    pub(super) binding: String,
-    pub(super) generation: (String, String),
-    pub(super) history: Option<String>,
-    pub(super) before: usize,
-    pub(super) prefix: String,
+pub(crate) struct ExchangeStart {
+    pub(crate) root: PathBuf,
+    pub(crate) session: String,
+    pub(crate) binding: String,
+    pub(crate) generation: (String, String),
+    pub(crate) history: Option<String>,
+    pub(crate) before: usize,
+    pub(crate) prefix: String,
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct Observation {
-    pub(super) start: ExchangeStart,
+pub(crate) struct Observation {
+    pub(crate) start: ExchangeStart,
     attempt_id: String,
     inputs: Vec<InputReference>,
     reply: Option<String>,
@@ -192,7 +192,7 @@ pub(super) struct Observation {
 }
 
 impl Observation {
-    pub(super) fn completed(&self, status: &str) -> Result<Option<CompletedExchange>> {
+    pub(crate) fn completed(&self, status: &str) -> Result<Option<CompletedExchange>> {
         if status != "done" || self.inputs.is_empty() || self.reply.is_none() {
             return Ok(None);
         }
@@ -218,15 +218,20 @@ pub(crate) async fn scope<T>(
     session: &str,
     future: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    let observation = store
-        .capture_exchange_start(session)?
-        .map(|start| Observation {
-            start,
-            attempt_id: new_id(),
-            inputs: Vec::new(),
-            reply: None,
-            ambiguous: false,
-        });
+    scope_from(store.capture_exchange_start(session)?, future).await
+}
+
+pub(crate) async fn scope_from<T>(
+    start: Option<ExchangeStart>,
+    future: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let observation = start.map(|start| Observation {
+        start,
+        attempt_id: new_id(),
+        inputs: Vec::new(),
+        reply: None,
+        ambiguous: false,
+    });
     ATTEMPT.scope(Mutex::new(observation), future).await
 }
 
@@ -309,7 +314,7 @@ fn is_delivered_statements(statements: &[crate::types::Statement]) -> bool {
     is_delivered_text(&text)
 }
 
-pub(super) fn observation(session: &str) -> Option<Observation> {
+pub(crate) fn observation(session: &str) -> Option<Observation> {
     ATTEMPT
         .try_with(|current| {
             current
@@ -320,6 +325,30 @@ pub(super) fn observation(session: &str) -> Option<Observation> {
         })
         .ok()
         .flatten()
+}
+
+/// 摘要发布会换历史头。只让同一调用栈中、从原历史版本开始的问答继续收束。
+/// 其他请求、撤销重写、同名副本以及提交失败均不得通过重新读取当前头取得新资格。
+pub(crate) fn confirm_summary_publication(
+    previous: &crate::compaction::progress::CompletionHistory,
+    published: String,
+) {
+    let _ = ATTEMPT.try_with(|slot| {
+        let mut guard = slot.lock();
+        let Some(attempt) = guard.as_mut() else {
+            return;
+        };
+        let start = &mut attempt.start;
+        let scope = previous.scope();
+        if start.root == scope.storage_root
+            && start.session == scope.session_id
+            && start.generation.0 == scope.source_generation
+            && start.generation.1 == scope.history_domain
+            && start.history.as_deref() == previous.history_version()
+        {
+            start.history = Some(published);
+        }
+    });
 }
 
 #[cfg(all(test, unix))]

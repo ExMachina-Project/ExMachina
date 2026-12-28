@@ -14,7 +14,9 @@
 //! 入站附件按扩展名归 image/file，落 inbox 注入（官方 bot 无语音消息形态）。
 //! 监督循环每 5 秒对账：新增账号拉起会话，删除/停用/凭证变更的账号回收任务。
 
-use crate::channel_util::{builtin_command_inbound as builtin_command, first_seen, media_placeholder};
+use crate::channel_util::{
+    builtin_command_inbound as builtin_command, first_seen, media_placeholder,
+};
 use crate::platform::{
     admit_inbound, report_status, spawn_reply_with_approval, ApprovalPrompt, Channel, ChannelRun,
     GateDecision, InboundCtx, MediaItem,
@@ -582,7 +584,9 @@ async fn handle_message(
     text: &str,
     sender_mark: Option<&str>,
 ) {
-    let Some((run, rx)) = ChannelRun::begin_inbound(core, ch, peer.key(), destination, None, None).await else {
+    let Some((run, rx)) =
+        ChannelRun::begin_inbound(core, ch, peer.key(), destination, None, None).await
+    else {
         return;
     };
     core.stamp_session_origin(
@@ -639,11 +643,15 @@ async fn handle_message(
                 eprintln!("[qqbot] 媒体发送失败：access_token 获取失败");
                 return false;
             };
-            if run.check_binding().is_err() { return false; }
+            if run.check_binding().is_err() {
+                return false;
+            }
             let Ok(bytes) = tokio::fs::read(&item.path).await else {
                 return false;
             };
-            if run.check_binding().is_err() { return false; }
+            if run.check_binding().is_err() {
+                return false;
+            }
             // 图片格式护栏：官方 png/jpg；其它扩展名（svg/webp…）直接拒——
             // 上传后平台侧展示失败，不如在此诚实回落
             let ext = item
@@ -716,7 +724,10 @@ async fn handle_message(
                 "msg_seq": next,
                 "media": { "file_info": file_info },
             });
-            post_message(&creds, &base, &msg_path, &msg_body, &|| run.check_binding().is_ok()).await
+            post_message(&creds, &base, &msg_path, &msg_body, &|| {
+                run.check_binding().is_ok()
+            })
+            .await
         })
     });
     let approval_send: crate::platform::channel::ApprovalHook = Box::new(
@@ -747,7 +758,10 @@ async fn handle_message(
             let seq = seq.clone();
             let run = reply_run.clone();
             async move {
-                send_passive(&creds, &base, &peer, &msg_id, seq.as_ref(), &text, &|| run.check_binding().is_ok()).await;
+                send_passive(&creds, &base, &peer, &msg_id, seq.as_ref(), &text, &|| {
+                    run.check_binding().is_ok()
+                })
+                .await;
             }
         },
         media_send,
@@ -765,15 +779,24 @@ async fn handle_message(
 }
 
 /// 被动消息 POST（返回是否成功）：普通文本与审批富消息共用。
-async fn post_message(creds: &BotCreds, base: &str, path: &str, body: &Value,
-    check: &(dyn Fn() -> bool + Send + Sync)) -> bool {
-    if !check() { return false; }
+async fn post_message(
+    creds: &BotCreds,
+    base: &str,
+    path: &str,
+    body: &Value,
+    check: &(dyn Fn() -> bool + Send + Sync),
+) -> bool {
+    if !check() {
+        return false;
+    }
     let Some(token) = creds.token().await else {
         eprintln!("[qqbot] 回复失败：access_token 获取失败");
         return false;
     };
     // token刷新可能等待网络；不能把刷新前的发言权带到实际POST或格式回退。
-    if !check() { return false; }
+    if !check() {
+        return false;
+    }
     match creds
         .client
         .post(format!("{base}{path}"))
@@ -810,7 +833,9 @@ async fn send_passive(
     content: &str,
     check: &(dyn Fn() -> bool + Send + Sync),
 ) {
-    if !check() { return; }
+    if !check() {
+        return;
+    }
     let next = || seq.fetch_add(1, Ordering::Relaxed) + 1;
     match peer {
         Peer::Group(g) => {
@@ -906,7 +931,9 @@ async fn send_passive_approval(
     prompt: &ApprovalPrompt,
     check: &(dyn Fn() -> bool + Send + Sync),
 ) -> bool {
-    if !check() { return false; }
+    if !check() {
+        return false;
+    }
     // 频道消息 API 的键盘形态与群/单聊不同，保守回落纯文本。
     let path = match peer {
         Peer::Group(g) => format!("/v2/groups/{g}/messages"),

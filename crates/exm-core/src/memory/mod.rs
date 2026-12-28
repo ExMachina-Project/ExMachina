@@ -17,6 +17,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub(crate) type LearningVisibility<'a> = dyn Fn(&MemoryEntry) -> Result<bool> + 'a;
+
 const ENTRIES: &str = "memory/entries";
 const HASH_INDEX: &str = "memory/hash_index";
 const TERMS: &str = "memory/terms";
@@ -150,24 +152,42 @@ impl MemoryEntry {
     }
 
     pub(crate) fn validate_history_binding_row(&self, row: &MemoryHistoryRow) -> Result<()> {
-        if self.is_learning() || row.learning_source_scope.is_some() || is_learning_source_ref(row.source_ref.as_deref()) {
-            anyhow::ensure!(row.source_ref == self.source_ref
-                && row.learning_source_scope == self.learning_source_scope,
-                "记忆历史候选引用或冻结来源与当前条目不一致");
+        if self.is_learning()
+            || row.learning_source_scope.is_some()
+            || is_learning_source_ref(row.source_ref.as_deref())
+        {
+            anyhow::ensure!(
+                row.source_ref == self.source_ref
+                    && row.learning_source_scope == self.learning_source_scope,
+                "记忆历史候选引用或冻结来源与当前条目不一致"
+            );
         }
         Ok(())
     }
 
     pub(crate) fn validate_history_rows(&self, rows: &[MemoryHistoryRow]) -> Result<()> {
-        anyhow::ensure!(!self.is_learning() || !rows.is_empty(), "学习记忆缺少可核验的来源历史");
+        anyhow::ensure!(
+            !self.is_learning() || !rows.is_empty(),
+            "学习记忆缺少可核验的来源历史"
+        );
         let mut previous: Option<u64> = None;
         let mut previous_change = None;
         for (index, row) in rows.iter().enumerate() {
-            anyhow::ensure!(matches!(row.change.as_str(), "created" | "updated" | "rolled_back" | "forgotten" | "restored"),
-                "记忆历史变更类型无效");
-            anyhow::ensure!(!row.title.trim().is_empty() && row.title.chars().count() <= MemoryStore::TITLE_CAP_CHARS
-                && !row.body.trim().is_empty() && row.body.chars().count() <= MemoryStore::BODY_CAP_CHARS
-                && !row.changed_at.trim().is_empty(), "记忆历史内容或时间字段无效");
+            anyhow::ensure!(
+                matches!(
+                    row.change.as_str(),
+                    "created" | "updated" | "rolled_back" | "forgotten" | "restored"
+                ),
+                "记忆历史变更类型无效"
+            );
+            anyhow::ensure!(
+                !row.title.trim().is_empty()
+                    && row.title.chars().count() <= MemoryStore::TITLE_CAP_CHARS
+                    && !row.body.trim().is_empty()
+                    && row.body.chars().count() <= MemoryStore::BODY_CAP_CHARS
+                    && !row.changed_at.trim().is_empty(),
+                "记忆历史内容或时间字段无效"
+            );
             if index == 0 && row.version == 1 {
                 anyhow::ensure!(row.change == "created", "初始记忆版本必须有 created 记录");
             }
@@ -175,11 +195,20 @@ impl MemoryEntry {
                 anyhow::ensure!(row.change == "restored", "遗忘终态后只能由撤销遗忘续接");
             }
             if row.change == "restored" {
-                anyhow::ensure!(previous_change == Some("forgotten"), "恢复版本缺少前置遗忘终态");
+                anyhow::ensure!(
+                    previous_change == Some("forgotten"),
+                    "恢复版本缺少前置遗忘终态"
+                );
             }
-            anyhow::ensure!(row.version > 0 && row.version <= self.version_label(), "记忆历史引用未来或无效版本");
+            anyhow::ensure!(
+                row.version > 0 && row.version <= self.version_label(),
+                "记忆历史引用未来或无效版本"
+            );
             if let Some(version) = previous {
-                anyhow::ensure!(version.checked_add(1) == Some(row.version), "记忆历史版本链存在缺口或倒序");
+                anyhow::ensure!(
+                    version.checked_add(1) == Some(row.version),
+                    "记忆历史版本链存在缺口或倒序"
+                );
             }
             self.validate_history_binding_row(row)?;
             previous = Some(row.version);
@@ -187,9 +216,14 @@ impl MemoryEntry {
         }
         if self.version > 0 || self.is_learning() || !rows.is_empty() {
             let current = rows.last().context("记忆历史缺少当前已提交版本")?;
-            anyhow::ensure!(current.version == self.version_label()
-                && current.title == self.title && current.body == self.body && current.tags == self.tags && current.kind == self.kind,
-                "记忆历史末版与当前条目内容或版本不一致");
+            anyhow::ensure!(
+                current.version == self.version_label()
+                    && current.title == self.title
+                    && current.body == self.body
+                    && current.tags == self.tags
+                    && current.kind == self.kind,
+                "记忆历史末版与当前条目内容或版本不一致"
+            );
         }
         Ok(())
     }
@@ -203,7 +237,12 @@ impl MemoryEntry {
 }
 
 pub(super) fn is_learning_source_ref(source_ref: Option<&str>) -> bool {
-    source_ref.is_some_and(|source| source.trim().to_ascii_lowercase().starts_with("learning-candidate:"))
+    source_ref.is_some_and(|source| {
+        source
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("learning-candidate:")
+    })
 }
 
 /// 一条版本历史（`memory/history/{id}.jsonl` 的一行）。`change` 说明这一版是怎么来的：
@@ -299,7 +338,9 @@ impl MemoryDraft {
         self
     }
     pub fn project(mut self, id: &str) -> Self {
-        self.scope = "project".into(); self.project_id = Some(id.to_string()); self
+        self.scope = "project".into();
+        self.project_id = Some(id.to_string());
+        self
     }
 }
 
@@ -391,17 +432,17 @@ enum AgentLayer<'a> {
 
 // ---------------------------------------------------------------- 域分文件
 
-mod crud;
 mod commit;
+mod crud;
 pub use commit::MemoryCommitUnconfirmed;
-mod recall;
-mod render;
 /// 有来源、权限域和版本提交的事实图；不把旧条目 link 当作实体事实。
 pub mod graph;
+mod recall;
+mod render;
 
 use render::*;
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod commit_tests;
+#[cfg(test)]
+mod tests;

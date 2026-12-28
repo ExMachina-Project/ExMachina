@@ -61,7 +61,9 @@ impl Orchestrator {
         for _ in 0..=32 {
             let text = match self.call_orch_stream(session_id, &messages, true).await {
                 Ok(text) => text,
-                Err(error) if error.is::<crate::tools::ModelUsageCommitUnconfirmed>() => return Err(error),
+                Err(error) if error.is::<crate::tools::ModelUsageCommitUnconfirmed>() => {
+                    return Err(error)
+                }
                 Err(e) => {
                     // 真实会计未知不能被已有Done节点盖过，停止/换轮也不能再交付降级正文。
                     // 普通网络失败的既有确定性聚合仅在原轮次仍有权交付时保留。

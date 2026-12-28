@@ -1,8 +1,11 @@
-//! FsDb周期基线owner。仅显式初始化与受管恢复写入；不接模型调用、不推进治理周期。
-//! 状态/回执及快照恢复共用turn_recovery屏障。分支完成依据未接时保留未知，
-//! 不把父分支、旧done或删除后的缺省值变成可消费的零轮。
+//! FsDb 周期基线的初始化、治理发布与受管恢复。模型调用不持有存储锁。
+//! 状态/回执及快照恢复共用turn_recovery屏障。分支只承接选定检查点的已核验依据，
+//! 不把父分支的未来摘要、旧done或删除后的缺省值变成可消费的零轮。
 use super::*;
 use crate::compaction::progress::{CompactionCycleProgress, CycleBaselineSource};
+
+mod summary;
+pub(crate) use summary::SummaryTarget;
 
 const STATES: &str = "compaction_cycles";
 const RECEIPTS: &str = "compaction_cycle_receipts";
@@ -52,7 +55,7 @@ struct Baseline {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct CycleState {
+pub(crate) struct CycleState {
     version: u16,
     session: String,
     binding: String,
@@ -61,6 +64,10 @@ pub(super) struct CycleState {
     revision: u64,
     revision_id: String,
     baseline: Option<Baseline>,
+    /// Preserve proof of a published empty origin across subsequent summaries.
+    /// Older documents lacking this evidence retain their original hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    empty_origin: Option<String>,
 }
 
 fn hash_valid(value: &str) -> bool {
@@ -70,7 +77,7 @@ fn hash_valid(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-pub(super) fn summary_version(source: &Session) -> Result<String> {
+pub(crate) fn summary_version(source: &Session) -> Result<String> {
     digest(&(
         &source.rolling_summary,
         source.summary_upto,
@@ -78,7 +85,10 @@ pub(super) fn summary_version(source: &Session) -> Result<String> {
     ))
 }
 
-fn verify_summary_boundary(store: &Store, source: &Session) -> Result<()> {
+pub(crate) fn verify_summary_boundary(
+    source: &Session,
+    rows: &[crate::types::ChatMessage],
+) -> Result<()> {
     let count = source.summary_upto.unwrap_or(0);
     if source.rolling_summary.is_none() {
         ensure!(
@@ -94,7 +104,6 @@ fn verify_summary_boundary(store: &Store, source: &Session) -> Result<()> {
             .is_some_and(|text| !text.trim().is_empty()),
         "空白摘要不是有效覆盖依据"
     );
-    let rows = store.context_source_messages(&source.id)?;
     ensure!(
         count > 0 && count <= rows.len(),
         "摘要覆盖位置缺失或超出有效原文"
@@ -114,12 +123,168 @@ fn verify_summary_boundary(store: &Store, source: &Session) -> Result<()> {
 }
 
 impl CycleState {
+    pub(crate) fn initial(source: &Session, history: &CompletionHistory) -> Result<Self> {
+        let session = history.session_id();
+        let position = history.position()?;
+        let baseline = Baseline {
+            source: if position.is_some() {
+                CycleBaselineSource::Upgrade
+            } else {
+                CycleBaselineSource::NewSession
+            },
+            position,
+            summary_version: history.summary_version().into(),
+        };
+        let state = CycleState {
+            version: 1,
+            session: session.into(),
+            binding: session_source::binding(source)?,
+            history_domain: history.scope().history_domain.clone(),
+            lineage: history.scope().lineage.clone(),
+            revision: 1,
+            revision_id: new_id(),
+            empty_origin: baseline
+                .position
+                .is_none()
+                .then(|| baseline.summary_version.clone()),
+            baseline: Some(baseline),
+        };
+        state.validate(session)?;
+        Ok(state)
+    }
+
+    pub(crate) fn verify_history(
+        &self,
+        source: &Session,
+        history: &CompletionHistory,
+    ) -> Result<()> {
+        self.validate(&source.id)?;
+        ensure!(
+            self.binding == session_source::binding(source)?
+                && self.lineage == history.scope().lineage
+                && self.history_domain == history.scope().history_domain,
+            "压缩周期来源或有效历史已经变化"
+        );
+        self.verify_summary(source)?;
+        if let Some(baseline) = &self.baseline {
+            history.restore_position(&baseline.position)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn after_trim(self, lineage: Option<String>) -> Result<Self> {
+        let mut state = next(self, lineage)?;
+        state.baseline = None;
+        Ok(state)
+    }
+
+    /// 旧段只压到选中的完整答复。周期从发布时最后一份已确认答复开始，两处游标不能互推。
+    pub(crate) fn advance_summary(
+        &self,
+        source: &mut Session,
+        history: &CompletionHistory,
+        rows: &[crate::types::ChatMessage],
+        summary: &str,
+        upto: usize,
+    ) -> Result<Self> {
+        self.verify_history(source, history)?;
+        self.progress(history)?;
+        verify_summary_boundary(source, rows)?;
+        ensure!(
+            !summary.trim().is_empty()
+                && upto > source.summary_upto.unwrap_or(0)
+                && history.completed_boundary(upto) == Some(upto),
+            "摘要必须非空、覆盖新增旧段且落在完整问答边界"
+        );
+        let cursor = rows.get(upto - 1).context("待压缩原文已变化")?;
+        let position = history.position()?.context("压缩周期缺少完整答复")?;
+        let mut state = next(self.clone(), self.lineage.clone())?;
+        source.rolling_summary = Some(summary.to_owned());
+        source.summary_upto = Some(upto);
+        source.summary_cursor = Some(cursor.id.clone());
+        source.updated_at = now_iso();
+        ensure!(
+            serde_json::to_vec(source)?.len() <= 2 * 1024 * 1024,
+            "压缩后会话元数据超限"
+        );
+        state.baseline = Some(Baseline {
+            source: CycleBaselineSource::Governance,
+            position: Some(position),
+            summary_version: summary_version(source)?,
+        });
+        state.validate(&source.id)?;
+        state.verify_summary(source)?;
+        Ok(state)
+    }
+
+    fn origin(&self, target: &Session) -> Result<Option<Baseline>> {
+        let origin = self.empty_origin.as_ref().or_else(|| {
+            self.baseline
+                .as_ref()
+                .filter(|b| b.source == CycleBaselineSource::NewSession && b.position.is_none())
+                .map(|b| &b.summary_version)
+        });
+        let Some(version) = origin else {
+            return Ok(None);
+        };
+        ensure!(
+            target.summary_cursor.is_none()
+                && target.rolling_summary.is_none()
+                && target.summary_upto.is_none()
+                && *version == summary_version(target)?,
+            "零轮起点不能借用其他摘要"
+        );
+        Ok(Some(Baseline {
+            source: CycleBaselineSource::NewSession,
+            position: None,
+            summary_version: version.clone(),
+        }))
+    }
+
+    /// Called only after verifying the current history and checkpoint manifest.
+    pub(crate) fn restored_at(
+        &self,
+        source: &Session,
+        lineage: Option<String>,
+        checkpoint: Option<&Self>,
+        at_start: bool,
+        missing_legacy_summary: bool,
+    ) -> Result<Self> {
+        let mut next_state = next(self.clone(), lineage)?;
+        next_state.baseline = if at_start {
+            ensure!(checkpoint.is_none(), "起点不能带未来周期");
+            self.origin(source)?
+        } else if let Some(saved) = checkpoint {
+            saved.validate(&source.id)?;
+            ensure!(
+                saved.binding == self.binding
+                    && saved.history_domain == self.history_domain
+                    && (saved.revision < self.revision || saved == self),
+                "恢复周期跨来源或版本倒退"
+            );
+            if missing_legacy_summary && saved.verify_summary(source).is_err() {
+                None
+            } else {
+                saved.verify_summary(source)?;
+                saved.baseline.clone()
+            }
+        } else {
+            None
+        };
+        next_state.validate(&source.id)?;
+        Ok(next_state)
+    }
+
     pub(super) fn validate(&self, session: &str) -> Result<()> {
         ensure!(
             self.version == 1
                 && self.session == session
                 && self.revision > 0
                 && hash_valid(&self.binding)
+                && self
+                    .empty_origin
+                    .as_ref()
+                    .is_none_or(|version| hash_valid(version))
                 && hash_valid(&self.history_domain)
                 && uuid::Uuid::parse_str(&self.revision_id)
                     .is_ok_and(|id| !id.is_nil() && id.to_string() == self.revision_id),
@@ -131,16 +296,17 @@ impl CycleState {
                 matches!(
                     (&baseline.source, &baseline.position),
                     (CycleBaselineSource::NewSession, None)
-                        | (CycleBaselineSource::Upgrade, Some(_))
+                        | (
+                            CycleBaselineSource::Upgrade | CycleBaselineSource::Governance,
+                            Some(_)
+                        )
                 ),
                 "周期基线来源与完成位置不符"
             );
             if let Some(position) = &baseline.position {
                 check_snapshot_ref(&position.snapshot_id)?;
                 ensure!(
-                    position
-                        .snapshot_id
-                        .starts_with(&format!("{}:", self.session))
+                    position.belongs_to(&self.session)
                         && uuid::Uuid::parse_str(&position.attempt_id)
                             .is_ok_and(|id| !id.is_nil() && id.to_string() == position.attempt_id)
                         && position.message_count > 0,
@@ -173,7 +339,7 @@ impl CycleState {
         Ok(())
     }
 
-    pub(super) fn verify_summary(&self, source: &Session) -> Result<()> {
+    pub(crate) fn verify_summary(&self, source: &Session) -> Result<()> {
         if let Some(baseline) = &self.baseline {
             ensure!(
                 baseline.summary_version == summary_version(source)?,
@@ -183,7 +349,7 @@ impl CycleState {
         Ok(())
     }
 
-    fn progress(&self, history: &CompletionHistory) -> Result<CompactionCycleProgress> {
+    pub(crate) fn progress(&self, history: &CompletionHistory) -> Result<CompactionCycleProgress> {
         let baseline = self
             .baseline
             .as_ref()
@@ -319,33 +485,13 @@ pub(super) fn prepare_restore(
         ensure!(restored.is_none(), "当前周期缺失，不能借检查点补签");
         return Ok(None);
     };
-    let mut state = next(current.clone(), head.lineage.clone())?;
-    state.baseline = restored
-        .and_then(|state| state.baseline.clone())
-        .or_else(|| {
-            // 唯一可直接恢复的零起点：此前确实在空新会话上发布过origin，且当前选择turn0。
-            (records.is_empty())
-                .then(|| {
-                    current
-                        .baseline
-                        .as_ref()
-                        .filter(|baseline| {
-                            baseline.source == CycleBaselineSource::NewSession
-                                && baseline.position.is_none()
-                        })
-                        .cloned()
-                })
-                .flatten()
-        });
-    if let Some(restored) = restored {
-        restored.validate(&source.id)?;
-        ensure!(
-            restored.revision <= current.revision
-                && restored.binding == current.binding
-                && restored.history_domain == current.history_domain,
-            "恢复周期跨来源或版本倒退"
-        );
-    }
+    let state = current.restored_at(
+        source,
+        head.lineage.clone(),
+        restored,
+        records.is_empty(),
+        false,
+    )?;
     if let Some(baseline) = &state.baseline {
         ensure!(
             baseline.summary_version == summary_version(source)?,
@@ -353,15 +499,19 @@ pub(super) fn prepare_restore(
         );
         if let Some(position) = &baseline.position {
             ensure!(
-                records
-                    .iter()
-                    .any(|record| record.snapshot.id == position.snapshot_id
-                        && record.snapshot.message_count == position.message_count
-                        && record
-                            .seal
-                            .as_ref()
-                            .and_then(|seal| seal.completed_exchange.as_ref())
-                            .is_some_and(|proof| proof.attempt_id() == position.attempt_id)),
+                head.base
+                    .as_ref()
+                    .and_then(|base| base.inherited.as_ref())
+                    .is_some_and(|inherited| inherited.positions.contains(position))
+                    || records
+                        .iter()
+                        .any(|record| record.snapshot.id == position.snapshot_id
+                            && record.snapshot.message_count == position.message_count
+                            && record
+                                .seal
+                                .as_ref()
+                                .and_then(|seal| seal.completed_exchange.as_ref())
+                                .is_some_and(|proof| proof.attempt_id() == position.attempt_id)),
                 "恢复周期基线不在选定有效完成历史中"
             );
         }
@@ -374,53 +524,87 @@ pub(super) fn prepare_trim(
     current: Option<CycleState>,
     head: &TurnHead,
 ) -> Result<Option<CycleState>> {
+    // 仅裁剪快照不是完整恢复：不能默认继承未来摘要或声明新零周期。
     current
-        .map(|state| {
-            let mut state = next(state, head.lineage.clone())?;
-            // 仅裁剪快照不是完整恢复：不能默认继承未来摘要或声明新零周期。
-            state.baseline = None;
-            Ok(state)
-        })
+        .map(|state| state.after_trim(head.lineage.clone()))
         .transpose()
 }
 
-pub(super) fn fork_unknown(
-    store: &Store,
+/// 先核对选定时点，再由目标存储绑定自己的来源域。SQLite 的目标摘要游标可能已重映射。
+pub(crate) struct BranchCycle(Option<Baseline>);
+
+pub(crate) fn prepare_branch(
     target: &Session,
-    head: &TurnHead,
+    base: &BranchBase,
+    original_summary: &str,
     current: Option<&CycleState>,
     restored: Option<&CycleState>,
-) -> Result<Option<CycleState>> {
-    if current.is_none() && restored.is_none() {
+) -> Result<Option<BranchCycle>> {
+    let Some(current) = current else {
+        ensure!(restored.is_none(), "父会话周期丢失，不能从检查点补签");
         return Ok(None);
+    };
+    if base.is_start() {
+        ensure!(
+            restored.is_none() && target.parent_upto == Some(0),
+            "分支起点带有未来检查点"
+        );
+        return Ok(Some(BranchCycle(current.origin(target)?)));
     }
+    let Some(restored) = restored else {
+        return Ok(Some(BranchCycle(None)));
+    };
+    restored.validate(target.parent_session.as_deref().context("分支缺少原会话")?)?;
     ensure!(
-        store
-            .db
-            .get_bounded::<CycleState>(STATES, &target.id, MAX_STATE_BYTES)?
-            .is_none()
-            && store
-                .db
-                .get_bounded::<String>(RECEIPTS, &target.id, 256)?
-                .is_none(),
-        "分支目标已有周期状态，不能覆盖"
+        restored.binding == current.binding
+            && restored.history_domain == current.history_domain
+            && (restored.revision < current.revision || restored == current),
+        "分支周期与原会话来源或版本不符"
     );
-    let domain = head
-        .base
-        .as_ref()
-        .context("分支周期缺少已发布来源域")?
-        .domain
-        .clone();
-    Ok(Some(CycleState {
-        version: 1,
-        session: target.id.clone(),
-        binding: session_source::binding(target)?,
-        history_domain: domain,
-        lineage: head.lineage.clone(),
-        revision: 1,
-        revision_id: new_id(),
-        baseline: None,
-    }))
+    let Some(mut baseline) = restored.baseline.clone() else {
+        return Ok(Some(BranchCycle(None)));
+    };
+    ensure!(
+        baseline.summary_version == original_summary,
+        "分支摘要与选定周期不符"
+    );
+    let positions = base.positions(target)?;
+    if let Some(position) = &mut baseline.position {
+        *position = position.inherited(&target.id);
+        ensure!(
+            positions.contains(position),
+            "分支周期起点不在选定的完成依据中"
+        );
+    }
+    baseline.summary_version = summary_version(target)?;
+    Ok(Some(BranchCycle(Some(baseline))))
+}
+
+impl BranchCycle {
+    pub(crate) fn bind(
+        self,
+        target: &Session,
+        domain: String,
+        lineage: Option<String>,
+    ) -> Result<CycleState> {
+        let state = CycleState {
+            version: 1,
+            session: target.id.clone(),
+            binding: session_source::binding(target)?,
+            history_domain: domain,
+            lineage,
+            revision: 1,
+            revision_id: new_id(),
+            empty_origin: self
+                .0
+                .as_ref()
+                .filter(|b| b.position.is_none())
+                .map(|b| b.summary_version.clone()),
+            baseline: self.0,
+        };
+        state.validate(&target.id)?;
+        Ok(state)
+    }
 }
 
 impl Store {
@@ -447,33 +631,14 @@ impl Store {
             "周期初始化所依据的历史/来源/摘要已变化；不重读补签"
         );
         let source = self.get_session(session)?.context("周期原会话不存在")?;
-        verify_summary_boundary(self, &source)?;
+        verify_summary_boundary(&source, &self.context_source_messages(session)?)?;
         let (records, mut head) = self.stored_turns(session)?;
         if let Some(state) = load(self, session, &records)? {
             state.verify_source(self, &source, &head)?;
             state.verify_summary(&source)?;
             return state.progress(&history);
         }
-        let position = history.position()?;
-        let baseline = Baseline {
-            source: if position.is_some() {
-                CycleBaselineSource::Upgrade
-            } else {
-                CycleBaselineSource::NewSession
-            },
-            position,
-            summary_version: history.summary_version().into(),
-        };
-        let state = CycleState {
-            version: 1,
-            session: session.into(),
-            binding: session_source::binding(&source)?,
-            history_domain: history.scope().history_domain.clone(),
-            lineage: history.scope().lineage.clone(),
-            revision: 1,
-            revision_id: new_id(),
-            baseline: Some(baseline),
-        };
+        let state = CycleState::initial(&source, &history)?;
         let result = state.progress(&history)?;
         state.validate(session)?;
         bind_head(&mut head, Some(&state))?;

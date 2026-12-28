@@ -44,34 +44,69 @@ pub(crate) async fn create_group(
     Json(mut b): Json<CreateGroupBody>,
 ) -> impl IntoResponse {
     if b.group_type == exm_core::types::GroupType::Peer {
-        if let Err(response) = crate::peer_api::require_admin(&st, &headers) { return response; }
+        if let Err(response) = crate::peer_api::require_admin(&st, &headers) {
+            return response;
+        }
         if b.primary.is_some() || b.template.is_some() {
             return (StatusCode::BAD_REQUEST, Json(json!({"error":"平级组不能设置固定primary或套用层级组模板；请一次提供至少两成员"}))).into_response();
         }
         if !b.member_ids.is_empty() {
             if !b.members.is_empty() || !b.prompts.is_empty() || b.member_ids.len() > 64 {
-                return (StatusCode::BAD_REQUEST, Json(json!({"error":"memberIds与完整members/prompts不可混用，最多64成员"}))).into_response();
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":"memberIds与完整members/prompts不可混用，最多64成员"})),
+                )
+                    .into_response();
             }
             for identifier in &b.member_ids {
                 let Some(mut member) = st.core.registry().single(identifier) else {
-                    return (StatusCode::BAD_REQUEST, Json(json!({"error":"所选独立档案已不存在，未发布组"}))).into_response();
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":"所选独立档案已不存在，未发布组"})),
+                    )
+                        .into_response();
                 };
                 let prompt = match st.core.registry().load_single_prompt(&member.prompt_file) {
                     Ok(prompt) => prompt,
-                    Err(error) => return (StatusCode::BAD_REQUEST, Json(json!({"error":error.to_string()}))).into_response(),
+                    Err(error) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error":error.to_string()})),
+                        )
+                            .into_response()
+                    }
                 };
                 member.prompt_file = format!("copy-{}", member.identifier);
-                b.prompts.insert(member.prompt_file.clone(), Value::String(prompt));
+                b.prompts
+                    .insert(member.prompt_file.clone(), Value::String(prompt));
                 b.members.push(member);
             }
         }
-        return match st.core.registry().create_peer_group(b.id, &b.name, b.description.as_deref().unwrap_or(""), b.members, &b.prompts) {
+        return match st.core.registry().create_peer_group(
+            b.id,
+            &b.name,
+            b.description.as_deref().unwrap_or(""),
+            b.members,
+            &b.prompts,
+        ) {
             Ok(meta) => (StatusCode::CREATED, Json(meta)).into_response(),
-            Err(error) => (StatusCode::BAD_REQUEST, Json(json!({"error":error.to_string()}))).into_response(),
+            Err(error) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":error.to_string()})),
+            )
+                .into_response(),
         };
     }
-    if !b.members.is_empty() || !b.member_ids.is_empty() || !b.prompts.is_empty() || b.primary.is_some() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error":"这些字段仅用于显式平级组创建；层级组成员沿用现有成员管理入口"}))).into_response();
+    if !b.members.is_empty()
+        || !b.member_ids.is_empty()
+        || !b.prompts.is_empty()
+        || b.primary.is_some()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"这些字段仅用于显式平级组创建；层级组成员沿用现有成员管理入口"})),
+        )
+            .into_response();
     }
     // 模板创建:附加模板 SOUL(组人格骨架)
     if let Some(tpl) = b
@@ -178,8 +213,19 @@ pub(crate) async fn update_group(
     Path(id): Path<String>,
     Json(b): Json<UpdateGroupBody>,
 ) -> impl IntoResponse {
-    if b.group_type.is_some_and(|kind| st.core.registry().group_meta(&id).is_none_or(|meta| meta.group_type != kind)) {
-        return (StatusCode::CONFLICT, Json(json!({"error":"组类型只能通过显式type转换入口修改；旧客户端省略字段不会重置类型"}))).into_response();
+    if b.group_type.is_some_and(|kind| {
+        st.core
+            .registry()
+            .group_meta(&id)
+            .is_none_or(|meta| meta.group_type != kind)
+    }) {
+        return (
+            StatusCode::CONFLICT,
+            Json(
+                json!({"error":"组类型只能通过显式type转换入口修改；旧客户端省略字段不会重置类型"}),
+            ),
+        )
+            .into_response();
     }
     match st.core.update_group_meta(&id, &b.name, b.id.as_deref()) {
         Ok(meta) => Json(serde_json::to_value(meta).unwrap_or(Value::Null)).into_response(),
@@ -203,12 +249,25 @@ pub(crate) struct ConvertGroupBody {
     group_type: exm_core::types::GroupType,
     primary: Option<String>,
 }
-pub(crate) async fn convert_group_type(State(st): State<AppState>, headers: axum::http::HeaderMap,
-    Path(id): Path<String>, Json(body): Json<ConvertGroupBody>) -> impl IntoResponse {
-    if let Err(response) = crate::peer_api::require_admin(&st, &headers) { return response; }
-    match st.core.convert_group_type(&id, body.expected_type, body.group_type, body.primary) {
+pub(crate) async fn convert_group_type(
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<ConvertGroupBody>,
+) -> impl IntoResponse {
+    if let Err(response) = crate::peer_api::require_admin(&st, &headers) {
+        return response;
+    }
+    match st
+        .core
+        .convert_group_type(&id, body.expected_type, body.group_type, body.primary)
+    {
         Ok(meta) => Json(meta).into_response(),
-        Err(error) => (StatusCode::CONFLICT, Json(json!({"error":error.to_string(),"retryAutomatically":false}))).into_response(),
+        Err(error) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":error.to_string(),"retryAutomatically":false})),
+        )
+            .into_response(),
     }
 }
 

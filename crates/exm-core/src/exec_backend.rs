@@ -26,25 +26,35 @@ const MAX_JOB_LOGS: usize = 256;
 const MAX_JOB_LOG_BYTES: usize = 65_536;
 
 fn valid_backend_id(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 128
-        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 fn valid_job_path(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 4096 && !value.chars().any(char::is_control)
+    !value.is_empty()
+        && value.len() <= 4096
+        && !value.chars().any(char::is_control)
         && Path::new(value).is_absolute()
-        && !Path::new(value).components().any(|part| matches!(part, Component::ParentDir))
+        && !Path::new(value)
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
 }
 
-mod remote;
 mod container;
 mod host_registration;
 pub(crate) mod ledger;
-pub use remote::RemoteBackendLauncher;
-pub use container::{ContainerBackendLauncher, ContainerRuntimeConfig, ContainerRuntimeBinding, ContainerBackendVerification};
-pub use host_registration::{HostBackendClaim, HostBackendRegistrationLease, HostBackendVerifier};
+mod remote;
+pub use container::{
+    ContainerBackendLauncher, ContainerBackendVerification, ContainerRuntimeBinding,
+    ContainerRuntimeConfig,
+};
 use host_registration::BackendHostBinding;
 pub(crate) use host_registration::HostBackendRegistrations;
+pub use host_registration::{HostBackendClaim, HostBackendRegistrationLease, HostBackendVerifier};
+pub use remote::RemoteBackendLauncher;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -296,7 +306,11 @@ impl ExecutionBackendRegistry {
             || descriptor.capabilities.platforms.is_empty()
             || descriptor.capabilities.tools.is_empty()
             || descriptor.capabilities.resources.max_timeout_ms == 0
-            || descriptor.capabilities.platforms.iter().chain(descriptor.capabilities.tools.iter())
+            || descriptor
+                .capabilities
+                .platforms
+                .iter()
+                .chain(descriptor.capabilities.tools.iter())
                 .any(|value| value.trim().is_empty() || value.chars().any(char::is_control))
         {
             return Err("后端版本或能力声明不完整".into());
@@ -849,9 +863,11 @@ fn validate_request(
             "资源限制不能以 0 冒充无界授权",
         ));
     }
-    if request.required_tools.iter().any(|tool| {
-        tool.trim().is_empty() || tool.chars().any(|ch| ch.is_control())
-    }) {
+    if request
+        .required_tools
+        .iter()
+        .any(|tool| tool.trim().is_empty() || tool.chars().any(|ch| ch.is_control()))
+    {
         return Err(selection_error(
             BackendRejectCode::InvalidRequest,
             "工具清单含空值或控制字符",
@@ -860,12 +876,27 @@ fn validate_request(
     if request.execution.session_id.trim().is_empty()
         || request.execution.root_execution_id.trim().is_empty()
         || request.execution.execution_id.trim().is_empty()
-        || request.execution.parent_execution_id.as_ref().is_some_and(|id|
-            id == &request.execution.execution_id || id.trim().is_empty() || id.len() > 256
-                || id.chars().any(|ch| ch.is_control() || ch.is_whitespace()))
-        || request.project_id.as_ref().is_some_and(|id|
-            id.trim().is_empty() || id.len() > 256 || id.chars().any(|ch| ch.is_control() || ch.is_whitespace()))
-        || request.execution.workspace.project_root.as_ref().is_some_and(|path| !valid_job_path(path))
+        || request
+            .execution
+            .parent_execution_id
+            .as_ref()
+            .is_some_and(|id| {
+                id == &request.execution.execution_id
+                    || id.trim().is_empty()
+                    || id.len() > 256
+                    || id.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+            })
+        || request.project_id.as_ref().is_some_and(|id| {
+            id.trim().is_empty()
+                || id.len() > 256
+                || id.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        })
+        || request
+            .execution
+            .workspace
+            .project_root
+            .as_ref()
+            .is_some_and(|path| !valid_job_path(path))
     {
         return Err(selection_error(
             BackendRejectCode::InvalidExecution,
@@ -1196,8 +1227,11 @@ impl ExecutionBackendRegistry {
             };
             if let Some(binding) = self.bindings.get(&id) {
                 if binding.check_original().is_err() {
-                    rejected.push(RejectedBackend { backend_id: id, code: BackendRejectCode::BackendNotReady,
-                        detail: "原宿主后端登记已失效；缓存的Ready声明不授予新执行权".into() });
+                    rejected.push(RejectedBackend {
+                        backend_id: id,
+                        code: BackendRejectCode::BackendNotReady,
+                        detail: "原宿主后端登记已失效；缓存的Ready声明不授予新执行权".into(),
+                    });
                     continue;
                 }
             }
@@ -1227,11 +1261,21 @@ impl ExecutionBackendRegistry {
             });
         };
         // 后续候选的独立核验亦可能撤销先前候选；不能发布循环中较早冻结的Ready。
-        if self.bindings.get(&backend.id).is_some_and(|binding| binding.check_original().is_err()) {
-            rejected.push(RejectedBackend { backend_id: backend.id.clone(), code: BackendRejectCode::BackendNotReady,
-                detail: "其他候选核验期间原所选后端登记失效；不自动换代或重新选择".into() });
-            return Err(BackendSelectionError { code: BackendRejectCode::NoReadyBackend,
-                detail: "原所选后端登记在最终发布前失效，未签发启动描述".into(), rejected });
+        if self
+            .bindings
+            .get(&backend.id)
+            .is_some_and(|binding| binding.check_original().is_err())
+        {
+            rejected.push(RejectedBackend {
+                backend_id: backend.id.clone(),
+                code: BackendRejectCode::BackendNotReady,
+                detail: "其他候选核验期间原所选后端登记失效；不自动换代或重新选择".into(),
+            });
+            return Err(BackendSelectionError {
+                code: BackendRejectCode::NoReadyBackend,
+                detail: "原所选后端登记在最终发布前失效，未签发启动描述".into(),
+                rejected,
+            });
         }
         Ok(BackendSelection {
             schema_version: EXEC_BACKEND_SCHEMA_VERSION,
@@ -1557,11 +1601,20 @@ pub struct JobChangeNotice {
 
 impl JobChangeNotice {
     fn prepared(snapshot: &JobSnapshot) -> Self {
-        Self { schema_version: EXEC_BACKEND_SCHEMA_VERSION, job_id: snapshot.job_id.clone(), operation_id: snapshot.operation_id.clone(),
-            backend_id: snapshot.evidence.backend_id.clone(), root_execution_id: snapshot.evidence.root_execution_id.clone(),
-            execution_id: snapshot.evidence.execution_id.clone(), parent_execution_id: snapshot.evidence.parent_execution_id.clone(),
-            session_id: snapshot.evidence.session_id.clone(), evidence_session_id: snapshot.evidence.evidence_session_id.clone(),
-            project_id: snapshot.evidence.project_id.clone(), publication_prepared: true, response_delivered: false }
+        Self {
+            schema_version: EXEC_BACKEND_SCHEMA_VERSION,
+            job_id: snapshot.job_id.clone(),
+            operation_id: snapshot.operation_id.clone(),
+            backend_id: snapshot.evidence.backend_id.clone(),
+            root_execution_id: snapshot.evidence.root_execution_id.clone(),
+            execution_id: snapshot.evidence.execution_id.clone(),
+            parent_execution_id: snapshot.evidence.parent_execution_id.clone(),
+            session_id: snapshot.evidence.session_id.clone(),
+            evidence_session_id: snapshot.evidence.evidence_session_id.clone(),
+            project_id: snapshot.evidence.project_id.clone(),
+            publication_prepared: true,
+            response_delivered: false,
+        }
     }
 }
 
@@ -1586,100 +1639,213 @@ impl CoreJobHost {
         let execution = &prepared.spec.execution;
         let mut sessions = Vec::new();
         for id in [&execution.session_id, &execution.evidence_session_id] {
-            if sessions.iter().any(|session: &crate::types::Session| &session.id == id) { continue; }
-            core.store.require_active_media_source(id).map_err(|_| "后端原会话或证据来源已退役")?;
-            let session = core.store.get_session(id).map_err(|_| "后端原会话绑定不可完整读取")?.ok_or("后端原会话已删除")?;
-            if session.id != *id || session.archived_at.is_some() || session.collaboration_id.is_some()
-                || session.workspace.is_none() || session.workspace != execution.workspace.project_root {
+            if sessions
+                .iter()
+                .any(|session: &crate::types::Session| &session.id == id)
+            {
+                continue;
+            }
+            core.store
+                .require_active_media_source(id)
+                .map_err(|_| "后端原会话或证据来源已退役")?;
+            let session = core
+                .store
+                .get_session(id)
+                .map_err(|_| "后端原会话绑定不可完整读取")?
+                .ok_or("后端原会话已删除")?;
+            if session.id != *id
+                || session.archived_at.is_some()
+                || session.collaboration_id.is_some()
+                || session.workspace.is_none()
+                || session.workspace != execution.workspace.project_root
+            {
                 return Err("后端原会话或证据来源已归档、改绑或不属于冻结项目".into());
             }
             if let Some(root) = sessions.first() {
-                if session.parent_session.as_deref() != Some(root.id.as_str()) || session.parent_upto.is_some()
-                    || session.group_id != root.group_id || session.group_type != root.group_type {
-                    return Err("后端证据会话不再属于原执行的直接私域，不借fork或其他组转移证据".into());
+                if session.parent_session.as_deref() != Some(root.id.as_str())
+                    || session.parent_upto.is_some()
+                    || session.group_id != root.group_id
+                    || session.group_type != root.group_type
+                {
+                    return Err(
+                        "后端证据会话不再属于原执行的直接私域，不借fork或其他组转移证据".into(),
+                    );
                 }
             } else if session.parent_session.is_some() && session.parent_upto.is_none() {
                 return Err("成员证据会话不能冒充后端根会话".into());
             }
             sessions.push(session);
         }
-        ledger::BackendJobLedger::source_digest(&core.store, &sessions).map_err(|_| "后端原会话缺当前耐久来源代际".into())
+        ledger::BackendJobLedger::source_digest(&core.store, &sessions)
+            .map_err(|_| "后端原会话缺当前耐久来源代际".into())
     }
 
-    fn still_current(&self, prepared: &PreparedJob, caller: Option<&crate::model_routing::ModelCaller>) -> bool {
-        let (Some(core), Some(tools)) = (self.core.upgrade(), self.tools.upgrade()) else { return false; };
-        if !Arc::ptr_eq(&core.orchestrator().tools, &tools) { return false; }
-        if !self.registration_current(&core, prepared) { return false; }
-        if prepared.source_binding.as_ref().is_none_or(|frozen| !self.source_binding(prepared).is_ok_and(|current| &current == frozen)) {
+    fn still_current(
+        &self,
+        prepared: &PreparedJob,
+        caller: Option<&crate::model_routing::ModelCaller>,
+    ) -> bool {
+        let (Some(core), Some(tools)) = (self.core.upgrade(), self.tools.upgrade()) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&core.orchestrator().tools, &tools) {
+            return false;
+        }
+        if !self.registration_current(&core, prepared) {
+            return false;
+        }
+        if prepared.source_binding.as_ref().is_none_or(|frozen| {
+            !self
+                .source_binding(prepared)
+                .is_ok_and(|current| &current == frozen)
+        }) {
             return false;
         }
         let execution = &prepared.spec.execution;
-        let Some(caller) = caller else { return false; };
-        let Some(session) = core.store.get_session(&execution.session_id).ok().flatten() else { return false; };
-        if session.workspace.is_none() || session.workspace != execution.workspace.project_root || session.collaboration_id.is_some()
+        let Some(caller) = caller else {
+            return false;
+        };
+        let Some(session) = core.store.get_session(&execution.session_id).ok().flatten() else {
+            return false;
+        };
+        if session.workspace.is_none()
+            || session.workspace != execution.workspace.project_root
+            || session.collaboration_id.is_some()
             || (session.parent_session.is_some() && session.parent_upto.is_none())
-            || (caller.session_id != execution.session_id && caller.session_id != execution.evidence_session_id)
-            || crate::plan::is_plan_mode(&execution.session_id) || validate_request(&prepared.authority, &prepared.request).is_err() {
+            || (caller.session_id != execution.session_id
+                && caller.session_id != execution.evidence_session_id)
+            || crate::plan::is_plan_mode(&execution.session_id)
+            || validate_request(&prepared.authority, &prepared.request).is_err()
+        {
             return false;
         }
         // Read the frozen original target, never the mutable sidebar default.
         let registry = core.registry();
         let definition = if let Some(single) = session.group_id.strip_prefix("single:") {
-            if single != caller.agent_id.as_str() { return false; }
+            if single != caller.agent_id.as_str() {
+                return false;
+            }
             registry.single(single)
-        } else { registry.agents_in_group(&session.group_id).into_iter().find(|definition| definition.identifier == caller.agent_id) };
-        let Some(definition) = definition else { return false; };
-        let group = if session.group_id.starts_with("single:") { None } else { registry.group_meta(&session.group_id) };
-        if !session.group_id.starts_with("single:") && group.is_none() { return false; }
+        } else {
+            registry
+                .agents_in_group(&session.group_id)
+                .into_iter()
+                .find(|definition| definition.identifier == caller.agent_id)
+        };
+        let Some(definition) = definition else {
+            return false;
+        };
+        let group = if session.group_id.starts_with("single:") {
+            None
+        } else {
+            registry.group_meta(&session.group_id)
+        };
+        if !session.group_id.starts_with("single:") && group.is_none() {
+            return false;
+        }
         let scope = tools.session_scope_of(&execution.session_id);
-        let current = crate::tools::ToolGateway::scoped_runtime_allowlist(&definition, group.as_ref(), scope);
-        let frozen = crate::tools::ToolGateway::scoped_runtime_allowlist(&definition, session.group_snapshot.as_ref().or(group.as_ref()), scope);
-        if prepared.request.required_tools.iter().any(|name| !current.iter().any(|tool| tool.key() == name.as_str())
-            || !frozen.iter().any(|tool| tool.key() == name.as_str())) { return false; }
-        if core.execution_backends().get(&prepared.spec.backend_id) != Some(&prepared.selection.backend) { return false; }
-        tools.context_governance_root(&execution.session_id).is_some_and(|(root, id)|
-            id == execution.root_execution_id && !crate::round_trace::is_cancelled(&root))
+        let current =
+            crate::tools::ToolGateway::scoped_runtime_allowlist(&definition, group.as_ref(), scope);
+        let frozen = crate::tools::ToolGateway::scoped_runtime_allowlist(
+            &definition,
+            session.group_snapshot.as_ref().or(group.as_ref()),
+            scope,
+        );
+        if prepared.request.required_tools.iter().any(|name| {
+            !current.iter().any(|tool| tool.key() == name.as_str())
+                || !frozen.iter().any(|tool| tool.key() == name.as_str())
+        }) {
+            return false;
+        }
+        if core.execution_backends().get(&prepared.spec.backend_id)
+            != Some(&prepared.selection.backend)
+        {
+            return false;
+        }
+        tools
+            .context_governance_root(&execution.session_id)
+            .is_some_and(|(root, id)| {
+                id == execution.root_execution_id && !crate::round_trace::is_cancelled(&root)
+            })
             && self.registration_current(&core, prepared)
     }
 
-    fn authorize(&self, prepared: &PreparedJob, consume: bool) -> Result<Option<tokio::sync::watch::Receiver<bool>>, String> {
+    fn authorize(
+        &self,
+        prepared: &PreparedJob,
+        consume: bool,
+    ) -> Result<Option<tokio::sync::watch::Receiver<bool>>, String> {
         let core = self.core.upgrade().ok_or("后端执行宿主已退出")?;
         let tools = self.tools.upgrade().ok_or("工具宿主已退出")?;
-        if !Arc::ptr_eq(&core.orchestrator().tools, &tools) { return Err("工具宿主已重建，旧后端请求失效".into()); }
-        if !self.registration_current(&core, prepared) {
-            return Err("后端缺少当前宿主独立验证登记，或不是原适配器/准备代际；不从自报Ready补签".into());
+        if !Arc::ptr_eq(&core.orchestrator().tools, &tools) {
+            return Err("工具宿主已重建，旧后端请求失效".into());
         }
-        if prepared.source_binding.as_ref().is_none_or(|frozen| !self.source_binding(prepared).is_ok_and(|current| &current == frozen)) {
+        if !self.registration_current(&core, prepared) {
+            return Err(
+                "后端缺少当前宿主独立验证登记，或不是原适配器/准备代际；不从自报Ready补签".into(),
+            );
+        }
+        if prepared.source_binding.as_ref().is_none_or(|frozen| {
+            !self
+                .source_binding(prepared)
+                .is_ok_and(|current| &current == frozen)
+        }) {
             return Err("后端原会话/证据会话绑定已变化；不沿用旧授权或换对象".into());
         }
         let execution = &prepared.spec.execution;
-        let session = core.store.get_session(&execution.session_id).map_err(|_| "原会话读取失败")?
+        let session = core
+            .store
+            .get_session(&execution.session_id)
+            .map_err(|_| "原会话读取失败")?
             .ok_or("原会话不存在")?;
-        if session.workspace.is_none() || session.workspace != execution.workspace.project_root
-            || session.collaboration_id.is_some() || (session.parent_session.is_some() && session.parent_upto.is_none()) {
+        if session.workspace.is_none()
+            || session.workspace != execution.workspace.project_root
+            || session.collaboration_id.is_some()
+            || (session.parent_session.is_some() && session.parent_upto.is_none())
+        {
             return Err("后端请求不属于冻结项目的普通原会话".into());
         }
         let caller = crate::model_routing::caller().ok_or("缺少宿主工具调用身份")?;
-        if caller.session_id != execution.session_id && caller.session_id != execution.evidence_session_id {
+        if caller.session_id != execution.session_id
+            && caller.session_id != execution.evidence_session_id
+        {
             return Err("后端执行与当前工具调用会话不匹配".into());
         }
-        let allowlist = tools.invocation_allowlist(&caller.agent_id, &caller.session_id).ok_or("当前调用无有效工具面")?;
-        if prepared.request.required_tools.iter().any(|name| !allowlist.iter().any(|tool| tool.key() == name.as_str()))
+        let allowlist = tools
+            .invocation_allowlist(&caller.agent_id, &caller.session_id)
+            .ok_or("当前调用无有效工具面")?;
+        if prepared
+            .request
+            .required_tools
+            .iter()
+            .any(|name| !allowlist.iter().any(|tool| tool.key() == name.as_str()))
             || !tools.session_scope_of(&execution.session_id).allows_tools()
-            || crate::plan::is_plan_mode(&execution.session_id) {
+            || crate::plan::is_plan_mode(&execution.session_id)
+        {
             return Err("后端能力不在当前授权交集内，或仍处于只读计划模式".into());
         }
         let current = core.execution_backends();
-        if current.get(&prepared.spec.backend_id) != Some(&prepared.selection.backend) || !prepared.selection.backend.ready() {
+        if current.get(&prepared.spec.backend_id) != Some(&prepared.selection.backend)
+            || !prepared.selection.backend.ready()
+        {
             return Err("后端运行适配器未由当前宿主注册验证；禁止使用自报就绪或宿主回退".into());
         }
-        let (root, actual_execution) = tools.context_governance_root(&execution.session_id).ok_or("原执行轮次不存在")?;
-        if actual_execution != execution.root_execution_id || crate::round_trace::is_cancelled(&root) {
+        let (root, actual_execution) = tools
+            .context_governance_root(&execution.session_id)
+            .ok_or("原执行轮次不存在")?;
+        if actual_execution != execution.root_execution_id
+            || crate::round_trace::is_cancelled(&root)
+        {
             return Err("原执行已停止、结束或换轮；旧授权不能用于新根".into());
         }
-        let cancellation = crate::round_trace::subscribe_cancel(&root).ok_or("缺少原轮次取消宿主")?;
-        if *cancellation.borrow() { return Err("原轮次已请求停止".into()); }
-        if consume { tools.consume_execution_budget(execution)?; }
+        let cancellation =
+            crate::round_trace::subscribe_cancel(&root).ok_or("缺少原轮次取消宿主")?;
+        if *cancellation.borrow() {
+            return Err("原轮次已请求停止".into());
+        }
+        if consume {
+            tools.consume_execution_budget(execution)?;
+        }
         if !self.registration_current(&core, prepared) {
             return Err("预算/授权等待期间原宿主后端登记失效；不启动或重签新代际".into());
         }
@@ -1702,7 +1868,12 @@ struct SupervisorInner {
 impl Drop for SupervisorInner {
     fn drop(&mut self) {
         if let Some(ledger) = &self.ledger {
-            for id in self.jobs.get_mut().unwrap_or_else(|e| e.into_inner()).keys() {
+            for id in self
+                .jobs
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+            {
                 ledger.abandon(id);
             }
         }
@@ -1717,14 +1888,20 @@ struct JobPublicationGuard {
 
 impl JobPublicationGuard {
     fn new(ledger: Option<Arc<ledger::BackendJobLedger>>, job: &str) -> Self {
-        Self { ledger, job: job.to_owned(), settled: false }
+        Self {
+            ledger,
+            job: job.to_owned(),
+            settled: false,
+        }
     }
 }
 
 impl Drop for JobPublicationGuard {
     fn drop(&mut self) {
         if !self.settled {
-            if let Some(ledger) = &self.ledger { ledger.abandon(&self.job); }
+            if let Some(ledger) = &self.ledger {
+                ledger.abandon(&self.job);
+            }
         }
     }
 }
@@ -1767,20 +1944,31 @@ impl ExecJobSupervisor {
     }
 
     pub fn with_publication_observer(mut self, observer: JobPublicationObserver) -> Self {
-        Arc::get_mut(&mut self.inner).expect("应在共享监督器前设置发布观察者").publication_observer = Some(observer);
+        Arc::get_mut(&mut self.inner)
+            .expect("应在共享监督器前设置发布观察者")
+            .publication_observer = Some(observer);
         self
     }
 
     pub(crate) fn with_ledger(mut self, ledger: Arc<ledger::BackendJobLedger>) -> Self {
-        Arc::get_mut(&mut self.inner).expect("共享监督器前绑定耐久账本").ledger = Some(ledger);
+        Arc::get_mut(&mut self.inner)
+            .expect("共享监督器前绑定耐久账本")
+            .ledger = Some(ledger);
         self
     }
 
     fn with_host(mut self, core: &Arc<crate::Core>) -> Self {
-        let registration = core.registered_backend_bindings().into_iter().find(|binding|
-            binding.matches_launcher(&self.inner.launcher) && binding.check(core).is_ok());
-        Arc::get_mut(&mut self.inner).expect("共享监督器前绑定宿主").host = Some(CoreJobHost {
-            core: Arc::downgrade(core), tools: Arc::downgrade(&core.orchestrator().tools),
+        let registration = core
+            .registered_backend_bindings()
+            .into_iter()
+            .find(|binding| {
+                binding.matches_launcher(&self.inner.launcher) && binding.check(core).is_ok()
+            });
+        Arc::get_mut(&mut self.inner)
+            .expect("共享监督器前绑定宿主")
+            .host = Some(CoreJobHost {
+            core: Arc::downgrade(core),
+            tools: Arc::downgrade(&core.orchestrator().tools),
             registration,
         });
         self
@@ -1803,23 +1991,40 @@ impl ExecJobSupervisor {
     }
 
     fn suppress_late_result(&self, record: &mut JobRecord) -> bool {
-        if !record.launch_started || !matches!(record.snapshot.state, JobState::Running | JobState::Succeeded | JobState::Failed) {
+        if !record.launch_started
+            || !matches!(
+                record.snapshot.state,
+                JobState::Running | JobState::Succeeded | JobState::Failed
+            )
+        {
             return false;
         }
-        let authorized = self.inner.host.as_ref().is_none_or(|host| host.still_current(&record.prepared, record.caller.as_ref()));
+        let authorized = self
+            .inner
+            .host
+            .as_ref()
+            .is_none_or(|host| host.still_current(&record.prepared, record.caller.as_ref()));
         // Host reads/locks consume time too. Check the clock after them.
         let expired = tokio::time::Instant::now() >= record.deadline;
         if !authorized || expired {
             if record.confirmed_terminal {
-                let changed = record.snapshot.evidence != record.confirmed_evidence || record.snapshot.summary != record.confirmed_summary;
+                let changed = record.snapshot.evidence != record.confirmed_evidence
+                    || record.snapshot.summary != record.confirmed_summary;
                 record.snapshot.evidence = record.confirmed_evidence.clone();
                 record.snapshot.summary = record.confirmed_summary.clone();
                 return changed;
             }
             record.snapshot.evidence = record.confirmed_evidence.clone();
             record.snapshot.summary = record.confirmed_summary.clone();
-            mark_unknown(&mut record.snapshot, if expired { JobEndReason::DeadlineExceeded } else { JobEndReason::CancelRequested },
-                "后端结果发布前原截止或宿主授权变化；保留既有证据，不交付新产物或迟到成功");
+            mark_unknown(
+                &mut record.snapshot,
+                if expired {
+                    JobEndReason::DeadlineExceeded
+                } else {
+                    JobEndReason::CancelRequested
+                },
+                "后端结果发布前原截止或宿主授权变化；保留既有证据，不交付新产物或迟到成功",
+            );
             record.snapshot.cancel_requested = true;
             return true;
         }
@@ -1830,18 +2035,27 @@ impl ExecJobSupervisor {
         // A dropped poll/start/reap future may have updated the durable guard
         // without owning this async record lock. Never return a cached terminal
         // success ahead of that newer persistence/Drop barrier.
-        let Some(ledger) = &self.inner.ledger else { return; };
+        let Some(ledger) = &self.inner.ledger else {
+            return;
+        };
         let durable = match ledger.snapshot(&record.snapshot.job_id) {
             Ok(Some(durable)) => durable,
             Ok(None) | Err(_) => {
                 record.snapshot.evidence = record.confirmed_evidence.clone();
                 record.snapshot.summary = record.confirmed_summary.clone();
-                mark_unknown(&mut record.snapshot, JobEndReason::PersistenceUnconfirmed, "原耐久账本或owner不可核验；不返回内存缓存成功");
-                record.snapshot.cancel_requested = true; record.confirmed_terminal = false;
+                mark_unknown(
+                    &mut record.snapshot,
+                    JobEndReason::PersistenceUnconfirmed,
+                    "原耐久账本或owner不可核验；不返回内存缓存成功",
+                );
+                record.snapshot.cancel_requested = true;
+                record.confirmed_terminal = false;
                 return;
             }
         };
-        if durable.state == JobState::Unknown && durable.end_reason == Some(JobEndReason::PersistenceUnconfirmed) {
+        if durable.state == JobState::Unknown
+            && durable.end_reason == Some(JobEndReason::PersistenceUnconfirmed)
+        {
             record.snapshot.state = JobState::Unknown;
             record.snapshot.end_reason = durable.end_reason;
             record.snapshot.error = durable.error;
@@ -1864,8 +2078,13 @@ impl ExecJobSupervisor {
                 Err(error) => {
                     record.snapshot.evidence = record.confirmed_evidence.clone();
                     record.snapshot.summary = record.confirmed_summary.clone();
-                    mark_unknown(&mut record.snapshot, JobEndReason::PersistenceUnconfirmed, &error);
-                    record.snapshot.cancel_requested = true; record.confirmed_terminal = false;
+                    mark_unknown(
+                        &mut record.snapshot,
+                        JobEndReason::PersistenceUnconfirmed,
+                        &error,
+                    );
+                    record.snapshot.cancel_requested = true;
+                    record.confirmed_terminal = false;
                     return;
                 }
             },
@@ -1877,10 +2096,15 @@ impl ExecJobSupervisor {
             // consumer provisional success/evidence. It now receives an
             // explicit unconfirmed invalidation; query the original job.
             let mut invalidation = record.snapshot.clone();
-            invalidation.state = JobState::Unknown; invalidation.reaped = false; invalidation.end_reason = None;
-            invalidation.evidence.artifacts.clear(); invalidation.evidence.logs.clear(); invalidation.summary.clear();
+            invalidation.state = JobState::Unknown;
+            invalidation.reaped = false;
+            invalidation.end_reason = None;
+            invalidation.evidence.artifacts.clear();
+            invalidation.evidence.logs.clear();
+            invalidation.summary.clear();
             invalidation.error = Some("publication_prepared_not_delivered".into());
-            invalidation.recoverable_action = Some("只读查询原作业；此通知不是成功、完成或重试授权".into());
+            invalidation.recoverable_action =
+                Some("只读查询原作业；此通知不是成功、完成或重试授权".into());
             observer(&invalidation);
         }
         if let Some(observer) = &self.inner.publication_observer {
@@ -1888,7 +2112,11 @@ impl ExecJobSupervisor {
                 committed = false;
                 record.snapshot.evidence = record.confirmed_evidence.clone();
                 record.snapshot.summary = record.confirmed_summary.clone();
-                mark_unknown(&mut record.snapshot, JobEndReason::PersistenceUnconfirmed, &error);
+                mark_unknown(
+                    &mut record.snapshot,
+                    JobEndReason::PersistenceUnconfirmed,
+                    &error,
+                );
                 record.snapshot.cancel_requested = true;
             }
         }
@@ -1901,7 +2129,11 @@ impl ExecJobSupervisor {
                 committed = false;
                 record.snapshot.evidence = record.confirmed_evidence.clone();
                 record.snapshot.summary = record.confirmed_summary.clone();
-                mark_unknown(&mut record.snapshot, JobEndReason::PersistenceUnconfirmed, &error);
+                mark_unknown(
+                    &mut record.snapshot,
+                    JobEndReason::PersistenceUnconfirmed,
+                    &error,
+                );
                 record.snapshot.cancel_requested = true;
             }
         }
@@ -1911,7 +2143,11 @@ impl ExecJobSupervisor {
             if let Some(ledger) = &self.inner.ledger {
                 if let Err(error) = ledger.publish(&record.snapshot) {
                     committed = false;
-                    mark_unknown(&mut record.snapshot, JobEndReason::PersistenceUnconfirmed, &error);
+                    mark_unknown(
+                        &mut record.snapshot,
+                        JobEndReason::PersistenceUnconfirmed,
+                        &error,
+                    );
                 }
             }
         }
@@ -1921,7 +2157,11 @@ impl ExecJobSupervisor {
                     committed = false;
                     record.snapshot.evidence = record.confirmed_evidence.clone();
                     record.snapshot.summary = record.confirmed_summary.clone();
-                    mark_unknown(&mut record.snapshot, JobEndReason::PersistenceUnconfirmed, &error);
+                    mark_unknown(
+                        &mut record.snapshot,
+                        JobEndReason::PersistenceUnconfirmed,
+                        &error,
+                    );
                     record.snapshot.cancel_requested = true;
                 }
             }
@@ -1930,7 +2170,11 @@ impl ExecJobSupervisor {
             if let Some(ledger) = &self.inner.ledger {
                 if let Err(error) = ledger.publish(&record.snapshot) {
                     committed = false;
-                    mark_unknown(&mut record.snapshot, JobEndReason::PersistenceUnconfirmed, &error);
+                    mark_unknown(
+                        &mut record.snapshot,
+                        JobEndReason::PersistenceUnconfirmed,
+                        &error,
+                    );
                 }
             }
         }
@@ -1938,28 +2182,54 @@ impl ExecJobSupervisor {
             record.confirmed_evidence = record.snapshot.evidence.clone();
             record.confirmed_summary = record.snapshot.summary.clone();
         }
-        record.confirmed_terminal = committed && matches!(record.snapshot.state, JobState::Succeeded | JobState::Failed);
-        if record.snapshot.reaped { record.finished.notify_one(); }
+        record.confirmed_terminal = committed
+            && matches!(
+                record.snapshot.state,
+                JobState::Succeeded | JobState::Failed
+            );
+        if record.snapshot.reaped {
+            record.finished.notify_one();
+        }
     }
 
     pub async fn start(&self, mut prepared: PreparedJob) -> Result<JobSnapshot, JobStartError> {
         // Includes authorization, lock waiting and durable admission time.
         let started = now_ms();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(prepared.spec.timeout_ms);
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(prepared.spec.timeout_ms);
         if prepared.host_binding.is_some() && self.inner.host.is_none() {
-            return Err(JobStartError { code: "forbidden".into(), backend_id: prepared.spec.backend_id.clone(), job_id: None,
-                detail: "当前宿主登记的启动描述只能交回同一Core监督器，不能移到无宿主监督器绕过原权限".into(),
-                recoverable_action: "由原宿主原调用入口执行；不重签、回退或重放".into() });
+            return Err(JobStartError {
+                code: "forbidden".into(),
+                backend_id: prepared.spec.backend_id.clone(),
+                job_id: None,
+                detail:
+                    "当前宿主登记的启动描述只能交回同一Core监督器，不能移到无宿主监督器绕过原权限"
+                        .into(),
+                recoverable_action: "由原宿主原调用入口执行；不重签、回退或重放".into(),
+            });
         }
         if let Some(host) = &self.inner.host {
-            let binding = host.source_binding(&prepared).map_err(|detail| JobStartError {
-                code: "forbidden".into(), backend_id: prepared.spec.backend_id.clone(), job_id: None, detail,
-                recoverable_action: "核对活动原会话及证据会话的冻结项目；不回退其他对象".into(),
-            })?;
-            if prepared.source_binding.as_ref().is_some_and(|frozen| frozen != &binding) {
-                return Err(JobStartError { code: "forbidden".into(), backend_id: prepared.spec.backend_id.clone(), job_id: None,
+            let binding = host
+                .source_binding(&prepared)
+                .map_err(|detail| JobStartError {
+                    code: "forbidden".into(),
+                    backend_id: prepared.spec.backend_id.clone(),
+                    job_id: None,
+                    detail,
+                    recoverable_action: "核对活动原会话及证据会话的冻结项目；不回退其他对象".into(),
+                })?;
+            if prepared
+                .source_binding
+                .as_ref()
+                .is_some_and(|frozen| frozen != &binding)
+            {
+                return Err(JobStartError {
+                    code: "forbidden".into(),
+                    backend_id: prepared.spec.backend_id.clone(),
+                    job_id: None,
                     detail: "旧启动描述的原会话/证据绑定已失效，不能重新签给新对象".into(),
-                    recoverable_action: "只读核验原作业；不重放旧启动描述".into() });
+                    recoverable_action: "只读核验原作业；不重放旧启动描述".into(),
+                });
             }
             prepared.source_binding = Some(binding);
         }
@@ -1985,15 +2255,25 @@ impl ExecJobSupervisor {
             });
         }
         let cancellation = if let Some(host) = &self.inner.host {
-            host.authorize(&prepared, false).map_err(|detail| JobStartError {
-                code: "forbidden".into(), backend_id: spec.backend_id.clone(), job_id: None, detail,
-                recoverable_action: "从原会话重新核对当前工具、项目和后端授权；不回退".into(),
-            })?
-        } else { None };
-        let fingerprint = prepared_fingerprint(&prepared, caller.as_ref()).map_err(|detail| JobStartError {
-            code: "invalid_request".into(), backend_id: spec.backend_id.clone(), job_id: None, detail,
-            recoverable_action: "启动摘要无法编码，未创建作业".into(),
-        })?;
+            host.authorize(&prepared, false)
+                .map_err(|detail| JobStartError {
+                    code: "forbidden".into(),
+                    backend_id: spec.backend_id.clone(),
+                    job_id: None,
+                    detail,
+                    recoverable_action: "从原会话重新核对当前工具、项目和后端授权；不回退".into(),
+                })?
+        } else {
+            None
+        };
+        let fingerprint =
+            prepared_fingerprint(&prepared, caller.as_ref()).map_err(|detail| JobStartError {
+                code: "invalid_request".into(),
+                backend_id: spec.backend_id.clone(),
+                job_id: None,
+                detail,
+                recoverable_action: "启动摘要无法编码，未创建作业".into(),
+            })?;
         let job_id = format!("job-{}", new_id());
         let snapshot = JobSnapshot {
             schema_version: EXEC_BACKEND_SCHEMA_VERSION,
@@ -2036,19 +2316,33 @@ impl ExecJobSupervisor {
             };
             match admission {
                 Ok(Some(previous)) => return Ok(previous),
-                Ok(None) => {},
-                Err(detail) => return Err(JobStartError {
-                    code: if detail.starts_with("idempotency_conflict:") { "idempotency_conflict" }
-                        else if detail.starts_with("backend_limit_exceeded:") { "backend_limit_exceeded" }
-                         else if detail.starts_with("invalid_request:") { "invalid_request" }
-                         else if detail.starts_with("backend_source_unavailable:") { "backend_source_unavailable" }
-                         else if detail.starts_with("backend_source_unverified:") { "backend_source_unverified" }
-                         else { "backend_commit_unconfirmed" }.into(),
-                    backend_id: spec.backend_id.clone(),
-                    job_id: (!detail.starts_with("invalid_request:") && !detail.starts_with("backend_source_unavailable:")
-                        && !detail.starts_with("backend_source_unverified:") && !detail.starts_with("backend_limit_exceeded:")).then_some(job_id), detail,
-                    recoverable_action: "只读核验原作业与账本；禁止自动重发或换宿主".into(),
-                }),
+                Ok(None) => {}
+                Err(detail) => {
+                    return Err(JobStartError {
+                        code: if detail.starts_with("idempotency_conflict:") {
+                            "idempotency_conflict"
+                        } else if detail.starts_with("backend_limit_exceeded:") {
+                            "backend_limit_exceeded"
+                        } else if detail.starts_with("invalid_request:") {
+                            "invalid_request"
+                        } else if detail.starts_with("backend_source_unavailable:") {
+                            "backend_source_unavailable"
+                        } else if detail.starts_with("backend_source_unverified:") {
+                            "backend_source_unverified"
+                        } else {
+                            "backend_commit_unconfirmed"
+                        }
+                        .into(),
+                        backend_id: spec.backend_id.clone(),
+                        job_id: (!detail.starts_with("invalid_request:")
+                            && !detail.starts_with("backend_source_unavailable:")
+                            && !detail.starts_with("backend_source_unverified:")
+                            && !detail.starts_with("backend_limit_exceeded:"))
+                        .then_some(job_id),
+                        detail,
+                        recoverable_action: "只读核验原作业与账本；禁止自动重发或换宿主".into(),
+                    })
+                }
             }
         }
         let mut publication = JobPublicationGuard::new(self.inner.ledger.clone(), &job_id);
@@ -2148,9 +2442,13 @@ impl ExecJobSupervisor {
             }
         });
         let mut entry = record.lock().await;
-        if entry.snapshot.state != JobState::Starting || entry.snapshot.cancel_requested || tokio::time::Instant::now() >= deadline {
+        if entry.snapshot.state != JobState::Starting
+            || entry.snapshot.cancel_requested
+            || tokio::time::Instant::now() >= deadline
+        {
             if !entry.launch_started && !entry.snapshot.state.is_terminal() {
-                entry.snapshot.state = JobState::TimedOut; entry.snapshot.reaped = true;
+                entry.snapshot.state = JobState::TimedOut;
+                entry.snapshot.reaped = true;
                 entry.snapshot.cancel_requested = true;
                 entry.snapshot.end_reason = Some(JobEndReason::DeadlineExceeded);
                 self.observe(&mut entry);
@@ -2161,42 +2459,82 @@ impl ExecJobSupervisor {
                 JobState::TimedOut => "backend_deadline_exceeded",
                 _ => "backend_start_refused",
             };
-            return Err(JobStartError { code: code.into(), backend_id: spec.backend_id.clone(), job_id: Some(job_id),
-                detail: "锁等待/耐久准入后原作业已终止或待核验；没有继续调用启动器".into(), recoverable_action: "查询原作业，不自动重放".into() });
+            return Err(JobStartError {
+                code: code.into(),
+                backend_id: spec.backend_id.clone(),
+                job_id: Some(job_id),
+                detail: "锁等待/耐久准入后原作业已终止或待核验；没有继续调用启动器".into(),
+                recoverable_action: "查询原作业，不自动重放".into(),
+            });
         }
         if let Some(host) = &self.inner.host {
             if let Err(detail) = host.authorize(&prepared, true) {
                 entry.snapshot.state = JobState::Failed;
                 entry.snapshot.reaped = true; // The launcher has not been called.
                 entry.snapshot.end_reason = Some(JobEndReason::StartFailed);
-                entry.snapshot.error = Some(crate::tools::redact_str(&detail).chars().take(2000).collect());
+                entry.snapshot.error = Some(
+                    crate::tools::redact_str(&detail)
+                        .chars()
+                        .take(2000)
+                        .collect(),
+                );
                 self.observe(&mut entry);
                 publication.settled = true;
-                return Err(JobStartError { code: "forbidden".into(), backend_id: spec.backend_id.clone(),
-                    job_id: Some(job_id), detail, recoverable_action: "未启动后端；显式核对原会话授权与根预算".into() });
+                return Err(JobStartError {
+                    code: "forbidden".into(),
+                    backend_id: spec.backend_id.clone(),
+                    job_id: Some(job_id),
+                    detail,
+                    recoverable_action: "未启动后端；显式核对原会话授权与根预算".into(),
+                });
             }
         }
         self.observe(&mut entry);
         if entry.snapshot.state == JobState::Unknown {
             publication.settled = true;
             return Err(JobStartError {
-                code: "backend_commit_unconfirmed".into(), backend_id: spec.backend_id.clone(), job_id: Some(job_id),
-                detail: "启动前耐久证据未知，未调用启动器".into(), recoverable_action: "核验原账本，不重发".into(),
+                code: "backend_commit_unconfirmed".into(),
+                backend_id: spec.backend_id.clone(),
+                job_id: Some(job_id),
+                detail: "启动前耐久证据未知，未调用启动器".into(),
+                recoverable_action: "核验原账本，不重发".into(),
             });
         }
         let final_validation = validate_request(&prepared.authority, &prepared.request);
-        let still_authorized = self.inner.host.as_ref().is_none_or(|host| host.still_current(&prepared, caller.as_ref()));
+        let still_authorized = self
+            .inner
+            .host
+            .as_ref()
+            .is_none_or(|host| host.still_current(&prepared, caller.as_ref()));
         // Filesystem authorization and host-lock waiting also consume the
         // original deadline; do not reuse a bound computed before those reads.
-        let bound = self.inner.start_timeout.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        let bound = self
+            .inner
+            .start_timeout
+            .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
         if bound.is_zero() || final_validation.is_err() || !still_authorized {
-            entry.snapshot.state = JobState::Failed; entry.snapshot.reaped = true;
+            entry.snapshot.state = JobState::Failed;
+            entry.snapshot.reaped = true;
             entry.snapshot.end_reason = Some(JobEndReason::StartFailed);
-            let detail = final_validation.err().map(|error| error.detail).unwrap_or_else(|| "耐久证据写入期间截止或原调用授权变化；未调用启动器".into());
-            entry.snapshot.error = Some(crate::tools::redact_str(&detail).chars().take(2000).collect());
-            self.observe(&mut entry); publication.settled = true;
-            return Err(JobStartError { code: "backend_start_refused".into(), backend_id: spec.backend_id.clone(), job_id: Some(job_id),
-                detail, recoverable_action: "核对原请求、截止时间及项目边界；不自动重试".into() });
+            let detail = final_validation
+                .err()
+                .map(|error| error.detail)
+                .unwrap_or_else(|| "耐久证据写入期间截止或原调用授权变化；未调用启动器".into());
+            entry.snapshot.error = Some(
+                crate::tools::redact_str(&detail)
+                    .chars()
+                    .take(2000)
+                    .collect(),
+            );
+            self.observe(&mut entry);
+            publication.settled = true;
+            return Err(JobStartError {
+                code: "backend_start_refused".into(),
+                backend_id: spec.backend_id.clone(),
+                job_id: Some(job_id),
+                detail,
+                recoverable_action: "核对原请求、截止时间及项目边界；不自动重试".into(),
+            });
         }
         entry.launch_started = true;
         let result = tokio::select! {
@@ -2205,7 +2543,9 @@ impl ExecJobSupervisor {
             result = tokio::time::timeout(bound, self.inner.launcher.start(&prepared, &job_id)) => Some(result),
         };
         let failure = match result {
-            Some(Ok(Ok(handle))) if handle.job_id == job_id && handle.backend_id == spec.backend_id => {
+            Some(Ok(Ok(handle)))
+                if handle.job_id == job_id && handle.backend_id == spec.backend_id =>
+            {
                 entry.handle = handle;
                 entry.snapshot.state = JobState::Running;
                 None
@@ -2219,7 +2559,10 @@ impl ExecJobSupervisor {
                 JobEndReason::DeadlineExceeded,
                 "启动超过有界时限，真实远端状态待核验".into(),
             )),
-            None => Some((JobEndReason::CancelRequested, "原轮次已请求停止；部分启动结果待核验".into())),
+            None => Some((
+                JobEndReason::CancelRequested,
+                "原轮次已请求停止；部分启动结果待核验".into(),
+            )),
         };
         if let Some((reason, detail)) = failure {
             mark_unknown(&mut entry.snapshot, reason, &detail);
@@ -2241,10 +2584,23 @@ impl ExecJobSupervisor {
             });
         }
         if tokio::time::Instant::now() >= deadline {
-            mark_unknown(&mut entry.snapshot, JobEndReason::DeadlineExceeded, "启动回执超过原请求截止时间；不交付迟到结果");
+            mark_unknown(
+                &mut entry.snapshot,
+                JobEndReason::DeadlineExceeded,
+                "启动回执超过原请求截止时间；不交付迟到结果",
+            );
             self.cancel_record(&mut entry, true).await;
-        } else if self.inner.host.as_ref().is_some_and(|host| !host.still_current(&prepared, caller.as_ref())) {
-            mark_unknown(&mut entry.snapshot, JobEndReason::CancelRequested, "启动返回时原轮次已停止/结束或工具宿主变化；不交付迟到结果");
+        } else if self
+            .inner
+            .host
+            .as_ref()
+            .is_some_and(|host| !host.still_current(&prepared, caller.as_ref()))
+        {
+            mark_unknown(
+                &mut entry.snapshot,
+                JobEndReason::CancelRequested,
+                "启动返回时原轮次已停止/结束或工具宿主变化；不交付迟到结果",
+            );
             self.cancel_record(&mut entry, false).await;
         }
         self.observe(&mut entry);
@@ -2259,15 +2615,21 @@ impl ExecJobSupervisor {
     pub async fn snapshot(&self, job_id: &str) -> Option<JobSnapshot> {
         if let Some(ledger) = &self.inner.ledger {
             match ledger.snapshot(job_id) {
-                Ok(Some(snapshot)) => return (snapshot.evidence.backend_id == self.inner.launcher.backend_id()).then_some(snapshot),
+                Ok(Some(snapshot)) => {
+                    return (snapshot.evidence.backend_id == self.inner.launcher.backend_id())
+                        .then_some(snapshot)
+                }
                 Ok(None) | Err(_) => {
                     let record = self.record(job_id).ok()?;
-                    let mut entry = record.lock().await; self.refresh_publication_barrier(&mut entry);
+                    let mut entry = record.lock().await;
+                    self.refresh_publication_barrier(&mut entry);
                     return Some(entry.snapshot.clone());
                 }
             }
         }
-        if let Ok(record) = self.record(job_id) { return Some(record.lock().await.snapshot.clone()); }
+        if let Ok(record) = self.record(job_id) {
+            return Some(record.lock().await.snapshot.clone());
+        }
         None
     }
 
@@ -2284,7 +2646,9 @@ impl ExecJobSupervisor {
         for record in records {
             let job_id = record.lock().await.snapshot.job_id.clone();
             // snapshot负责耐久/候选遮罩；不可在拒绝或缺失时回退到旧内存成功。
-            if let Some(snapshot) = self.snapshot(&job_id).await { snapshots.push(snapshot); }
+            if let Some(snapshot) = self.snapshot(&job_id).await {
+                snapshots.push(snapshot);
+            }
         }
         snapshots
     }
@@ -2308,9 +2672,19 @@ impl ExecJobSupervisor {
             return Ok(entry.snapshot.clone());
         }
         let mut publication = JobPublicationGuard::new(self.inner.ledger.clone(), job_id);
-        if self.inner.host.as_ref().is_some_and(|host| !host.still_current(&entry.prepared, entry.caller.as_ref())) {
-            mark_unknown(&mut entry.snapshot, JobEndReason::CancelRequested, "原轮次/宿主授权已变化，后端结果待核验，不交付");
-            self.cancel_record(&mut entry, false).await; publication.settled = true;
+        if self
+            .inner
+            .host
+            .as_ref()
+            .is_some_and(|host| !host.still_current(&entry.prepared, entry.caller.as_ref()))
+        {
+            mark_unknown(
+                &mut entry.snapshot,
+                JobEndReason::CancelRequested,
+                "原轮次/宿主授权已变化，后端结果待核验，不交付",
+            );
+            self.cancel_record(&mut entry, false).await;
+            publication.settled = true;
             return Ok(entry.snapshot.clone());
         }
         if at_ms >= entry.snapshot.deadline_ms || tokio::time::Instant::now() >= entry.deadline {
@@ -2331,12 +2705,23 @@ impl ExecJobSupervisor {
         )
         .await;
         if tokio::time::Instant::now() >= entry.deadline {
-            self.cancel_record(&mut entry, true).await; publication.settled = true;
+            self.cancel_record(&mut entry, true).await;
+            publication.settled = true;
             return Ok(entry.snapshot.clone());
         }
-        if self.inner.host.as_ref().is_some_and(|host| !host.still_current(&entry.prepared, entry.caller.as_ref())) {
-            mark_unknown(&mut entry.snapshot, JobEndReason::CancelRequested, "停止/撤权后状态回执迟到；不把退出码或文件引用交付为成功");
-            self.cancel_record(&mut entry, false).await; publication.settled = true;
+        if self
+            .inner
+            .host
+            .as_ref()
+            .is_some_and(|host| !host.still_current(&entry.prepared, entry.caller.as_ref()))
+        {
+            mark_unknown(
+                &mut entry.snapshot,
+                JobEndReason::CancelRequested,
+                "停止/撤权后状态回执迟到；不把退出码或文件引用交付为成功",
+            );
+            self.cancel_record(&mut entry, false).await;
+            publication.settled = true;
             return Ok(entry.snapshot.clone());
         }
         match observation {
@@ -2370,16 +2755,27 @@ impl ExecJobSupervisor {
     }
 
     async fn cancel_record(&self, entry: &mut JobRecord, timed_out: bool) {
-        let mut publication = JobPublicationGuard::new(self.inner.ledger.clone(), &entry.snapshot.job_id);
+        let mut publication =
+            JobPublicationGuard::new(self.inner.ledger.clone(), &entry.snapshot.job_id);
         let was_unknown = entry.snapshot.state == JobState::Unknown;
         entry.snapshot.cancel_requested = true;
         if !entry.launch_started {
             if !was_unknown {
-                entry.snapshot.state = if timed_out { JobState::TimedOut } else { JobState::Cancelled };
-                entry.snapshot.end_reason = Some(if timed_out { JobEndReason::DeadlineExceeded } else { JobEndReason::CancelRequested });
+                entry.snapshot.state = if timed_out {
+                    JobState::TimedOut
+                } else {
+                    JobState::Cancelled
+                };
+                entry.snapshot.end_reason = Some(if timed_out {
+                    JobEndReason::DeadlineExceeded
+                } else {
+                    JobEndReason::CancelRequested
+                });
             }
             entry.snapshot.reaped = true; // No launcher call, not a remote-stop assertion.
-            self.observe(entry); publication.settled = true; return;
+            self.observe(entry);
+            publication.settled = true;
+            return;
         }
         match tokio::time::timeout(
             self.inner.control_timeout,
@@ -2439,7 +2835,10 @@ impl ExecJobSupervisor {
         for record in records {
             let mut entry = record.lock().await;
             self.refresh_publication_barrier(&mut entry);
-            if entry.cancellation_id == token_id && (!entry.snapshot.state.is_terminal() || entry.snapshot.state == JobState::Unknown) {
+            if entry.cancellation_id == token_id
+                && (!entry.snapshot.state.is_terminal()
+                    || entry.snapshot.state == JobState::Unknown)
+            {
                 self.cancel_record(&mut entry, false).await;
                 results.push(entry.snapshot.clone());
             }
@@ -2460,7 +2859,9 @@ impl ExecJobSupervisor {
             self.cancel_record(&mut entry, false).await;
         }
         if !entry.launch_started {
-            if !entry.snapshot.reaped { self.cancel_record(&mut entry, false).await; }
+            if !entry.snapshot.reaped {
+                self.cancel_record(&mut entry, false).await;
+            }
             publication.settled = true;
             return Ok(entry.snapshot.clone());
         }
@@ -2473,17 +2874,37 @@ impl ExecJobSupervisor {
             Ok(Ok(outcome)) => {
                 entry.snapshot.reaped = true;
                 if tokio::time::Instant::now() >= entry.deadline {
-                    if !entry.confirmed_terminal && !matches!(entry.snapshot.state, JobState::Cancelled | JobState::TimedOut) {
-                        mark_unknown(&mut entry.snapshot, JobEndReason::DeadlineExceeded, "回收回执超过原截止时间；仅记录已回收，不交付迟到成功或产物");
+                    if !entry.confirmed_terminal
+                        && !matches!(
+                            entry.snapshot.state,
+                            JobState::Cancelled | JobState::TimedOut
+                        )
+                    {
+                        mark_unknown(
+                            &mut entry.snapshot,
+                            JobEndReason::DeadlineExceeded,
+                            "回收回执超过原截止时间；仅记录已回收，不交付迟到成功或产物",
+                        );
                     }
-                    self.observe(&mut entry); publication.settled = true;
+                    self.observe(&mut entry);
+                    publication.settled = true;
                     return Ok(entry.snapshot.clone());
                 }
-                if self.inner.host.as_ref().is_some_and(|host| !host.still_current(&entry.prepared, entry.caller.as_ref())) {
+                if self
+                    .inner
+                    .host
+                    .as_ref()
+                    .is_some_and(|host| !host.still_current(&entry.prepared, entry.caller.as_ref()))
+                {
                     if !entry.confirmed_terminal {
-                        mark_unknown(&mut entry.snapshot, JobEndReason::CancelRequested, "回收已确认，但原执行/宿主已失效；不交付迟到成功或产物");
+                        mark_unknown(
+                            &mut entry.snapshot,
+                            JobEndReason::CancelRequested,
+                            "回收已确认，但原执行/宿主已失效；不交付迟到成功或产物",
+                        );
                     }
-                    self.observe(&mut entry); publication.settled = true;
+                    self.observe(&mut entry);
+                    publication.settled = true;
                     return Ok(entry.snapshot.clone());
                 }
                 if accepts_new_terminal_receipt(&entry.snapshot) {
@@ -2512,30 +2933,54 @@ impl ExecJobSupervisor {
     }
 }
 
-fn prepared_fingerprint(prepared: &PreparedJob, caller: Option<&crate::model_routing::ModelCaller>) -> Result<String, String> {
+fn prepared_fingerprint(
+    prepared: &PreparedJob,
+    caller: Option<&crate::model_routing::ModelCaller>,
+) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let authority = &prepared.authority;
-    let bytes = serde_json::to_vec(&(&prepared.spec, &prepared.selection, &prepared.request, &authority.execution,
-        &authority.project_id, &authority.identity, &authority.network, authority.external_effects,
-        caller.map(|caller| (&caller.agent_id, &caller.session_id)), &prepared.source_binding,
-        prepared.host_binding.as_ref().map(|binding| binding.nonce()))).map_err(|_| "后端完整启动/授权摘要无法编码".to_string())?;
+    let bytes = serde_json::to_vec(&(
+        &prepared.spec,
+        &prepared.selection,
+        &prepared.request,
+        &authority.execution,
+        &authority.project_id,
+        &authority.identity,
+        &authority.network,
+        authority.external_effects,
+        caller.map(|caller| (&caller.agent_id, &caller.session_id)),
+        &prepared.source_binding,
+        prepared
+            .host_binding
+            .as_ref()
+            .map(|binding| binding.nonce()),
+    ))
+    .map_err(|_| "后端完整启动/授权摘要无法编码".to_string())?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 /// 纯状态读取断连可由显式原作业查询补充终态；停止/截止/启动或发布未知不能借
 /// 适配器迟到退出0清闩。回收事实另存，不因此取得新成功、日志或产物交付权。
 fn accepts_new_terminal_receipt(snapshot: &JobSnapshot) -> bool {
-    !snapshot.cancel_requested && match snapshot.state {
-        JobState::Starting | JobState::Running | JobState::Succeeded | JobState::Failed => true,
-        JobState::Unknown => snapshot.end_reason == Some(JobEndReason::BackendDisconnected),
-        JobState::Cancelled | JobState::TimedOut => false,
-    }
+    !snapshot.cancel_requested
+        && match snapshot.state {
+            JobState::Starting | JobState::Running | JobState::Succeeded | JobState::Failed => true,
+            JobState::Unknown => snapshot.end_reason == Some(JobEndReason::BackendDisconnected),
+            JobState::Cancelled | JobState::TimedOut => false,
+        }
 }
 
 fn mark_unknown(snapshot: &mut JobSnapshot, reason: JobEndReason, detail: &str) {
     snapshot.state = JobState::Unknown;
-    if !matches!(snapshot.end_reason, Some(JobEndReason::PersistenceUnconfirmed | JobEndReason::InvalidEvidence))
-        && !(reason == JobEndReason::BackendDisconnected && snapshot.end_reason.is_some_and(|original| original != JobEndReason::BackendDisconnected)) {
+    let evidence_unconfirmed = matches!(
+        snapshot.end_reason,
+        Some(JobEndReason::PersistenceUnconfirmed | JobEndReason::InvalidEvidence)
+    );
+    let retains_original_reason = reason == JobEndReason::BackendDisconnected
+        && snapshot
+            .end_reason
+            .is_some_and(|original| original != JobEndReason::BackendDisconnected);
+    if !evidence_unconfirmed && !retains_original_reason {
         snapshot.end_reason = Some(reason);
     }
     snapshot.error = Some(
@@ -2567,13 +3012,13 @@ fn merge_evidence(snapshot: &mut JobSnapshot, artifacts: Vec<String>, logs: Vec<
     for artifact in artifacts {
         let valid = valid_job_path(&artifact)
             && snapshot
-            .evidence
-            .project_root
-            .as_ref()
-            .is_some_and(|project| {
-                path_within_project(Path::new(&artifact), Path::new(project))
-                    && Path::new(&artifact).is_file()
-            });
+                .evidence
+                .project_root
+                .as_ref()
+                .is_some_and(|project| {
+                    path_within_project(Path::new(&artifact), Path::new(project))
+                        && Path::new(&artifact).is_file()
+                });
         if !valid {
             mark_unknown(
                 snapshot,
@@ -2586,7 +3031,11 @@ fn merge_evidence(snapshot: &mut JobSnapshot, artifacts: Vec<String>, logs: Vec<
             snapshot.evidence.artifacts.push(artifact);
         }
     }
-    let used = snapshot.evidence.logs.iter().fold(0usize, |used, log| used.saturating_add(log.len()));
+    let used = snapshot
+        .evidence
+        .logs
+        .iter()
+        .fold(0usize, |used, log| used.saturating_add(log.len()));
     let mut remaining = MAX_JOB_LOG_BYTES.saturating_sub(used);
     for log in logs {
         if remaining == 0 || snapshot.evidence.logs.len() >= MAX_JOB_LOGS {
@@ -2594,7 +3043,9 @@ fn merge_evidence(snapshot: &mut JobSnapshot, artifacts: Vec<String>, logs: Vec<
         }
         let mut log = crate::tools::redact_str(&log);
         let mut end = remaining.min(log.len());
-        while !log.is_char_boundary(end) { end -= 1; }
+        while !log.is_char_boundary(end) {
+            end -= 1;
+        }
         log.truncate(end);
         if !log.is_empty() && !snapshot.evidence.logs.contains(&log) {
             remaining = remaining.saturating_sub(log.len());
@@ -2633,10 +3084,10 @@ impl crate::Core {
     ) -> Result<BackendSelfCheck, BackendSelectionError> {
         let registry = self.execution_backends();
         let original_binding = registry.bindings.get(id).cloned();
-        let mut backend =
-            registry.get(id).cloned().ok_or_else(|| {
-                selection_error(BackendRejectCode::InvalidRequest, "执行后端不存在")
-            })?;
+        let mut backend = registry
+            .get(id)
+            .cloned()
+            .ok_or_else(|| selection_error(BackendRejectCode::InvalidRequest, "执行后端不存在"))?;
         let program = match id {
             "bubblewrap" => Some("bwrap"),
             "container" => Some("docker"),
@@ -2666,7 +3117,9 @@ impl crate::Core {
         };
         if let Some(binding) = original_binding {
             if binding.check_original().is_err() {
-                backend.readiness = BackendReadiness::Unverified { detail: "只读依赖检查期间原宿主登记失效；不采纳新登记替代原检查".into() };
+                backend.readiness = BackendReadiness::Unverified {
+                    detail: "只读依赖检查期间原宿主登记失效；不采纳新登记替代原检查".into(),
+                };
             }
         }
         let ready = backend.ready() && dependency_available != Some(false);
@@ -2717,28 +3170,48 @@ impl crate::Core {
         launcher: Arc<dyn BackendLauncher>,
     ) -> ExecJobSupervisor {
         let core = Arc::downgrade(self);
-        ExecJobSupervisor::new(launcher).with_ledger(self.execution_backend_ledger.clone()).with_host(self).with_publication_observer(Arc::new(move |notice| {
-            let core = core.upgrade().ok_or_else(|| "后端事件宿主已释放".to_owned())?;
-            let payload = serde_json::to_value(notice).map_err(|_| "后端候选通知无法编码".to_owned())?;
-            core.emit_publication_notice(
+        ExecJobSupervisor::new(launcher)
+            .with_ledger(self.execution_backend_ledger.clone())
+            .with_host(self)
+            .with_publication_observer(Arc::new(move |notice| {
+                let core = core
+                    .upgrade()
+                    .ok_or_else(|| "后端事件宿主已释放".to_owned())?;
+                let payload =
+                    serde_json::to_value(notice).map_err(|_| "后端候选通知无法编码".to_owned())?;
+                core.emit_publication_notice(
                     &notice.session_id,
                     "execution.backend.changed",
                     payload,
-                ).map_err(|_| "后端候选事件无法耐久准备；不交付成功".to_owned())
-        }))
+                )
+                .map_err(|_| "后端候选事件无法耐久准备；不交付成功".to_owned())
+            }))
     }
 
     /// 兼容本地只读入口；当前会话和请求项目仍须对照每行的原冻结来源，不能按ID移交历史。
     pub fn execution_backend_jobs(&self, session: &str) -> anyhow::Result<Vec<JobSnapshot>> {
-        let original = self.store.get_session(session).map_err(|_| BackendJobsReadError::SourceUnavailable)?
-            .filter(|original| original.id == session).ok_or(BackendJobsReadError::SourceUnavailable)?;
-        let project = original.workspace.as_deref().ok_or(BackendJobsReadError::SourceUnavailable)?;
+        let original = self
+            .store
+            .get_session(session)
+            .map_err(|_| BackendJobsReadError::SourceUnavailable)?
+            .filter(|original| original.id == session)
+            .ok_or(BackendJobsReadError::SourceUnavailable)?;
+        let project = original
+            .workspace
+            .as_deref()
+            .ok_or(BackendJobsReadError::SourceUnavailable)?;
         self.execution_backend_jobs_in(&original, project)
     }
 
     /// 管理投影不是执行授权：只接受入口捕获的原会话及项目，并在交付前完整复核。
-    pub fn execution_backend_jobs_in(&self, original: &crate::types::Session, project: &str) -> anyhow::Result<Vec<JobSnapshot>> {
-        self.execution_backend_ledger.snapshots_in(original, project).map_err(anyhow::Error::new)
+    pub fn execution_backend_jobs_in(
+        &self,
+        original: &crate::types::Session,
+        project: &str,
+    ) -> anyhow::Result<Vec<JobSnapshot>> {
+        self.execution_backend_ledger
+            .snapshots_in(original, project)
+            .map_err(anyhow::Error::new)
     }
 }
 
@@ -3050,7 +3523,11 @@ mod tests {
         let approved = BackendAuthorization::new(
             req.execution.clone(),
             req.project_id.clone(),
-            IdentityRequest { uid: Some(1001), gid: Some(1001), elevated: false },
+            IdentityRequest {
+                uid: Some(1001),
+                gid: Some(1001),
+                elevated: false,
+            },
         )
         .expect("服务端授权");
 
@@ -3058,8 +3535,14 @@ mod tests {
         let error = registry.select(&approved, &req).unwrap_err();
         assert_eq!(error.code, BackendRejectCode::PrivilegedIdentity);
 
-        req.identity = IdentityRequest { uid: Some(1001), gid: Some(1001), elevated: false };
-        let selected = registry.select(&approved, &req).expect("明确批准身份可选择");
+        req.identity = IdentityRequest {
+            uid: Some(1001),
+            gid: Some(1001),
+            elevated: false,
+        };
+        let selected = registry
+            .select(&approved, &req)
+            .expect("明确批准身份可选择");
         assert_eq!(selected.identity.uid, Some(1001));
         assert_eq!(selected.identity.gid, Some(1001));
     }
@@ -3127,22 +3610,34 @@ mod tests {
     fn 注册后端拒绝自相矛盾的能力声明() {
         let mut registry = ExecutionBackendRegistry::new();
         let mut allowlisted = ExecutionBackendRegistry::builtin(false, false, false)
-            .get("remote").expect("内置远端").clone();
+            .get("remote")
+            .expect("内置远端")
+            .clone();
         allowlisted.capabilities.network.mode = NetworkMode::Allowlisted;
         assert!(registry.register(allowlisted).is_err());
 
         let mut host_list = ExecutionBackendRegistry::builtin(false, false, false)
-            .get("remote").expect("内置远端").clone();
-        host_list.capabilities.network.hosts.insert("example.test".into());
+            .get("remote")
+            .expect("内置远端")
+            .clone();
+        host_list
+            .capabilities
+            .network
+            .hosts
+            .insert("example.test".into());
         assert!(registry.register(host_list).is_err());
 
         let mut browser = ExecutionBackendRegistry::builtin(false, false, false)
-            .get("remote").expect("内置远端").clone();
+            .get("remote")
+            .expect("内置远端")
+            .clone();
         browser.capabilities.browser = BrowserCapability::Verified;
         assert!(registry.register(browser).is_err());
 
         let mut socket = ExecutionBackendRegistry::builtin(false, false, false)
-            .get("remote").expect("内置远端").clone();
+            .get("remote")
+            .expect("内置远端")
+            .clone();
         socket.capabilities.mounts.docker_socket = true;
         assert!(registry.register(socket).is_err());
     }
@@ -3150,17 +3645,30 @@ mod tests {
     #[test]
     fn 选择阶段拒绝账本无法接纳的父执行和项目身份() {
         let registry = ExecutionBackendRegistry::builtin(true, false, false);
-        for fault in ["self-parent", "blank-parent", "long-parent", "project-space", "project-control", "project-long"] {
+        for fault in [
+            "self-parent",
+            "blank-parent",
+            "long-parent",
+            "project-space",
+            "project-control",
+            "project-long",
+        ] {
             let mut req = request(context(&["terminal"], false, None));
             match fault {
-                "self-parent" => req.execution.parent_execution_id = Some(req.execution.execution_id.clone()),
+                "self-parent" => {
+                    req.execution.parent_execution_id = Some(req.execution.execution_id.clone())
+                }
                 "blank-parent" => req.execution.parent_execution_id = Some(" ".into()),
                 "long-parent" => req.execution.parent_execution_id = Some("p".repeat(257)),
                 "project-space" => req.project_id = Some("project name".into()),
                 "project-control" => req.project_id = Some("project\u{85}".into()),
                 _ => req.project_id = Some("p".repeat(257)),
             }
-            assert_eq!(select(&registry, &req).unwrap_err().code, BackendRejectCode::InvalidExecution, "{fault}");
+            assert_eq!(
+                select(&registry, &req).unwrap_err().code,
+                BackendRejectCode::InvalidExecution,
+                "{fault}"
+            );
         }
         let mut req = request(context(&["terminal"], false, None));
         req.required_backend = Some("bubblewrap".into());
@@ -3170,7 +3678,10 @@ mod tests {
         req.execution.evidence_session_id = "v".repeat(256);
         req.execution.session_id = "s".repeat(256);
         req.project_id = Some("p".repeat(256));
-        assert!(select(&registry, &req).is_ok(), "合法256字节归属不能被旧128字节边界误拒");
+        assert!(
+            select(&registry, &req).is_ok(),
+            "合法256字节归属不能被旧128字节边界误拒"
+        );
     }
 
     #[test]
@@ -3674,49 +4185,117 @@ mod tests {
 
     #[tokio::test]
     async fn 生命周期_取消失败后迟到退出零与回收不能重签成功或日志() {
-        let launcher = FakeLauncher::new(BackendJobPoll::Running, true,
-            Ok(JobOutcome { code: Some(0), artifacts: vec![], logs: vec!["late-reap-success".into()] }));
+        let launcher = FakeLauncher::new(
+            BackendJobPoll::Running,
+            true,
+            Ok(JobOutcome {
+                code: Some(0),
+                artifacts: vec![],
+                logs: vec!["late-reap-success".into()],
+            }),
+        );
         let supervisor = ExecJobSupervisor::new(launcher.clone());
-        let started = supervisor.start(job_spec(JobOperation::Write, 60_000)).await.unwrap();
+        let started = supervisor
+            .start(job_spec(JobOperation::Write, 60_000))
+            .await
+            .unwrap();
         let unknown = supervisor.cancel(&started.job_id).await.unwrap();
-        assert_eq!(unknown.state, JobState::Unknown); assert_eq!(unknown.end_reason, Some(JobEndReason::CancelFailed));
-        *launcher.poll.lock().unwrap() = BackendJobPoll::Exited { code: 0, artifacts: vec![], logs: vec!["late-poll-success".into()] };
+        assert_eq!(unknown.state, JobState::Unknown);
+        assert_eq!(unknown.end_reason, Some(JobEndReason::CancelFailed));
+        *launcher.poll.lock().unwrap() = BackendJobPoll::Exited {
+            code: 0,
+            artifacts: vec![],
+            logs: vec!["late-poll-success".into()],
+        };
         let polled = supervisor.poll(&started.job_id).await.unwrap();
-        assert_eq!(polled.state, JobState::Unknown); assert_eq!(polled.end_reason, Some(JobEndReason::CancelFailed));
+        assert_eq!(polled.state, JobState::Unknown);
+        assert_eq!(polled.end_reason, Some(JobEndReason::CancelFailed));
         assert!(polled.evidence.logs.is_empty());
         let reaped = supervisor.reap(&started.job_id).await.unwrap();
-        assert_eq!(reaped.state, JobState::Unknown); assert!(reaped.reaped); assert!(reaped.evidence.logs.is_empty());
+        assert_eq!(reaped.state, JobState::Unknown);
+        assert!(reaped.reaped);
+        assert!(reaped.evidence.logs.is_empty());
         assert_eq!(launcher.starts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn 生命周期_回收失败后再断连与迟到成功不能清原未知原因() {
-        let launcher = FakeLauncher::new(BackendJobPoll::Disconnected { detail: "first status lost".into() }, false, Err("original reap lost".into()));
+        let launcher = FakeLauncher::new(
+            BackendJobPoll::Disconnected {
+                detail: "first status lost".into(),
+            },
+            false,
+            Err("original reap lost".into()),
+        );
         let supervisor = ExecJobSupervisor::new(launcher.clone());
-        let started = supervisor.start(job_spec(JobOperation::Write, 60_000)).await.unwrap();
-        assert_eq!(supervisor.poll(&started.job_id).await.unwrap().end_reason, Some(JobEndReason::BackendDisconnected));
-        assert_eq!(supervisor.reap(&started.job_id).await.unwrap().end_reason, Some(JobEndReason::ReapFailed));
-        assert_eq!(supervisor.poll(&started.job_id).await.unwrap().end_reason, Some(JobEndReason::ReapFailed));
-        *launcher.poll.lock().unwrap() = BackendJobPoll::Exited { code: 0, artifacts: vec![], logs: vec!["not-new-evidence".into()] };
+        let started = supervisor
+            .start(job_spec(JobOperation::Write, 60_000))
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor.poll(&started.job_id).await.unwrap().end_reason,
+            Some(JobEndReason::BackendDisconnected)
+        );
+        assert_eq!(
+            supervisor.reap(&started.job_id).await.unwrap().end_reason,
+            Some(JobEndReason::ReapFailed)
+        );
+        assert_eq!(
+            supervisor.poll(&started.job_id).await.unwrap().end_reason,
+            Some(JobEndReason::ReapFailed)
+        );
+        *launcher.poll.lock().unwrap() = BackendJobPoll::Exited {
+            code: 0,
+            artifacts: vec![],
+            logs: vec!["not-new-evidence".into()],
+        };
         let late = supervisor.poll(&started.job_id).await.unwrap();
-        assert_eq!(late.state, JobState::Unknown); assert_eq!(late.end_reason, Some(JobEndReason::ReapFailed));
+        assert_eq!(late.state, JobState::Unknown);
+        assert_eq!(late.end_reason, Some(JobEndReason::ReapFailed));
         assert!(late.evidence.logs.is_empty());
-        *launcher.reap.lock().unwrap() = Ok(JobOutcome { code: Some(0), artifacts: vec![], logs: vec!["not-new-reap-evidence".into()] });
+        *launcher.reap.lock().unwrap() = Ok(JobOutcome {
+            code: Some(0),
+            artifacts: vec![],
+            logs: vec!["not-new-reap-evidence".into()],
+        });
         let reaped = supervisor.reap(&started.job_id).await.unwrap();
-        assert_eq!(reaped.state, JobState::Unknown); assert!(reaped.reaped); assert!(reaped.evidence.logs.is_empty());
+        assert_eq!(reaped.state, JobState::Unknown);
+        assert!(reaped.reaped);
+        assert!(reaped.evidence.logs.is_empty());
     }
 
     #[tokio::test]
     async fn 生命周期_纯查询断连仍可显式核原终态_但不重新启动() {
-        let launcher = FakeLauncher::new(BackendJobPoll::Disconnected { detail: "status-only disconnect".into() }, false,
-            Ok(JobOutcome { code: Some(0), artifacts: vec![], logs: vec![] }));
+        let launcher = FakeLauncher::new(
+            BackendJobPoll::Disconnected {
+                detail: "status-only disconnect".into(),
+            },
+            false,
+            Ok(JobOutcome {
+                code: Some(0),
+                artifacts: vec![],
+                logs: vec![],
+            }),
+        );
         let supervisor = ExecJobSupervisor::new(launcher.clone());
-        let started = supervisor.start(job_spec(JobOperation::Read, 60_000)).await.unwrap();
-        assert_eq!(supervisor.poll(&started.job_id).await.unwrap().state, JobState::Unknown);
-        *launcher.poll.lock().unwrap() = BackendJobPoll::Exited { code: 0, artifacts: vec![], logs: vec!["original-status-receipt".into()] };
+        let started = supervisor
+            .start(job_spec(JobOperation::Read, 60_000))
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor.poll(&started.job_id).await.unwrap().state,
+            JobState::Unknown
+        );
+        *launcher.poll.lock().unwrap() = BackendJobPoll::Exited {
+            code: 0,
+            artifacts: vec![],
+            logs: vec!["original-status-receipt".into()],
+        };
         let verified = supervisor.poll(&started.job_id).await.unwrap();
-        assert_eq!(verified.state, JobState::Succeeded); assert_eq!(verified.evidence.logs, vec!["original-status-receipt"]);
-        assert_eq!(launcher.starts.load(Ordering::SeqCst), 1); supervisor.reap(&started.job_id).await.unwrap();
+        assert_eq!(verified.state, JobState::Succeeded);
+        assert_eq!(verified.evidence.logs, vec!["original-status-receipt"]);
+        assert_eq!(launcher.starts.load(Ordering::SeqCst), 1);
+        supervisor.reap(&started.job_id).await.unwrap();
     }
 
     #[tokio::test]
@@ -3875,9 +4454,16 @@ mod tests {
         let second = ExecJobSupervisor::new(launcher.clone()).with_ledger(ledger);
         let job = job_spec(JobOperation::Write, 60_000);
         let started = first.start(job.clone()).await.unwrap();
-        assert_eq!(second.start(job.clone()).await.unwrap().job_id, started.job_id);
-        let mut changed = job.spec.clone(); changed.command.push("different".into());
-        assert_eq!(second.start(prepare(changed)).await.unwrap_err().code, "idempotency_conflict");
+        assert_eq!(
+            second.start(job.clone()).await.unwrap().job_id,
+            started.job_id
+        );
+        let mut changed = job.spec.clone();
+        changed.command.push("different".into());
+        assert_eq!(
+            second.start(prepare(changed)).await.unwrap_err().code,
+            "idempotency_conflict"
+        );
         assert_eq!(launcher.starts.load(Ordering::SeqCst), 1);
         first.cancel(&started.job_id).await.unwrap();
         first.reap(&started.job_id).await.unwrap();
@@ -3892,7 +4478,14 @@ mod tests {
         let blocked = Arc::new(ledger::BackendJobLedger::open(store));
         let launcher = running();
         let supervisor = ExecJobSupervisor::new(launcher.clone()).with_ledger(blocked);
-        assert_eq!(supervisor.start(job_spec(JobOperation::Write, 1000)).await.unwrap_err().code, "backend_commit_unconfirmed");
+        assert_eq!(
+            supervisor
+                .start(job_spec(JobOperation::Write, 1000))
+                .await
+                .unwrap_err()
+                .code,
+            "backend_commit_unconfirmed"
+        );
         assert_eq!(launcher.starts.load(Ordering::SeqCst), 0);
         assert!(owner.snapshots("sess-exec").unwrap().is_empty());
     }
@@ -3904,17 +4497,32 @@ mod tests {
         let store = Arc::new(crate::store::Store::open(&temp.0).unwrap());
         let ledger = Arc::new(ledger::BackendJobLedger::open(store));
         let inner = running();
-        let launcher = Arc::new(FaultLauncher { inner: inner.clone(), fault: Fault::Start });
+        let launcher = Arc::new(FaultLauncher {
+            inner: inner.clone(),
+            fault: Fault::Start,
+        });
         let supervisor = ExecJobSupervisor::new(launcher).with_ledger(ledger.clone());
         let start = supervisor.start(job_spec(JobOperation::Write, 60_000));
-        assert!(tokio::time::timeout(Duration::from_millis(10), start).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(10), start)
+            .await
+            .is_err());
         let preserved = ledger.snapshots("sess-exec").unwrap();
         assert_eq!(preserved.len(), 1);
         assert_eq!(preserved[0].state, JobState::Unknown);
         assert_eq!(preserved[0].attempts, 1);
-        assert_eq!(supervisor.start(job_spec(JobOperation::Read, 60_000)).await.unwrap_err().code, "backend_commit_unconfirmed");
+        assert_eq!(
+            supervisor
+                .start(job_spec(JobOperation::Read, 60_000))
+                .await
+                .unwrap_err()
+                .code,
+            "backend_commit_unconfirmed"
+        );
         supervisor.cancel(&preserved[0].job_id).await.unwrap();
-        assert_eq!(supervisor.reap(&preserved[0].job_id).await.unwrap().state, JobState::Unknown);
+        assert_eq!(
+            supervisor.reap(&preserved[0].job_id).await.unwrap().state,
+            JobState::Unknown
+        );
         assert_eq!(inner.starts.load(Ordering::SeqCst), 1);
     }
 
@@ -3926,7 +4534,10 @@ mod tests {
         let ledger = Arc::new(ledger::BackendJobLedger::open(store.clone()));
         let launcher = running();
         let supervisor = ExecJobSupervisor::new(launcher.clone()).with_ledger(ledger.clone());
-        let started = supervisor.start(job_spec(JobOperation::Write, 60_000)).await.unwrap();
+        let started = supervisor
+            .start(job_spec(JobOperation::Write, 60_000))
+            .await
+            .unwrap();
         ledger.abandon(&started.job_id);
         supervisor.cancel(&started.job_id).await.unwrap();
         supervisor.reap(&started.job_id).await.unwrap();
@@ -3935,9 +4546,18 @@ mod tests {
         drop(ledger);
         let reopened = Arc::new(ledger::BackendJobLedger::open(store));
         assert!(reopened.snapshots("other-session").unwrap().is_empty());
-        assert_eq!(reopened.snapshots("sess-exec").unwrap()[0].state, JobState::Unknown);
+        assert_eq!(
+            reopened.snapshots("sess-exec").unwrap()[0].state,
+            JobState::Unknown
+        );
         let next = ExecJobSupervisor::new(launcher.clone()).with_ledger(reopened);
-        assert_eq!(next.start(job_spec(JobOperation::Write, 60_000)).await.unwrap_err().code, "backend_commit_unconfirmed");
+        assert_eq!(
+            next.start(job_spec(JobOperation::Write, 60_000))
+                .await
+                .unwrap_err()
+                .code,
+            "backend_commit_unconfirmed"
+        );
         assert_eq!(launcher.starts.load(Ordering::SeqCst), 1);
     }
 
@@ -3952,7 +4572,14 @@ mod tests {
         assert!(ledger.snapshots("sess-exec").is_err());
         let launcher = running();
         let supervisor = ExecJobSupervisor::new(launcher.clone()).with_ledger(ledger);
-        assert_eq!(supervisor.start(job_spec(JobOperation::Write, 1000)).await.unwrap_err().code, "backend_commit_unconfirmed");
+        assert_eq!(
+            supervisor
+                .start(job_spec(JobOperation::Write, 1000))
+                .await
+                .unwrap_err()
+                .code,
+            "backend_commit_unconfirmed"
+        );
         assert_eq!(launcher.starts.load(Ordering::SeqCst), 0);
     }
 
@@ -3964,29 +4591,45 @@ mod tests {
         let ledger = Arc::new(ledger::BackendJobLedger::open(store.clone()));
         let launcher = running();
         let supervisor = ExecJobSupervisor::new(launcher.clone()).with_ledger(ledger.clone());
-        let started = supervisor.start(job_spec(JobOperation::Write, 60_000)).await.unwrap();
+        let started = supervisor
+            .start(job_spec(JobOperation::Write, 60_000))
+            .await
+            .unwrap();
         let mut persisted = serde_json::to_value(store.execution_backend_jobs().unwrap()).unwrap();
         persisted["jobs"][&started.job_id]["snapshot"]["state"] = serde_json::json!("succeeded");
         persisted["jobs"][&started.job_id]["snapshot"]["reaped"] = serde_json::json!(true);
         persisted["jobs"][&started.job_id]["snapshot"]["endReason"] = serde_json::Value::Null;
         persisted["jobs"][&started.job_id]["snapshot"]["error"] = serde_json::Value::Null;
-        persisted["jobs"][&started.job_id]["snapshot"]["recoverableAction"] = serde_json::Value::Null;
+        persisted["jobs"][&started.job_id]["snapshot"]["recoverableAction"] =
+            serde_json::Value::Null;
         let persisted: ledger::PersistedJobs = serde_json::from_value(persisted).unwrap();
-        drop(supervisor); drop(ledger);
-        let restart = Temp::new(); let restored = Arc::new(crate::store::Store::open(&restart.0).unwrap());
-        let owner = restored.acquire_service_owner(crate::store::ServiceOwner::ExecutionBackend).unwrap();
-        restored.save_execution_backend_jobs(&persisted).unwrap(); drop(owner);
+        drop(supervisor);
+        drop(ledger);
+        let restart = Temp::new();
+        let restored = Arc::new(crate::store::Store::open(&restart.0).unwrap());
+        let owner = restored
+            .acquire_service_owner(crate::store::ServiceOwner::ExecutionBackend)
+            .unwrap();
+        restored.save_execution_backend_jobs(&persisted).unwrap();
+        drop(owner);
         let reopened = Arc::new(ledger::BackendJobLedger::open(restored));
         assert!(reopened.snapshots("sess-exec").is_err());
         let next = ExecJobSupervisor::new(launcher.clone()).with_ledger(reopened);
-        assert_eq!(next.start(job_spec(JobOperation::Write, 60_000)).await.unwrap_err().code, "backend_commit_unconfirmed");
+        assert_eq!(
+            next.start(job_spec(JobOperation::Write, 60_000))
+                .await
+                .unwrap_err()
+                .code,
+            "backend_commit_unconfirmed"
+        );
         assert_eq!(launcher.starts.load(Ordering::SeqCst), 1);
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn 耐久账本_原目录丢失文件不重建空账本或启动() {
-        let temp = Temp::new(); let store = Arc::new(crate::store::Store::open(&temp.0).unwrap());
+        let temp = Temp::new();
+        let store = Arc::new(crate::store::Store::open(&temp.0).unwrap());
         let ledger = Arc::new(ledger::BackendJobLedger::open(store.clone()));
         assert!(ledger.snapshots("sess-exec").unwrap().is_empty());
         drop(ledger);
@@ -3995,7 +4638,14 @@ mod tests {
         assert!(ledger.snapshots("sess-exec").is_err());
         let launcher = running();
         let supervisor = ExecJobSupervisor::new(launcher.clone()).with_ledger(ledger);
-        assert_eq!(supervisor.start(job_spec(JobOperation::Write, 60_000)).await.unwrap_err().code, "backend_commit_unconfirmed");
+        assert_eq!(
+            supervisor
+                .start(job_spec(JobOperation::Write, 60_000))
+                .await
+                .unwrap_err()
+                .code,
+            "backend_commit_unconfirmed"
+        );
         assert_eq!(launcher.starts.load(Ordering::SeqCst), 0);
         assert!(!temp.0.join("execution_backend/jobs.json").exists());
     }
@@ -4004,12 +4654,26 @@ mod tests {
     #[tokio::test]
     async fn 及时耐久退出在截止后回收不撤销旧证据但不交付新产物() {
         let temp = Temp::new();
-        let ledger = Arc::new(ledger::BackendJobLedger::open(Arc::new(crate::store::Store::open(temp.0.join("data")).unwrap())));
+        let ledger = Arc::new(ledger::BackendJobLedger::open(Arc::new(
+            crate::store::Store::open(temp.0.join("data")).unwrap(),
+        )));
         let timely = temp.0.join("timely.txt").display().to_string();
         let late = temp.0.join("late-cleanup.txt").display().to_string();
-        std::fs::write(&timely, b"timely evidence").unwrap(); std::fs::write(&late, b"late cleanup evidence").unwrap();
-        let launcher = FakeLauncher::new(BackendJobPoll::Exited { code: 0, artifacts: vec![timely.clone()], logs: vec![] },
-            false, Ok(JobOutcome { code: Some(0), artifacts: vec![late], logs: vec![] }));
+        std::fs::write(&timely, b"timely evidence").unwrap();
+        std::fs::write(&late, b"late cleanup evidence").unwrap();
+        let launcher = FakeLauncher::new(
+            BackendJobPoll::Exited {
+                code: 0,
+                artifacts: vec![timely.clone()],
+                logs: vec![],
+            },
+            false,
+            Ok(JobOutcome {
+                code: Some(0),
+                artifacts: vec![late],
+                logs: vec![],
+            }),
+        );
         let supervisor = ExecJobSupervisor::new(launcher).with_ledger(ledger);
         let mut spec = job_spec(JobOperation::Read, 60_000).spec;
         spec.execution.workspace = WorkspaceBoundary::project(temp.0.to_string_lossy());
@@ -4021,28 +4685,54 @@ mod tests {
         let record = supervisor.record(&started.job_id).unwrap();
         record.lock().await.deadline = tokio::time::Instant::now();
         let reaped = supervisor.reap(&started.job_id).await.unwrap();
-        assert!(reaped.reaped); assert_eq!(reaped.state, JobState::Succeeded);
+        assert!(reaped.reaped);
+        assert_eq!(reaped.state, JobState::Succeeded);
         assert_eq!(reaped.evidence, finished.evidence);
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn 耐久Drop屏障覆盖内存中先前完成状态_所有快捷返回保持未知() {
-        let temp = Temp::new(); let store = Arc::new(crate::store::Store::open(&temp.0).unwrap());
+        let temp = Temp::new();
+        let store = Arc::new(crate::store::Store::open(&temp.0).unwrap());
         let ledger = Arc::new(ledger::BackendJobLedger::open(store));
-        let launcher = FakeLauncher::new(BackendJobPoll::Exited { code: 0, artifacts: vec![], logs: vec![] }, false,
-            Ok(JobOutcome { code: Some(0), artifacts: vec![], logs: vec![] }));
+        let launcher = FakeLauncher::new(
+            BackendJobPoll::Exited {
+                code: 0,
+                artifacts: vec![],
+                logs: vec![],
+            },
+            false,
+            Ok(JobOutcome {
+                code: Some(0),
+                artifacts: vec![],
+                logs: vec![],
+            }),
+        );
         let supervisor = ExecJobSupervisor::new(launcher.clone()).with_ledger(ledger.clone());
-        let started = supervisor.start(job_spec(JobOperation::Write, 60_000)).await.unwrap();
-        assert_eq!(supervisor.poll(&started.job_id).await.unwrap().state, JobState::Succeeded);
+        let started = supervisor
+            .start(job_spec(JobOperation::Write, 60_000))
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor.poll(&started.job_id).await.unwrap().state,
+            JobState::Succeeded
+        );
         // Simulate a publication/cleanup future being dropped after a local
         // terminal observation but before full resource reclamation.
         let view = ledger.publication_view(&started.job_id).unwrap();
-        ledger.abandon(&started.job_id); drop(view);
-        for snapshot in [supervisor.poll(&started.job_id).await.unwrap(), supervisor.cancel(&started.job_id).await.unwrap(),
-            supervisor.reap(&started.job_id).await.unwrap()] {
+        ledger.abandon(&started.job_id);
+        drop(view);
+        for snapshot in [
+            supervisor.poll(&started.job_id).await.unwrap(),
+            supervisor.cancel(&started.job_id).await.unwrap(),
+            supervisor.reap(&started.job_id).await.unwrap(),
+        ] {
             assert_eq!(snapshot.state, JobState::Unknown);
-            assert_eq!(snapshot.end_reason, Some(JobEndReason::PersistenceUnconfirmed));
+            assert_eq!(
+                snapshot.end_reason,
+                Some(JobEndReason::PersistenceUnconfirmed)
+            );
         }
         assert_eq!(launcher.starts.load(Ordering::SeqCst), 1);
     }
@@ -4050,30 +4740,69 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn 结果事件同步阻塞也计入原截止_投影不泄漏瞬时成功或新证据() {
-        let temp = Temp::new(); let store = Arc::new(crate::store::Store::open(&temp.0).unwrap());
+        let temp = Temp::new();
+        let store = Arc::new(crate::store::Store::open(&temp.0).unwrap());
         let ledger = Arc::new(ledger::BackendJobLedger::open(store));
-        let events = Arc::new(std::sync::Mutex::new(Vec::new())); let observed = events.clone();
-        let block = Arc::new(std::sync::atomic::AtomicBool::new(false)); let delay = block.clone(); let during = ledger.clone();
-        let launcher = FakeLauncher::new(BackendJobPoll::Exited { code: 0, artifacts: vec![], logs: vec!["unpublished result".into()] }, false,
-            Ok(JobOutcome { code: Some(0), artifacts: vec![], logs: vec![] }));
-        let supervisor = ExecJobSupervisor::new(launcher.clone()).with_ledger(ledger.clone()).with_publication_observer(Arc::new(move |notice| {
-            let payload = serde_json::to_value(notice).unwrap();
-            for field in ["state", "endReason", "evidence", "logs", "artifacts", "summary"] { assert!(payload.get(field).is_none(), "{field}"); }
-            assert_eq!(payload["publicationPrepared"], true); assert_eq!(payload["responseDelivered"], false);
-            observed.lock().unwrap().push(notice.clone());
-            if delay.swap(false, Ordering::SeqCst) {
-                assert!(during.snapshots("sess-exec").unwrap().iter().all(|snapshot| snapshot.state != JobState::Succeeded && snapshot.evidence.logs.is_empty()));
-                std::thread::sleep(Duration::from_millis(30));
-            }
-            Ok(())
-        }));
-        let started = supervisor.start(job_spec(JobOperation::Write, 60_000)).await.unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = events.clone();
+        let block = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let delay = block.clone();
+        let during = ledger.clone();
+        let launcher = FakeLauncher::new(
+            BackendJobPoll::Exited {
+                code: 0,
+                artifacts: vec![],
+                logs: vec!["unpublished result".into()],
+            },
+            false,
+            Ok(JobOutcome {
+                code: Some(0),
+                artifacts: vec![],
+                logs: vec![],
+            }),
+        );
+        let supervisor = ExecJobSupervisor::new(launcher.clone())
+            .with_ledger(ledger.clone())
+            .with_publication_observer(Arc::new(move |notice| {
+                let payload = serde_json::to_value(notice).unwrap();
+                for field in [
+                    "state",
+                    "endReason",
+                    "evidence",
+                    "logs",
+                    "artifacts",
+                    "summary",
+                ] {
+                    assert!(payload.get(field).is_none(), "{field}");
+                }
+                assert_eq!(payload["publicationPrepared"], true);
+                assert_eq!(payload["responseDelivered"], false);
+                observed.lock().unwrap().push(notice.clone());
+                if delay.swap(false, Ordering::SeqCst) {
+                    assert!(during
+                        .snapshots("sess-exec")
+                        .unwrap()
+                        .iter()
+                        .all(|snapshot| snapshot.state != JobState::Succeeded
+                            && snapshot.evidence.logs.is_empty()));
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                Ok(())
+            }));
+        let started = supervisor
+            .start(job_spec(JobOperation::Write, 60_000))
+            .await
+            .unwrap();
         let record = supervisor.record(&started.job_id).unwrap();
         record.lock().await.deadline = tokio::time::Instant::now() + Duration::from_millis(15);
         block.store(true, Ordering::SeqCst);
         let result = supervisor.poll(&started.job_id).await.unwrap();
-        assert_eq!(result.state, JobState::Unknown); assert!(result.evidence.logs.is_empty());
-        assert_eq!(ledger.snapshots("sess-exec").unwrap()[0].state, JobState::Unknown);
+        assert_eq!(result.state, JobState::Unknown);
+        assert!(result.evidence.logs.is_empty());
+        assert_eq!(
+            ledger.snapshots("sess-exec").unwrap()[0].state,
+            JobState::Unknown
+        );
         assert!(events.lock().unwrap().len() >= 2);
         supervisor.reap(&started.job_id).await.unwrap();
         assert_eq!(launcher.starts.load(Ordering::SeqCst), 1);
@@ -4083,49 +4812,107 @@ mod tests {
     #[tokio::test]
     async fn 候选事件失败或账本中途丢失不返回缓存终态_不重启作业() {
         for fault in ["event", "ledger", "lock"] {
-            let temp = Temp::new(); let store = Arc::new(crate::store::Store::open(&temp.0).unwrap());
-            let ledger = Arc::new(ledger::BackendJobLedger::open(store)); let launcher = FakeLauncher::new(
-                BackendJobPoll::Exited { code: 0, artifacts: vec![], logs: vec!["must not leak".into()] }, false,
-                Ok(JobOutcome { code: Some(0), artifacts: vec![], logs: vec![] }));
-            let fail = Arc::new(std::sync::atomic::AtomicBool::new(false)); let failing = fail.clone();
-            let supervisor = ExecJobSupervisor::new(launcher.clone()).with_ledger(ledger.clone()).with_publication_observer(Arc::new(move |_| {
-                if failing.load(Ordering::SeqCst) { Err("隔离候选事件故障".into()) } else { Ok(()) }
-            }));
-            let started = supervisor.start(job_spec(JobOperation::Write, 60_000)).await.unwrap();
-            if fault == "event" { fail.store(true, Ordering::SeqCst); }
-            else {
-                assert_eq!(supervisor.poll(&started.job_id).await.unwrap().state, JobState::Succeeded);
-                std::fs::remove_file(temp.0.join("execution_backend").join(if fault == "lock" { "owner.lock" } else { "jobs.json" })).unwrap();
+            let temp = Temp::new();
+            let store = Arc::new(crate::store::Store::open(&temp.0).unwrap());
+            let ledger = Arc::new(ledger::BackendJobLedger::open(store));
+            let launcher = FakeLauncher::new(
+                BackendJobPoll::Exited {
+                    code: 0,
+                    artifacts: vec![],
+                    logs: vec!["must not leak".into()],
+                },
+                false,
+                Ok(JobOutcome {
+                    code: Some(0),
+                    artifacts: vec![],
+                    logs: vec![],
+                }),
+            );
+            let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let failing = fail.clone();
+            let supervisor = ExecJobSupervisor::new(launcher.clone())
+                .with_ledger(ledger.clone())
+                .with_publication_observer(Arc::new(move |_| {
+                    if failing.load(Ordering::SeqCst) {
+                        Err("隔离候选事件故障".into())
+                    } else {
+                        Ok(())
+                    }
+                }));
+            let started = supervisor
+                .start(job_spec(JobOperation::Write, 60_000))
+                .await
+                .unwrap();
+            if fault == "event" {
+                fail.store(true, Ordering::SeqCst);
+            } else {
+                assert_eq!(
+                    supervisor.poll(&started.job_id).await.unwrap().state,
+                    JobState::Succeeded
+                );
+                std::fs::remove_file(temp.0.join("execution_backend").join(if fault == "lock" {
+                    "owner.lock"
+                } else {
+                    "jobs.json"
+                }))
+                .unwrap();
             }
             let result = supervisor.poll(&started.job_id).await.unwrap();
-            assert_eq!(result.state, JobState::Unknown); assert_eq!(result.end_reason, Some(JobEndReason::PersistenceUnconfirmed));
-            if fault == "event" { assert!(result.evidence.logs.is_empty()); }
-            for snapshot in supervisor.list().await { assert_eq!(snapshot.state, JobState::Unknown); }
-            assert_eq!(supervisor.snapshot(&started.job_id).await.unwrap().state, JobState::Unknown);
+            assert_eq!(result.state, JobState::Unknown);
+            assert_eq!(
+                result.end_reason,
+                Some(JobEndReason::PersistenceUnconfirmed)
+            );
+            if fault == "event" {
+                assert!(result.evidence.logs.is_empty());
+            }
+            for snapshot in supervisor.list().await {
+                assert_eq!(snapshot.state, JobState::Unknown);
+            }
+            assert_eq!(
+                supervisor.snapshot(&started.job_id).await.unwrap().state,
+                JobState::Unknown
+            );
             assert_eq!(launcher.starts.load(Ordering::SeqCst), 1);
-            if fault != "event" { assert!(ledger.snapshots("sess-exec").is_err()); }
+            if fault != "event" {
+                assert!(ledger.snapshots("sess-exec").is_err());
+            }
         }
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn 发布候选在最终复核前被放弃_幂等读取与未知视图不泄漏新证据() {
-        let temp = Temp::new(); let store = Arc::new(crate::store::Store::open(&temp.0).unwrap());
-        let ledger = Arc::new(ledger::BackendJobLedger::open(store)); let launcher = running();
+        let temp = Temp::new();
+        let store = Arc::new(crate::store::Store::open(&temp.0).unwrap());
+        let ledger = Arc::new(ledger::BackendJobLedger::open(store));
+        let launcher = running();
         let supervisor = ExecJobSupervisor::new(launcher.clone()).with_ledger(ledger.clone());
         let prepared = job_spec(JobOperation::Write, 60_000);
         let started = supervisor.start(prepared.clone()).await.unwrap();
-        let mut candidate = started.clone(); candidate.state = JobState::Succeeded; candidate.reaped = true;
-        candidate.end_reason = Some(JobEndReason::Completed); candidate.evidence.logs.push("UNDELIVERED-CANDIDATE".into());
+        let mut candidate = started.clone();
+        candidate.state = JobState::Succeeded;
+        candidate.reaped = true;
+        candidate.end_reason = Some(JobEndReason::Completed);
+        candidate.evidence.logs.push("UNDELIVERED-CANDIDATE".into());
         candidate.summary = "UNDELIVERED-SUMMARY".into();
         let view = ledger.publication_view(&started.job_id).unwrap();
         ledger.publish(&candidate).unwrap();
         let duplicate = supervisor.start(prepared).await.unwrap();
-        assert_eq!(duplicate.state, started.state); assert_eq!(duplicate.evidence, started.evidence);
-        ledger.abandon(&started.job_id); drop(view);
+        assert_eq!(duplicate.state, started.state);
+        assert_eq!(duplicate.evidence, started.evidence);
+        ledger.abandon(&started.job_id);
+        drop(view);
         let unknown = ledger.snapshot(&started.job_id).unwrap().unwrap();
-        assert_eq!(unknown.state, JobState::Unknown); assert_eq!(unknown.end_reason, Some(JobEndReason::PersistenceUnconfirmed));
-        assert_eq!(unknown.evidence, started.evidence, "候选未完成发布，未知屏障只能保留之前确认的证据");
+        assert_eq!(unknown.state, JobState::Unknown);
+        assert_eq!(
+            unknown.end_reason,
+            Some(JobEndReason::PersistenceUnconfirmed)
+        );
+        assert_eq!(
+            unknown.evidence, started.evidence,
+            "候选未完成发布，未知屏障只能保留之前确认的证据"
+        );
         assert_eq!(unknown.summary, started.summary);
         assert_eq!(launcher.starts.load(Ordering::SeqCst), 1);
     }
@@ -4134,29 +4921,53 @@ mod tests {
     #[tokio::test]
     async fn 耐久候选未最终确认时崩溃重开仍未知_已确认终态才可恢复读取() {
         for confirm in [false, true] {
-            let temp = Temp::new(); let store = Arc::new(crate::store::Store::open(&temp.0).unwrap());
-            let ledger = Arc::new(ledger::BackendJobLedger::open(store.clone())); let launcher = running();
+            let temp = Temp::new();
+            let store = Arc::new(crate::store::Store::open(&temp.0).unwrap());
+            let ledger = Arc::new(ledger::BackendJobLedger::open(store.clone()));
+            let launcher = running();
             let supervisor = ExecJobSupervisor::new(launcher.clone()).with_ledger(ledger.clone());
-            let started = supervisor.start(job_spec(JobOperation::Write, 60_000)).await.unwrap();
-            let mut candidate = started.clone(); candidate.state = JobState::Succeeded; candidate.reaped = true;
-            candidate.end_reason = Some(JobEndReason::Completed); candidate.summary = "candidate-summary".into();
+            let started = supervisor
+                .start(job_spec(JobOperation::Write, 60_000))
+                .await
+                .unwrap();
+            let mut candidate = started.clone();
+            candidate.state = JobState::Succeeded;
+            candidate.reaped = true;
+            candidate.end_reason = Some(JobEndReason::Completed);
+            candidate.summary = "candidate-summary".into();
             candidate.evidence.logs.push("candidate-log".into());
-            let mut view = ledger.publication_view(&started.job_id).unwrap(); ledger.publish(&candidate).unwrap();
+            let mut view = ledger.publication_view(&started.job_id).unwrap();
+            ledger.publish(&candidate).unwrap();
             assert_eq!(ledger.snapshot(&started.job_id).unwrap().unwrap(), started);
-            if confirm { view.confirm(&candidate).unwrap(); }
+            if confirm {
+                view.confirm(&candidate).unwrap();
+            }
             // 在guard补写前截取磁盘阶段，模拟真正崩溃而不是正常Drop清理后的重开。
-            let persisted = store.execution_backend_jobs().unwrap(); drop(view);
-            let restart = Temp::new(); let restored = Arc::new(crate::store::Store::open(&restart.0).unwrap());
-            let owner = restored.acquire_service_owner(crate::store::ServiceOwner::ExecutionBackend).unwrap();
-            restored.save_execution_backend_jobs(&persisted).unwrap(); drop(owner);
+            let persisted = store.execution_backend_jobs().unwrap();
+            drop(view);
+            let restart = Temp::new();
+            let restored = Arc::new(crate::store::Store::open(&restart.0).unwrap());
+            let owner = restored
+                .acquire_service_owner(crate::store::ServiceOwner::ExecutionBackend)
+                .unwrap();
+            restored.save_execution_backend_jobs(&persisted).unwrap();
+            drop(owner);
             let reopened = ledger::BackendJobLedger::open(restored);
             let shown = reopened.snapshot(&started.job_id).unwrap().unwrap();
-            if confirm { assert_eq!(shown, candidate); }
-            else {
-                assert_eq!(shown.state, JobState::Unknown); assert_eq!(shown.end_reason, Some(JobEndReason::PersistenceUnconfirmed));
-                assert_eq!(shown.evidence, started.evidence); assert_eq!(shown.summary, started.summary);
-                let mut next = started.clone(); next.job_id = "different-job".into(); next.operation_id = "different-operation".into();
-                assert!(reopened.admit(&next, &"b".repeat(64)).is_err(), "重开不清除未确认发布屏障");
+            if confirm {
+                assert_eq!(shown, candidate);
+            } else {
+                assert_eq!(shown.state, JobState::Unknown);
+                assert_eq!(shown.end_reason, Some(JobEndReason::PersistenceUnconfirmed));
+                assert_eq!(shown.evidence, started.evidence);
+                assert_eq!(shown.summary, started.summary);
+                let mut next = started.clone();
+                next.job_id = "different-job".into();
+                next.operation_id = "different-operation".into();
+                assert!(
+                    reopened.admit(&next, &"b".repeat(64)).is_err(),
+                    "重开不清除未确认发布屏障"
+                );
             }
             assert_eq!(launcher.starts.load(Ordering::SeqCst), 1);
         }
@@ -4165,54 +4976,127 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn 后端宿主绑定摘要不随普通输入变化_归档退役和证据改绑均使原绑定失效() {
-        let temp = Temp::new(); std::fs::create_dir_all(temp.0.join("workspace")).unwrap();
+        let temp = Temp::new();
+        std::fs::create_dir_all(temp.0.join("workspace")).unwrap();
         let mut cfg = crate::config::ExmConfig::load(&temp.0);
-        cfg.use_mock = true; cfg.memory_enabled = false; cfg.mcp_servers.clear(); cfg.nexus.links.clear(); cfg.nexus.devices.clear();
-        cfg.data_dir = temp.0.join("data"); cfg.workspace_root = temp.0.join("workspace"); cfg.agents_dir = temp.0.join("registry");
+        cfg.use_mock = true;
+        cfg.memory_enabled = false;
+        cfg.mcp_servers.clear();
+        cfg.nexus.links.clear();
+        cfg.nexus.devices.clear();
+        cfg.data_dir = temp.0.join("data");
+        cfg.workspace_root = temp.0.join("workspace");
+        cfg.agents_dir = temp.0.join("registry");
         cfg.memory_md_path = temp.0.join("workspace/MEMORY.md");
         let core = Arc::new(crate::Core::with_config(cfg).unwrap());
-        let root = core.create_session_for_target_in("original backend source", &core.registry.active_scope(),
-            Some(temp.0.join("workspace").canonicalize().unwrap().display().to_string())).unwrap();
-        let child = core.store.create_child_session(&root.id, "original evidence").unwrap();
-        let host = CoreJobHost { core: Arc::downgrade(&core), tools: Arc::downgrade(&core.orchestrator().tools), registration: None };
+        let root = core
+            .create_session_for_target_in(
+                "original backend source",
+                &core.registry.active_scope(),
+                Some(
+                    temp.0
+                        .join("workspace")
+                        .canonicalize()
+                        .unwrap()
+                        .display()
+                        .to_string(),
+                ),
+            )
+            .unwrap();
+        let child = core
+            .store
+            .create_child_session(&root.id, "original evidence")
+            .unwrap();
+        let host = CoreJobHost {
+            core: Arc::downgrade(&core),
+            tools: Arc::downgrade(&core.orchestrator().tools),
+            registration: None,
+        };
         let mut prepared = job_spec(JobOperation::Read, 60_000);
-        prepared.spec.execution.session_id = root.id.clone(); prepared.spec.execution.evidence_session_id = child.id.clone();
-        prepared.spec.execution.workspace = WorkspaceBoundary::project(root.workspace.as_deref().unwrap());
-        let original = host.source_binding(&prepared).unwrap(); prepared.source_binding = Some(original.clone());
-        core.store.add_message(&root.id, crate::types::MessageRole::User, None,
-            vec![crate::types::Statement::new(crate::types::SpeechTag::要求, "Ordinary steering must not interrupt an active backend.")]).unwrap();
-        core.store.update_session_title(&root.id, "presentation-only rename").unwrap();
+        prepared.spec.execution.session_id = root.id.clone();
+        prepared.spec.execution.evidence_session_id = child.id.clone();
+        prepared.spec.execution.workspace =
+            WorkspaceBoundary::project(root.workspace.as_deref().unwrap());
+        let original = host.source_binding(&prepared).unwrap();
+        prepared.source_binding = Some(original.clone());
+        core.store
+            .add_message(
+                &root.id,
+                crate::types::MessageRole::User,
+                None,
+                vec![crate::types::Statement::new(
+                    crate::types::SpeechTag::要求,
+                    "Ordinary steering must not interrupt an active backend.",
+                )],
+            )
+            .unwrap();
+        core.store
+            .update_session_title(&root.id, "presentation-only rename")
+            .unwrap();
         assert_eq!(host.source_binding(&prepared).unwrap(), original);
-        let mut changed = child.clone(); changed.memory_partition = Some("different-private-scope".into());
-        core.store.insert_session(&changed).unwrap(); assert_ne!(host.source_binding(&prepared).unwrap(), original);
-        changed.parent_session = Some("different-root".into()); core.store.insert_session(&changed).unwrap();
+        let mut changed = child.clone();
+        changed.memory_partition = Some("different-private-scope".into());
+        core.store.insert_session(&changed).unwrap();
+        assert_ne!(host.source_binding(&prepared).unwrap(), original);
+        changed.parent_session = Some("different-root".into());
+        core.store.insert_session(&changed).unwrap();
         assert!(host.source_binding(&prepared).is_err());
-        core.store.insert_session(&child).unwrap(); core.store.set_session_archived(&root.id, true).unwrap();
+        core.store.insert_session(&child).unwrap();
+        core.store.set_session_archived(&root.id, true).unwrap();
         assert!(host.source_binding(&prepared).is_err());
         core.store.set_session_archived(&root.id, false).unwrap();
-        assert_ne!(host.source_binding(&prepared).unwrap(), original, "来源恢复相同字段不复活旧后端owner");
-        crate::media_delivery::sources::retire(&crate::fsdb::FsDb::open(core.store.root()).unwrap(), &root.id).unwrap();
+        assert_ne!(
+            host.source_binding(&prepared).unwrap(),
+            original,
+            "来源恢复相同字段不复活旧后端owner"
+        );
+        crate::media_delivery::sources::retire(
+            &crate::fsdb::FsDb::open(core.store.root()).unwrap(),
+            &root.id,
+        )
+        .unwrap();
         assert!(host.source_binding(&prepared).is_err());
     }
 
-    struct LateLauncher { inner: Arc<FakeLauncher>, phase: u8 }
+    struct LateLauncher {
+        inner: Arc<FakeLauncher>,
+        phase: u8,
+    }
     #[async_trait::async_trait]
     impl BackendLauncher for LateLauncher {
-        fn backend_id(&self) -> &str { "container" }
+        fn backend_id(&self) -> &str {
+            "container"
+        }
         async fn start(&self, job: &PreparedJob, id: &str) -> Result<BackendJobHandle, String> {
             // Deliberately non-yielding: an async timeout alone cannot reject
             // a future that returns Ready only after its wall-clock deadline.
-            if self.phase == 0 { std::thread::sleep(Duration::from_millis(30)); }
+            if self.phase == 0 {
+                std::thread::sleep(Duration::from_millis(30));
+            }
             self.inner.start(job, id).await
         }
         async fn poll(&self, _: &BackendJobHandle) -> BackendJobPoll {
-            if self.phase == 1 { std::thread::sleep(Duration::from_millis(30)); }
-            BackendJobPoll::Exited { code: 0, artifacts: vec![], logs: vec!["LATE-POLL-EVIDENCE".into()] }
+            if self.phase == 1 {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            BackendJobPoll::Exited {
+                code: 0,
+                artifacts: vec![],
+                logs: vec!["LATE-POLL-EVIDENCE".into()],
+            }
         }
-        async fn cancel(&self, handle: &BackendJobHandle) -> Result<(), String> { self.inner.cancel(handle).await }
+        async fn cancel(&self, handle: &BackendJobHandle) -> Result<(), String> {
+            self.inner.cancel(handle).await
+        }
         async fn reap(&self, _: &BackendJobHandle) -> Result<JobOutcome, String> {
-            if self.phase == 2 { std::thread::sleep(Duration::from_millis(30)); }
-            Ok(JobOutcome { code: Some(0), artifacts: vec![], logs: vec!["LATE-REAP-EVIDENCE".into()] })
+            if self.phase == 2 {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Ok(JobOutcome {
+                code: Some(0),
+                artifacts: vec![],
+                logs: vec!["LATE-REAP-EVIDENCE".into()],
+            })
         }
     }
 
@@ -4220,15 +5104,22 @@ mod tests {
     async fn 截止后非让出式启动_轮询_回收回执不能交付迟到成功或新证据() {
         for phase in 0..3 {
             let inner = running();
-            let supervisor = ExecJobSupervisor::new(Arc::new(LateLauncher { inner: inner.clone(), phase }));
-            let started = supervisor.start(job_spec(JobOperation::Write, 15)).await.unwrap();
+            let supervisor = ExecJobSupervisor::new(Arc::new(LateLauncher {
+                inner: inner.clone(),
+                phase,
+            }));
+            let started = supervisor
+                .start(job_spec(JobOperation::Write, 15))
+                .await
+                .unwrap();
             let result = match phase {
                 0 => started,
                 1 => supervisor.poll(&started.job_id).await.unwrap(),
                 _ => supervisor.reap(&started.job_id).await.unwrap(),
             };
             assert_ne!(result.state, JobState::Succeeded);
-            assert!(result.evidence.artifacts.is_empty()); assert!(result.evidence.logs.is_empty());
+            assert!(result.evidence.artifacts.is_empty());
+            assert!(result.evidence.logs.is_empty());
             assert_eq!(inner.starts.load(Ordering::SeqCst), 1);
             assert!(inner.cancels.load(Ordering::SeqCst) >= 1);
         }
@@ -4238,20 +5129,33 @@ mod tests {
     #[tokio::test]
     async fn 内存与耐久幂等都绑定完整请求而不仅是启动命令() {
         for durable in [false, true] {
-            let temp = Temp::new(); let launcher = running();
+            let temp = Temp::new();
+            let launcher = running();
             let mut supervisor = ExecJobSupervisor::new(launcher.clone());
             if durable {
                 let store = Arc::new(crate::store::Store::open(&temp.0).unwrap());
-                supervisor = supervisor.with_ledger(Arc::new(ledger::BackendJobLedger::open(store)));
+                supervisor =
+                    supervisor.with_ledger(Arc::new(ledger::BackendJobLedger::open(store)));
             }
             let prepared = job_spec(JobOperation::Write, 60_000);
             let started = supervisor.start(prepared.clone()).await.unwrap();
-            let mut changed = prepared.clone(); changed.request.preferred = vec!["container".into()];
-            assert_eq!(changed.spec, prepared.spec, "启动命令未变，但完整选择请求变化");
-            assert_eq!(supervisor.start(changed).await.unwrap_err().code, "idempotency_conflict");
-            assert_eq!(supervisor.start(prepared).await.unwrap().job_id, started.job_id);
+            let mut changed = prepared.clone();
+            changed.request.preferred = vec!["container".into()];
+            assert_eq!(
+                changed.spec, prepared.spec,
+                "启动命令未变，但完整选择请求变化"
+            );
+            assert_eq!(
+                supervisor.start(changed).await.unwrap_err().code,
+                "idempotency_conflict"
+            );
+            assert_eq!(
+                supervisor.start(prepared).await.unwrap().job_id,
+                started.job_id
+            );
             assert_eq!(launcher.starts.load(Ordering::SeqCst), 1);
-            supervisor.cancel(&started.job_id).await.unwrap(); supervisor.reap(&started.job_id).await.unwrap();
+            supervisor.cancel(&started.job_id).await.unwrap();
+            supervisor.reap(&started.job_id).await.unwrap();
         }
     }
 }

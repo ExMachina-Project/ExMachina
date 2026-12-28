@@ -97,16 +97,26 @@ pub async fn put_credentials(
         cfg.plugins.credentials.remove(&id);
     }
     if let Err(e) = st.core.apply_config_if_current(&expected, cfg) {
-        if let Some(device) = e.downcast_ref::<exm_core::device::DeviceError>()
-            .filter(|error| error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed) {
+        if let Some(device) = e
+            .downcast_ref::<exm_core::device::DeviceError>()
+            .filter(|error| {
+                error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed
+            })
+        {
             return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok":false,"code":"device_commit_unconfirmed",
                 "requestId":device.request_id,"commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
                 "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"}))).into_response();
         }
         if e.is::<exm_core::ConfigRevisionConflict>() {
-            return (StatusCode::CONFLICT, Json(json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+            return (
+                StatusCode::CONFLICT,
+                Json(
+                    json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
                 "replayAllowed":false,"retryAutomatically":false,
-                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"}))).into_response();
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"}),
+                ),
+            )
+                .into_response();
         }
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -244,16 +254,26 @@ pub async fn put_enabled(
     let mut cfg = (*expected).clone();
     cfg.plugins.state.insert(id.clone(), enabled);
     if let Err(e) = st.core.apply_config_if_current(&expected, cfg) {
-        if let Some(device) = e.downcast_ref::<exm_core::device::DeviceError>()
-            .filter(|error| error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed) {
+        if let Some(device) = e
+            .downcast_ref::<exm_core::device::DeviceError>()
+            .filter(|error| {
+                error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed
+            })
+        {
             return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok":false,"code":"device_commit_unconfirmed",
                 "requestId":device.request_id,"commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
                 "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"}))).into_response();
         }
         if e.is::<exm_core::ConfigRevisionConflict>() {
-            return (StatusCode::CONFLICT, Json(json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+            return (
+                StatusCode::CONFLICT,
+                Json(
+                    json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
                 "replayAllowed":false,"retryAutomatically":false,
-                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"}))).into_response();
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"}),
+                ),
+            )
+                .into_response();
         }
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -319,8 +339,12 @@ pub async fn delete_plugin(
     let mut cfg = (*expected).clone();
     cfg.plugins.state.remove(&id);
     if let Err(err) = st.core.apply_config_if_current(&expected, cfg) {
-        if let Some(device) = err.downcast_ref::<exm_core::device::DeviceError>()
-            .filter(|error| error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed) {
+        if let Some(device) = err
+            .downcast_ref::<exm_core::device::DeviceError>()
+            .filter(|error| {
+                error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed
+            })
+        {
             return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok":false,"code":"device_commit_unconfirmed",
                 "requestId":device.request_id,"removed":removed,"commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
                 "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"}))).into_response();
@@ -413,17 +437,28 @@ pub async fn post_install(
     // process 插件：安装后立即拉起（与网关启动面同口径）
     let out = match st.core.plugin_install(&src, overwrite).await {
         Ok(o) => o,
-        Err(error) if error.downcast_ref::<exm_core::device::DeviceError>().is_some_and(|error|
-            error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed) => {
+        Err(error)
+            if error
+                .downcast_ref::<exm_core::device::DeviceError>()
+                .is_some_and(|error| {
+                    error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed
+                }) =>
+        {
             return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok":false,"code":"device_commit_unconfirmed",
                 "requestId":error.downcast_ref::<exm_core::device::DeviceError>().and_then(|error| error.request_id.as_deref()),
                 "commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
                 "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"}))).into_response();
         }
         Err(error) if error.is::<exm_core::ConfigRevisionConflict>() => {
-            return (StatusCode::CONFLICT, Json(json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+            return (
+                StatusCode::CONFLICT,
+                Json(
+                    json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
                 "replayAllowed":false,"retryAutomatically":false,
-                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"}))).into_response();
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"}),
+                ),
+            )
+                .into_response();
         }
         Err(e) => {
             let msg = e.to_string();

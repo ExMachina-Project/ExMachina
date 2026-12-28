@@ -1,33 +1,35 @@
 import { useEffect, useState } from "react";
-import { Alert, Button, Form, Input, Popconfirm, Select, Spin, Tag, message } from "antd";
+import { Alert, Button, Checkbox, Form, Input, Popconfirm, Spin, Tag, message } from "antd";
 import { ApiOutlined, FileTextOutlined, SmileOutlined, UndoOutlined, UserOutlined } from "@ant-design/icons";
-import { api, type LlmProfile, type ModelRouting, type NexusLink, type PersonaInfo } from "../api";
+import { api, type LlmProfile, type ModelRouting, type NexusLinkMode, type PersonaInfo } from "../api";
 import { initialRouting, routingValidation } from "../modelRouting";
 import { ModelRoutingEditor } from "./ModelRoutingEditor";
+import type { NexusBinding } from "../nexus";
+import { NexusBindingEditor } from "./NexusBindingEditor";
 import { SettingsDialog } from "./SettingsDialog";
 import { useT } from "../i18n/core";
 
 export interface SettingsAgent {
-  identifier: string; name: string; description: string; domain?: string; link?: string | null;
+  identifier: string; name: string; description: string; domain?: string; link?: string | null; linkMode?: NexusLinkMode; tools?: string[];
   modelHint?: string | null; modelRouting?: ModelRouting | null;
 }
 interface Draft {
-  name: string; description: string; domain: string; link: string;
+  name: string; description: string; domain: string; binding: NexusBinding; tools?: string[];
   routing: ModelRouting; prompt: string | null; persona: string | null;
 }
 
 /** Shared by standalone agents, group members, and the primary agent. */
-export function AgentSettingsDialog({ agent, profiles, groupId, groupName, personaProtected = false, initialSection = "general", onClose, onSaved }: {
-  agent: SettingsAgent; profiles: LlmProfile[]; groupId?: string; groupName?: string; personaProtected?: boolean;
+export function AgentSettingsDialog({ agent, profiles, groupId, groupName, peer = false, personaProtected = false, initialSection = "general", onClose, onSaved }: {
+  agent: SettingsAgent; profiles: LlmProfile[]; groupId?: string; groupName?: string; peer?: boolean; personaProtected?: boolean;
   initialSection?: string; onClose: () => void; onSaved: () => void | Promise<void>;
 }) {
   const t = useT();
-  const initial: Draft = { name: agent.name, description: agent.description, domain: agent.domain || "", link: agent.link || "",
+  const initial: Draft = { name: agent.name, description: agent.description, domain: agent.domain || "",
+    binding: { link: agent.link || "", linkMode: agent.linkMode ?? "delegate" }, tools: agent.tools,
     routing: initialRouting(agent.modelRouting, agent.modelHint), prompt: null, persona: null };
   const [draft, setDraft] = useState(initial);
   const [baseline, setBaseline] = useState(initial);
   const [persona, setPersona] = useState<PersonaInfo | null>(null);
-  const [links, setLinks] = useState<NexusLink[]>([]);
   const [loading, setLoading] = useState(true);
   const [readErrors, setReadErrors] = useState({ prompt: "", persona: "" });
   const [saveError, setSaveError] = useState("");
@@ -35,18 +37,21 @@ export function AgentSettingsDialog({ agent, profiles, groupId, groupName, perso
   const [section, setSection] = useState(initialSection);
   const dirty = JSON.stringify(draft) !== JSON.stringify(baseline);
 
+  const bindingChanged = draft.binding.link !== baseline.binding.link
+    || (draft.binding.linkMode ?? "delegate") !== (baseline.binding.linkMode ?? "delegate");
+  const needsSpawn = draft.binding.linkMode === "subagent" && !!baseline.tools?.length && !baseline.tools.includes("spawn");
+
   useEffect(() => {
     let active = true;
     const read = async () => {
-      const [prompt, soul, nexus] = await Promise.allSettled([
+      const [prompt, soul] = await Promise.allSettled([
         groupId ? api.getAgentPrompt(groupId, agent.identifier) : api.getSinglePrompt(agent.identifier),
-        groupId ? api.getPersona(agent.identifier) : api.singlePersona(agent.identifier), api.nexusLinks(),
+        groupId ? api.getPersona(agent.identifier) : api.singlePersona(agent.identifier),
       ]);
       if (!active) return;
       const text = { prompt: prompt.status === "fulfilled" ? prompt.value.prompt : null, persona: soul.status === "fulfilled" ? soul.value.persona : null };
       setDraft((current) => ({ ...current, ...text })); setBaseline((current) => ({ ...current, ...text }));
       if (soul.status === "fulfilled") setPersona(soul.value);
-      if (nexus.status === "fulfilled") setLinks(nexus.value.links);
       setReadErrors({ prompt: prompt.status === "rejected" ? String(prompt.reason) : "", persona: soul.status === "rejected" ? String(soul.reason) : "" });
       setLoading(false);
     };
@@ -57,6 +62,7 @@ export function AgentSettingsDialog({ agent, profiles, groupId, groupName, perso
   const save = async () => {
     if (!draft.name.trim()) { setSection("general"); message.warning(t("singles.f.nameRequired")); return; }
     if (draft.description !== baseline.description && !draft.description.trim()) { setSection("general"); message.warning(t("singles.f.descPh")); return; }
+    if (bindingChanged && needsSpawn && !draft.tools?.includes("spawn")) { setSection("general"); message.warning(t("nexus.spawnRequired")); return; }
     const invalid = routingValidation(draft.routing);
     if (invalid) { setSection("routing"); message.warning(invalid); return; }
     if (draft.prompt !== baseline.prompt && !draft.prompt?.trim()) { setSection("prompt"); message.warning(t("agents.f.promptRequired")); return; }
@@ -64,11 +70,14 @@ export function AgentSettingsDialog({ agent, profiles, groupId, groupName, perso
     try {
       const basic = { ...(draft.name !== baseline.name ? { name: draft.name.trim() } : {}),
         ...(draft.description !== baseline.description ? { description: draft.description.trim() } : {}),
-        ...(draft.domain !== baseline.domain ? { domain: draft.domain } : {}), ...(draft.link !== baseline.link ? { link: draft.link } : {}) };
+        ...(draft.domain !== baseline.domain ? { domain: draft.domain } : {}), ...(bindingChanged ? draft.binding : {}),
+        ...(needsSpawn && draft.tools?.includes("spawn") ? { tools: draft.tools } : {}) };
       if (Object.keys(basic).length) {
-        if (groupId) await api.updateAgent(agent.identifier, basic); else await api.updateSingle(agent.identifier, basic);
-        setBaseline((current) => ({ ...current, ...basic }));
-        setDraft((current) => ({ ...current, ...basic }));
+        if (groupId) await api.updateAgent(agent.identifier, { ...basic, target: groupId });
+        else await api.updateSingle(agent.identifier, basic);
+        const saved = { name: draft.name.trim(), description: draft.description.trim(), domain: draft.domain, binding: draft.binding, tools: draft.tools };
+        setBaseline((current) => ({ ...current, ...saved }));
+        setDraft((current) => ({ ...current, ...saved }));
       }
       if (JSON.stringify(draft.routing) !== JSON.stringify(baseline.routing)) {
         if (groupId) await api.saveMemberRouting(groupId, agent.identifier, draft.routing); else await api.saveSingleRouting(agent.identifier, draft.routing);
@@ -106,12 +115,16 @@ export function AgentSettingsDialog({ agent, profiles, groupId, groupName, perso
         <Form.Item label={t("singles.f.name")} required><Input aria-label={t("singles.f.name")} value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} /></Form.Item>
         <Form.Item label={t("singles.f.desc")}><Input.TextArea aria-label={t("singles.f.desc")} rows={2} value={draft.description} onChange={(event) => setDraft({ ...draft, description: event.target.value })} /></Form.Item>
         <Form.Item label={t("ux.agentDomain")}><Input value={draft.domain} aria-label={t("ux.agentDomain")} onChange={(event) => setDraft({ ...draft, domain: event.target.value })} /></Form.Item>
-        {groupId && <Form.Item label={t("agents.f.link")} extra={t("agents.f.linkExtra")}><Select allowClear aria-label={t("agents.f.link")} value={draft.link || undefined} onChange={(link) => setDraft({ ...draft, link: link || "" })}
-          options={links.map((link) => ({ value: link.id, label: `${link.name} (${link.id})`, disabled: !link.enabled }))} placeholder={t("agents.f.linkPh")} /></Form.Item>}
+        <NexusBindingEditor value={draft.binding} peer={peer} target={groupId ? "editMember" : "editSingle"}
+          onChange={(binding) => setDraft({ ...draft, binding, tools: baseline.tools })} />
+        {needsSpawn && <Form.Item extra={t("nexus.spawnRequired")}>
+          <Checkbox checked={draft.tools?.includes("spawn")} onChange={(event) => setDraft({ ...draft,
+            tools: event.target.checked ? [...(baseline.tools || []), "spawn"] : baseline.tools })}>{t("nexus.allowSpawn")}</Checkbox>
+        </Form.Item>}
         <p className="settings-context-note">{t("singles.renameIdHint", { id: agent.identifier })}</p>
       </> },
       { key: "routing", label: t("ux.modelsAndCapabilities"), description: t("ux.agentModelsDescription"), icon: <ApiOutlined />, content:
-        <fieldset className="settings-edit-fields" disabled={saving}><ModelRoutingEditor value={draft.routing} onChange={(routing) => setDraft({ ...draft, routing })} profiles={profiles} inheritedLabel={t(groupId ? "ux.inheritGroup" : "ux.inheritSystem")} /></fieldset> },
+        <fieldset className="settings-edit-fields" disabled={saving}>{draft.binding.linkMode === "backend" && <Alert type="info" showIcon title={t("nexus.routingNote")} />}<ModelRoutingEditor value={draft.routing} onChange={(routing) => setDraft({ ...draft, routing })} profiles={profiles} inheritedLabel={t(groupId ? "ux.inheritGroup" : "ux.inheritSystem")} /></fieldset> },
       { key: "prompt", label: t("ux.agentPrompt"), description: t("ux.promptDescription"), icon: <FileTextOutlined />, content: <Spin spinning={loading}>
          {readErrors.prompt ? <Alert type="error" title={t("common.loadFailed", { err: readErrors.prompt })} /> : <Input.TextArea aria-label={t("ux.agentPrompt")} rows={12} className="prompt-editor" spellCheck={false} value={draft.prompt || ""} disabled={loading || saving} onChange={(event) => setDraft({ ...draft, prompt: event.target.value })} />}
       </Spin> },

@@ -1,7 +1,8 @@
 //! Nexus agent-link graph and probe APIs.
 
 import { authHeaders, req, serverBase } from "./core";
-import type { NexusLink, NexusProbeResult } from "./core";
+import type { NexusEdge, NexusLink, NexusLinkInput, NexusLinkMode, NexusProbeResult } from "./core";
+import { matchesNexusLink } from "../nexus";
 import { parseDeviceNodes } from "./devices";
 
 export type ConnectionKind = "software" | "external_agent" | "device";
@@ -355,35 +356,68 @@ function remoteLinks(value: unknown): NexusLink[] {
     && !("deviceId" in link) && !("nodeType" in link) && !("grants" in link)) || new Set(value.map((link) => link.id)).size !== value.length) {
     throw new Error("invalid_nexus_links");
   }
-  return value.map(({ id, name, enabled, kind, endpoint, command }) => ({ id, name, enabled, kind,
-    ...(typeof endpoint === "string" ? { endpoint } : {}), ...(typeof command === "string" ? { command } : {}) }));
+  // 只取白名单展示字段，永不把返回的密钥装入表单或草稿快照。
+  return value.map((link) => {
+    const { id, name, enabled, kind, apiKeyConfigured } = link;
+    const result: NexusLink = { id, name, enabled, kind };
+    for (const key of ["endpoint", "command", "cliModel", "cliProfile", "cliEffort", "cliProvider", "cliBaseUrl"] as const) {
+      if (link[key] != null && typeof link[key] !== "string") throw new Error("invalid_nexus_links");
+      if (link[key]) result[key] = link[key];
+    }
+    if (typeof apiKeyConfigured === "boolean") result.apiKeyConfigured = apiKeyConfigured;
+    else if (typeof link.apiKey === "string") result.apiKeyConfigured = !!link.apiKey.trim();
+    return result;
+  });
 }
 
 export const apiNexus = {
-  nexusLinks: async () => ({ links: remoteLinks((await req<{ links: unknown }>("/nexus/links")).links) }),
+  nexusLinks: async () => {
+    const result = await req<{ links: unknown; cliAgentBackend?: unknown }>("/nexus/links");
+    return { links: remoteLinks(result.links), cliAgentBackend: result.cliAgentBackend === true };
+  },
   connectionDirectory,
   mutateConnectionRelation,
   /** 拓扑聚合视图（nexus-topology-admin）：节点（连结体）+ 边（个体绑定） */
 
   nexusGraph: async (workspace?: string) => {
-    const graph = await req<{ nodes: unknown; edges: { agentId: string; agentName: string; linkId: string }[]; deviceNodesAvailable?: unknown; deviceNodes?: unknown }>("/nexus/graph",
+    const graph = await req<{ nodes: unknown; edges: NexusEdge[]; deviceNodesAvailable?: unknown; deviceNodes?: unknown }>("/nexus/graph",
       workspace ? { headers: { "X-Exm-Workspace": encodeURIComponent(workspace) }, redirect: "error" } : undefined);
     const nodes = remoteLinks(graph.nodes).map(({ id, name, enabled, kind }) => ({ id, name, enabled, kind }));
     if (!Array.isArray(graph.edges) || !graph.edges.every((edge) => isObject(edge) && isNonEmptyString(edge.agentId)
-      && typeof edge.agentName === "string" && isNonEmptyString(edge.linkId) && !("deviceId" in edge) && !("nodeType" in edge))) throw new Error("invalid_nexus_edges");
+      && typeof edge.agentName === "string" && isNonEmptyString(edge.linkId) && !("deviceId" in edge) && !("nodeType" in edge)
+      && (edge.target === undefined || (isNonEmptyString(edge.target) && edge.target.trim() === edge.target
+        && (!edge.target.includes(":") || edge.target === "single:" + edge.agentId)))
+      && (edge.linkMode == null || ["delegate", "subagent", "backend"].includes(edge.linkMode)))) throw new Error("invalid_nexus_edges");
     const legacy = !("deviceNodesAvailable" in graph) && !("deviceNodes" in graph);
     return { nodes, edges: graph.edges, deviceNodes: legacy ? undefined : workspace ? parseDeviceNodes(graph) : null };
   },
   /** 连边编辑：bind / unbind（重复边与状态冲突 409，连结体不存在 404） */
 
-  editNexusEdge: (action: "bind" | "unbind", agentId: string, linkId: string) =>
-    req<{ ok: boolean; agentId: string; linkId: string | null }>("/nexus/edges", {
+  editNexusEdge: async (action: "bind" | "unbind", agentId: string, linkId: string, linkMode?: NexusLinkMode, target?: string) => {
+    const result = await req<{ ok: boolean; agentId: string; linkId: string | null; linkMode?: NexusLinkMode; target?: string }>("/nexus/edges", {
       method: "PUT",
-      body: JSON.stringify({ action, agentId, linkId }),
-    }),
+      redirect: "error",
+      body: JSON.stringify({ action, agentId, linkId, linkMode, target }),
+    });
+    if (result?.ok !== true || result.agentId !== agentId || result.linkId !== (action === "unbind" ? null : linkId)
+      || (target !== undefined && result.target !== target)
+      || (linkMode !== undefined && result.linkMode !== (action === "unbind" ? "delegate" : linkMode))) {
+      throw new Error("invalid_nexus_edge_receipt");
+    }
+    return result;
+  },
 
-  saveNexusLink: (body: NexusLink) =>
-    req<{ ok: boolean; link: NexusLink }>("/nexus/links", { method: "POST", body: JSON.stringify(body) }),
+  saveNexusLink: async (body: NexusLinkInput) => {
+    const result = await req<{ ok: boolean; link: unknown }>("/nexus/links", { method: "POST", body: JSON.stringify(body), redirect: "error" })
+      .catch((error: unknown) => {
+        // Error bodies may echo a fragment or escaped copy of a write-only key.
+        if (body.apiKey) throw new Error("nexus_private_save_failed");
+        throw error;
+      });
+    const link = remoteLinks([result?.link])[0];
+    if (result.ok !== true || !matchesNexusLink(body, link)) throw new Error("invalid_nexus_link_receipt");
+    return { ok: true, link };
+  },
 
   deleteNexusLink: (id: string) => req<{ ok: boolean }>(`/nexus/links/${id}`, { method: "DELETE" }),
   /** 连通性测试：地址可达 / 鉴权通过 / 命令存在（秒级，不做任务级执行） */

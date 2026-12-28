@@ -8,6 +8,7 @@
  */
 import React, { useMemo, useState } from "react";
 import { Button, Empty, Popconfirm, Tag } from "antd";
+import type { NexusEdge } from "../api";
 import { useT } from "../i18n/core";
 
 export interface TopoNode {
@@ -16,11 +17,9 @@ export interface TopoNode {
   kind: string;
   enabled: boolean;
 }
-export interface TopoEdge {
-  agentId: string;
-  agentName: string;
-  linkId: string;
-}
+export type TopoEdge = NexusEdge;
+
+const edgeKey = (edge: TopoEdge, index: number) => JSON.stringify([edge.target ?? index, edge.agentId, edge.linkId]);
 
 const W = 640;
 const H = 460;
@@ -41,11 +40,15 @@ export function NexusTopology({
 }: {
   nodes: TopoNode[];
   edges: TopoEdge[];
-  onUnbind: (agentId: string, linkId: string) => void;
+  onUnbind: (edge: TopoEdge) => void;
   busy: boolean;
 }): React.ReactElement {
   const t = useT();
   const [selected, setSelected] = useState<string | null>(null);
+  const identity = (e: TopoEdge) => !e.target ? e.agentId : e.target.startsWith("single:")
+    ? t("nexus.topoSingle", { id: e.agentId }) : t("nexus.topoMember", { group: e.target, id: e.agentId });
+  const agentLabel = (e: TopoEdge) => e.target ? e.agentName + " · " + identity(e) : e.agentName;
+  const ambiguous = (e: TopoEdge) => !e.target && edges.some((other) => other !== e && other.agentId === e.agentId);
 
   // 确定性布局：连结度降序（同度按 id 字典序稳定）
   const ordered = useMemo(() => {
@@ -63,7 +66,7 @@ export function NexusTopology({
 
   // 个体锚点：绑定同一连结体的个体沿「连结体→圆心反向」外侧扇形排布
   const agentPos = useMemo(() => {
-    const m = new Map<string, { x: number; y: number }>();
+    const m = new Map<TopoEdge, { x: number; y: number }>();
     const byLink = new Map<string, TopoEdge[]>();
     for (const e of edges) {
       const list = byLink.get(e.linkId) ?? [];
@@ -74,11 +77,11 @@ export function NexusTopology({
       const np = pos.get(linkId);
       if (!np) continue;
       const base = Math.atan2(np.y - CY, np.x - CX); // 向外方向
-      const spread = Math.min(0.9, 0.35 * (list.length - 1)); // 扇形张角
+      const spread = Math.min(0.9, 0.45 * (list.length - 1)); // 扇形张角
       list.forEach((e, i) => {
-        const off = list.length === 1 ? 0 : base - spread / 2 + (spread * i) / (list.length - 1);
-        const r = R + 72;
-        m.set(e.agentId, { x: CX + r * Math.cos(off), y: CY + r * Math.sin(off) });
+        const off = list.length === 1 ? base : base - spread / 2 + (spread * i) / (list.length - 1);
+        const r = R + 52;
+        m.set(e, { x: CX + r * Math.cos(off), y: CY + r * Math.sin(off) });
       });
     }
     return m;
@@ -99,14 +102,14 @@ export function NexusTopology({
       <div className="nexus-topo-canvas">
         <svg width={W} height={H} role="img" aria-label={t("nexus.topoTitle")}>
           {/* 边：个体 → 连结体（任务转交方向） */}
-          {edges.map((e) => {
-            const a = agentPos.get(e.agentId);
+          {edges.map((e, index) => {
+            const a = agentPos.get(e);
             const b = pos.get(e.linkId);
             if (!a || !b) return null;
             const dim = selected && e.linkId !== selected;
             return (
               <line
-                key={`${e.agentId}-${e.linkId}`}
+                key={edgeKey(e, index)}
                 x1={a.x} y1={a.y} x2={b.x} y2={b.y}
                 className={`topo-edge${dim ? " topo-dim" : ""}${e.linkId === selected ? " topo-edge-sel" : ""}`}
               />
@@ -136,11 +139,12 @@ export function NexusTopology({
             );
           })}
           {/* 个体：边端点（小方点） */}
-          {[...new Map(edges.map((e) => [e.agentId, e])).values()].map((e) => {
-            const p = agentPos.get(e.agentId);
+          {edges.map((e, index) => {
+            const p = agentPos.get(e);
             if (!p) return null;
             return (
-              <g key={e.agentId} transform={`translate(${p.x},${p.y})`} className="topo-agent">
+              <g key={edgeKey(e, index)} transform={`translate(${p.x},${p.y})`} className="topo-agent">
+                <title>{agentLabel(e)} · {t("nexus.mode." + (e.linkMode ?? "delegate"))}</title>
                 <rect x={-5} y={-5} width={10} height={10} rx={2} />
                 <text y={-10} textAnchor="middle" className="topo-agent-label">{e.agentName}</text>
               </g>
@@ -163,19 +167,24 @@ export function NexusTopology({
             <div className="dim">{t("nexus.topoNoEdges")}</div>
           ) : (
             <div className="topo-detail-edges">
-              {selEdges.map((e) => (
-                <div key={e.agentId} className="topo-edge-row">
-                  <span>{e.agentName}</span>
-                  <span className="mono dim">{e.agentId}</span>
-                  <Popconfirm
-                    title={t("nexus.topoUnbindConfirm", { name: e.agentName })}
-                    onConfirm={() => onUnbind(e.agentId, e.linkId)}
+              {selEdges.map((e, index) => (
+                <div key={edgeKey(e, index)} className="topo-edge-row">
+                  <div>
+                    <span>{e.agentName}</span>
+                    <div className="mono dim">{identity(e)}</div>
+                  </div>
+                  <Tag>{t("nexus.mode." + (e.linkMode ?? "delegate"))}</Tag>
+                  {ambiguous(e) ? <span className="dim">{t("nexus.topoAmbiguous")}</span> : <Popconfirm
+                    title={<div style={{ maxWidth: "min(300px, 65vw)", overflowWrap: "anywhere" }}>
+                      {t("nexus.topoUnbindConfirm", { name: agentLabel(e), mode: t("nexus.mode." + (e.linkMode ?? "delegate")) })}
+                    </div>}
+                    onConfirm={() => onUnbind(e)}
                     disabled={busy}
                   >
                     <Button size="small" danger type="text" disabled={busy}>
                       {t("nexus.topoUnbind")}
                     </Button>
-                  </Popconfirm>
+                  </Popconfirm>}
                 </div>
               ))}
             </div>

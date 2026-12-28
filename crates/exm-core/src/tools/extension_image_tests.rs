@@ -91,7 +91,7 @@ async fn dynamic_and_session_images_validate_bytes_size_paths_and_failure_status
             }
         })
     });
-    let mut rejected = vec![
+    let rejected = vec![
         json!(["fake.jpg"]),
         json!(["fake.png"]),
         json!(["oversized.png"]),
@@ -102,14 +102,16 @@ async fn dynamic_and_session_images_validate_bytes_size_paths_and_failure_status
         json!([foreign_private]),
     ];
     #[cfg(unix)]
-    {
+    let rejected = {
+        let mut rejected = rejected;
         std::os::unix::fs::symlink(
             fixture.outside().join("foreign.png"),
             fixture.project().join("linked.png"),
         )
         .unwrap();
         rejected.push(json!(["linked.png"]));
-    }
+        rejected
+    };
     for scoped in [false, true] {
         let session = session(&gateway, fixture.project());
         if scoped {

@@ -255,6 +255,8 @@ export interface TaskGraph {
   createdAt: string;
 }
 
+export type NexusLinkMode = "delegate" | "subagent" | "backend";
+
 export interface AgentDefinition {
   id: string;
   name: string;
@@ -268,8 +270,9 @@ export interface AgentDefinition {
   /** 默认模型（"档案ID" 或 "档案ID/模型名"；空 = 跟随所属组/全局） */
   modelHint?: string | null;
   modelRouting?: import("./modelRouting").ModelRouting | null;
-  /** 连结体代理绑定（智能连结网络）：非空 = 该个体是外部连结体的代理，任务转交对端执行 */
+  /** 用途随绑定保存，旧绑定缺省为 delegate。 */
   link?: string | null;
+  linkMode?: NexusLinkMode;
 }
 
 export interface EvidenceItem {

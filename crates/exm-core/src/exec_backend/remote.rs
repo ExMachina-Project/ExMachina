@@ -9,17 +9,28 @@ use serde_json::{json, Value};
 const RESPONSE_LIMIT: usize = 1_048_576;
 const MAX_REMOTE_ATTEMPTS: usize = 256;
 
-struct RemoteAttempt { fingerprint: String, reaped: bool }
+struct RemoteAttempt {
+    fingerprint: String,
+    reaped: bool,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RemoteFrame<T> { schema_version: u16, job_id: String, result: T }
+struct RemoteFrame<T> {
+    schema_version: u16,
+    job_id: String,
+    result: T,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StartReceipt { accepted: bool }
+struct StartReceipt {
+    accepted: bool,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StopReceipt { stopped: bool }
+struct StopReceipt {
+    stopped: bool,
+}
 
 pub struct RemoteBackendLauncher {
     endpoint: Url,
@@ -55,7 +66,10 @@ impl RemoteBackendLauncher {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .no_gzip().no_brotli().no_deflate().no_zstd()
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(2))
             .build()
@@ -89,11 +103,18 @@ impl RemoteBackendLauncher {
 
     #[cfg(all(test, unix))]
     pub(super) fn isolated_fixture(descriptor: ExecutionBackendDescriptor) -> Self {
-        Self { endpoint: Url::parse("file:///unsupported-no-network/").unwrap(), client: Client::new(), token: String::new(),
-            descriptor, owned: parking_lot::Mutex::new(BTreeMap::new()) }
+        Self {
+            endpoint: Url::parse("file:///unsupported-no-network/").unwrap(),
+            client: Client::new(),
+            token: String::new(),
+            descriptor,
+            owned: parking_lot::Mutex::new(BTreeMap::new()),
+        }
     }
     #[cfg(all(test, unix))]
-    pub(super) fn attempts_for_test(&self) -> usize { self.owned.lock().len() }
+    pub(super) fn attempts_for_test(&self) -> usize {
+        self.owned.lock().len()
+    }
 
     async fn call<T: DeserializeOwned>(
         &self,
@@ -102,7 +123,12 @@ impl RemoteBackendLauncher {
         suffix: &str,
         payload: Option<Value>,
     ) -> Result<T, String> {
-        if !self.owned.lock().get(id).is_some_and(|attempt| !attempt.reaped) {
+        if self
+            .owned
+            .lock()
+            .get(id)
+            .is_none_or(|attempt| attempt.reaped)
+        {
             return Err("作业不属于此远端适配器".into());
         }
         // ID 由监督器生成而非模型提供；再防御路径控制字符与斜杠。
@@ -128,8 +154,7 @@ impl RemoteBackendLauncher {
             .await
             .map_err(|_| "远端请求超时或断连；结果待核验")?;
         let frame: RemoteFrame<T> = bounded_json(response).await?;
-        if frame.schema_version != EXEC_BACKEND_SCHEMA_VERSION || frame.job_id != id
-        {
+        if frame.schema_version != EXEC_BACKEND_SCHEMA_VERSION || frame.job_id != id {
             return Err("远端回执的版本或作业 ID 不匹配".into());
         }
         Ok(frame.result)
@@ -144,18 +169,31 @@ impl RemoteBackendLauncher {
 }
 
 fn valid_remote_job_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 160 && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    !id.is_empty()
+        && id.len() <= 160
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 async fn bounded_json<T: DeserializeOwned>(mut response: reqwest::Response) -> Result<T, String> {
     let encoding_valid = {
-        let values = response.headers().get_all(reqwest::header::CONTENT_ENCODING);
+        let values = response
+            .headers()
+            .get_all(reqwest::header::CONTENT_ENCODING);
         let mut encodings = values.iter();
-        encodings.next().is_none_or(|value| value.as_bytes() == b"identity") && encodings.next().is_none()
+        encodings
+            .next()
+            .is_none_or(|value| value.as_bytes() == b"identity")
+            && encodings.next().is_none()
     };
-    if !response.status().is_success() || response.status() == reqwest::StatusCode::PARTIAL_CONTENT
-        || response.headers().contains_key(reqwest::header::CONTENT_RANGE)
-        || !encoding_valid {
+    if !response.status().is_success()
+        || response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+        || response
+            .headers()
+            .contains_key(reqwest::header::CONTENT_RANGE)
+        || !encoding_valid
+    {
         // 不把远端正文/URL/凭据拼进错误。
         return Err(format!("远端后端返回 HTTP {}", response.status().as_u16()));
     }
@@ -184,22 +222,41 @@ impl BackendLauncher for RemoteBackendLauncher {
                 return Err("远端原宿主登记不匹配完整适配器声明".into());
             }
             binding.check_original()?;
-            if job.source_binding.as_deref().is_none_or(|source| source.len() != 64
-                || !source.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))) {
-                return Err("Core绑定的远端准备尚未经过原监督器来源/调用授权，不允许直接发送".into());
+            if job.source_binding.as_deref().is_none_or(|source| {
+                source.len() != 64
+                    || !source
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            }) {
+                return Err(
+                    "Core绑定的远端准备尚未经过原监督器来源/调用授权，不允许直接发送".into(),
+                );
             }
         }
-        if !valid_remote_job_id(job_id) { return Err("远端作业 ID 非法".into()); }
+        if !valid_remote_job_id(job_id) {
+            return Err("远端作业 ID 非法".into());
+        }
         let fingerprint = prepared_fingerprint(job, None)?;
         {
             let mut owned = self.owned.lock();
             if let Some(original) = owned.get(job_id) {
                 return Err(if original.fingerprint == fingerprint {
                     "远端原作业已领取过唯一发送权；只查询/取消/回收，不重复发送启动"
-                } else { "远端原作业ID不能用于不同完整启动描述" }.into());
+                } else {
+                    "远端原作业ID不能用于不同完整启动描述"
+                }
+                .into());
             }
-            if owned.len() >= MAX_REMOTE_ATTEMPTS { return Err("远端适配器发送证据已满；不删除旧未知或回收墓碑腾空间".into()); }
-            owned.insert(job_id.into(), RemoteAttempt { fingerprint, reaped: false });
+            if owned.len() >= MAX_REMOTE_ATTEMPTS {
+                return Err("远端适配器发送证据已满；不删除旧未知或回收墓碑腾空间".into());
+            }
+            owned.insert(
+                job_id.into(),
+                RemoteAttempt {
+                    fingerprint,
+                    reaped: false,
+                },
+            );
         }
         let reply: StartReceipt = self
             .call(
@@ -248,7 +305,9 @@ impl BackendLauncher for RemoteBackendLauncher {
         // 只有远端返回可解析的回收结果后才停止控制；仍保留发送墓碑。
         // 断连/未知必须保留原所有权，不能因清理或同ID重建取得第二次发送权。
         if result.is_ok() {
-            if let Some(attempt) = self.owned.lock().get_mut(&handle.job_id) { attempt.reaped = true; }
+            if let Some(attempt) = self.owned.lock().get_mut(&handle.job_id) {
+                attempt.reaped = true;
+            }
         }
         result
     }

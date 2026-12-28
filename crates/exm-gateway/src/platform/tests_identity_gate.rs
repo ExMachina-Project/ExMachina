@@ -305,23 +305,54 @@ mod identity_gate_tests {
 
     #[tokio::test]
     async fn 通道复用原会话与项目_新默认只影响未来会话且不改侧栏目标() {
-        let core = std::sync::Arc::new(test_core()); let ch = chan(None);
+        let core = std::sync::Arc::new(test_core());
+        let ch = chan(None);
         let active = core.registry().active_scope();
-        let (first, _) = ChannelRun::begin(&core, &ch, "frozen-existing").await.unwrap();
-        assert_eq!(core.registry().active_scope(), active, "后台通道不得改变侧栏");
+        let (first, _) = ChannelRun::begin(&core, &ch, "frozen-existing")
+            .await
+            .unwrap();
+        assert_eq!(
+            core.registry().active_scope(),
+            active,
+            "后台通道不得改变侧栏"
+        );
         let original = core.store.get_session(&first.session_id).unwrap().unwrap();
         assert!(original.workspace.is_some(), "新建流会话必须冻结项目");
-        let future = core.config().workspace_root.join("future-channel-project"); std::fs::create_dir_all(&future).unwrap();
-        core.registry().set_active_workspace(Some(future.to_str().unwrap())).unwrap();
-        let changed = Channel { group: Some("missing-future-target".into()), ..ch.clone() };
-        let (reused, _) = ChannelRun::begin(&core, &changed, "frozen-existing").await.unwrap();
+        let future = core.config().workspace_root.join("future-channel-project");
+        std::fs::create_dir_all(&future).unwrap();
+        core.registry()
+            .set_active_workspace(Some(future.to_str().unwrap()))
+            .unwrap();
+        let changed = Channel {
+            group: Some("missing-future-target".into()),
+            ..ch.clone()
+        };
+        let (reused, _) = ChannelRun::begin(&core, &changed, "frozen-existing")
+            .await
+            .unwrap();
         assert_eq!(reused.session_id, first.session_id);
         let unchanged = core.store.get_session(&reused.session_id).unwrap().unwrap();
-        assert_eq!(unchanged.workspace, original.workspace); assert_eq!(unchanged.group_id, original.group_id);
+        assert_eq!(unchanged.workspace, original.workspace);
+        assert_eq!(unchanged.group_id, original.group_id);
         assert_eq!(core.registry().active_scope(), active);
-        assert!(ChannelRun::begin(&core, &changed, "invalid-new-flow").await.is_none(), "不能为新会话回落其他对象");
-        let (next, _) = ChannelRun::begin(&core, &ch, "future-new-flow").await.unwrap();
-        assert_eq!(core.store.get_session(&next.session_id).unwrap().unwrap().workspace.as_deref(), future.to_str());
+        assert!(
+            ChannelRun::begin(&core, &changed, "invalid-new-flow")
+                .await
+                .is_none(),
+            "不能为新会话回落其他对象"
+        );
+        let (next, _) = ChannelRun::begin(&core, &ch, "future-new-flow")
+            .await
+            .unwrap();
+        assert_eq!(
+            core.store
+                .get_session(&next.session_id)
+                .unwrap()
+                .unwrap()
+                .workspace
+                .as_deref(),
+            future.to_str()
+        );
         assert_eq!(core.registry().active_scope(), active);
     }
 
