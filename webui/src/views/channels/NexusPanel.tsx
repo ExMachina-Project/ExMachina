@@ -1,9 +1,11 @@
 /** External-agent links, topology, and maintenance for remote gateways and local CLIs. */
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Alert, Button, Card, Form, Input, Modal, Popconfirm, Segmented, Select, Space, Spin, Switch, Tag, message } from "antd";
 import { BrandEmpty } from "../../components/BrandEmpty";
 import { ApiOutlined, PlusOutlined, ReloadOutlined, SettingOutlined, UsergroupDeleteOutlined } from "@ant-design/icons";
-import { api, type NexusLink } from "../../api";
+import { api, type NexusEdge, type NexusLink, type NexusLinkInput } from "../../api";
+import { nativeCli, needsLegacyRemoteKey, nexusLinkInput, resetNexusTargetFields } from "../../nexus";
+import { NexusCliFields } from "./NexusCliFields";
 import { NexusTopology } from "../../components/NexusTopology";
 import { useT } from "../../i18n/core";
 import { ConnectionDirectoryPanel } from "./ConnectionDirectoryPanel";
@@ -44,26 +46,30 @@ export function NexusPanel({ openDirectory = false }: { openDirectory?: boolean 
   const scope = useExm(connectionViewKey);
   const [deviceHint, setDeviceHint] = useState<{ id: string; scope: string | null }>();
   const [directoryState, setDirectoryState] = useState<ConnectionManagementState>({ dirty: false, busy: false });
-  const [form] = Form.useForm<NexusLink>();
+  const [form] = Form.useForm<NexusLinkInput>();
   const [search, setSearch] = useState("");
   const [dirty, setDirty] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const errorBox = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (saveError) errorBox.current?.scrollIntoView({ block: "nearest" }); }, [saveError]);
   const baseline = useRef("");
   const submitPending = useRef(false);
   useUnsavedChanges(Boolean(modal) && dirty, saving);
   const [devices, setDevices] = useState<DeviceScope | null>(null);
-  const resource = useReadResource<{ links?: NexusLink[]; topology?: Awaited<ReturnType<typeof api.nexusGraph>> }>(
+  const resource = useReadResource<{ links?: NexusLink[]; cliAgentBackend?: boolean; topology?: Awaited<ReturnType<typeof api.nexusGraph>> }>(
     JSON.stringify(["nexus", view, view === "topo" ? devices : null]), async () => {
-    if (view === "list") return { links: (await api.nexusLinks()).links };
+    if (view === "list") return api.nexusLinks();
     if (view === "topo") return { topology: await api.nexusGraph(devices?.workspace) };
     return {};
   });
   const loading = resource.loading;
+  const stale = loading || !resource.hasData || !!resource.error;
+  const cliAgentBackend = resource.data?.cliAgentBackend === true;
   const links = (resource.data?.links ?? []).filter((link) => sourceNavigation ? link.id === sourceNavigation :
-    `${link.name} ${link.id} ${link.endpoint ?? ""} ${link.command ?? ""}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
+    `${link.name} ${link.id} ${link.endpoint ?? ""} ${link.command ?? ""} ${link.cliModel ?? ""} ${link.cliProvider ?? ""}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
   const topo = resource.data?.topology ?? { nodes: [], edges: [] };
   const edit = (link: NexusLink | null) => {
-    if (saving) return;
+    if (saving || stale) return;
     confirmDiscard(Boolean(modal) && dirty, () => {
       form.resetFields();
       form.setFieldsValue(link ? { ...link, apiKey: undefined } : { kind: "exmachina", enabled: true });
@@ -72,14 +78,23 @@ export function NexusPanel({ openDirectory = false }: { openDirectory?: boolean 
     });
   };
 
+  const change = (changed: Partial<NexusLinkInput>) => {
+    const clear = resetNexusTargetFields(changed);
+    if (clear) form.setFieldsValue(clear);
+    setDirty(JSON.stringify(form.getFieldsValue(true)) !== baseline.current);
+    setSaveError(null);
+  };
+
   /** 拓扑详情面板解绑（PUT /nexus/edges unbind）——图与列表同源刷新 */
-  const unbind = async (agentId: string, linkId: string) => {
+  const unbind = async ({ agentId, linkId, linkMode, target }: NexusEdge) => {
+    if (edgeBusy || stale) return;
     setEdgeBusy(true);
     try {
-      await api.editNexusEdge("unbind", agentId, linkId);
+      await api.editNexusEdge("unbind", agentId, linkId, linkMode, target);
+      message.success(t("nexus.topoUnbound"));
       await resource.refresh();
     } catch (e) {
-      message.error(String(e));
+      message.error(e instanceof Error && e.message === "invalid_nexus_edge_receipt" ? t("nexus.topoUnconfirmed") : String(e));
     } finally {
       setEdgeBusy(false);
     }
@@ -108,25 +123,21 @@ export function NexusPanel({ openDirectory = false }: { openDirectory?: boolean 
     }
   };
 
-  const submit = async () => {
-    if (submitPending.current || !modal) return;
+  const submit = async (v: NexusLinkInput) => {
+    if (submitPending.current || !modal || stale) return;
     submitPending.current = true;
-    let v: NexusLink;
-    try { v = await form.validateFields(); }
-    catch { submitPending.current = false; return; }
-    const snapshot = modal;
     setSaving(true);
     setSaveError(null);
     try {
-      if (snapshot.link) {
-        await api.saveNexusLink({ ...snapshot.link, ...v });
-      } else {
-        await api.saveNexusLink(v);
-      }
+      await api.saveNexusLink(nexusLinkInput(v, cliAgentBackend));
+      form.resetFields();
       setDirty(false); setModal(null);
+      message.success(t("nexus.saved"));
       await resource.refresh();
     } catch (e) {
-      setSaveError(String(e));
+      const detail = e instanceof Error ? e.message : String(e);
+      setSaveError(detail === "invalid_nexus_link_receipt" || detail === "invalid_nexus_links" ? t("nexus.unconfirmed")
+        : detail === "nexus_private_save_failed" ? t("nexus.privateSaveFailed") : detail);
     } finally {
       submitPending.current = false;
       setSaving(false);
@@ -149,7 +160,7 @@ export function NexusPanel({ openDirectory = false }: { openDirectory?: boolean 
         <Segmented
           value={view}
           disabled={saving || directoryState.busy}
-          onChange={(v) => { if (!saving && !directoryState.busy) confirmDiscard(Boolean(modal) && dirty || directoryState.dirty, () => { setDirty(false); setModal(null); setView(v as "topo" | "list" | "directory"); }); }}
+          onChange={(v) => { if (!saving && !directoryState.busy) confirmDiscard(Boolean(modal) && dirty || directoryState.dirty, () => { form.resetFields(); setDirty(false); setModal(null); setView(v as "topo" | "list" | "directory"); }); }}
           options={[
             { value: "topo", label: t("nexus.viewTopo") },
             { value: "list", label: t("nexus.viewList") },
@@ -161,7 +172,7 @@ export function NexusPanel({ openDirectory = false }: { openDirectory?: boolean 
         {view === "list" && <>
           <Input allowClear aria-label={t("common.search")} placeholder={t("common.search")} value={search}
             onChange={(event) => { setSourceNavigation(null); setSearch(event.target.value); }} />
-          <Button icon={<PlusOutlined />} onClick={() => edit(null)}>{t("nexus.add")}</Button>
+          <Button icon={<PlusOutlined />} disabled={stale} onClick={() => edit(null)}>{t("nexus.add")}</Button>
         </>}
       </PageToolbar>
       {view !== "directory" && <ReadState loading={loading} hasData={Boolean(resource.data)} error={resource.error} onRetry={() => void resource.refresh()} />}
@@ -182,7 +193,7 @@ export function NexusPanel({ openDirectory = false }: { openDirectory?: boolean 
           }} />
         ) : view === "topo" ? (
           <>
-            <NexusTopology nodes={topo.nodes} edges={topo.edges} onUnbind={(a, l) => void unbind(a, l)} busy={edgeBusy} />
+            <NexusTopology nodes={topo.nodes} edges={topo.edges} onUnbind={unbind} busy={edgeBusy || stale} />
             {devices && resource.hasData && resource.data?.topology && <DeviceTopology key={`${devices.workspace}:${devices.session}:${devices.revision}`}
               scope={devices} nodes={resource.data.topology.deviceNodes} />}
           </>
@@ -209,10 +220,14 @@ export function NexusPanel({ openDirectory = false }: { openDirectory?: boolean 
                       {(l.endpoint || l.command || CLI_DEFAULTS[l.kind]) && (
                         <span className="dim mono nexus-endpoint">{l.endpoint || l.command || CLI_DEFAULTS[l.kind]}</span>
                       )}
+                      {cliAgentBackend && CLI_DEFAULTS[l.kind] && (nativeCli(l.kind, l.command)
+                        ? <span className="dim mono nexus-endpoint">{[l.cliProvider && t("nexus.provider." + l.cliProvider), l.cliModel, l.cliProfile, l.cliEffort].filter(Boolean).join(" · ") || t("nexus.cliDefault")}</span>
+                        : <Tag>{t("nexus.delegateOnly")}</Tag>)}
                       <Space size={4} wrap style={{ marginLeft: "auto" }}>
-                        {!l.enabled && <Tag>disabled</Tag>}
+                        {!l.enabled && <Tag>{t("nexus.disabled")}</Tag>}
                         <Button
                           size="small"
+                          disabled={stale}
                           loading={probing === l.id}
                           icon={<ApiOutlined />}
                           onClick={() => void probe(l.id)}
@@ -223,10 +238,11 @@ export function NexusPanel({ openDirectory = false }: { openDirectory?: boolean 
                           size="small"
                           icon={<SettingOutlined />}
                           aria-label={t("common.edit")}
+                          disabled={stale}
                           onClick={() => edit(l)}
                         />
-                        <Popconfirm title={t("nexus.delConfirm", { name: l.name })} onConfirm={() => void remove(l.id)}>
-                          <Button size="small" danger aria-label={t("common.delete")} icon={<UsergroupDeleteOutlined />} />
+                        <Popconfirm disabled={stale} title={t("nexus.delConfirm", { name: l.name })} onConfirm={() => void remove(l.id)}>
+                          <Button size="small" disabled={stale} danger aria-label={t("common.delete")} icon={<UsergroupDeleteOutlined />} />
                         </Popconfirm>
                       </Space>
                     </div>
@@ -242,24 +258,33 @@ export function NexusPanel({ openDirectory = false }: { openDirectory?: boolean 
       <Modal
         open={modal !== null}
         title={modal?.link ? t("nexus.editTitle", { name: modal.link.name }) : t("nexus.add")}
-        onCancel={() => { if (!saving) confirmDiscard(dirty, () => { setDirty(false); setModal(null); }); }}
-        onOk={() => void submit()}
+        onCancel={() => { if (!saving) confirmDiscard(dirty, () => { form.resetFields(); setDirty(false); setModal(null); }); }}
+        onOk={() => form.submit()}
+        okButtonProps={{ disabled: stale }}
         confirmLoading={saving}
         okText={t("common.save")}
+        width={620}
+        styles={{ body: { maxHeight: "min(72dvh, 750px)", overflowY: "auto", paddingInlineEnd: 8, scrollPaddingBlock: 24 } }}
         destroyOnHidden
         forceRender
       >
         <ScopeBadge source={modal?.link ? "bound" : "instance"} value={modal?.link?.id} />
-        <ReadState loading={false} hasData={false} error={saveError} />
-        <Form form={form} disabled={saving} layout="vertical" initialValues={{ kind: "exmachina" }} onValuesChange={() => setDirty(JSON.stringify(form.getFieldsValue(true)) !== baseline.current)} onFinish={() => void submit()}>
-          <Form.Item name="id" label={t("nexus.f.id")} rules={[{ required: true }, { pattern: /^[A-Za-z0-9_-]{1,48}$/, message: t("groups.idPattern") }]}>
+        {saveError && <div ref={errorBox} role="alert" className="nexus-save-error">
+          <Alert showIcon type="error" title={t("nexus.saveFailed")} description={<div className="page-error-detail" tabIndex={0}>{saveError}</div>} />
+        </div>}
+        <Form form={form} disabled={saving} layout="vertical" initialValues={{ kind: "exmachina" }} onValuesChange={change} scrollToFirstError={{ focus: true, block: "center" }} onFinish={submit}>
+          <Form.Item name="id" label={t("nexus.f.id")} rules={[{ required: true }, { pattern: /^[A-Za-z0-9_-]{1,48}$/, message: t("groups.idPattern") },
+            { validator: async (_, id) => {
+              if (!modal?.link && resource.data?.links?.some((item) => item.id === id)) throw new Error(t("nexus.idInUse"));
+            } }]}>
             <Input placeholder={t("nexus.f.idPh")} disabled={modal?.link != null} />
           </Form.Item>
-          <Form.Item name="name" label={t("nexus.f.name")} rules={[{ required: true }]}>
+          <Form.Item name="name" label={t("nexus.f.name")} rules={[{ required: true, whitespace: true }]}>
             <Input placeholder={t("nexus.f.namePh")} />
           </Form.Item>
           <Form.Item name="kind" label={t("nexus.f.kind")} rules={[{ required: true }]}>
             <Select
+              aria-label={t("nexus.f.kind")}
               options={[
                 { value: "exmachina", label: t("nexus.kind.exmachina") },
                 { value: "opencode", label: t("nexus.kind.opencode") },
@@ -278,8 +303,13 @@ export function NexusPanel({ openDirectory = false }: { openDirectory?: boolean 
                     <Form.Item name="endpoint" label={t("nexus.f.endpoint")} rules={[{ required: true, whitespace: true, message: t("nexus.f.endpointReq") }]}>
                       <Input placeholder="http://192.168.2.10:4173" />
                     </Form.Item>
-                    <Form.Item name="apiKey" label={t("nexus.f.apiKey")} extra={t("nexus.f.apiKeyExtra")}>
-                      <Input.Password placeholder="******" />
+                    <Form.Item name="apiKey" label={t("nexus.f.apiKey")} extra={t("nexus.f.apiKeyExtra")} dependencies={["endpoint"]}
+                      rules={[{ validator: async (_, value) => {
+                        if (!value?.trim() && needsLegacyRemoteKey(modal?.link ?? null, getFieldValue("endpoint"), cliAgentBackend)) {
+                          throw new Error(t("nexus.legacyRemoteKey"));
+                        }
+                      } }]}>
+                      <Input.Password autoComplete="new-password" placeholder="******" />
                     </Form.Item>
                   </>
                 );
@@ -291,25 +321,7 @@ export function NexusPanel({ openDirectory = false }: { openDirectory?: boolean 
                   </Form.Item>
                 );
               }
-              const defaultCommand = CLI_DEFAULTS[kind];
-              if (!defaultCommand) return null;
-              return (
-                <>
-                  <Alert
-                    type="info"
-                    showIcon
-                    className="nexus-cli-hint"
-                    title={t("nexus.cliHint", { cmd: defaultCommand })}
-                  />
-                  <Form.Item
-                    name="command"
-                    label={t("nexus.f.commandOverride")}
-                    extra={t("nexus.f.commandOverrideExtra", { cmd: defaultCommand })}
-                  >
-                    <Input placeholder={defaultCommand} />
-                  </Form.Item>
-                </>
-              );
+              return CLI_DEFAULTS[kind] ? <NexusCliFields key={kind} kind={kind} saved={modal?.link ?? null} supported={cliAgentBackend} /> : null;
             }}
           </Form.Item>
           <Form.Item name="enabled" label={t("nexus.f.enabled")} valuePropName="checked" extra={t("nexus.f.enabledExtra")} initialValue={true}>

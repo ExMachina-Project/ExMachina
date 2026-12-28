@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, type BrowserContext, type Locator, type Page, type Request, type Route, type WebSocketRoute } from "playwright-core";
-import { createServer } from "vite";
+import { createServer, optimizeDeps } from "vite";
 import type {} from "../desktop/src/native";
 import type { ChatMessage, Session, SessionSearchHit, SessionSnapshot } from "../webui/src/types";
 import type { ClientIdentity, ClientIdentityPreview } from "../webui/src/api/core";
@@ -28,6 +28,7 @@ import { registerConsoleFinalRegressions } from "./fixtures/console-final-regres
 import { registerMemoryManagementRegressions } from "./fixtures/memory-management-regression";
 import { registerChannelPerformanceRegressions } from "./fixtures/channel-performance-regression";
 import { registerModelCompactionRegressions } from "./fixtures/model-compaction-regression";
+import { registerNexusCliRegressions } from "./fixtures/nexus-cli-regression";
 import { nonAuthenticationWrites } from "./fixtures/request-oracle";
 import { contextPruningFixture, contextPruningOriginal, contextRecoveryFixture } from "./fixtures/context-pruning";
 import { instructionFixture } from "./fixtures/instructions";
@@ -67,7 +68,31 @@ const servers = await Promise.all(["webui", "desktop"].map((client) => createSer
 async function stopServers(): Promise<void> {
   await Promise.all(servers.map((server) => server.close()));
 }
-await Promise.all(servers.map((server) => server.listen()));
+const prewarm = process.env.UI_PREWARM === "1";
+try {
+  // 冷启动时先在本次独占缓存内串行构建第三方依赖，避免两个客户端和 Chromium 同时抢占内存。
+  // 真实导航、接口拦截以及每个用例的时限均保持不变。
+  if (prewarm) {
+    for (const server of servers) {
+      const client = path.basename(server.config.root);
+      console.log(`Preparing isolated Vite dependencies for ${client}…`);
+      await optimizeDeps(server.config);
+    }
+  }
+  await Promise.all(servers.map((server) => server.listen()));
+  if (prewarm) {
+    for (const server of servers) {
+      // WebUI 的首屏对话页是懒加载模块，入口静态依赖不包含它。
+      // 这里只编译模块，不运行应用或创建会话，所有 API 请求仍由用例接管。
+      assert.ok(await server.transformRequest("/src/main.tsx"), "Missing fixture entry module");
+      if (path.basename(server.config.root) === "webui") {
+        assert.ok(await server.transformRequest("/src/views/ChatView.tsx"), "Missing initial chat module");
+      }
+      await server.waitForRequestsIdle();
+      console.log("Ready for browser tests in", path.basename(server.config.root));
+    }
+  }
+} catch (error) { await stopServers(); throw error; }
 const [base, desktopBase] = servers.map((server) => `http://127.0.0.1:${(server.httpServer!.address() as AddressInfo).port}`);
 
 const ledger = { task: { goal: "fixture", acceptance: ["works"], constraints: [], forbidden: [], priorities: [] }, evidence: { confirmed: [], gaps: [] }, risk: { openAssertions: [], impact: [], revertPaths: [], blockers: [] } };
@@ -757,6 +782,7 @@ try {
   await registerMaintenanceScopeRegressions({ fixture, test, eventually, storeUrl });
   await registerChannelPerformanceRegressions({ fixture, test, eventually, waitForSession });
   await registerModelCompactionRegressions({ fixture, test });
+  await registerNexusCliRegressions({ fixture, test });
   await registerConsoleDetailRegressions({ fixture, test, eventually, storeUrl,
     configureBrowsingScopes: (f) => configureBrowsingScopes(f as Awaited<ReturnType<typeof fixture>>), chooseOperationScope });
   await registerConsoleScopeRegressions({ fixture, test, eventually, storeUrl,
@@ -5054,9 +5080,10 @@ try {
   if (failures.length || notRun) process.exitCode = 1;
 } finally {
   let shutdownFailed = false;
-  try { await within(browser.close(), 5_000, () => "Browser shutdown did not finish within 5 seconds"); }
+  const shutdownSeconds = prewarm ? 30 : 5;
+  try { await within(browser.close(), shutdownSeconds * 1_000, () => "Browser shutdown did not finish within " + shutdownSeconds + " seconds"); }
   catch (error) { shutdownFailed = true; process.exitCode = 1; console.error(error); }
-  try { await within(stopServers(), 5_000, () => "Fixture server shutdown did not finish within 5 seconds"); }
+  try { await within(stopServers(), shutdownSeconds * 1_000, () => "Fixture server shutdown did not finish within " + shutdownSeconds + " seconds"); }
   catch (error) { shutdownFailed = true; process.exitCode = 1; console.error(error); }
   if (unmockedApiRequests.length) {
     console.error(`Unmocked backend requests (fail-closed): ${JSON.stringify({ requests: unmockedApiRequests,

@@ -5,6 +5,7 @@ import { ArrowLeftOutlined, DeleteOutlined, PlusOutlined, ReloadOutlined, Search
 import { api, type GroupOverview, type LlmProfile, type TemplateInfo } from "../api";
 import type { AgentDefinition } from "../types";
 import { AgentSettingsDialog } from "../components/AgentSettingsDialog";
+import { NexusBindingEditor } from "../components/NexusBindingEditor";
 import { GroupSettingsDialog } from "../components/GroupSettingsDialog";
 import { BrandEmpty } from "../components/BrandEmpty";
 import { PageHeader } from "../components/PageHeader";
@@ -33,7 +34,7 @@ export function GroupDetailPanel({ groupId, onBack, onDeleted, active = true }: 
   const sequence = useRef(0);
   const [form] = Form.useForm();
   const values = Form.useWatch((all) => all, { form, preserve: true });
-  const createDirty = create && Object.values(values || {}).some((value) => typeof value === "string" && !!value.trim());
+  const createDirty = create && (!!values?.binding?.link || Object.values(values || {}).some((value) => typeof value === "string" && !!value.trim()));
   useUnsavedChanges(createDirty);
   const meta = groups.find((group) => group.id === groupId);
   const primary = members.find((agent) => agent.identifier === meta?.primary);
@@ -61,7 +62,8 @@ export function GroupDetailPanel({ groupId, onBack, onDeleted, active = true }: 
     try { value = await form.validateFields(); } catch { return; }
     setSaving(true);
     try {
-      await api.createAgent({ name: value.name || "", identifier: value.identifier, description: value.description || "", prompt: value.prompt || undefined, group: groupId, template: value.template || undefined });
+      await api.createAgent({ name: value.name || "", identifier: value.identifier, description: value.description || "", prompt: value.prompt || undefined, group: groupId, template: value.template || undefined,
+        ...(value.binding?.link ? value.binding : {}) });
       message.success(t("groups.agentCreated", { id: value.identifier })); setCreate(false); form.resetFields(); await savedAgent();
     } catch (failure) { message.error(t("groups.createFailed", { err: String(failure) })); }
     finally { setSaving(false); }
@@ -91,12 +93,15 @@ export function GroupDetailPanel({ groupId, onBack, onDeleted, active = true }: 
     <Spin spinning={loading}>
       {primary && <Card size="small" className="hud group-primary-card">
         <div className="settings-section-title"><div><span className="settings-eyebrow">{t("groups.primaryTitle")}</span><h3><UserOutlined /> {primary.name}</h3><p>{t("groups.primaryHint")}</p></div><Tag>{routingLabel(primary.modelRouting, primary.modelHint)}</Tag></div>
-       <p>{primary.description}</p><div className="settings-detail-actions"><Button type="primary" ghost icon={<SettingOutlined />} onClick={() => setTarget({ agent: primary, section: "general" })}>{t("ux.configureAgent")}</Button></div>
+        <p>{primary.description}</p>
+        {primary.link && <Tag className="nexus-binding-tag">{t("nexus.mode." + (primary.linkMode ?? "delegate"))} · {primary.link}</Tag>}
+        <div className="settings-detail-actions"><Button type="primary" ghost icon={<SettingOutlined />} onClick={() => setTarget({ agent: primary, section: "general" })}>{t("ux.configureAgent")}</Button></div>
       </Card>}
       <div className="settings-section-title"><div><h3>{t("groups.unitsTitle")} <span className="settings-count">{members.filter((agent) => agent.identifier !== meta.primary).length}</span></h3><p>{t("ux.memberListHint")}</p></div></div>
       <div className="settings-directory-toolbar"><Input prefix={<SearchOutlined />} aria-label={t("ux.searchMembers")} placeholder={t("ux.searchMembers")} allowClear value={query} onChange={(event) => setQuery(event.target.value)} /></div>
       <div className="group-member-list">{filtered.map((agent) => <article className="group-member-row" key={agent.identifier}>
         <div className="group-member-info"><h4>{agent.name}<Tag color={busy.has(agent.identifier) ? "processing" : undefined}>{t(busy.has(agent.identifier) ? "agents.busy" : "agents.idle")}</Tag></h4><code>{agent.identifier}</code><p>{agent.description}</p>
+          {agent.link && <Tag className="nexus-binding-tag">{t("nexus.mode." + (agent.linkMode ?? "delegate"))} · {agent.link}</Tag>}
           <details className="member-tools"><summary>{t("agents.colTools")} · {agent.tools?.length || t("agents.toolsFull")}</summary><div>{agent.tools?.map((tool) => <Tag key={tool}>{tool}</Tag>)}</div></details>
         </div>
         <div className="group-member-model"><span>{t("routing.default")}</span><Button type="link" onClick={() => setTarget({ agent, section: "routing" })}>{routingLabel(agent.modelRouting, agent.modelHint)}</Button></div>
@@ -113,7 +118,7 @@ export function GroupDetailPanel({ groupId, onBack, onDeleted, active = true }: 
         <div className="chip"><span className="chip-num">{overview.memory?.shared || 0}</span><span className="chip-label">{t("groups.chipShared")}</span></div>
       </div>{overview.agentStats?.slice(0, 6).map((stats) => <div className="member-stat-row" key={stats.agentId}><code>{stats.agentId}</code><span>{t("groups.stat", { runs: stats.runs, done: stats.done, blocked: stats.blocked, conf: stats.avgConfidence.toFixed(2) })}</span></div>)}</details>}
     </Spin>
-    {target && <AgentSettingsDialog key={target.agent.identifier} agent={target.agent} profiles={profiles} groupId={groupId} groupName={meta.name} personaProtected={meta.builtin}
+    {target && <AgentSettingsDialog key={target.agent.identifier} agent={target.agent} profiles={profiles} groupId={groupId} groupName={meta.name} peer={meta.groupType === "peer"} personaProtected={meta.builtin}
       initialSection={target.section} onClose={() => { setTarget(null); void load(); }} onSaved={savedAgent} />}
     {settings && <GroupSettingsDialog group={meta} profiles={profiles} onClose={() => { setSettings(false); void loadGroups(); }} onSaved={async () => { await loadGroups(); await load(); }} />}
     <Modal open={create} title={t("groups.modalNewAgent", { name: meta.name })} onCancel={() => { if (!saving) confirmDiscard(createDirty, () => setCreate(false)); }} onOk={() => void submit()} confirmLoading={saving} okText={t("groups.create")} destroyOnHidden maskClosable={false}>
@@ -123,6 +128,7 @@ export function GroupDetailPanel({ groupId, onBack, onDeleted, active = true }: 
         <Form.Item name="identifier" label={t("groups.f.identifier")} rules={[{ required: true }, { pattern: /^[A-Za-z0-9_-]{1,48}$/, message: t("groups.idPattern") }]}><Input placeholder={t("groups.f.identifierPh")} /></Form.Item>
         <Form.Item name="description" label={t("groups.duty")}><Input.TextArea rows={2} placeholder={t("groups.f.dutyPh")} /></Form.Item>
         <Form.Item name="prompt" label={t("agents.f.prompt")} extra={t("agents.f.promptExtra")}><Input.TextArea rows={4} placeholder={t("agents.f.promptPh")} /></Form.Item>
+        <Form.Item name="binding" noStyle><NexusBindingEditor target="createMember" peer={meta.groupType === "peer"} /></Form.Item>
       </Form>
     </Modal>
   </div>;

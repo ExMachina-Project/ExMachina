@@ -509,15 +509,34 @@ export interface CronRun {
   summary: string;
 }
 
+export type { NexusLinkMode } from "../types";
+
 /** 智能连结网络连结体（实验性） */
 export interface NexusLink {
   id: string;
   name: string;
   kind: string;
   endpoint?: string;
-  apiKey?: string;
+  apiKeyConfigured?: boolean;
+  cliModel?: string;
+  cliProfile?: string;
+  cliEffort?: string;
+  cliProvider?: string;
+  cliBaseUrl?: string;
   command?: string;
   enabled: boolean;
+}
+
+/** 密钥仅用于写入，不进入列表、拓扑或保存回执。 */
+export type NexusLinkInput = Omit<NexusLink, "apiKeyConfigured"> & { apiKey?: string };
+
+export interface NexusEdge {
+  agentId: string;
+  agentName: string;
+  linkId: string;
+  linkMode?: import("../types").NexusLinkMode;
+  /** 单体为 single:<id>，组成员为组 ID。旧网关缺省。 */
+  target?: string;
 }
 
 /** 连通性测试结果 */
