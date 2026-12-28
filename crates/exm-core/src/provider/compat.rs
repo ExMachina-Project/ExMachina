@@ -1,7 +1,7 @@
 //! OpenAI-compatible provider implementation and request identity handling.
 
 use super::*;
-use exm_agent_core::openai::openai_function_tools;
+use exm_agent_core::openai::{openai_chat_message, openai_function_tools};
 
 // Some protocols omit tool IDs. Index zero is reused on every response and
 // cannot identify a receipt after a second tool step in the same transcript.
@@ -627,37 +627,16 @@ impl OpenAiCompatibleProvider {
                 }
             }
             _ => {
+                let mut wire = openai_chat_message(m);
+                // Preserve the host's existing wire format for strict compatible endpoints.
                 if !m.tool_calls.is_empty() {
-                    let calls: Vec<serde_json::Value> = m.tool_calls.iter().map(|c| serde_json::json!({
-                        "id": c.id, "type": "function",
-                        "function": { "name": c.name, "arguments": serde_json::to_string(&c.arguments).unwrap_or_default() },
-                    })).collect();
-                    let content = if m.content.is_empty() {
-                        serde_json::Value::Null
-                    } else {
-                        serde_json::json!(m.content)
-                    };
-                    serde_json::json!({ "role": "assistant", "content": content, "tool_calls": calls })
-                } else if m.role == "tool" {
-                    serde_json::json!({
-                        "role": "tool",
-                        "tool_call_id": m.tool_call_id.clone().unwrap_or_default(),
-                        "content": m.content,
-                    })
-                } else if !m.images.is_empty() {
-                    let mut parts: Vec<serde_json::Value> = Vec::new();
-                    if !m.content.is_empty() {
-                        parts.push(serde_json::json!({ "type": "text", "text": m.content }));
+                    wire["role"] = serde_json::json!("assistant");
+                } else if m.role == "tool" && m.name.is_some() {
+                    if let Some(fields) = wire.as_object_mut() {
+                        fields.remove("name");
                     }
-                    for img in &m.images {
-                        parts.push(
-                            serde_json::json!({ "type": "image_url", "image_url": { "url": img } }),
-                        );
-                    }
-                    serde_json::json!({ "role": m.role, "content": parts })
-                } else {
-                    serde_json::json!({ "role": m.role, "content": m.content })
                 }
+                wire
             }
         }
     }

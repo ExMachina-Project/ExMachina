@@ -1,6 +1,43 @@
 //! provider 域测试（自 provider.rs 迁出，纯搬移）。
 
 use super::*;
+
+#[test]
+fn openai_wire_preserves_images_and_strict_tool_result_shape() {
+    let provider = OpenAiCompatibleProvider::with_format("http://fixture.invalid", vec![], "openai");
+    let mut user = ChatMessage::user("图片");
+    user.images.push("data:image/png;base64,eA==".into());
+    let mut invocation = ChatMessage::assistant("");
+    invocation.tool_calls.push(ToolCall {
+        id: "call-7".into(),
+        name: "read_file".into(),
+        arguments: serde_json::json!({"path": "a"}),
+    });
+    let mut result = ChatMessage::tool_result("call-7", "内容");
+    result.name = Some("read_file".into());
+    let request = ChatRequest::new("m", vec![user, invocation, result]);
+    for stream in [true, false] {
+        let wire = provider.body(&request, stream);
+        let rows = &wire["messages"];
+        assert_eq!(rows[0]["content"][0]["text"], "图片");
+        assert_eq!(
+            rows[0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,eA=="
+        );
+        assert_eq!(rows[1]["role"], "assistant");
+        assert_eq!(rows[1]["content"], serde_json::Value::Null);
+        assert_eq!(rows[1]["tool_calls"][0]["id"], "call-7");
+        assert_eq!(
+            rows[1]["tool_calls"][0]["function"]["arguments"],
+            r#"{"path":"a"}"#
+        );
+        assert_eq!(
+            rows[2],
+            serde_json::json!({"role": "tool", "tool_call_id": "call-7", "content": "内容"})
+        );
+    }
+}
+
 #[cfg(test)]
 mod reasoning_effort_tests {
     use super::*;

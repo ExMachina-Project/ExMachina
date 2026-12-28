@@ -22,55 +22,58 @@ pub fn openai_function_tools(specs: &[ToolSpec]) -> Vec<OpenAiToolDefinition> {
         .collect()
 }
 
+/// Convert one message without allocating a temporary message list.
+pub fn openai_chat_message(message: &ChatMessage) -> Value {
+    if !message.tool_calls.is_empty() {
+        let calls: Vec<Value> = message
+            .tool_calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": serde_json::to_string(&call.arguments).unwrap_or_default(),
+                    }
+                })
+            })
+            .collect();
+        json!({
+            "role": message.role,
+            "content": if message.content.is_empty() { Value::Null } else { json!(message.content) },
+            "tool_calls": calls,
+        })
+    } else if message.role == "tool" {
+        let mut result = json!({
+            "role": "tool",
+            "tool_call_id": message.tool_call_id.as_deref().unwrap_or_default(),
+            "content": message.content,
+        });
+        if let Some(name) = &message.name {
+            result["name"] = json!(name);
+        }
+        result
+    } else if !message.images.is_empty() {
+        let mut parts = Vec::new();
+        if !message.content.is_empty() {
+            parts.push(json!({ "type": "text", "text": message.content }));
+        }
+        parts.extend(
+            message
+                .images
+                .iter()
+                .map(|url| json!({ "type": "image_url", "image_url": { "url": url } })),
+        );
+        json!({ "role": message.role, "content": parts })
+    } else {
+        json!({ "role": message.role, "content": message.content })
+    }
+}
+
 /// Convert provider-independent messages into OpenAI chat-completions JSON.
 pub fn openai_chat_messages(messages: &[ChatMessage]) -> Vec<Value> {
-    messages
-        .iter()
-        .map(|message| {
-            if !message.tool_calls.is_empty() {
-                let calls: Vec<Value> = message
-                    .tool_calls
-                    .iter()
-                    .map(|call| {
-                        json!({
-                            "id": call.id,
-                            "type": "function",
-                            "function": {
-                                "name": call.name,
-                                "arguments": serde_json::to_string(&call.arguments).unwrap_or_default(),
-                            }
-                        })
-                    })
-                    .collect();
-                json!({
-                    "role": message.role,
-                    "content": if message.content.is_empty() { Value::Null } else { json!(message.content) },
-                    "tool_calls": calls,
-                })
-            } else if message.role == "tool" {
-                let mut result = json!({
-                    "role": "tool",
-                    "tool_call_id": message.tool_call_id.as_deref().unwrap_or_default(),
-                    "content": message.content,
-                });
-                if let Some(name) = &message.name {
-                    result["name"] = json!(name);
-                }
-                result
-            } else if !message.images.is_empty() {
-                let mut parts = Vec::new();
-                if !message.content.is_empty() {
-                    parts.push(json!({ "type": "text", "text": message.content }));
-                }
-                parts.extend(message.images.iter().map(|url| {
-                    json!({ "type": "image_url", "image_url": { "url": url } })
-                }));
-                json!({ "role": message.role, "content": parts })
-            } else {
-                json!({ "role": message.role, "content": message.content })
-            }
-        })
-        .collect()
+    messages.iter().map(openai_chat_message).collect()
 }
 
 #[derive(Serialize)]
@@ -146,6 +149,21 @@ mod tests {
             wire[0]["tool_calls"][0]["function"]["arguments"],
             "{\"path\":\"src/main.rs\"}"
         );
+    }
+
+    #[test]
+    fn single_and_batch_messages_keep_optional_names_and_image_only_parts() {
+        let mut result = ChatMessage::tool_result("call-1", "done");
+        result.name = Some("read_file".into());
+        let mut user = ChatMessage::user("");
+        user.images.push("https://example.test/a.png".into());
+        let expected = vec![
+            json!({"role":"tool", "name":"read_file", "tool_call_id":"call-1", "content":"done"}),
+            json!({"role":"user", "content":[{"type":"image_url", "image_url":{"url":"https://example.test/a.png"}}]}),
+        ];
+        assert_eq!(openai_chat_message(&result), expected[0]);
+        assert_eq!(openai_chat_message(&user), expected[1]);
+        assert_eq!(openai_chat_messages(&[result, user]), expected);
     }
 
     #[test]
