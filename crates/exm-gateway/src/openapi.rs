@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 mod llm;
 mod model_routing;
+mod nexus;
 mod peer;
 mod context_pruning;
 mod instructions;
@@ -450,9 +451,9 @@ pub fn endpoints() -> Vec<Endpoint> {
             "/api/connections/:id/relations",
             "实例管理展示关系CAS（connection完整引用/action=upsert|remove/relation/expectedRevision；409版本冲突；不授予执行权、不编辑来源或设备绑定）",
         ),
-        Endpoint::new("get", "/api/nexus/links", "拓扑连边列表"),
-        Endpoint::new("post", "/api/nexus/links", "保存拓扑连边"),
-        Endpoint::new("delete", "/api/nexus/links/:id", "删除拓扑连边"),
+        Endpoint::new("get", "/api/nexus/links", "智能连结列表和 CLI 后台能力，不返回密钥"),
+        Endpoint::new("post", "/api/nexus/links", "保存智能连结及 CLI 模型和提供商设置"),
+        Endpoint::new("delete", "/api/nexus/links/:id", "删除智能连结并清理绑定"),
         Endpoint::new("post", "/api/nexus/links/:id/probe", "连边连通探测"),
         Endpoint::new("get", "/api/nexus/graph", "拓扑图数据"),
         Endpoint::new("put", "/api/nexus/edges", "编辑拓扑边"),
@@ -489,6 +490,7 @@ pub fn endpoints() -> Vec<Endpoint> {
     .into_iter()
     .map(llm::describe)
     .map(model_routing::describe)
+    .map(nexus::describe)
     .map(peer::describe)
     .map(devices::describe)
     .map(media::describe)
@@ -518,6 +520,7 @@ fn error_response(description: &str) -> Value {
 /// 生成 OpenAPI 3.1 文档（JSON Value）
 pub fn generate() -> Value {
     let mut schemas = llm::schemas();
+    schemas.as_object_mut().unwrap().extend(nexus::schemas().as_object().unwrap().clone());
     schemas
         .as_object_mut()
         .unwrap()
@@ -588,6 +591,15 @@ pub fn generate() -> Value {
             op["responses"]["400"] = error_response("请求体、模型身份、窗口或逐模型策略参数无效，未写入配置");
             op["responses"]["501"] = error_response("逐模型触发运行时未就绪；显式覆盖未保存");
             op["responses"]["503"] = error_response("设备配置或连接回收待核验，优先于版本冲突，禁止自动重放");
+        }
+        if ep.path == "/api/nexus/edges" {
+            op["responses"]["404"] = error_response("智能体或连结体不存在");
+            op["responses"]["409"] = error_response("重复绑定或原连结用途已变化");
+        }
+        if matches!((ep.method, ep.path), ("post", "/api/nexus/links") | ("delete", "/api/nexus/links/:id")) {
+            op["responses"]["409"] = error_response("配置已变化或绑定清理未完成，请重新核验");
+            op["responses"]["503"] = error_response("配置提交状态未确认，禁止自动重试");
+            op["responses"]["500"] = error_response("智能连结配置写入失败");
         }
         if let Some(req) = ep.request {
             op["requestBody"] = req;
