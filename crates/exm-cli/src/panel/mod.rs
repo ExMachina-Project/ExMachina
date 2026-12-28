@@ -611,7 +611,7 @@ impl Panel {
         }
         if let Some(input) = body.strip_prefix("devices").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)) {
             let context = core.local_device_context(&state.session_id,exm_core::command::CommandEntry::Tui)?;
-            println!("{}", core.device_command(&context,input).await?);
+            println!("{}", crate::command_future(|| core.device_command(&context, input)).await?);
             return Ok(Flow::Continue);
         }
         if let Some(input) = body.strip_prefix("media").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)) {
@@ -987,7 +987,7 @@ impl Panel {
                             chat::run_round(core, &state.session_id, &text, self.quiet).await?;
                         }
                     }
-                    Some("approve") => match core.plan_approve(&state.session_id).await {
+                    Some("approve") => match crate::command_future(|| core.plan_approve(&state.session_id)).await {
                         Ok(results) => {
                             println!("{} 已批准并回放 {} 个计划条目", ok("完成"), results.len())
                         }

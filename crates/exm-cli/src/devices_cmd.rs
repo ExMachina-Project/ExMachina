@@ -37,6 +37,6 @@ pub(crate) async fn run(core: &Core, session: &str, action: DeviceAction) -> any
         DeviceAction::Capture { json } => format!("capture {json}"),
         DeviceAction::RecoveryReport | DeviceAction::VerifyRecovery { .. } => unreachable!("recovery handled above"),
     };
-    println!("{}",core.device_command(&context,&input).await?);
+    println!("{}", crate::command_future(|| core.device_command(&context, &input)).await?);
     Ok(())
 }

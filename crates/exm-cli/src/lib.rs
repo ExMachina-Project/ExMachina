@@ -1264,7 +1264,7 @@ pub fn run() -> anyhow::Result<()> {
     };
     let output_format = cli.output_format.clone();
     let rt = tokio::runtime::Runtime::new()?;
-    match rt.block_on(async { dispatch(cli).await }) {
+    match rt.block_on(dispatch(cli)) {
         Ok(()) => Ok(()),
         Err(error) if error.is::<command_cmd::ReportedCommandFailure>() => std::process::exit(1),
         Err(error) if output_format == "json" => {
@@ -1332,6 +1332,13 @@ fn classify_cli_error(message: &str) -> &'static str {
     }
 }
 
+// 大型子命令只在命中分支时构造。把构造也放进独立栈帧，避免调试构建为
+// 所有分支的临时 future 同时预留栈空间；只装箱 dispatch 本身无法缩小 poll 的栈帧。
+#[inline(never)]
+fn command_future<F: std::future::Future>(build: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(build())
+}
+
 async fn dispatch(cli: Cli) -> anyhow::Result<()> {
     validate_cli_command_catalog()?;
     let workspace = cli.workspace.clone();
@@ -1345,7 +1352,9 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
     // `exm chat` 保留 readline 面板（ BREAKING：裸命令旧版进 readline 面板）
     // 会话参数（-c/-r/--session）在交互形态同样生效：定位到会话作为初始会话载入。
     // 会话定位放在 match 之前（TUI/panel/chat 三分支共用），command 只 move 一次
-    let has_session_args = cli.session.is_some() || cli.resume.is_some() || cli.continue_last;
+    // 导出只读取静态契约，即使调用方统一附带会话参数也不初始化工作区。
+    let has_session_args = !matches!(cli.command, Some(Commands::Openapi { .. }))
+        && (cli.session.is_some() || cli.resume.is_some() || cli.continue_last);
     let initial_session: Option<exm_core::types::Session> = if has_session_args {
         let core = build_core(&workspace)?;
         let located = resolve_resume_session(
@@ -1782,7 +1791,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
                     }
                 }
                 PlanAction::Approve { session_id } => {
-                    let applied = core.plan_approve(&session_id).await?;
+                    let applied = command_future(|| core.plan_approve(&session_id)).await?;
                     println!(
                         "{}",
                         serde_json::json!({"ok":true,"status":"succeeded","applied":applied.len()})
@@ -2119,7 +2128,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
                         }
                     }
                 }
-                if let Some(resp) = srv.handle_request(&req).await {
+                if let Some(resp) = command_future(|| srv.handle_request(&req)).await {
                     serde_json::to_writer(&mut stdout, &resp)?;
                     writeln!(stdout)?;
                 }
