@@ -24,6 +24,25 @@ mod reasoning_effort_tests {
         assert!(p.body(&req, false).get("reasoning_effort").is_none());
     }
 
+    #[test]
+    fn reasoning_cannot_expand_an_explicit_window_reservation() {
+        let anthropic = OpenAiCompatibleProvider::with_format("http://x", vec![], "anthropic");
+        let gemini = OpenAiCompatibleProvider::with_format("http://x", vec![], "gemini");
+        for cap in [256u32, 1024, 2048, 4096, 20_000] {
+            let mut request = ChatRequest::new("fixture", vec![ChatMessage::user("input")]);
+            request.reasoning = Some("high".into());
+            request.max_tokens = Some(cap);
+            let body = anthropic.body(&request, false);
+            assert_eq!(body["max_tokens"], cap);
+            let budget = body["thinking"]["budget_tokens"].as_u64().unwrap_or(0);
+            assert!(budget < u64::from(cap));
+            assert_eq!(budget > 0, cap >= 2048);
+            let body = gemini.body(&request, false);
+            assert_eq!(body["generationConfig"]["maxOutputTokens"], cap);
+            assert!(body["generationConfig"]["thinkingConfig"]["thinkingBudget"].as_u64().unwrap_or(0) < u64::from(cap));
+        }
+    }
+
     /// 推理预算硬上限（anti-runaway-thinking）：OpenAI 兼容端点必写 max_tokens
     /// （端点实测：忽略 max_completion_tokens，尊重 max_tokens 的共享预算截断）。
     /// 优先级：请求级显式值 > 进程级 reasoning_token_cap > 默认安全网 16384。
@@ -518,6 +537,36 @@ mod transport_tests {
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+
+    #[test]
+    fn provider_tool_ids_survive_repeated_steps_without_reusing_synthetic_ids() {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let cases = [
+            ("gemini", serde_json::json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"read"}}]}}]})),
+            ("anthropic", serde_json::json!({"type":"content_block_start","content_block":{"type":"tool_use","name":"read"},
+                "content":[{"type":"tool_use","name":"read"}]})),
+            ("openai", serde_json::json!({"choices":[{"message":{"tool_calls":[{"function":{"name":"read"}}]},
+                "delta":{"tool_calls":[{"index":0,"function":{"name":"read"}}]}}]})),
+        ];
+        for (protocol, frame) in cases {
+            let provider = OpenAiCompatibleProvider::with_format("http://fixture", vec![], protocol);
+            let mut ids = std::collections::HashSet::new();
+            for _ in 0..2 {
+                let mut assembler = StreamAssembler::new(&provider);
+                assembler.frame(&frame, &tx);
+                for calls in [assembler.finish(&tx).tool_calls, provider.parse_tool_calls(&frame)] {
+                    assert_eq!(calls.len(), 1, "{protocol}");
+                    assert!(!calls[0].id.is_empty() && ids.insert(calls[0].id.clone()), "{protocol}");
+                }
+            }
+        }
+        let provider = OpenAiCompatibleProvider::with_format("http://fixture", vec![], "gemini");
+        let frame = serde_json::json!({"candidates":[{"content":{"parts":[{"functionCall":{"id":"native-7","name":"read"}}]}}]});
+        let mut assembler = StreamAssembler::new(&provider);
+        assembler.frame(&frame, &tx);
+        assert_eq!(assembler.finish(&tx).tool_calls[0].id, "native-7");
+        assert_eq!(provider.parse_tool_calls(&frame)[0].id, "native-7");
+    }
 
     /// 半包与多字节字符：SSE 帧按任意字节位置切块，内容必须完整无损（回归：逐 chunk
     /// from_utf8_lossy 在 chunk 边界切断中文时产生 U+FFFD）

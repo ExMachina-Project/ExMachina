@@ -2,6 +2,15 @@
 
 use super::*;
 use exm_agent_core::openai::openai_function_tools;
+
+// Some protocols omit tool IDs. Index zero is reused on every response and
+// cannot identify a receipt after a second tool step in the same transcript.
+pub(super) fn tool_call_id(id: Option<&str>) -> String {
+    id.filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("call_{}", crate::types::new_id()))
+}
+
 pub struct OpenAiCompatibleProvider {
     base_url: String,
     /// 实际推理协议；原生身份模式可覆盖配置协议。
@@ -481,29 +490,31 @@ impl OpenAiCompatibleProvider {
             let effort = normalize_effort(&effort);
             match self.api_format.as_str() {
                 "anthropic" => {
-                    // extended thinking：budget 需 >1024 且 < max_tokens，故 max_tokens 相应抬升
-                    let budget: u32 = match effort.as_str() {
+                    // A host-checked request ceiling already includes reasoning.
+                    // Keep the historical automatic limit only for unbounded requests.
+                    let desired: u32 = match effort.as_str() {
                         "low" => 2048,
                         "high" => 16384,
                         _ => 8192,
                     };
-                    base["thinking"] =
-                        serde_json::json!({ "type": "enabled", "budget_tokens": budget });
-                    let mt = base["max_tokens"]
-                        .as_u64()
-                        .unwrap_or(1024)
-                        .max((budget + 1024) as u64);
-                    base["max_tokens"] = serde_json::json!(mt);
+                    let limit = req.max_tokens.unwrap_or(desired + 1024);
+                    let budget = desired.min(limit.saturating_sub(1024));
+                    if budget >= 1024 {
+                        base["thinking"] = serde_json::json!({ "type": "enabled", "budget_tokens": budget });
+                    }
+                    base["max_tokens"] = serde_json::json!(limit);
                 }
                 "gemini" => {
                     // Gemini 2.5 thinkingConfig：0=关闭，-1=动态；此处按档位给固定预算
-                    let budget: i64 = match effort.as_str() {
+                    let desired: u32 = match effort.as_str() {
                         "low" => 2048,
                         "high" => 24576,
                         _ => 8192,
                     };
-                    base["generationConfig"]["thinkingConfig"] =
-                        serde_json::json!({ "thinkingBudget": budget });
+                    let budget = req.max_tokens.map_or(desired, |limit| desired.min(limit.saturating_sub(1024)));
+                    if budget > 0 {
+                        base["generationConfig"]["thinkingConfig"] = serde_json::json!({ "thinkingBudget": budget });
+                    }
                 }
                 _ => {
                     // OpenAI 兼容：reasoning_effort（GPT-5 / o 系；不识别该字段的兼容端点通常忽略）
@@ -652,7 +663,7 @@ impl OpenAiCompatibleProvider {
     }
 
     /// 非流式响应中的工具调用（各协议）
-    fn parse_tool_calls(&self, v: &serde_json::Value) -> Vec<ToolCall> {
+    pub(super) fn parse_tool_calls(&self, v: &serde_json::Value) -> Vec<ToolCall> {
         match self.api_format.as_str() {
             "anthropic" => v
                 .get("content")
@@ -660,13 +671,8 @@ impl OpenAiCompatibleProvider {
                 .map(|arr| {
                     arr.iter()
                         .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
-                        .enumerate()
-                        .map(|(i, b)| ToolCall {
-                            id: b
-                                .get("id")
-                                .and_then(|x| x.as_str())
-                                .map(String::from)
-                                .unwrap_or_else(|| format!("call_{i}")),
+                        .map(|b| ToolCall {
+                            id: tool_call_id(b.get("id").and_then(|x| x.as_str())),
                             name: b
                                 .get("name")
                                 .and_then(|x| x.as_str())
@@ -685,10 +691,9 @@ impl OpenAiCompatibleProvider {
                 .and_then(|p| p.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .enumerate()
-                        .filter_map(|(i, part)| {
+                        .filter_map(|part| {
                             part.get("functionCall").map(|fc| ToolCall {
-                                id: format!("call_{i}"),
+                                id: tool_call_id(fc.get("id").and_then(|x| x.as_str())),
                                 name: fc
                                     .get("name")
                                     .and_then(|n| n.as_str())
@@ -708,19 +713,14 @@ impl OpenAiCompatibleProvider {
                 .and_then(|c| c.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .enumerate()
-                        .filter_map(|(i, tc)| {
+                        .filter_map(|tc| {
                             let name = tc.pointer("/function/name").and_then(|n| n.as_str())?;
                             let raw = tc
                                 .pointer("/function/arguments")
                                 .and_then(|a| a.as_str())
                                 .unwrap_or("{}");
                             Some(ToolCall {
-                                id: tc
-                                    .get("id")
-                                    .and_then(|x| x.as_str())
-                                    .map(String::from)
-                                    .unwrap_or_else(|| format!("call_{i}")),
+                                id: tool_call_id(tc.get("id").and_then(|x| x.as_str())),
                                 name: name.to_string(),
                                 arguments: serde_json::from_str(raw)
                                     .unwrap_or_else(|_| serde_json::json!({})),
