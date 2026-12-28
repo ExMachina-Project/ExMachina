@@ -22,6 +22,8 @@ import time
 from typing import Any
 from uuid import UUID, uuid4
 
+from connection_reference_storage import write_atomic
+
 
 MAX_BODY_BYTES = 64 * 1024
 MAX_TEXT_BYTES = 16 * 1024
@@ -216,20 +218,7 @@ class ReferenceAiFixture:
         self._write_file(self._path, _encode(state))
 
     def _write_file(self, target: Path, data: bytes) -> None:
-        temporary = target.with_name(f".{target.name}-{uuid4()}.tmp")
-        try:
-            with temporary.open("xb") as output:
-                output.write(data)
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temporary, target)
-            directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-        finally:
-            temporary.unlink(missing_ok=True)
+        write_atomic(target, data)
 
     def _commit(self, next_state: dict[str, Any]) -> None:
         if self._unavailable:

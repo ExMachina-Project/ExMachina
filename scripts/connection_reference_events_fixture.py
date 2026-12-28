@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import copy
 import hashlib
 import hmac
@@ -22,6 +23,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from uuid import UUID, uuid4
+
+from connection_reference_storage import write_atomic
 
 
 EMIT_PATH = "/v1/events/emit"
@@ -65,7 +68,7 @@ def _reference(value: Any) -> str:
 class ReferenceEventsFixture:
     """源端签名生成器。HTTP 只提交 type/data，身份、序列、因果、时间由控制面固定。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, ticket_clock: Callable[[], float] = time.monotonic) -> None:
         parent = Path(os.environ.get("EXM_TEST_TMPDIR", "/tmp/opencode")).resolve()
         repository = Path(__file__).resolve().parents[1]
         if parent.is_relative_to(repository):
@@ -89,6 +92,7 @@ class ReferenceEventsFixture:
         self._cause_ref: str | None = None
         self._issued_at_ms = 0
         self._expires_at_ms = 0
+        self._ticket_clock = ticket_clock
         self._monotonic_deadline = 0.0
         self._sequence = 0
         self._duplicate_next = False
@@ -138,7 +142,7 @@ class ReferenceEventsFixture:
             self._secret = secret
             self._issued_at_ms = issued_at_ms
             self._expires_at_ms = expires_at_ms
-            self._monotonic_deadline = time.monotonic() + (expires_at_ms - issued_at_ms) / 1000
+            self._monotonic_deadline = self._ticket_clock() + (expires_at_ms - issued_at_ms) / 1000
             self._cause_ref = cause_ref
             # 续票不重置同一替身的事件水位；HTTP 不能指定此序列。
 
@@ -175,20 +179,7 @@ class ReferenceEventsFixture:
         data = _encode(value)
         if len(data) > MAX_STATE_BYTES:
             raise ValueError("替身持久状态超过字节上限")
-        temporary = self.root / f".events-{uuid4()}.tmp"
-        try:
-            with temporary.open("xb") as output:
-                output.write(data)
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temporary, path)
-            directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-        finally:
-            temporary.unlink(missing_ok=True)
+        write_atomic(path, data)
 
     def _emit(self, request: Any) -> tuple[int, dict[str, Any], bool]:
         if not isinstance(request, dict) or set(request) != {"eventType", "data"}:
@@ -204,7 +195,7 @@ class ReferenceEventsFixture:
                 return 503, {"error": "fixture_storage_unknown"}, False
             if self._binding is None or self._secret is None:
                 return 403, {"error": "fixture_no_explicit_ticket"}, False
-            if time.monotonic() >= self._monotonic_deadline:
+            if self._ticket_clock() >= self._monotonic_deadline:
                 return 403, {"error": "fixture_ticket_expired"}, False
             if len(self._state["records"]) >= MAX_RECORDS or self._sequence == MAX_U64:
                 return 429, {"error": "fixture_capacity"}, False

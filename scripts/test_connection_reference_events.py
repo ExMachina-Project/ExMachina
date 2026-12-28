@@ -12,7 +12,7 @@ import unittest
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from connection_reference_events_fixture import MAX_RECORDS, ReferenceEventsFixture
+from connection_reference_events_fixture import MAX_RECORDS, MAX_REQUEST_BYTES, ReferenceEventsFixture
 
 
 NOW = 10_000
@@ -138,7 +138,8 @@ class ReferenceEventsTests(unittest.TestCase):
             self.assertEqual(fixture.oracle()["counters"]["emitted"], 16)
 
     def test_capacity_rejects_without_dropping_old_evidence(self) -> None:
-        with ReferenceEventsFixture() as fixture:
+        # This case measures the record ceiling even if flushing 512 files takes over a minute.
+        with ReferenceEventsFixture(ticket_clock=lambda: 0.0) as fixture:
             self.install(fixture)
             for index in range(MAX_RECORDS):
                 status, _, _ = fixture._emit({"eventType": "document.changed", "data": str(index)})
@@ -154,9 +155,23 @@ class ReferenceEventsTests(unittest.TestCase):
         with ReferenceEventsFixture() as fixture:
             self.install(fixture)
             for body in (b"{broken", b'{"eventType":"a","eventType":"b","data":"x"}',
-                         b'{"eventType":"a","data":NaN}', b"x" * (61 * 1024)):
+                         b'{"eventType":"a","data":NaN}'):
                 status, _ = post(fixture, body)
                 self.assertEqual(status, 400)
+            # Reject the declared size before reading any body. Sending a body to a
+            # server that already rejected the headers can reset the TCP connection.
+            target = urlsplit(fixture.url)
+            connection = http.client.HTTPConnection(target.hostname, target.port, timeout=5)
+            try:
+                connection.request("POST", target.path, headers={
+                    "Content-Type": "application/json",
+                    "Content-Length": str(MAX_REQUEST_BYTES + 1),
+                })
+                response = connection.getresponse()
+                self.assertEqual(response.status, 400)
+                self.assertEqual(json.loads(response.read()), {"error": "fixture_invalid_request"})
+            finally:
+                connection.close()
             fixture.fail_closed()
             status, _ = post(fixture, {"eventType": "document.changed", "data": "after unknown"})
             self.assertEqual(status, 503)
