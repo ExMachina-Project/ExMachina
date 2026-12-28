@@ -13,6 +13,9 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+pub(crate) mod windows;
+
 pub const TERM_BUCKETS: usize = 64;
 
 /// 最后同步复核明确拒绝且尚未执行 rename；只证明目标文档未由本次写入发布，
@@ -357,15 +360,21 @@ impl FsDb {
     }
 
     pub(crate) fn append_line_durable<T: Serialize>(&self, collection: &str, key: &str, value: &T) -> Result<()> {
-        use std::io::Write;
         let dir = self.coll_dir(collection)?;
         let path = dir.join(format!("{}.jsonl", sanitize(key)));
         let mut line = serde_json::to_vec(value)?; line.push(b'\n');
-        let mut options = std::fs::OpenOptions::new(); options.create(true).append(true);
-        let mut file = open_bounded_log(options, &path)?;
-        file.write_all(&line)?; file.sync_all()?;
-        self.sync_collection_ancestors(&dir)?;
-        Ok(())
+        #[cfg(windows)]
+        {
+            windows::append_durable(&path, &line)
+        }
+        #[cfg(not(windows))]
+        {
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new(); options.create(true).append(true);
+            let mut file = open_bounded_log(options, &path)?;
+            file.write_all(&line)?; file.sync_all()?;
+            self.sync_collection_ancestors(&dir)
+        }
     }
 
     /// 唯一写者已核验完整旧日志后，以精确原偏移追加一个有界批次；不截断、不修复、不重试。
@@ -672,6 +681,33 @@ pub(crate) fn sanitize(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(any(windows, unix))]
+    fn durable_append_preserves_concurrent_first_writers_and_fails_on_non_file() {
+        let dir = std::env::temp_dir().join(format!("fsdb 并发-{}", uuid::Uuid::new_v4()));
+        let db = FsDb::open(&dir).unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for id in 0..8 {
+                let (dir, barrier) = (&dir, &barrier);
+                scope.spawn(move || {
+                    let writer = FsDb::open(dir).unwrap();
+                    barrier.wait();
+                    writer.append_line_durable("usage", "session", &id).unwrap();
+                });
+            }
+        });
+        let mut rows = db.read_lines_complete_bounded::<u32>("usage", "session", 1024).unwrap();
+        rows.sort_unstable();
+        assert_eq!(rows, (0..8).collect::<Vec<_>>());
+        assert_eq!(std::fs::read_dir(dir.join("usage")).unwrap().count(), 1);
+        let blocked = dir.join("usage/blocked.jsonl");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(db.append_line_durable("usage", "blocked", &42).is_err());
+        assert!(blocked.is_dir());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     #[cfg(unix)]
