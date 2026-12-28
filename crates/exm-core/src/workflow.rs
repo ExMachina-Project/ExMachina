@@ -566,7 +566,11 @@ impl Core {
             RuntimeSource::missing("会话尚无滚动摘要（历史未超过压缩阈值，或尚未发生压缩）")
         };
         // 技能：只读加载，不触发目录迁移、不动使用统计
-        let skills = match crate::skill_selection::skills_for_session(&self.registry(), &self.store, Some(&session.id)) {
+        let skills = match crate::skill_selection::skills_for_session(
+            &self.registry(),
+            &self.store,
+            Some(&session.id),
+        ) {
             Ok(sk) if !sk.is_empty() => RuntimeSource::ready(),
             Ok(_) => RuntimeSource::missing("技能目录为空（没有可注入的技能）"),
             Err(e) => RuntimeSource::missing(format!("技能目录读取失败：{e}")),
@@ -759,12 +763,27 @@ impl Core {
     }
 
     /// 通道读面按原会话过滤，包括总数；管理员身份不扩大跨会话可见性。
-    pub fn learning_candidates_in_session(&self, original: &crate::types::Session, status: Option<&str>)
-        -> anyhow::Result<Vec<crate::learning_candidates::LearningCandidate>> {
+    pub fn learning_candidates_in_session(
+        &self,
+        original: &crate::types::Session,
+        status: Option<&str>,
+    ) -> anyhow::Result<Vec<crate::learning_candidates::LearningCandidate>> {
         self.check_channel_session(original)?;
-        let candidates = self.learning_candidates(status)?.into_iter().filter(|candidate|
-            candidate.source_session == original.id && candidate.source_binding.as_ref()
-                .is_some_and(|binding| crate::skill_selection::check_source_in_registry(&self.store, &self.registry, binding).is_ok())).collect();
+        let candidates = self
+            .learning_candidates(status)?
+            .into_iter()
+            .filter(|candidate| {
+                candidate.source_session == original.id
+                    && candidate.source_binding.as_ref().is_some_and(|binding| {
+                        crate::skill_selection::check_source_in_registry(
+                            &self.store,
+                            &self.registry,
+                            binding,
+                        )
+                        .is_ok()
+                    })
+            })
+            .collect();
         self.check_channel_session(original)?;
         Ok(candidates)
     }
@@ -805,19 +824,41 @@ impl Core {
         self.learning_decide_checked(id, approve, decided_by, reason, &|_| Ok(()))
     }
 
-    pub fn learning_decide_in_session(&self, original: &crate::types::Session, id: &str, approve: bool,
-        decided_by: &str, reason: Option<&str>, check: &dyn Fn() -> anyhow::Result<()>)
-        -> anyhow::Result<crate::learning_candidates::LearningCandidate> {
-        let validate = |candidate: &crate::learning_candidates::LearningCandidate| -> anyhow::Result<()> {
-            check()?;
-            self.check_channel_session(original)?;
-            anyhow::ensure!(candidate.source_session == original.id, "原会话中没有可裁决的候选");
-            let binding = candidate.source_binding.as_ref().ok_or_else(|| anyhow::anyhow!("候选缺少冻结来源；请经显式治理核验"))?;
-            crate::skill_selection::check_source_in_registry(&self.store, &self.registry, binding)?;
-            if approve { crate::learning_candidates::revalidate_test_evidence(&self.store, candidate)?; }
-            anyhow::ensure!(!approve || candidate.scope != "global", "本会话裁决不授予全局发布学习内容的权限；请使用显式全局治理入口");
-            Ok(())
-        };
+    pub fn learning_decide_in_session(
+        &self,
+        original: &crate::types::Session,
+        id: &str,
+        approve: bool,
+        decided_by: &str,
+        reason: Option<&str>,
+        check: &dyn Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<crate::learning_candidates::LearningCandidate> {
+        let validate =
+            |candidate: &crate::learning_candidates::LearningCandidate| -> anyhow::Result<()> {
+                check()?;
+                self.check_channel_session(original)?;
+                anyhow::ensure!(
+                    candidate.source_session == original.id,
+                    "原会话中没有可裁决的候选"
+                );
+                let binding = candidate
+                    .source_binding
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("候选缺少冻结来源；请经显式治理核验"))?;
+                crate::skill_selection::check_source_in_registry(
+                    &self.store,
+                    &self.registry,
+                    binding,
+                )?;
+                if approve {
+                    crate::learning_candidates::revalidate_test_evidence(&self.store, candidate)?;
+                }
+                anyhow::ensure!(
+                    !approve || candidate.scope != "global",
+                    "本会话裁决不授予全局发布学习内容的权限；请使用显式全局治理入口"
+                );
+                Ok(())
+            };
         check()?;
         self.check_channel_session(original)?;
         let result = self.learning_decide_checked(id, approve, decided_by, reason, &validate);
@@ -839,18 +880,27 @@ impl Core {
         result
     }
 
-    fn learning_decide_checked(&self, id: &str, approve: bool, decided_by: &str, reason: Option<&str>,
-        check: &dyn Fn(&crate::learning_candidates::LearningCandidate) -> anyhow::Result<()>)
-        -> anyhow::Result<crate::learning_candidates::LearningCandidate> {
+    fn learning_decide_checked(
+        &self,
+        id: &str,
+        approve: bool,
+        decided_by: &str,
+        reason: Option<&str>,
+        check: &dyn Fn(&crate::learning_candidates::LearningCandidate) -> anyhow::Result<()>,
+    ) -> anyhow::Result<crate::learning_candidates::LearningCandidate> {
         let book = crate::learning_candidates::CandidateBook::new(&self.store);
         let cand = book
             .decide_checked(id, approve, decided_by, reason, check)
             .map_err(|error| {
                 if error.starts_with("learning_commit_unconfirmed") {
-                    anyhow::anyhow!(error).context(crate::learning_candidates::LearningCommitUnconfirmed {
-                        operation: "候选裁决或账本提交待核验；未继续转正，不重放",
-                    })
-                } else { anyhow::anyhow!(error) }
+                    anyhow::anyhow!(error).context(
+                        crate::learning_candidates::LearningCommitUnconfirmed {
+                            operation: "候选裁决或账本提交待核验；未继续转正，不重放",
+                        },
+                    )
+                } else {
+                    anyhow::anyhow!(error)
+                }
             })?;
         self.emit_session_event(
             &cand.source_session,
@@ -867,28 +917,35 @@ impl Core {
         // 转正：已批准候选写入长期载体。裁决与转正分开——转正失败不回滚用户的裁决，
         // 但失败必须留痕，不能让「已批准」看起来像「已生效」。ok=false 也不证明零副作用：
         // 版本提交未知时保留稳定错误及独立标记，不能把可能落盘的正文当成可安全重试。
-        let promotion = match check(&cand).and_then(|()| self.promote_candidate(&cand, &|| check(&cand))) {
-            Ok(p) => p,
-            Err(e) => {
-                let unconfirmed = e.downcast_ref::<crate::memory::MemoryCommitUnconfirmed>().is_some()
-                    || e.downcast_ref::<crate::registry::SkillCommitUnconfirmed>().is_some();
-                crate::learning_candidates::Promotion {
-                    ok: false,
-                    commit_unconfirmed: unconfirmed,
-                    ref_id: String::new(),
-                    version: None,
-                    at: crate::types::now_iso(),
-                    error: Some(crate::tools::redact_str(&e.to_string())),
+        let promotion =
+            match check(&cand).and_then(|()| self.promote_candidate(&cand, &|| check(&cand))) {
+                Ok(p) => p,
+                Err(e) => {
+                    let unconfirmed = e
+                        .downcast_ref::<crate::memory::MemoryCommitUnconfirmed>()
+                        .is_some()
+                        || e.downcast_ref::<crate::registry::SkillCommitUnconfirmed>()
+                            .is_some();
+                    crate::learning_candidates::Promotion {
+                        ok: false,
+                        commit_unconfirmed: unconfirmed,
+                        ref_id: String::new(),
+                        version: None,
+                        at: crate::types::now_iso(),
+                        error: Some(crate::tools::redact_str(&e.to_string())),
+                    }
                 }
-            }
-        };
+            };
         self.record_candidate_promotion(cand, promotion, decided_by)
     }
 
     /// 长期载体结果与候选回执分别确认；回执失败不伪装成载体未写，也不自动补写。
-    fn record_candidate_promotion(&self, mut cand: crate::learning_candidates::LearningCandidate,
-        promotion: crate::learning_candidates::Promotion, decided_by: &str)
-        -> anyhow::Result<crate::learning_candidates::LearningCandidate> {
+    fn record_candidate_promotion(
+        &self,
+        mut cand: crate::learning_candidates::LearningCandidate,
+        promotion: crate::learning_candidates::Promotion,
+        decided_by: &str,
+    ) -> anyhow::Result<crate::learning_candidates::LearningCandidate> {
         let book = crate::learning_candidates::CandidateBook::new(&self.store);
         let ok = promotion.ok;
         let commit_unconfirmed = promotion.is_commit_unconfirmed();
@@ -905,7 +962,8 @@ impl Core {
             }));
             return Err(crate::learning_candidates::LearningCommitUnconfirmed {
                 operation: "转正回执未确认；长期载体可能已经提交，须分别核验，禁止重放",
-            }.into());
+            }
+            .into());
         }
         self.emit_session_event(
             &cand.source_session,
@@ -946,21 +1004,38 @@ impl Core {
             !crate::learning_candidates::is_sensitive_content(&cand.content),
             "内容含敏感信息形态，拒绝转正"
         );
-        let binding = cand.source_binding.as_ref().ok_or_else(|| anyhow::anyhow!("候选缺少提交时冻结的来源范围；不猜测转正落点"))?;
-        anyhow::ensure!(binding.source_session == cand.source_session, "候选来源绑定不符");
+        let binding = cand
+            .source_binding
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("候选缺少提交时冻结的来源范围；不猜测转正落点"))?;
+        anyhow::ensure!(
+            binding.source_session == cand.source_session,
+            "候选来源绑定不符"
+        );
         let validate = || -> anyhow::Result<()> {
             check()?;
             crate::skill_selection::check_source_in_registry(&self.store, &self.registry, binding)?;
             crate::learning_candidates::revalidate_test_evidence(&self.store, cand)?;
             if let Some(agent) = cand.scope.strip_prefix("agent:") {
-                anyhow::ensure!(binding.agent.as_ref().is_some_and(|frozen| frozen.identifier == agent),
-                    "个体候选缺少提交时冻结的登记；不按当前成员猜测转正落点");
-            } else { anyhow::ensure!(binding.agent.is_none() && matches!(cand.scope.as_str(), "global" | "group"), "学习裁决范围无效"); }
+                anyhow::ensure!(
+                    binding
+                        .agent
+                        .as_ref()
+                        .is_some_and(|frozen| frozen.identifier == agent),
+                    "个体候选缺少提交时冻结的登记；不按当前成员猜测转正落点"
+                );
+            } else {
+                anyhow::ensure!(
+                    binding.agent.is_none() && matches!(cand.scope.as_str(), "global" | "group"),
+                    "学习裁决范围无效"
+                );
+            }
             Ok(())
         };
         let check: &dyn Fn() -> anyhow::Result<()> = &validate;
         check()?;
-        let source_session = crate::skill_selection::check_source_in_registry(&self.store, &self.registry, binding)?;
+        let source_session =
+            crate::skill_selection::check_source_in_registry(&self.store, &self.registry, binding)?;
         match cand.target.as_str() {
             "skill" => {
                 let agents: Vec<String> = cand
@@ -976,11 +1051,15 @@ impl Core {
                     instructions: cand.content.clone(),
                     agents,
                     source: "learning".into(),
-                    visibility: Some(if cand.scope == "global" { crate::types::SkillVisibility::Global }
-                        else { crate::types::SkillVisibility::Scoped(binding.clone()) }),
+                    visibility: Some(if cand.scope == "global" {
+                        crate::types::SkillVisibility::Global
+                    } else {
+                        crate::types::SkillVisibility::Scoped(binding.clone())
+                    }),
                     ..Default::default()
                 };
-                let written = self.skill_write_versioned_in_checked(&skill, &cand.source_session, check)?;
+                let written =
+                    self.skill_write_versioned_in_checked(&skill, &cand.source_session, check)?;
                 Ok(Promotion {
                     ok: true,
                     commit_unconfirmed: false,
@@ -1003,16 +1082,31 @@ impl Core {
                 draft.session_id = Some(source_session.id.clone());
                 if cand.scope == "global" {
                     // 仅裁决本身已明确的global范围；不由当前侧栏或项目推断。
-                    draft.scope = "global".into(); draft.group_id = None;
+                    draft.scope = "global".into();
+                    draft.group_id = None;
                 } else {
-                    draft.group_id = Some(source_session.memory_partition.clone().unwrap_or_else(|| source_session.group_id.clone()));
+                    draft.group_id = Some(
+                        source_session
+                            .memory_partition
+                            .clone()
+                            .unwrap_or_else(|| source_session.group_id.clone()),
+                    );
                     if let Some(workspace) = &source_session.workspace {
                         draft.project_id = Some(crate::memory::graph::project_key(workspace)?);
-                        draft.scope = if binding.session_only { "session" } else { "project" }.into();
-                    } else { draft.scope = "session".into(); }
+                        draft.scope = if binding.session_only {
+                            "session"
+                        } else {
+                            "project"
+                        }
+                        .into();
+                    } else {
+                        draft.scope = "session".into();
+                    }
                     if let Some(agent_id) = cand.scope.strip_prefix("agent:") {
                         draft.agent_id = Some(agent_id.into());
-                    } else { anyhow::ensure!(cand.scope == "group", "学习裁决范围无效"); }
+                    } else {
+                        anyhow::ensure!(cand.scope == "group", "学习裁决范围无效");
+                    }
                 }
                 let entry = self.memory.remember_checked(&draft, check)?;
                 self.memory_graph_source_accepted(&entry);
@@ -1054,13 +1148,18 @@ impl Core {
         self.registry.skill_history_detailed(id)
     }
 
-    pub fn skill_history_snapshot(&self, id: &str)
-        -> anyhow::Result<(Vec<crate::registry::SkillHistoryRow>, Option<u64>, bool)> {
+    pub fn skill_history_snapshot(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<(Vec<crate::registry::SkillHistoryRow>, Option<u64>, bool)> {
         self.registry.skill_history_snapshot(id)
     }
 
-    pub fn skill_update_content(&self, id: &str, update: &crate::types::SkillContentUpdate)
-        -> anyhow::Result<crate::types::SkillDef> {
+    pub fn skill_update_content(
+        &self,
+        id: &str,
+        update: &crate::types::SkillContentUpdate,
+    ) -> anyhow::Result<crate::types::SkillDef> {
         let written = self.registry.update_skill_content(id, update)?;
         self.emit_session_event(Self::GOVERNANCE_EVENTS, "skill.updated",
             serde_json::json!({ "id": written.id, "version": written.version, "updatedAt": written.updated_at }));
@@ -1129,8 +1228,12 @@ impl Core {
         self.skill_write_versioned_in_checked(skill, session_id, &|| Ok(()))
     }
 
-    fn skill_write_versioned_in_checked(&self, skill: &crate::types::SkillDef, session_id: &str,
-        check: &dyn Fn() -> anyhow::Result<()>) -> anyhow::Result<crate::types::SkillDef> {
+    fn skill_write_versioned_in_checked(
+        &self,
+        skill: &crate::types::SkillDef,
+        session_id: &str,
+        check: &dyn Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<crate::types::SkillDef> {
         let written = self.registry.write_skill_versioned_checked(skill, check)?;
         self.emit_session_event(
             session_id,
@@ -1845,8 +1948,13 @@ mod tests {
         }
 
         fn seeded_with_goal(
-            core: &Core, target: &str, target_id: Option<&str>, scope: &str,
-            content: &str, triggers: &[&str], source_goal: &str,
+            core: &Core,
+            target: &str,
+            target_id: Option<&str>,
+            scope: &str,
+            content: &str,
+            triggers: &[&str],
+            source_goal: &str,
         ) -> crate::learning_candidates::LearningCandidate {
             let ws = std::env::temp_dir().join(format!("exm-promo-{}", crate::types::new_id()));
             std::fs::create_dir_all(&ws).unwrap();
@@ -1890,22 +1998,65 @@ mod tests {
             cand
         }
 
-        fn seeded_agent(core: &Core, target_id: &str) -> (crate::learning_candidates::LearningCandidate, crate::types::Session, crate::types::AgentDefinition) {
-            let group = core.registry.create_group(None, "学习个体冻结夹具", "只在隔离测试目录登记").unwrap();
-            let mut definition = core.registry.agents_in_group(&core.registry.active_group()).into_iter().next().unwrap();
-            definition.identifier = "learning-member".into(); definition.name = "原登记个体".into();
+        fn seeded_agent(
+            core: &Core,
+            target_id: &str,
+        ) -> (
+            crate::learning_candidates::LearningCandidate,
+            crate::types::Session,
+            crate::types::AgentDefinition,
+        ) {
+            let group = core
+                .registry
+                .create_group(None, "学习个体冻结夹具", "只在隔离测试目录登记")
+                .unwrap();
+            let mut definition = core
+                .registry
+                .agents_in_group(&core.registry.active_group())
+                .into_iter()
+                .next()
+                .unwrap();
+            definition.identifier = "learning-member".into();
+            definition.name = "原登记个体".into();
             definition.prompt_file = "learning-member.md".into();
-            let definition = core.registry.upsert_agent(&group.id, definition, None).unwrap();
-            let source = core.create_session_for_target_in("原个体来源", &group.id,
-                Some(core.config().workspace_root.display().to_string())).unwrap();
+            let definition = core
+                .registry
+                .upsert_agent(&group.id, definition, None)
+                .unwrap();
+            let source = core
+                .create_session_for_target_in(
+                    "原个体来源",
+                    &group.id,
+                    Some(core.config().workspace_root.display().to_string()),
+                )
+                .unwrap();
             crate::round_trace::begin(&source.id);
-            crate::round_trace::push_tool(&source.id, crate::round_trace::ToolCallRecord {
-                call_id: "agent-source-receipt".into(), agent_id: definition.identifier.clone(), tool: "terminal".into(),
-                args: serde_json::json!({"command":"cargo test -p exm-core"}), ok: true, duration_ms: 1, summary: String::new(),
-            });
-            let draft = CandidateDraft { target: "skill", target_id: Some(target_id), title: "个体私域经验", content: "原个体登记内核验。",
-                scope: "agent:learning-member", triggers: &["核验".into()], source_session: &source.id, source_goal: "核验个体冻结范围",
-                evidence: &[(CandidateEvidenceKind::ToolReceipt, "agent-source-receipt".into())] };
+            crate::round_trace::push_tool(
+                &source.id,
+                crate::round_trace::ToolCallRecord {
+                    call_id: "agent-source-receipt".into(),
+                    agent_id: definition.identifier.clone(),
+                    tool: "terminal".into(),
+                    args: serde_json::json!({"command":"cargo test -p exm-core"}),
+                    ok: true,
+                    duration_ms: 1,
+                    summary: String::new(),
+                },
+            );
+            let draft = CandidateDraft {
+                target: "skill",
+                target_id: Some(target_id),
+                title: "个体私域经验",
+                content: "原个体登记内核验。",
+                scope: "agent:learning-member",
+                triggers: &["核验".into()],
+                source_session: &source.id,
+                source_goal: "核验个体冻结范围",
+                evidence: &[(
+                    CandidateEvidenceKind::ToolReceipt,
+                    "agent-source-receipt".into(),
+                )],
+            };
             let candidate = core.learning_submit(&draft).unwrap();
             crate::round_trace::end(&source.id);
             (candidate, source, definition)
@@ -1915,22 +2066,67 @@ mod tests {
         fn 个体候选提交时冻结登记_替换后不按当前成员转正_既有技能也停止读取() {
             let core = core();
             let (candidate, source, mut member) = seeded_agent(&core, "agent-private-first");
-            assert_eq!(candidate.source_binding.as_ref().unwrap().agent.as_ref().unwrap().identifier, member.identifier);
-            let decided = core.learning_decide(&candidate.id, true, "governance", None).unwrap();
+            assert_eq!(
+                candidate
+                    .source_binding
+                    .as_ref()
+                    .unwrap()
+                    .agent
+                    .as_ref()
+                    .unwrap()
+                    .identifier,
+                member.identifier
+            );
+            let decided = core
+                .learning_decide(&candidate.id, true, "governance", None)
+                .unwrap();
             assert!(decided.promotion.unwrap().ok);
-            let written = core.skills().unwrap().into_iter().find(|skill| skill.id == "agent-private-first").unwrap();
-            assert!(crate::skill_selection::visible_in_session(&core.store, &written, Some(&source.id), Some(&core.registry)));
-            assert!(!crate::skill_selection::visible_in_session(&core.store, &written, Some(&source.id), None), "缺当前登记证明不猜测可见");
+            let written = core
+                .skills()
+                .unwrap()
+                .into_iter()
+                .find(|skill| skill.id == "agent-private-first")
+                .unwrap();
+            assert!(crate::skill_selection::visible_in_session(
+                &core.store,
+                &written,
+                Some(&source.id),
+                Some(&core.registry)
+            ));
+            assert!(
+                !crate::skill_selection::visible_in_session(
+                    &core.store,
+                    &written,
+                    Some(&source.id),
+                    None
+                ),
+                "缺当前登记证明不猜测可见"
+            );
             member.description.push_str(" 已改变的登记");
-            core.registry.upsert_agent(&source.group_id, member, None).unwrap();
-            assert!(!crate::skill_selection::visible_in_session(&core.store, &written, Some(&source.id), Some(&core.registry)));
+            core.registry
+                .upsert_agent(&source.group_id, member, None)
+                .unwrap();
+            assert!(!crate::skill_selection::visible_in_session(
+                &core.store,
+                &written,
+                Some(&source.id),
+                Some(&core.registry)
+            ));
 
             let (pending, original, mut changed) = seeded_agent(&core, "agent-private-late");
             changed.description.push_str(" 后来替换的个体");
-            core.registry.upsert_agent(&original.group_id, changed, None).unwrap();
-            let result = core.learning_decide(&pending.id, true, "governance", None).unwrap();
+            core.registry
+                .upsert_agent(&original.group_id, changed, None)
+                .unwrap();
+            let result = core
+                .learning_decide(&pending.id, true, "governance", None)
+                .unwrap();
             assert!(!result.promotion.unwrap().ok);
-            assert!(core.skills().unwrap().iter().all(|skill| skill.id != "agent-private-late"));
+            assert!(core
+                .skills()
+                .unwrap()
+                .iter()
+                .all(|skill| skill.id != "agent-private-late"));
         }
 
         #[test]
@@ -1940,17 +2136,28 @@ mod tests {
             member.description.push_str(" 临提交改变登记");
             let changed = std::cell::Cell::new(false);
             let config = core.config();
-            let skill_dir = config.agents_dir.parent().unwrap_or(&config.agents_dir).join("entities/skills/agent-private-final-cas");
-            let result = core.learning_decide_checked(&candidate.id, true, "governance", None, &|_| {
-                let staged = std::fs::read_dir(&skill_dir).ok().is_some_and(|entries| entries.filter_map(|entry| entry.ok())
-                    .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp")));
-                if staged && !changed.replace(true) {
-                    core.registry.upsert_agent(&source.group_id, member.clone(), None)?;
-                }
-                Ok(())
-            }).unwrap();
+            let skill_dir = config
+                .agents_dir
+                .parent()
+                .unwrap_or(&config.agents_dir)
+                .join("entities/skills/agent-private-final-cas");
+            let result = core
+                .learning_decide_checked(&candidate.id, true, "governance", None, &|_| {
+                    let staged = std::fs::read_dir(&skill_dir).ok().is_some_and(|entries| {
+                        entries
+                            .filter_map(|entry| entry.ok())
+                            .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+                    });
+                    if staged && !changed.replace(true) {
+                        core.registry
+                            .upsert_agent(&source.group_id, member.clone(), None)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
             assert!(changed.get(), "故障必须命中临时文件已同步后的提交窗口");
-            assert_eq!(result.status, "approved"); assert!(!result.promotion.unwrap().ok);
+            assert_eq!(result.status, "approved");
+            assert!(!result.promotion.unwrap().ok);
             assert!(!skill_dir.join("SKILL.md").exists());
         }
 
@@ -1964,36 +2171,90 @@ mod tests {
                 let stale = crate::registry::LocalRegistry::new(&core.config().agents_dir).unwrap();
                 match action {
                     "recreate" => {
-                        core.registry.remove_agent(&source.group_id, &member.identifier).unwrap();
-                        core.registry.upsert_agent(&source.group_id, member.clone(), None).unwrap();
+                        core.registry
+                            .remove_agent(&source.group_id, &member.identifier)
+                            .unwrap();
+                        core.registry
+                            .upsert_agent(&source.group_id, member.clone(), None)
+                            .unwrap();
                     }
                     "description" => {
-                        core.registry.update_agent(&member.identifier, &crate::registry::AgentPatch {
-                            description: Some("后来修改过的职责".into()), ..Default::default()
-                        }).unwrap();
-                        core.registry.update_agent(&member.identifier, &crate::registry::AgentPatch {
-                            description: Some(member.description.clone()), ..Default::default()
-                        }).unwrap();
+                        core.registry
+                            .update_agent(
+                                &member.identifier,
+                                &crate::registry::AgentPatch {
+                                    description: Some("后来修改过的职责".into()),
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap();
+                        core.registry
+                            .update_agent(
+                                &member.identifier,
+                                &crate::registry::AgentPatch {
+                                    description: Some(member.description.clone()),
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap();
                     }
                     "model" => {
-                        core.registry.set_agent_model(&member.identifier, "not-called-model").unwrap();
-                        core.registry.set_agent_model(&member.identifier, member.model_hint.as_deref().unwrap_or("")).unwrap();
+                        core.registry
+                            .set_agent_model(&member.identifier, "not-called-model")
+                            .unwrap();
+                        core.registry
+                            .set_agent_model(
+                                &member.identifier,
+                                member.model_hint.as_deref().unwrap_or(""),
+                            )
+                            .unwrap();
                     }
                     "link" => {
-                        let allowed = std::collections::HashSet::from(["not-called-link".to_string()]);
-                        core.registry.set_agent_link(&member.identifier, Some("not-called-link"), &allowed).unwrap();
-                        core.registry.set_agent_link(&member.identifier, member.link.as_deref(), &allowed).unwrap();
+                        let allowed =
+                            std::collections::HashSet::from(["not-called-link".to_string()]);
+                        core.registry
+                            .set_agent_link(&member.identifier, Some("not-called-link"), &allowed)
+                            .unwrap();
+                        core.registry
+                            .set_agent_link(&member.identifier, member.link.as_deref(), &allowed)
+                            .unwrap();
                     }
                     _ => unreachable!(),
                 }
-                assert!(crate::skill_selection::check_source_in_registry(&core.store, &core.registry, original).is_err(), "{action}");
-                let next = crate::skill_selection::freeze_agent(&core.registry, &source, &member.identifier).unwrap();
-                assert_ne!(&next.registration, previous_registration, "{action}: 相同定义不是同次登记");
-                assert!(crate::skill_selection::check_source_in_registry(&core.store, &stale, original).is_err(),
-                    "{action}: 旧缓存不得随新宿主登记复活原候选");
-                let decided = core.learning_decide(&candidate.id, true, "governance", None).unwrap();
-                assert_eq!(decided.status, "approved"); assert!(!decided.promotion.unwrap().ok);
-                assert!(core.skills().unwrap().iter().all(|skill| skill.id != "registration-lifecycle"));
+                assert!(
+                    crate::skill_selection::check_source_in_registry(
+                        &core.store,
+                        &core.registry,
+                        original
+                    )
+                    .is_err(),
+                    "{action}"
+                );
+                let next = crate::skill_selection::freeze_agent(
+                    &core.registry,
+                    &source,
+                    &member.identifier,
+                )
+                .unwrap();
+                assert_ne!(
+                    &next.registration, previous_registration,
+                    "{action}: 相同定义不是同次登记"
+                );
+                assert!(
+                    crate::skill_selection::check_source_in_registry(&core.store, &stale, original)
+                        .is_err(),
+                    "{action}: 旧缓存不得随新宿主登记复活原候选"
+                );
+                let decided = core
+                    .learning_decide(&candidate.id, true, "governance", None)
+                    .unwrap();
+                assert_eq!(decided.status, "approved");
+                assert!(!decided.promotion.unwrap().ok);
+                assert!(core
+                    .skills()
+                    .unwrap()
+                    .iter()
+                    .all(|skill| skill.id != "registration-lifecycle"));
             }
         }
 
@@ -2002,143 +2263,446 @@ mod tests {
             let core = core();
             let (_, source, member) = seeded_agent(&core, "registration-routing");
             let registry = &core.registry;
-            let original = crate::skill_selection::freeze_agent(registry, &source, &member.identifier).unwrap();
-            registry.set_agent_model_routing(Some(&source.group_id), &member.identifier, Default::default()).unwrap();
-            let routed = crate::skill_selection::freeze_agent(registry, &source, &member.identifier).unwrap();
+            let original =
+                crate::skill_selection::freeze_agent(registry, &source, &member.identifier)
+                    .unwrap();
+            registry
+                .set_agent_model_routing(
+                    Some(&source.group_id),
+                    &member.identifier,
+                    Default::default(),
+                )
+                .unwrap();
+            let routed =
+                crate::skill_selection::freeze_agent(registry, &source, &member.identifier)
+                    .unwrap();
             assert_ne!(original.registration, routed.registration);
             let allowed = std::collections::HashSet::from(["removed-link".to_string()]);
-            registry.set_agent_link(&member.identifier, Some("removed-link"), &allowed).unwrap();
-            let linked = crate::skill_selection::freeze_agent(registry, &source, &member.identifier).unwrap();
+            registry
+                .set_agent_link(&member.identifier, Some("removed-link"), &allowed)
+                .unwrap();
+            let linked =
+                crate::skill_selection::freeze_agent(registry, &source, &member.identifier)
+                    .unwrap();
             assert_eq!(registry.prune_stale_links("removed-link").unwrap(), 1);
-            let pruned = crate::skill_selection::freeze_agent(registry, &source, &member.identifier).unwrap();
+            let pruned =
+                crate::skill_selection::freeze_agent(registry, &source, &member.identifier)
+                    .unwrap();
             assert_ne!(linked.registration, pruned.registration);
-            assert!(registry.agents_in_group(&source.group_id).iter().find(|definition| definition.identifier == member.identifier).unwrap().link.is_none());
+            assert!(registry
+                .agents_in_group(&source.group_id)
+                .iter()
+                .find(|definition| definition.identifier == member.identifier)
+                .unwrap()
+                .link
+                .is_none());
         }
 
         #[test]
         fn 独立个体同定义删除重建不延续旧学习范围_读取不建立缺失代际() {
             let core = core();
             let (_, _, mut member) = seeded_agent(&core, "independent-learning-fixture");
-            member.identifier = "independent-learning-member".into(); member.prompt_file.clear();
+            member.identifier = "independent-learning-member".into();
+            member.prompt_file.clear();
             let member = core.registry.upsert_single(member, None).unwrap();
-            let source = core.create_session_for_target_in("独立个体原来源", &format!("single:{}", member.identifier),
-                Some(core.config().workspace_root.display().to_string())).unwrap();
+            let source = core
+                .create_session_for_target_in(
+                    "独立个体原来源",
+                    &format!("single:{}", member.identifier),
+                    Some(core.config().workspace_root.display().to_string()),
+                )
+                .unwrap();
             let mut binding = crate::skill_selection::freeze_source(&core.store, &source).unwrap();
-            binding.agent = Some(crate::skill_selection::freeze_agent(&core.registry, &source, &member.identifier).unwrap());
-            assert!(crate::skill_selection::check_source_in_registry(&core.store, &core.registry, &binding).is_ok());
+            binding.agent = Some(
+                crate::skill_selection::freeze_agent(&core.registry, &source, &member.identifier)
+                    .unwrap(),
+            );
+            assert!(crate::skill_selection::check_source_in_registry(
+                &core.store,
+                &core.registry,
+                &binding
+            )
+            .is_ok());
             core.registry.remove_single(&member.identifier).unwrap();
             core.registry.upsert_single(member.clone(), None).unwrap();
-            assert!(crate::skill_selection::check_source_in_registry(&core.store, &core.registry, &binding).is_err());
-            let next = crate::skill_selection::freeze_agent(&core.registry, &source, &member.identifier).unwrap();
+            assert!(crate::skill_selection::check_source_in_registry(
+                &core.store,
+                &core.registry,
+                &binding
+            )
+            .is_err());
+            let next =
+                crate::skill_selection::freeze_agent(&core.registry, &source, &member.identifier)
+                    .unwrap();
             assert_eq!(next.definition, binding.agent.as_ref().unwrap().definition);
-            assert_ne!(next.registration, binding.agent.as_ref().unwrap().registration);
-            let mut legacy = binding.clone(); legacy.agent.as_mut().unwrap().registration.clear();
-            assert!(crate::skill_selection::check_source_in_registry(&core.store, &core.registry, &legacy).is_err(),
-                "缺代际的旧摘要只供治理，不能读时补票");
+            assert_ne!(
+                next.registration,
+                binding.agent.as_ref().unwrap().registration
+            );
+            let mut legacy = binding.clone();
+            legacy.agent.as_mut().unwrap().registration.clear();
+            assert!(
+                crate::skill_selection::check_source_in_registry(
+                    &core.store,
+                    &core.registry,
+                    &legacy
+                )
+                .is_err(),
+                "缺代际的旧摘要只供治理，不能读时补票"
+            );
         }
 
         #[test]
         fn 个体学习记忆保留来源和登记代际_失效后不再召回或渲染() {
             let core = core();
-            let group = core.registry.create_group(None, "学习记忆代际夹具", "隔离登记").unwrap();
-            let mut member = core.registry.agents_in_group(&core.registry.active_group()).into_iter().next().unwrap();
-            member.identifier = "memory-generation-member".into(); member.name = "冻结个体".into();
+            let group = core
+                .registry
+                .create_group(None, "学习记忆代际夹具", "隔离登记")
+                .unwrap();
+            let mut member = core
+                .registry
+                .agents_in_group(&core.registry.active_group())
+                .into_iter()
+                .next()
+                .unwrap();
+            member.identifier = "memory-generation-member".into();
+            member.name = "冻结个体".into();
             member.prompt_file = "memory-generation-member.md".into();
             let member = core.registry.upsert_agent(&group.id, member, None).unwrap();
-            let source = core.create_session_for_target_in("学习记忆来源", &group.id,
-                Some(core.config().workspace_root.display().to_string())).unwrap();
+            let source = core
+                .create_session_for_target_in(
+                    "学习记忆来源",
+                    &group.id,
+                    Some(core.config().workspace_root.display().to_string()),
+                )
+                .unwrap();
             crate::round_trace::begin(&source.id);
-            crate::round_trace::push_tool(&source.id, crate::round_trace::ToolCallRecord {
-                call_id: "memory-generation-receipt".into(), agent_id: member.identifier.clone(), tool: "terminal".into(),
-                args: serde_json::json!({"command":"cargo test -p exm-core"}), ok: true, duration_ms: 1, summary: String::new(),
-            });
-            let candidate = core.learning_submit(&CandidateDraft { target: "memory", target_id: None, title: "登记代际经验",
-                content: "仅原个体登记可召回的长期经验。", scope: "agent:memory-generation-member", triggers: &["代际经验".into()],
-                source_session: &source.id, source_goal: "核验学习记忆代际", evidence: &[(CandidateEvidenceKind::ToolReceipt, "memory-generation-receipt".into())] }).unwrap();
+            crate::round_trace::push_tool(
+                &source.id,
+                crate::round_trace::ToolCallRecord {
+                    call_id: "memory-generation-receipt".into(),
+                    agent_id: member.identifier.clone(),
+                    tool: "terminal".into(),
+                    args: serde_json::json!({"command":"cargo test -p exm-core"}),
+                    ok: true,
+                    duration_ms: 1,
+                    summary: String::new(),
+                },
+            );
+            let candidate = core
+                .learning_submit(&CandidateDraft {
+                    target: "memory",
+                    target_id: None,
+                    title: "登记代际经验",
+                    content: "仅原个体登记可召回的长期经验。",
+                    scope: "agent:memory-generation-member",
+                    triggers: &["代际经验".into()],
+                    source_session: &source.id,
+                    source_goal: "核验学习记忆代际",
+                    evidence: &[(
+                        CandidateEvidenceKind::ToolReceipt,
+                        "memory-generation-receipt".into(),
+                    )],
+                })
+                .unwrap();
             crate::round_trace::end(&source.id);
-            let approved = core.learning_decide(&candidate.id, true, "governance", None).unwrap();
-            let promotion = approved.promotion.unwrap(); assert!(promotion.ok, "{:?}", promotion.error);
+            let approved = core
+                .learning_decide(&candidate.id, true, "governance", None)
+                .unwrap();
+            let promotion = approved.promotion.unwrap();
+            assert!(promotion.ok, "{:?}", promotion.error);
             let entry = core.memory.get_entry(&promotion.ref_id).unwrap().unwrap();
             assert_eq!(entry.learning_source_scope, candidate.source_binding);
-            assert!(crate::skill_selection::visible_memory_in_session(&core.store, &core.registry, &entry, &source.id, &member.identifier).unwrap());
-            let context = crate::memory::graph::GraphAgentContext::for_session(&source, Some(&member.identifier)).unwrap();
-            let visible = |entry: &crate::memory::MemoryEntry| crate::skill_selection::visible_memory_in_session(
-                &core.store, &core.registry, entry, &source.id, &member.identifier);
-            let recalled = core.memory.graph_recall_with_model_checked(&context, "登记代际经验", 8, None, 1,
-                crate::memory::graph::GraphQueryLimits::default(), &visible).unwrap();
+            assert!(crate::skill_selection::visible_memory_in_session(
+                &core.store,
+                &core.registry,
+                &entry,
+                &source.id,
+                &member.identifier
+            )
+            .unwrap());
+            let context = crate::memory::graph::GraphAgentContext::for_session(
+                &source,
+                Some(&member.identifier),
+            )
+            .unwrap();
+            let visible = |entry: &crate::memory::MemoryEntry| {
+                crate::skill_selection::visible_memory_in_session(
+                    &core.store,
+                    &core.registry,
+                    entry,
+                    &source.id,
+                    &member.identifier,
+                )
+            };
+            let recalled = core
+                .memory
+                .graph_recall_with_model_checked(
+                    &context,
+                    "登记代际经验",
+                    8,
+                    None,
+                    1,
+                    crate::memory::graph::GraphQueryLimits::default(),
+                    &visible,
+                )
+                .unwrap();
             assert!(recalled.hits.iter().any(|hit| hit.entry.id == entry.id));
 
-            let shallow = std::path::PathBuf::from("/tmp/opencode").join(format!("memory-generation-{}.md", crate::types::new_id()));
-            core.memory.render_agent_memory_md(&member.identifier, Some(&group.id), &shallow).unwrap();
-            assert!(!std::fs::read_to_string(&shallow).unwrap().contains(&entry.body), "未核验浅层文件不得携带候选内容");
+            let shallow = std::path::PathBuf::from("/tmp/opencode")
+                .join(format!("memory-generation-{}.md", crate::types::new_id()));
+            core.memory
+                .render_agent_memory_md(&member.identifier, Some(&group.id), &shallow)
+                .unwrap();
+            assert!(
+                !std::fs::read_to_string(&shallow)
+                    .unwrap()
+                    .contains(&entry.body),
+                "未核验浅层文件不得携带候选内容"
+            );
             let _ = std::fs::remove_file(&shallow);
 
-            let mut replacement = member.clone(); replacement.name.push_str("-recreated");
-            core.registry.upsert_agent(&group.id, replacement, None).unwrap();
-            assert!(!crate::skill_selection::visible_memory_in_session(&core.store, &core.registry, &entry, &source.id, &member.identifier)
-                .unwrap_or(false), "同名登记的新代际不能复活旧记忆");
-            core.registry.upsert_agent(&group.id, member.clone(), None).unwrap();
-            assert!(!visible(&entry).unwrap(), "恢复完全相同定义也不能续接旧记忆登记");
-            assert!(core.memory.graph_recall_with_model_checked(&context, "登记代际经验", 8, None, 1,
-                crate::memory::graph::GraphQueryLimits::default(), &visible).unwrap().hits.iter().all(|hit| hit.entry.id != entry.id));
+            let mut replacement = member.clone();
+            replacement.name.push_str("-recreated");
+            core.registry
+                .upsert_agent(&group.id, replacement, None)
+                .unwrap();
+            assert!(
+                !crate::skill_selection::visible_memory_in_session(
+                    &core.store,
+                    &core.registry,
+                    &entry,
+                    &source.id,
+                    &member.identifier
+                )
+                .unwrap_or(false),
+                "同名登记的新代际不能复活旧记忆"
+            );
+            core.registry
+                .upsert_agent(&group.id, member.clone(), None)
+                .unwrap();
+            assert!(
+                !visible(&entry).unwrap(),
+                "恢复完全相同定义也不能续接旧记忆登记"
+            );
+            assert!(core
+                .memory
+                .graph_recall_with_model_checked(
+                    &context,
+                    "登记代际经验",
+                    8,
+                    None,
+                    1,
+                    crate::memory::graph::GraphQueryLimits::default(),
+                    &visible
+                )
+                .unwrap()
+                .hits
+                .iter()
+                .all(|hit| hit.entry.id != entry.id));
             core.registry.delete_group(&group.id).unwrap();
-            let recreated = core.registry.create_group(Some(group.id.clone()), "同名重建学习记忆夹具", "新组登记代际").unwrap();
-            core.registry.upsert_agent(&recreated.id, member.clone(), None).unwrap();
-            assert!(!visible(&entry).unwrap_or(false), "同名重建组及个体均不能接管旧学习记忆");
-            assert!(core.memory.graph_recall_with_model(&context, "登记代际经验", 8, None, 1,
-                crate::memory::graph::GraphQueryLimits::default()).unwrap().hits.iter().all(|hit| hit.entry.id != entry.id));
+            let recreated = core
+                .registry
+                .create_group(
+                    Some(group.id.clone()),
+                    "同名重建学习记忆夹具",
+                    "新组登记代际",
+                )
+                .unwrap();
+            core.registry
+                .upsert_agent(&recreated.id, member.clone(), None)
+                .unwrap();
+            assert!(
+                !visible(&entry).unwrap_or(false),
+                "同名重建组及个体均不能接管旧学习记忆"
+            );
+            assert!(core
+                .memory
+                .graph_recall_with_model(
+                    &context,
+                    "登记代际经验",
+                    8,
+                    None,
+                    1,
+                    crate::memory::graph::GraphQueryLimits::default()
+                )
+                .unwrap()
+                .hits
+                .iter()
+                .all(|hit| hit.entry.id != entry.id));
         }
 
         #[test]
         fn 组级学习记忆与技能在组删除同名重建后不再可见() {
             let core = core();
-            let group = core.registry.create_group(None, "组级学习代际夹具", "删除重建后不可接管").unwrap();
-            let workspace = std::env::temp_dir().join(format!("exm-group-learning-{}", crate::types::new_id()));
+            let group = core
+                .registry
+                .create_group(None, "组级学习代际夹具", "删除重建后不可接管")
+                .unwrap();
+            let workspace =
+                std::env::temp_dir().join(format!("exm-group-learning-{}", crate::types::new_id()));
             std::fs::create_dir_all(&workspace).unwrap();
             std::fs::write(workspace.join("ARTIFACT.md"), "group learning evidence").unwrap();
-            let source = core.create_session_for_target_in("组级学习原来源", &group.id,
-                Some(workspace.to_string_lossy().into_owned())).unwrap();
+            let source = core
+                .create_session_for_target_in(
+                    "组级学习原来源",
+                    &group.id,
+                    Some(workspace.to_string_lossy().into_owned()),
+                )
+                .unwrap();
             let binding = crate::skill_selection::freeze_source(&core.store, &source).unwrap();
-            let skill = crate::types::SkillDef { id: "group-learning-generation".into(), name: "组级冻结经验".into(),
-                source: "learning".into(), visibility: Some(crate::types::SkillVisibility::Scoped(binding.clone())),
-                triggers: vec!["组代际核验".into()], instructions: "原组内经验".into(), ..Default::default() };
-            assert!(crate::skill_selection::visible_in_session(&core.store, &skill, Some(&source.id), Some(&core.registry)));
+            let skill = crate::types::SkillDef {
+                id: "group-learning-generation".into(),
+                name: "组级冻结经验".into(),
+                source: "learning".into(),
+                visibility: Some(crate::types::SkillVisibility::Scoped(binding.clone())),
+                triggers: vec!["组代际核验".into()],
+                instructions: "原组内经验".into(),
+                ..Default::default()
+            };
+            assert!(crate::skill_selection::visible_in_session(
+                &core.store,
+                &skill,
+                Some(&source.id),
+                Some(&core.registry)
+            ));
 
             crate::round_trace::begin(&source.id);
-            crate::round_trace::push_tool(&source.id, crate::round_trace::ToolCallRecord {
-                call_id: "group-learning-receipt".into(), agent_id: "exmachina".into(), tool: "terminal".into(),
-                args: serde_json::json!({"command":"cargo test -p exm-core"}), ok: true, duration_ms: 1, summary: String::new(),
-            });
-            let candidate = core.learning_submit(&CandidateDraft { target: "memory", target_id: None, title: "组级冻结记忆",
-                content: "只属于原组代际的学习经验。", scope: "group", triggers: &["组代际记忆".into()],
-                source_session: &source.id, source_goal: "核验组级学习来源", evidence: &[(CandidateEvidenceKind::ToolReceipt, "group-learning-receipt".into())] }).unwrap();
-            let pending = core.learning_submit(&CandidateDraft { target: "memory", target_id: None, title: "待转正组经验",
-                content: "组登记失效后不得转正的学习经验。", scope: "group", triggers: &["组转正复核".into()],
-                source_session: &source.id, source_goal: "复核失效组转正", evidence: &[(CandidateEvidenceKind::ToolReceipt, "group-learning-receipt".into())] }).unwrap();
+            crate::round_trace::push_tool(
+                &source.id,
+                crate::round_trace::ToolCallRecord {
+                    call_id: "group-learning-receipt".into(),
+                    agent_id: "exmachina".into(),
+                    tool: "terminal".into(),
+                    args: serde_json::json!({"command":"cargo test -p exm-core"}),
+                    ok: true,
+                    duration_ms: 1,
+                    summary: String::new(),
+                },
+            );
+            let candidate = core
+                .learning_submit(&CandidateDraft {
+                    target: "memory",
+                    target_id: None,
+                    title: "组级冻结记忆",
+                    content: "只属于原组代际的学习经验。",
+                    scope: "group",
+                    triggers: &["组代际记忆".into()],
+                    source_session: &source.id,
+                    source_goal: "核验组级学习来源",
+                    evidence: &[(
+                        CandidateEvidenceKind::ToolReceipt,
+                        "group-learning-receipt".into(),
+                    )],
+                })
+                .unwrap();
+            let pending = core
+                .learning_submit(&CandidateDraft {
+                    target: "memory",
+                    target_id: None,
+                    title: "待转正组经验",
+                    content: "组登记失效后不得转正的学习经验。",
+                    scope: "group",
+                    triggers: &["组转正复核".into()],
+                    source_session: &source.id,
+                    source_goal: "复核失效组转正",
+                    evidence: &[(
+                        CandidateEvidenceKind::ToolReceipt,
+                        "group-learning-receipt".into(),
+                    )],
+                })
+                .unwrap();
             crate::round_trace::end(&source.id);
-            let promoted = core.learning_decide(&candidate.id, true, "governance", None).unwrap();
-            let entry = core.memory.get_entry(&promoted.promotion.unwrap().ref_id).unwrap().unwrap();
-            let visible = |session_id: &str| crate::skill_selection::visible_memory_in_session(
-                &core.store, &core.registry, &entry, session_id, "exmachina").unwrap_or(false);
+            let promoted = core
+                .learning_decide(&candidate.id, true, "governance", None)
+                .unwrap();
+            let entry = core
+                .memory
+                .get_entry(&promoted.promotion.unwrap().ref_id)
+                .unwrap()
+                .unwrap();
+            let visible = |session_id: &str| {
+                crate::skill_selection::visible_memory_in_session(
+                    &core.store,
+                    &core.registry,
+                    &entry,
+                    session_id,
+                    "exmachina",
+                )
+                .unwrap_or(false)
+            };
             assert!(visible(&source.id));
 
             core.registry.delete_group(&group.id).unwrap();
-            let denied = core.learning_decide(&pending.id, true, "governance", None).unwrap();
-            assert!(!denied.promotion.unwrap().ok, "删除组后待裁决候选保留批准事实但不得转正");
-            assert!(core.memory.entries_public().unwrap().iter().all(|memory|
-                memory.source_ref.as_deref() != Some(format!("learning-candidate:{}", pending.id).as_str())));
-            let recreated = core.registry.create_group(Some(group.id.clone()), "同名重建组", "新代际").unwrap();
-            let target = core.create_session_for_target_in("重建组新会话", &recreated.id,
-                Some(workspace.to_string_lossy().into_owned())).unwrap();
-            assert!(!crate::skill_selection::visible_in_session(&core.store, &skill, Some(&source.id), Some(&core.registry)),
-                "旧会话不能使已删除组的学习技能继续可见");
-            assert!(!crate::skill_selection::visible_in_session(&core.store, &skill, Some(&target.id), Some(&core.registry)),
-                "同名重建组不能接管旧组学习技能");
-            assert!(!visible(&source.id) && !visible(&target.id), "旧组学习记忆不进入原会话或重建组会话");
-            let context = crate::memory::graph::GraphAgentContext::for_session(&source, Some("exmachina")).unwrap();
-            let recalled = core.memory.graph_recall_with_model_checked(&context, "组代际记忆", 8, None, 1,
-                crate::memory::graph::GraphQueryLimits::default(), &|entry|
-                    crate::skill_selection::visible_memory_in_session(&core.store, &core.registry, entry, &source.id, "exmachina"))
+            let denied = core
+                .learning_decide(&pending.id, true, "governance", None)
+                .unwrap();
+            assert!(
+                !denied.promotion.unwrap().ok,
+                "删除组后待裁决候选保留批准事实但不得转正"
+            );
+            assert!(core
+                .memory
+                .entries_public()
+                .unwrap()
+                .iter()
+                .all(|memory| memory.source_ref.as_deref()
+                    != Some(format!("learning-candidate:{}", pending.id).as_str())));
+            let recreated = core
+                .registry
+                .create_group(Some(group.id.clone()), "同名重建组", "新代际")
+                .unwrap();
+            let target = core
+                .create_session_for_target_in(
+                    "重建组新会话",
+                    &recreated.id,
+                    Some(workspace.to_string_lossy().into_owned()),
+                )
+                .unwrap();
+            assert!(
+                !crate::skill_selection::visible_in_session(
+                    &core.store,
+                    &skill,
+                    Some(&source.id),
+                    Some(&core.registry)
+                ),
+                "旧会话不能使已删除组的学习技能继续可见"
+            );
+            assert!(
+                !crate::skill_selection::visible_in_session(
+                    &core.store,
+                    &skill,
+                    Some(&target.id),
+                    Some(&core.registry)
+                ),
+                "同名重建组不能接管旧组学习技能"
+            );
+            assert!(
+                !visible(&source.id) && !visible(&target.id),
+                "旧组学习记忆不进入原会话或重建组会话"
+            );
+            let context =
+                crate::memory::graph::GraphAgentContext::for_session(&source, Some("exmachina"))
+                    .unwrap();
+            let recalled = core
+                .memory
+                .graph_recall_with_model_checked(
+                    &context,
+                    "组代际记忆",
+                    8,
+                    None,
+                    1,
+                    crate::memory::graph::GraphQueryLimits::default(),
+                    &|entry| {
+                        crate::skill_selection::visible_memory_in_session(
+                            &core.store,
+                            &core.registry,
+                            entry,
+                            &source.id,
+                            "exmachina",
+                        )
+                    },
+                )
                 .unwrap();
             assert!(recalled.hits.iter().all(|hit| hit.entry.id != entry.id));
             let _ = std::fs::remove_dir_all(workspace);
@@ -2154,69 +2718,173 @@ mod tests {
             config.memory_md_path = blocker.join("memory.md");
             *core.config.write() = std::sync::Arc::new(config);
 
-            let candidate = seeded(&core, "memory", None, "group", "浅层快照由服务端刷新。", &["投影刷新"]);
-            let result = core.learning_decide(&candidate.id, true, "governance", None).unwrap();
+            let candidate = seeded(
+                &core,
+                "memory",
+                None,
+                "group",
+                "浅层快照由服务端刷新。",
+                &["投影刷新"],
+            );
+            let result = core
+                .learning_decide(&candidate.id, true, "governance", None)
+                .unwrap();
             let promotion = result.promotion.unwrap();
             assert!(promotion.ok, "深层记忆已提交，投影故障不能谎报为转正失败");
-            assert!(core.store.list_events(&candidate.source_session).unwrap().iter().any(|event|
-                event["payload"]["type"] == "memory.projection.refresh_failed"
-                    && event["payload"]["payload"]["id"].as_str() == Some(promotion.ref_id.as_str())),
-                "记录不含正文的独立投影失败状态");
+            assert!(
+                core.store
+                    .list_events(&candidate.source_session)
+                    .unwrap()
+                    .iter()
+                    .any(
+                        |event| event["payload"]["type"] == "memory.projection.refresh_failed"
+                            && event["payload"]["payload"]["id"].as_str()
+                                == Some(promotion.ref_id.as_str())
+                    ),
+                "记录不含正文的独立投影失败状态"
+            );
             let _ = std::fs::remove_file(blocker);
         }
 
         #[test]
         fn 记忆正文已发布但提交未确认时不报转正成功_裁决和未知回执保留且不重放() {
             let core = core();
-            let candidate = seeded(&core, "memory", None, "group", "提交未知须显式核验。", &["提交核验"]);
+            let candidate = seeded(
+                &core,
+                "memory",
+                None,
+                "group",
+                "提交未知须显式核验。",
+                &["提交核验"],
+            );
             core.memory.fail_next_content_commit_after_entry();
-            let result = core.learning_decide(&candidate.id, true, "governance", None).unwrap();
+            let result = core
+                .learning_decide(&candidate.id, true, "governance", None)
+                .unwrap();
             assert_eq!(result.status, "approved");
             let promotion = result.promotion.as_ref().unwrap();
-            assert!(!promotion.ok && promotion.commit_unconfirmed); assert!(promotion.ref_id.is_empty()); assert!(promotion.version.is_none());
-            assert!(promotion.error.as_deref().unwrap().contains("memory_commit_unconfirmed"));
-            let stored = core.learning_candidates(None).unwrap().into_iter().find(|row| row.id == candidate.id).unwrap();
-            assert_eq!(stored.promotion.unwrap().error, promotion.error, "未知提交也留一次回执，不伪报零副作用");
+            assert!(!promotion.ok && promotion.commit_unconfirmed);
+            assert!(promotion.ref_id.is_empty());
+            assert!(promotion.version.is_none());
+            assert!(promotion
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("memory_commit_unconfirmed"));
+            let stored = core
+                .learning_candidates(None)
+                .unwrap()
+                .into_iter()
+                .find(|row| row.id == candidate.id)
+                .unwrap();
+            assert_eq!(
+                stored.promotion.unwrap().error,
+                promotion.error,
+                "未知提交也留一次回执，不伪报零副作用"
+            );
             let raw = crate::fsdb::FsDb::open(&core.config().data_dir).unwrap();
-            let entries = raw.list::<crate::memory::MemoryEntry>("memory/entries").unwrap();
-            let written = entries.iter().find(|entry| entry.source_ref.as_deref()
-                == Some(format!("learning-candidate:{}", candidate.id).as_str())).unwrap();
+            let entries = raw
+                .list::<crate::memory::MemoryEntry>("memory/entries")
+                .unwrap();
+            let written = entries
+                .iter()
+                .find(|entry| {
+                    entry.source_ref.as_deref()
+                        == Some(format!("learning-candidate:{}", candidate.id).as_str())
+                })
+                .unwrap();
             assert_eq!(written.learning_source_scope, candidate.source_binding);
-            assert!(core.memory_get_entry(&written.id).unwrap_err().downcast_ref::<crate::memory::MemoryCommitUnconfirmed>().is_some());
-            assert!(core.learning_decide(&candidate.id, true, "governance", None).is_err());
-            assert_eq!(raw.list::<crate::memory::MemoryEntry>("memory/entries").unwrap().len(), entries.len());
+            assert!(core
+                .memory_get_entry(&written.id)
+                .unwrap_err()
+                .downcast_ref::<crate::memory::MemoryCommitUnconfirmed>()
+                .is_some());
+            assert!(core
+                .learning_decide(&candidate.id, true, "governance", None)
+                .is_err());
+            assert_eq!(
+                raw.list::<crate::memory::MemoryEntry>("memory/entries")
+                    .unwrap()
+                    .len(),
+                entries.len()
+            );
             let events = core.store.list_events(&candidate.source_session).unwrap();
-            assert!(events.iter().any(|event| event["payload"]["type"] == "learning.candidate.promote_failed"
-                && event["payload"]["payload"]["commitUnconfirmed"] == true && event["payload"]["payload"]["replayAllowed"] == false));
-            assert!(!events.iter().any(|event| event["payload"]["type"] == "learning.candidate.promoted"));
+            assert!(events.iter().any(|event| event["payload"]["type"]
+                == "learning.candidate.promote_failed"
+                && event["payload"]["payload"]["commitUnconfirmed"] == true
+                && event["payload"]["payload"]["replayAllowed"] == false));
+            assert!(!events
+                .iter()
+                .any(|event| event["payload"]["type"] == "learning.candidate.promoted"));
         }
 
         #[test]
         fn 技能正文已发布后同步失败保留未知回执_不冒报已生效或自动重放() {
             let core = core();
-            let candidate = seeded(&core, "skill", Some("unconfirmed-skill"), "group", "技能提交未知须独立核验。", &["技能未知"]);
-            core.registry.fail_next_skill_commit_after_publish().unwrap();
-            let decided = core.learning_decide(&candidate.id, true, "governance", None).unwrap();
+            let candidate = seeded(
+                &core,
+                "skill",
+                Some("unconfirmed-skill"),
+                "group",
+                "技能提交未知须独立核验。",
+                &["技能未知"],
+            );
+            core.registry
+                .fail_next_skill_commit_after_publish()
+                .unwrap();
+            let decided = core
+                .learning_decide(&candidate.id, true, "governance", None)
+                .unwrap();
             assert_eq!(decided.status, "approved");
             let promotion = decided.promotion.unwrap();
             assert!(!promotion.ok && promotion.is_commit_unconfirmed());
-            assert!(promotion.error.as_deref().unwrap().starts_with("skill_commit_unconfirmed"));
+            assert!(promotion
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("skill_commit_unconfirmed"));
             assert!(promotion.ref_id.is_empty() && promotion.version.is_none());
             let config = core.config();
-            let path = config.agents_dir.parent().unwrap_or(&config.agents_dir).join("entities/skills/unconfirmed-skill/SKILL.md");
+            let path = config
+                .agents_dir
+                .parent()
+                .unwrap_or(&config.agents_dir)
+                .join("entities/skills/unconfirmed-skill/SKILL.md");
             let written = std::fs::read_to_string(&path).unwrap();
             let raw = core.registry.import_skill_md_dry_run(&written).unwrap();
-            assert_eq!(raw.version, 1); assert_eq!(raw.instructions, candidate.content);
-            assert_eq!(raw.visibility, Some(crate::types::SkillVisibility::Scoped(candidate.source_binding.clone().unwrap())));
-            assert!(core.skills().unwrap_err().downcast_ref::<crate::registry::SkillCommitUnconfirmed>().is_some());
-            let stored = core.learning_candidates(None).unwrap().into_iter().find(|row| row.id == candidate.id).unwrap();
+            assert_eq!(raw.version, 1);
+            assert_eq!(raw.instructions, candidate.content);
+            assert_eq!(
+                raw.visibility,
+                Some(crate::types::SkillVisibility::Scoped(
+                    candidate.source_binding.clone().unwrap()
+                ))
+            );
+            assert!(core
+                .skills()
+                .unwrap_err()
+                .downcast_ref::<crate::registry::SkillCommitUnconfirmed>()
+                .is_some());
+            let stored = core
+                .learning_candidates(None)
+                .unwrap()
+                .into_iter()
+                .find(|row| row.id == candidate.id)
+                .unwrap();
             assert!(stored.promotion.unwrap().is_commit_unconfirmed());
-            assert!(core.learning_decide(&candidate.id, true, "governance", None).is_err());
+            assert!(core
+                .learning_decide(&candidate.id, true, "governance", None)
+                .is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
             let events = core.store.list_events(&candidate.source_session).unwrap();
-            assert!(events.iter().any(|event| event["payload"]["type"] == "learning.candidate.promote_failed"
-                && event["payload"]["payload"]["commitUnconfirmed"] == true && event["payload"]["payload"]["replayAllowed"] == false));
-            assert!(!events.iter().any(|event| matches!(event["payload"]["type"].as_str(), Some("learning.candidate.promoted" | "skill.updated"))));
+            assert!(events.iter().any(|event| event["payload"]["type"]
+                == "learning.candidate.promote_failed"
+                && event["payload"]["payload"]["commitUnconfirmed"] == true
+                && event["payload"]["payload"]["replayAllowed"] == false));
+            assert!(!events.iter().any(|event| matches!(
+                event["payload"]["type"].as_str(),
+                Some("learning.candidate.promoted" | "skill.updated")
+            )));
         }
 
         #[test]
@@ -2224,43 +2892,126 @@ mod tests {
             for target in ["skill", "memory", "reject"] {
                 for loss in ["authority", "binding"] {
                     let core = core();
-                    let candidate = seeded(&core, if target == "memory" { "memory" } else { "skill" },
-                        (target != "memory").then_some("delivery-unconfirmed"), "group", "不向失效通道交付的经验正文。", &["回执交付"]);
-                    let original = core.store.get_session(&candidate.source_session).unwrap().unwrap();
+                    let candidate = seeded(
+                        &core,
+                        if target == "memory" {
+                            "memory"
+                        } else {
+                            "skill"
+                        },
+                        (target != "memory").then_some("delivery-unconfirmed"),
+                        "group",
+                        "不向失效通道交付的经验正文。",
+                        &["回执交付"],
+                    );
+                    let original = core
+                        .store
+                        .get_session(&candidate.source_session)
+                        .unwrap()
+                        .unwrap();
                     let ledger = core.config().data_dir.join("learning_candidates/all.jsonl");
                     let changed = std::cell::Cell::new(false);
-                    let error = core.learning_decide_in_session(&original, &candidate.id, target != "reject", "channel-owner", None, &|| {
-                        let rows: Vec<crate::learning_candidates::LearningCandidate> = std::fs::read_to_string(&ledger)?.lines()
-                            .map(serde_json::from_str).collect::<std::result::Result<_, _>>()?;
-                        let completed = rows.last().is_some_and(|row| row.status == "rejected" || row.promotion.is_some());
-                        if completed {
-                            changed.set(true);
-                            if loss == "binding" { core.store.set_session_memory_partition(&original.id, Some("changed-before-delivery"))?; }
-                            else { anyhow::bail!("原裁决者在回执交付前失权"); }
-                        }
-                        Ok(())
-                    }).unwrap_err();
+                    let error = core
+                        .learning_decide_in_session(
+                            &original,
+                            &candidate.id,
+                            target != "reject",
+                            "channel-owner",
+                            None,
+                            &|| {
+                                let rows: Vec<crate::learning_candidates::LearningCandidate> =
+                                    std::fs::read_to_string(&ledger)?
+                                        .lines()
+                                        .map(serde_json::from_str)
+                                        .collect::<std::result::Result<_, _>>()?;
+                                let completed = rows.last().is_some_and(|row| {
+                                    row.status == "rejected" || row.promotion.is_some()
+                                });
+                                if completed {
+                                    changed.set(true);
+                                    if loss == "binding" {
+                                        core.store.set_session_memory_partition(
+                                            &original.id,
+                                            Some("changed-before-delivery"),
+                                        )?;
+                                    } else {
+                                        anyhow::bail!("原裁决者在回执交付前失权");
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )
+                        .unwrap_err();
                     assert!(changed.get(), "故障须命中已提交决定/转正回执之后");
                     assert!(error.downcast_ref::<crate::learning_candidates::LearningDeliveryUnconfirmed>().is_some(), "{error:#}");
-                    assert!(error.downcast_ref::<crate::learning_candidates::LearningCommitUnconfirmed>().is_none(), "交付失效不是账本提交未知");
-                    assert!(!error.to_string().contains(&candidate.content) && !error.to_string().contains(&candidate.title));
-                    let stored = core.learning_candidates(None).unwrap().into_iter().find(|row| row.id == candidate.id).unwrap();
-                    assert_eq!(stored.status, if target == "reject" { "rejected" } else { "approved" });
-                    if target == "reject" { assert!(stored.promotion.is_none()); }
-                    else {
-                        let promotion = stored.promotion.unwrap(); assert!(promotion.ok && !promotion.is_commit_unconfirmed());
+                    assert!(
+                        error
+                            .downcast_ref::<crate::learning_candidates::LearningCommitUnconfirmed>()
+                            .is_none(),
+                        "交付失效不是账本提交未知"
+                    );
+                    assert!(
+                        !error.to_string().contains(&candidate.content)
+                            && !error.to_string().contains(&candidate.title)
+                    );
+                    let stored = core
+                        .learning_candidates(None)
+                        .unwrap()
+                        .into_iter()
+                        .find(|row| row.id == candidate.id)
+                        .unwrap();
+                    assert_eq!(
+                        stored.status,
+                        if target == "reject" {
+                            "rejected"
+                        } else {
+                            "approved"
+                        }
+                    );
+                    if target == "reject" {
+                        assert!(stored.promotion.is_none());
+                    } else {
+                        let promotion = stored.promotion.unwrap();
+                        assert!(promotion.ok && !promotion.is_commit_unconfirmed());
                         if target == "skill" {
-                            assert!(core.skills().unwrap().iter().any(|skill| skill.id == promotion.ref_id && skill.instructions == candidate.content));
-                        } else { assert_eq!(core.memory.get_entry(&promotion.ref_id).unwrap().unwrap().body, candidate.content); }
+                            assert!(core
+                                .skills()
+                                .unwrap()
+                                .iter()
+                                .any(|skill| skill.id == promotion.ref_id
+                                    && skill.instructions == candidate.content));
+                        } else {
+                            assert_eq!(
+                                core.memory
+                                    .get_entry(&promotion.ref_id)
+                                    .unwrap()
+                                    .unwrap()
+                                    .body,
+                                candidate.content
+                            );
+                        }
                     }
-                    let report = core.store.list_events(&original.id).unwrap().into_iter()
-                        .find(|event| event["payload"]["type"] == "learning.candidate.delivery_unconfirmed").unwrap();
+                    let report = core
+                        .store
+                        .list_events(&original.id)
+                        .unwrap()
+                        .into_iter()
+                        .find(|event| {
+                            event["payload"]["type"] == "learning.candidate.delivery_unconfirmed"
+                        })
+                        .unwrap();
                     let payload = &report["payload"]["payload"];
-                    assert_eq!(payload["decisionConfirmed"], true); assert_eq!(payload["deliveryConfirmed"], false);
+                    assert_eq!(payload["decisionConfirmed"], true);
+                    assert_eq!(payload["deliveryConfirmed"], false);
                     assert_eq!(payload["promotionReceiptConfirmed"], target != "reject");
-                    assert_eq!(payload["targetCommitUnconfirmed"], false); assert_eq!(payload["replayAllowed"], false);
+                    assert_eq!(payload["targetCommitUnconfirmed"], false);
+                    assert_eq!(payload["replayAllowed"], false);
                     assert!(!payload.to_string().contains(&candidate.content));
-                    assert!(core.learning_decide(&candidate.id, true, "governance", None).is_err(), "交付故障不授权重放决定");
+                    assert!(
+                        core.learning_decide(&candidate.id, true, "governance", None)
+                            .is_err(),
+                        "交付故障不授权重放决定"
+                    );
                 }
             }
         }
@@ -2268,139 +3019,302 @@ mod tests {
         #[test]
         fn 回执账本已未知后通道交付复核也失败仍保留原未知错误类型() {
             let core = core();
-            let candidate = seeded(&core, "skill", Some("receipt-before-delivery"), "group", "不能被交付失败降格的提交结果。", &["未知优先"]);
-            let original = core.store.get_session(&candidate.source_session).unwrap().unwrap();
+            let candidate = seeded(
+                &core,
+                "skill",
+                Some("receipt-before-delivery"),
+                "group",
+                "不能被交付失败降格的提交结果。",
+                &["未知优先"],
+            );
+            let original = core
+                .store
+                .get_session(&candidate.source_session)
+                .unwrap()
+                .unwrap();
             let config = core.config();
             let ledger = config.data_dir.join("learning_candidates/all.jsonl");
             let saved = ledger.with_extension("confirmed");
-            let directory = config.agents_dir.parent().unwrap_or(&config.agents_dir).join("entities/skills/receipt-before-delivery");
+            let directory = config
+                .agents_dir
+                .parent()
+                .unwrap_or(&config.agents_dir)
+                .join("entities/skills/receipt-before-delivery");
             let blocked = std::cell::Cell::new(false);
             let delivery_checked = std::cell::Cell::new(false);
-            let error = core.learning_decide_in_session(&original, &candidate.id, true, "channel-owner", None, &|| {
-                if blocked.get() && directory.join("SKILL.md").is_file() {
-                    delivery_checked.set(true); anyhow::bail!("回执交付前已失权");
-                }
-                let staged = std::fs::read_dir(&directory).is_ok_and(|entries| entries.filter_map(|entry| entry.ok())
-                    .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp")));
-                if staged && !blocked.replace(true) { std::fs::rename(&ledger, &saved)?; std::fs::create_dir(&ledger)?; }
-                Ok(())
-            }).unwrap_err();
-            assert!(blocked.get() && delivery_checked.get(), "须先命中回执故障，再命中交付复核故障");
-            assert!(error.downcast_ref::<crate::learning_candidates::LearningCommitUnconfirmed>().is_some(), "{error:#}");
-            assert!(error.downcast_ref::<crate::learning_candidates::LearningDeliveryUnconfirmed>().is_none());
+            let error = core
+                .learning_decide_in_session(
+                    &original,
+                    &candidate.id,
+                    true,
+                    "channel-owner",
+                    None,
+                    &|| {
+                        if blocked.get() && directory.join("SKILL.md").is_file() {
+                            delivery_checked.set(true);
+                            anyhow::bail!("回执交付前已失权");
+                        }
+                        let staged = std::fs::read_dir(&directory).is_ok_and(|entries| {
+                            entries
+                                .filter_map(|entry| entry.ok())
+                                .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+                        });
+                        if staged && !blocked.replace(true) {
+                            std::fs::rename(&ledger, &saved)?;
+                            std::fs::create_dir(&ledger)?;
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                blocked.get() && delivery_checked.get(),
+                "须先命中回执故障，再命中交付复核故障"
+            );
+            assert!(
+                error
+                    .downcast_ref::<crate::learning_candidates::LearningCommitUnconfirmed>()
+                    .is_some(),
+                "{error:#}"
+            );
+            assert!(error
+                .downcast_ref::<crate::learning_candidates::LearningDeliveryUnconfirmed>()
+                .is_none());
             assert!(core.learning_candidates(None).is_err());
-            assert!(core.skills().unwrap().iter().any(|skill| skill.id == "receipt-before-delivery" && skill.instructions == candidate.content),
-                "回执和交付失败都不能回滚已确认载体");
+            assert!(
+                core.skills()
+                    .unwrap()
+                    .iter()
+                    .any(|skill| skill.id == "receipt-before-delivery"
+                        && skill.instructions == candidate.content),
+                "回执和交付失败都不能回滚已确认载体"
+            );
         }
 
         #[test]
         fn 记忆文档已暂存时来源变化仍阻止最终替换_批准与未知历史分别保留() {
             let core = core();
-            let candidate = seeded(&core, "memory", None, "group", "最终替换前复核原私域。", &["最终来源复核"]);
+            let candidate = seeded(
+                &core,
+                "memory",
+                None,
+                "group",
+                "最终替换前复核原私域。",
+                &["最终来源复核"],
+            );
             let changed = std::cell::Cell::new(false);
             let directory = core.config().data_dir.join("memory/entries");
-            let approved = core.learning_decide_checked(&candidate.id, true, "governance", None, &|_| {
-                let staged = std::fs::read_dir(&directory).is_ok_and(|entries| entries.filter_map(|entry| entry.ok())
-                    .any(|entry| entry.path().extension().is_some_and(|extension| extension == "tmp")));
-                if staged && !changed.replace(true) {
-                    core.store.set_session_memory_partition(&candidate.source_session, Some("changed-during-staging"))?;
-                }
-                Ok(())
-            }).unwrap();
+            let approved = core
+                .learning_decide_checked(&candidate.id, true, "governance", None, &|_| {
+                    let staged = std::fs::read_dir(&directory).is_ok_and(|entries| {
+                        entries.filter_map(|entry| entry.ok()).any(|entry| {
+                            entry
+                                .path()
+                                .extension()
+                                .is_some_and(|extension| extension == "tmp")
+                        })
+                    });
+                    if staged && !changed.replace(true) {
+                        core.store.set_session_memory_partition(
+                            &candidate.source_session,
+                            Some("changed-during-staging"),
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
             assert!(changed.get(), "必须命中文档同步后、最终替换前的复核窗口");
             assert_eq!(approved.status, "approved");
-            let promotion = approved.promotion.unwrap(); assert!(!promotion.ok && promotion.commit_unconfirmed);
+            let promotion = approved.promotion.unwrap();
+            assert!(!promotion.ok && promotion.commit_unconfirmed);
             let raw = crate::fsdb::FsDb::open(&core.config().data_dir).unwrap();
-            assert!(raw.list::<crate::memory::MemoryEntry>("memory/entries").unwrap().is_empty());
+            assert!(raw
+                .list::<crate::memory::MemoryEntry>("memory/entries")
+                .unwrap()
+                .is_empty());
             let history = std::fs::read_dir(core.config().data_dir.join("memory/history")).unwrap();
             assert_eq!(history.count(), 1, "已经耐久追加的来源历史不删除后重试");
             assert!(core.memory.list(None, 10).is_err());
-            assert!(core.learning_decide(&candidate.id, true, "governance", None).is_err());
+            assert!(core
+                .learning_decide(&candidate.id, true, "governance", None)
+                .is_err());
         }
 
         #[test]
         fn 长期载体与回执未知分别报告_满额或不可读后原生入口也不得补票重放() {
-            for (target, target_unconfirmed) in [("memory", false), ("skill", false), ("memory", true), ("skill", true)] {
+            for (target, target_unconfirmed) in [
+                ("memory", false),
+                ("skill", false),
+                ("memory", true),
+                ("skill", true),
+            ] {
                 for fault in ["capacity", "unreadable"] {
                     let core = core();
-                    let candidate = seeded(&core, target, (target == "skill").then_some("receipt-failure-skill"),
-                        "global", "长期载体结果和候选回执必须分别核验。", &["回执核验"]);
+                    let candidate = seeded(
+                        &core,
+                        target,
+                        (target == "skill").then_some("receipt-failure-skill"),
+                        "global",
+                        "长期载体结果和候选回执必须分别核验。",
+                        &["回执核验"],
+                    );
                     let config = core.config();
                     let ledger = config.data_dir.join("learning_candidates/all.jsonl");
                     let saved = ledger.with_extension("confirmed");
-                    let skill_dir = config.agents_dir.parent().unwrap_or(&config.agents_dir)
+                    let skill_dir = config
+                        .agents_dir
+                        .parent()
+                        .unwrap_or(&config.agents_dir)
                         .join("entities/skills/receipt-failure-skill");
                     let original = std::cell::RefCell::new(None::<Vec<u8>>);
                     if target_unconfirmed {
-                        if target == "memory" { core.memory.fail_next_content_commit_after_entry(); }
-                        else { core.registry.fail_next_skill_commit_after_publish().unwrap(); }
-                    }
-                    let result = core.learning_decide_checked(&candidate.id, true, "governance", None, &|_| {
-                        let staged = if target == "memory" {
-                            std::fs::read_dir(config.data_dir.join("memory/history"))
-                                .is_ok_and(|mut entries| entries.next().is_some())
+                        if target == "memory" {
+                            core.memory.fail_next_content_commit_after_entry();
                         } else {
-                            std::fs::read_dir(&skill_dir).is_ok_and(|entries| entries.filter_map(|entry| entry.ok())
-                                .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp")))
-                        };
-                        if staged && original.borrow().is_none() {
-                            let bytes = std::fs::read(&ledger)?;
-                            if fault == "capacity" {
-                                let mut full = vec![b' '; crate::learning_candidates::MAX_LEDGER_BYTES - bytes.len()];
-                                full.extend_from_slice(&bytes); std::fs::write(&ledger, full)?;
-                            } else {
-                                std::fs::rename(&ledger, &saved)?; std::fs::create_dir(&ledger)?;
-                            }
-                            *original.borrow_mut() = Some(bytes);
+                            core.registry
+                                .fail_next_skill_commit_after_publish()
+                                .unwrap();
                         }
-                        Ok(())
-                    });
-                    assert!(original.borrow().is_some(), "{target}/{fault}: 故障须命中载体最终提交窗口");
+                    }
+                    let result = core.learning_decide_checked(
+                        &candidate.id,
+                        true,
+                        "governance",
+                        None,
+                        &|_| {
+                            let staged = if target == "memory" {
+                                std::fs::read_dir(config.data_dir.join("memory/history"))
+                                    .is_ok_and(|mut entries| entries.next().is_some())
+                            } else {
+                                std::fs::read_dir(&skill_dir).is_ok_and(|entries| {
+                                    entries.filter_map(|entry| entry.ok()).any(|entry| {
+                                        entry.file_name().to_string_lossy().ends_with(".tmp")
+                                    })
+                                })
+                            };
+                            if staged && original.borrow().is_none() {
+                                let bytes = std::fs::read(&ledger)?;
+                                if fault == "capacity" {
+                                    let mut full = vec![
+                                        b' ';
+                                        crate::learning_candidates::MAX_LEDGER_BYTES
+                                            - bytes.len()
+                                    ];
+                                    full.extend_from_slice(&bytes);
+                                    std::fs::write(&ledger, full)?;
+                                } else {
+                                    std::fs::rename(&ledger, &saved)?;
+                                    std::fs::create_dir(&ledger)?;
+                                }
+                                *original.borrow_mut() = Some(bytes);
+                            }
+                            Ok(())
+                        },
+                    );
+                    assert!(
+                        original.borrow().is_some(),
+                        "{target}/{fault}: 故障须命中载体最终提交窗口"
+                    );
                     let error = result.unwrap_err();
-                    assert!(error.downcast_ref::<crate::learning_candidates::LearningCommitUnconfirmed>().is_some(), "{error:#}");
+                    assert!(
+                        error
+                            .downcast_ref::<crate::learning_candidates::LearningCommitUnconfirmed>()
+                            .is_some(),
+                        "{error:#}"
+                    );
                     let raw = crate::fsdb::FsDb::open(&config.data_dir).unwrap();
                     if target == "memory" {
-                        let written = raw.list::<crate::memory::MemoryEntry>("memory/entries").unwrap().into_iter()
-                            .find(|entry| entry.source_ref.as_deref() == Some(format!("learning-candidate:{}", candidate.id).as_str())).unwrap();
+                        let written = raw
+                            .list::<crate::memory::MemoryEntry>("memory/entries")
+                            .unwrap()
+                            .into_iter()
+                            .find(|entry| {
+                                entry.source_ref.as_deref()
+                                    == Some(format!("learning-candidate:{}", candidate.id).as_str())
+                            })
+                            .unwrap();
                         assert_eq!(written.version, 1);
                         if target_unconfirmed {
-                            assert!(core.memory_get_entry(&written.id).unwrap_err()
-                                .downcast_ref::<crate::memory::MemoryCommitUnconfirmed>().is_some());
+                            assert!(core
+                                .memory_get_entry(&written.id)
+                                .unwrap_err()
+                                .downcast_ref::<crate::memory::MemoryCommitUnconfirmed>()
+                                .is_some());
                         } else {
-                            assert!(core.memory_get_entry(&written.id).unwrap().is_some(), "回执故障不能回滚已确认载体");
+                            assert!(
+                                core.memory_get_entry(&written.id).unwrap().is_some(),
+                                "回执故障不能回滚已确认载体"
+                            );
                         }
                     } else {
                         let raw = std::fs::read_to_string(skill_dir.join("SKILL.md")).unwrap();
                         let written = core.registry.import_skill_md_dry_run(&raw).unwrap();
                         assert_eq!(written.version, 1);
-                        if target_unconfirmed { assert!(core.skills().is_err()); }
-                        else { assert!(core.skills().unwrap().iter().any(|skill| skill.id == written.id)); }
+                        if target_unconfirmed {
+                            assert!(core.skills().is_err());
+                        } else {
+                            assert!(core
+                                .skills()
+                                .unwrap()
+                                .iter()
+                                .any(|skill| skill.id == written.id));
+                        }
                     }
                     let events = core.store.list_events(&candidate.source_session).unwrap();
-                    let reports: Vec<_> = events.iter().filter(|event|
-                        event["payload"]["type"] == "learning.candidate.promotion_receipt_unconfirmed").collect();
+                    let reports: Vec<_> = events
+                        .iter()
+                        .filter(|event| {
+                            event["payload"]["type"]
+                                == "learning.candidate.promotion_receipt_unconfirmed"
+                        })
+                        .collect();
                     assert_eq!(reports.len(), 1);
                     let report = &reports[0]["payload"]["payload"];
                     assert_eq!(report["targetConfirmed"], !target_unconfirmed);
                     assert_eq!(report["targetCommitUnconfirmed"], target_unconfirmed);
-                    assert_eq!(report["receiptConfirmed"], false); assert_eq!(report["admissionClosed"], true);
+                    assert_eq!(report["receiptConfirmed"], false);
+                    assert_eq!(report["admissionClosed"], true);
                     assert_eq!(report["replayAllowed"], false);
-                    if target_unconfirmed { assert!(report["version"].is_null()); assert_eq!(report["refId"], ""); }
-                    else { assert_eq!(report["version"], 1); }
-                    assert!(!report.to_string().contains(&candidate.content), "事件不复制学习正文");
-                    assert!(!events.iter().any(|event| matches!(event["payload"]["type"].as_str(),
-                        Some("learning.candidate.promoted" | "learning.candidate.promote_failed"))), "不得伪造已落账转正回执");
+                    if target_unconfirmed {
+                        assert!(report["version"].is_null());
+                        assert_eq!(report["refId"], "");
+                    } else {
+                        assert_eq!(report["version"], 1);
+                    }
+                    assert!(
+                        !report.to_string().contains(&candidate.content),
+                        "事件不复制学习正文"
+                    );
+                    assert!(
+                        !events.iter().any(|event| matches!(
+                            event["payload"]["type"].as_str(),
+                            Some(
+                                "learning.candidate.promoted" | "learning.candidate.promote_failed"
+                            )
+                        )),
+                        "不得伪造已落账转正回执"
+                    );
                     // 仅恢复隔离故障夹具的旧账本，证明文件重新可读也不能清除关闭闩。
-                    if fault == "unreadable" { std::fs::remove_dir(&ledger).unwrap(); std::fs::rename(&saved, &ledger).unwrap(); }
-                    else { std::fs::write(&ledger, original.borrow().as_ref().unwrap()).unwrap(); }
+                    if fault == "unreadable" {
+                        std::fs::remove_dir(&ledger).unwrap();
+                        std::fs::rename(&saved, &ledger).unwrap();
+                    } else {
+                        std::fs::write(&ledger, original.borrow().as_ref().unwrap()).unwrap();
+                    }
                     let rows = raw.read_lines_complete_bounded::<crate::learning_candidates::LearningCandidate>(
                         "learning_candidates", "all", crate::learning_candidates::MAX_LEDGER_BYTES).unwrap();
-                    let approved = rows.last().unwrap(); assert_eq!(approved.status, "approved"); assert!(approved.promotion.is_none());
+                    let approved = rows.last().unwrap();
+                    assert_eq!(approved.status, "approved");
+                    assert!(approved.promotion.is_none());
                     let reopened = crate::store::Store::open(config.data_dir.join(".")).unwrap();
                     assert!(reopened.try_list_learning_candidates().is_err());
-                    assert!(crate::learning_candidates::CandidateBook::new(&reopened).try_list(None).is_err());
+                    assert!(crate::learning_candidates::CandidateBook::new(&reopened)
+                        .try_list(None)
+                        .is_err());
                     assert!(reopened.update_learning_candidate(approved).is_err());
-                    assert!(core.learning_decide(&candidate.id, true, "governance", None).is_err());
+                    assert!(core
+                        .learning_decide(&candidate.id, true, "governance", None)
+                        .is_err());
                 }
             }
         }
@@ -2409,78 +3323,267 @@ mod tests {
         fn 派发来源的group记忆转正仍限原会话_不因有项目就扩大为项目记忆() {
             let core = core();
             let (_, parent, _) = seeded_agent(&core, "unused-agent-source");
-            let child = core.store.create_child_session(&parent.id, "派发学习来源").unwrap();
+            let child = core
+                .store
+                .create_child_session(&parent.id, "派发学习来源")
+                .unwrap();
             crate::round_trace::begin(&child.id);
-            crate::round_trace::push_tool(&child.id, crate::round_trace::ToolCallRecord {
-                call_id: "child-source-receipt".into(), agent_id: "learning-member".into(), tool: "terminal".into(),
-                args: serde_json::json!({"command":"cargo test -p exm-core"}), ok: true, duration_ms: 1, summary: String::new(),
-            });
-            let candidate = core.learning_submit(&CandidateDraft { target: "memory", target_id: None, title: "派发来源经验",
-                content: "只对原派发会话可见的经验。", scope: "group", triggers: &["派发核验".into()], source_session: &child.id,
-                source_goal: "原派发范围", evidence: &[(CandidateEvidenceKind::ToolReceipt, "child-source-receipt".into())] }).unwrap();
-            let result = core.learning_decide(&candidate.id, true, "governance", None).unwrap();
+            crate::round_trace::push_tool(
+                &child.id,
+                crate::round_trace::ToolCallRecord {
+                    call_id: "child-source-receipt".into(),
+                    agent_id: "learning-member".into(),
+                    tool: "terminal".into(),
+                    args: serde_json::json!({"command":"cargo test -p exm-core"}),
+                    ok: true,
+                    duration_ms: 1,
+                    summary: String::new(),
+                },
+            );
+            let candidate = core
+                .learning_submit(&CandidateDraft {
+                    target: "memory",
+                    target_id: None,
+                    title: "派发来源经验",
+                    content: "只对原派发会话可见的经验。",
+                    scope: "group",
+                    triggers: &["派发核验".into()],
+                    source_session: &child.id,
+                    source_goal: "原派发范围",
+                    evidence: &[(
+                        CandidateEvidenceKind::ToolReceipt,
+                        "child-source-receipt".into(),
+                    )],
+                })
+                .unwrap();
+            let result = core
+                .learning_decide(&candidate.id, true, "governance", None)
+                .unwrap();
             crate::round_trace::end(&child.id);
-            let promotion = result.promotion.unwrap(); assert!(promotion.ok);
+            let promotion = result.promotion.unwrap();
+            assert!(promotion.ok);
             let entry = core.memory.get_entry(&promotion.ref_id).unwrap().unwrap();
-            assert_eq!(entry.scope, "session"); assert_eq!(entry.session_id.as_deref(), Some(child.id.as_str()));
-            assert!(entry.project_id.is_some(), "项目仍参与交集，但不能替代原会话轴");
-            assert_eq!(entry.learning_source_scope.as_ref(), result.source_binding.as_ref(), "记忆随转正保留提交时冻结来源");
+            assert_eq!(entry.scope, "session");
+            assert_eq!(entry.session_id.as_deref(), Some(child.id.as_str()));
+            assert!(
+                entry.project_id.is_some(),
+                "项目仍参与交集，但不能替代原会话轴"
+            );
+            assert_eq!(
+                entry.learning_source_scope.as_ref(),
+                result.source_binding.as_ref(),
+                "记忆随转正保留提交时冻结来源"
+            );
         }
 
         #[test]
         fn 私域技能转正往返版本并按原项目组分区过滤_删除重建不扩大范围() {
             let core = core();
-            let cand = seeded(&core, "skill", Some("private-release"), "group", "发布前核验原项目。", &["发布"]);
-            let original = core.store.get_session(&cand.source_session).unwrap().unwrap();
-            let result = core.learning_decide_in_session(&original, &cand.id, true, "owner", None, &|| Ok(())).unwrap();
+            let cand = seeded(
+                &core,
+                "skill",
+                Some("private-release"),
+                "group",
+                "发布前核验原项目。",
+                &["发布"],
+            );
+            let original = core
+                .store
+                .get_session(&cand.source_session)
+                .unwrap()
+                .unwrap();
+            let result = core
+                .learning_decide_in_session(&original, &cand.id, true, "owner", None, &|| Ok(()))
+                .unwrap();
             assert!(result.promotion.unwrap().ok);
-            let first = core.skills().unwrap().into_iter().find(|skill| skill.id == "private-release").unwrap();
-            assert!(matches!(&first.visibility, Some(crate::types::SkillVisibility::Scoped(_))));
+            let first = core
+                .skills()
+                .unwrap()
+                .into_iter()
+                .find(|skill| skill.id == "private-release")
+                .unwrap();
+            assert!(matches!(
+                &first.visibility,
+                Some(crate::types::SkillVisibility::Scoped(_))
+            ));
             let exported = core.export_skill_md(&first.id).unwrap().unwrap();
             let parsed = core.registry.import_skill_md_dry_run(&exported).unwrap();
             assert_eq!(parsed.visibility, first.visibility, "导入导出不能丢掉私域");
-            assert!(crate::skill_selection::visible_in_session(&core.store, &first, Some(&original.id), Some(&core.registry)));
-            assert!(!crate::skill_selection::visible_in_session(&core.store, &first, None, Some(&core.registry)));
-            let same = core.store.create_session_in("same frozen project", &original.group_id, original.workspace.clone()).unwrap();
-            assert!(crate::skill_selection::visible_in_session(&core.store, &first, Some(&same.id), Some(&core.registry)));
-            core.store.set_session_memory_partition(&same.id, Some("different-private-domain")).unwrap();
-            assert!(!crate::skill_selection::visible_in_session(&core.store, &first, Some(&same.id), Some(&core.registry)));
-            let elsewhere = core.store.create_session_in("different project", &original.group_id, None).unwrap();
-            assert!(!crate::skill_selection::visible_in_session(&core.store, &first, Some(&elsewhere.id), Some(&core.registry)));
-            let different_group = core.store.create_session_in("different group", "another-group", original.workspace.clone()).unwrap();
-            assert!(!crate::skill_selection::visible_in_session(&core.store, &first, Some(&different_group.id), Some(&core.registry)));
-            let mut second = first.clone(); second.instructions = "发布前核验第二版。".into();
-            let second = core.skill_write_versioned(&second).unwrap(); assert_eq!(second.version, first.version + 1);
-            let rolled = core.skill_rollback(&first.id, first.version, "owner").unwrap();
+            assert!(crate::skill_selection::visible_in_session(
+                &core.store,
+                &first,
+                Some(&original.id),
+                Some(&core.registry)
+            ));
+            assert!(!crate::skill_selection::visible_in_session(
+                &core.store,
+                &first,
+                None,
+                Some(&core.registry)
+            ));
+            let same = core
+                .store
+                .create_session_in(
+                    "same frozen project",
+                    &original.group_id,
+                    original.workspace.clone(),
+                )
+                .unwrap();
+            assert!(crate::skill_selection::visible_in_session(
+                &core.store,
+                &first,
+                Some(&same.id),
+                Some(&core.registry)
+            ));
+            core.store
+                .set_session_memory_partition(&same.id, Some("different-private-domain"))
+                .unwrap();
+            assert!(!crate::skill_selection::visible_in_session(
+                &core.store,
+                &first,
+                Some(&same.id),
+                Some(&core.registry)
+            ));
+            let elsewhere = core
+                .store
+                .create_session_in("different project", &original.group_id, None)
+                .unwrap();
+            assert!(!crate::skill_selection::visible_in_session(
+                &core.store,
+                &first,
+                Some(&elsewhere.id),
+                Some(&core.registry)
+            ));
+            let different_group = core
+                .store
+                .create_session_in(
+                    "different group",
+                    "another-group",
+                    original.workspace.clone(),
+                )
+                .unwrap();
+            assert!(!crate::skill_selection::visible_in_session(
+                &core.store,
+                &first,
+                Some(&different_group.id),
+                Some(&core.registry)
+            ));
+            let mut second = first.clone();
+            second.instructions = "发布前核验第二版。".into();
+            let second = core.skill_write_versioned(&second).unwrap();
+            assert_eq!(second.version, first.version + 1);
+            let rolled = core
+                .skill_rollback(&first.id, first.version, "owner")
+                .unwrap();
             assert_eq!(rolled.visibility, first.visibility);
             core.remove_skill(&first.id).unwrap();
-            let mut global = first.clone(); global.visibility = Some(crate::types::SkillVisibility::Global);
-            assert!(core.skill_write_versioned(&global).is_err(), "删除不清除原范围");
-            let restored = core.skill_rollback(&first.id, first.version, "owner").unwrap();
+            let mut global = first.clone();
+            global.visibility = Some(crate::types::SkillVisibility::Global);
+            assert!(
+                core.skill_write_versioned(&global).is_err(),
+                "删除不清除原范围"
+            );
+            let restored = core
+                .skill_rollback(&first.id, first.version, "owner")
+                .unwrap();
             assert_eq!(restored.visibility, first.visibility);
-            core.store.set_session_memory_partition(&original.id, Some("source-moved")).unwrap();
-            assert!(!crate::skill_selection::visible_in_session(&core.store, &restored, Some(&original.id), Some(&core.registry)), "旧技能不跟随被改绑来源");
+            core.store
+                .set_session_memory_partition(&original.id, Some("source-moved"))
+                .unwrap();
+            assert!(
+                !crate::skill_selection::visible_in_session(
+                    &core.store,
+                    &restored,
+                    Some(&original.id),
+                    Some(&core.registry)
+                ),
+                "旧技能不跟随被改绑来源"
+            );
         }
 
         #[test]
         fn 本会话批准不升级为全局学习授权_提交后的私域改变不能重定向转正() {
             let core = core();
-            let global = seeded(&core, "skill", Some("explicit-global"), "global", "独立批准后可复用。", &["复用"]);
-            let original = core.store.get_session(&global.source_session).unwrap().unwrap();
-            assert!(core.learning_decide_in_session(&original, &global.id, true, "channel-owner", None, &|| Ok(())).is_err());
-            assert_eq!(core.learning_candidates(None).unwrap().into_iter().find(|cand| cand.id == global.id).unwrap().status, "pending");
-            let global = core.learning_decide(&global.id, true, "explicit-governance", None).unwrap();
+            let global = seeded(
+                &core,
+                "skill",
+                Some("explicit-global"),
+                "global",
+                "独立批准后可复用。",
+                &["复用"],
+            );
+            let original = core
+                .store
+                .get_session(&global.source_session)
+                .unwrap()
+                .unwrap();
+            assert!(core
+                .learning_decide_in_session(
+                    &original,
+                    &global.id,
+                    true,
+                    "channel-owner",
+                    None,
+                    &|| Ok(())
+                )
+                .is_err());
+            assert_eq!(
+                core.learning_candidates(None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|cand| cand.id == global.id)
+                    .unwrap()
+                    .status,
+                "pending"
+            );
+            let global = core
+                .learning_decide(&global.id, true, "explicit-governance", None)
+                .unwrap();
             assert!(global.promotion.unwrap().ok);
-            let global = core.skills().unwrap().into_iter().find(|skill| skill.id == "explicit-global").unwrap();
-            assert_eq!(global.visibility, Some(crate::types::SkillVisibility::Global));
-            assert!(crate::skill_selection::visible_in_session(&core.store, &global, None, Some(&core.registry)));
+            let global = core
+                .skills()
+                .unwrap()
+                .into_iter()
+                .find(|skill| skill.id == "explicit-global")
+                .unwrap();
+            assert_eq!(
+                global.visibility,
+                Some(crate::types::SkillVisibility::Global)
+            );
+            assert!(crate::skill_selection::visible_in_session(
+                &core.store,
+                &global,
+                None,
+                Some(&core.registry)
+            ));
 
             for target in ["skill", "memory"] {
-                let cand = seeded(&core, target, Some("stale-private-source"), "group", "原私域的经验。", &["核验"]);
-                core.store.set_session_memory_partition(&cand.source_session, Some("changed-after-submit")).unwrap();
-                let decided = core.learning_decide(&cand.id, true, "explicit-governance", None).unwrap();
-                assert!(!decided.promotion.unwrap().ok, "{target}不得使用裁决时的新分区代替提交来源");
-                assert!(core.skills().unwrap().iter().all(|skill| skill.id != "stale-private-source"));
+                let cand = seeded(
+                    &core,
+                    target,
+                    Some("stale-private-source"),
+                    "group",
+                    "原私域的经验。",
+                    &["核验"],
+                );
+                core.store
+                    .set_session_memory_partition(
+                        &cand.source_session,
+                        Some("changed-after-submit"),
+                    )
+                    .unwrap();
+                let decided = core
+                    .learning_decide(&cand.id, true, "explicit-governance", None)
+                    .unwrap();
+                assert!(
+                    !decided.promotion.unwrap().ok,
+                    "{target}不得使用裁决时的新分区代替提交来源"
+                );
+                assert!(core
+                    .skills()
+                    .unwrap()
+                    .iter()
+                    .all(|skill| skill.id != "stale-private-source"));
             }
         }
 
@@ -2559,17 +3662,41 @@ mod tests {
         #[test]
         fn 并发批准同一候选仅一次转正_不能将同一决定写成两个技能版本() {
             let core = core();
-            let cand = seeded(&core, "skill", Some("concurrent-promotion"), "global", "发布前完整检查。", &["并发发布"]);
+            let cand = seeded(
+                &core,
+                "skill",
+                Some("concurrent-promotion"),
+                "global",
+                "发布前完整检查。",
+                &["并发发布"],
+            );
             let ready = std::sync::Barrier::new(3);
             let results = std::thread::scope(|scope| {
-                let first = scope.spawn(|| { ready.wait(); core.learning_decide(&cand.id, true, "first-owner", None) });
-                let second = scope.spawn(|| { ready.wait(); core.learning_decide(&cand.id, true, "second-owner", None) });
-                ready.wait(); [first.join().unwrap(), second.join().unwrap()]
+                let first = scope.spawn(|| {
+                    ready.wait();
+                    core.learning_decide(&cand.id, true, "first-owner", None)
+                });
+                let second = scope.spawn(|| {
+                    ready.wait();
+                    core.learning_decide(&cand.id, true, "second-owner", None)
+                });
+                ready.wait();
+                [first.join().unwrap(), second.join().unwrap()]
             });
             assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-            let skill = core.skills().unwrap().into_iter().find(|skill| skill.id == "concurrent-promotion").unwrap();
+            let skill = core
+                .skills()
+                .unwrap()
+                .into_iter()
+                .find(|skill| skill.id == "concurrent-promotion")
+                .unwrap();
             assert_eq!(skill.version, 1);
-            let stored = core.learning_candidates(None).unwrap().into_iter().find(|candidate| candidate.id == cand.id).unwrap();
+            let stored = core
+                .learning_candidates(None)
+                .unwrap()
+                .into_iter()
+                .find(|candidate| candidate.id == cand.id)
+                .unwrap();
             assert!(stored.promotion.unwrap().ok);
         }
 
@@ -2577,20 +3704,47 @@ mod tests {
         fn 长期载体写入边界再核权_失权保留批准但不执行转正() {
             for target in ["skill", "memory"] {
                 let core = core();
-                let cand = seeded(&core, target, (target == "skill").then_some("native-guarded-promotion"), "global", "仅原控制权有效时转正。", &["原权转正"]);
+                let cand = seeded(
+                    &core,
+                    target,
+                    (target == "skill").then_some("native-guarded-promotion"),
+                    "global",
+                    "仅原控制权有效时转正。",
+                    &["原权转正"],
+                );
                 let checks = std::sync::atomic::AtomicUsize::new(0);
-                let decided = core.learning_decide_checked(&cand.id, true, "owner", None, &|_| {
-                    anyhow::ensure!(checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2, "原输入控制权在长期载体等锁后失效"); Ok(())
-                }).unwrap();
+                let decided = core
+                    .learning_decide_checked(&cand.id, true, "owner", None, &|_| {
+                        anyhow::ensure!(
+                            checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2,
+                            "原输入控制权在长期载体等锁后失效"
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
                 assert_eq!(decided.status, "approved");
-                let promotion = decided.promotion.unwrap(); assert!(!promotion.ok);
+                let promotion = decided.promotion.unwrap();
+                assert!(!promotion.ok);
                 assert!(promotion.error.as_deref().unwrap().contains("控制权"));
-                if target == "skill" { assert!(core.skills().unwrap().into_iter().all(|skill| skill.id != "native-guarded-promotion")); }
-                else {
-                    assert!(core.memory.list(None, usize::MAX).unwrap().into_iter().all(|entry|
-                        entry.source_ref.as_deref() != Some(format!("learning-candidate:{}", cand.id).as_str())));
+                if target == "skill" {
+                    assert!(core
+                        .skills()
+                        .unwrap()
+                        .into_iter()
+                        .all(|skill| skill.id != "native-guarded-promotion"));
+                } else {
+                    assert!(core
+                        .memory
+                        .list(None, usize::MAX)
+                        .unwrap()
+                        .into_iter()
+                        .all(|entry| entry.source_ref.as_deref()
+                            != Some(format!("learning-candidate:{}", cand.id).as_str())));
                 }
-                assert!(core.learning_decide(&cand.id, true, "owner", None).is_err(), "已批准未执行不自动重放");
+                assert!(
+                    core.learning_decide(&cand.id, true, "owner", None).is_err(),
+                    "已批准未执行不自动重放"
+                );
             }
         }
 
@@ -2669,7 +3823,11 @@ mod tests {
                 entry.source_ref.as_deref(),
                 Some(format!("learning-candidate:{}", cand.id).as_str())
             );
-            assert_eq!(entry.learning_source_scope.as_ref(), cand.source_binding.as_ref(), "来源和完整冻结私域一起持久化");
+            assert_eq!(
+                entry.learning_source_scope.as_ref(),
+                cand.source_binding.as_ref(),
+                "来源和完整冻结私域一起持久化"
+            );
             assert!(matches!(entry.kind, crate::memory::MemoryKind::Lesson));
             // capability-parity 6.5：记忆条目有版本号了，晋升回执与技能分支同一口径——
             // 带实际生效的版本（新条目 = v1），不再是 None。
@@ -2683,7 +3841,10 @@ mod tests {
             let hist = core.memory_history(&entry.id).unwrap();
             assert_eq!(hist.len(), 1);
             assert_eq!((hist[0].version, hist[0].change.as_str()), (1, "created"));
-            assert_eq!(hist[0].learning_source_scope.as_ref(), cand.source_binding.as_ref());
+            assert_eq!(
+                hist[0].learning_source_scope.as_ref(),
+                cand.source_binding.as_ref()
+            );
         }
 
         /// 转正失败不回滚用户的裁决，但失败必须留痕——不能让「已批准」看起来像「已生效」。
@@ -2700,8 +3861,12 @@ mod tests {
                 &["部署"],
                 "原任务第一行\n原任务第二行",
             );
-            let mut tampered = cand.clone(); tampered.content = "部署时用 API_KEY=sk-abcdefghijklmnopqr 直连".into();
-            assert!(core.store.update_learning_candidate(&tampered).is_err(), "故障夹具不得重新开放候选改写旁路");
+            let mut tampered = cand.clone();
+            tampered.content = "部署时用 API_KEY=sk-abcdefghijklmnopqr 直连".into();
+            assert!(
+                core.store.update_learning_candidate(&tampered).is_err(),
+                "故障夹具不得重新开放候选改写旁路"
+            );
             let approved = core
                 .learning_decide(&cand.id, true, "user-1", None)
                 .unwrap();

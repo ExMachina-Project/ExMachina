@@ -294,7 +294,12 @@ pub async fn learning_candidates_list(
             "count": list.len(),
         }))
         .into_response(),
-        Err(e) if e.downcast_ref::<exm_core::learning_candidates::LearningCommitUnconfirmed>().is_some() => learning_commit_error(e),
+        Err(e)
+            if e.downcast_ref::<exm_core::learning_candidates::LearningCommitUnconfirmed>()
+                .is_some() =>
+        {
+            learning_commit_error(e)
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
@@ -314,11 +319,18 @@ pub struct LearningDecideBody {
 }
 
 fn learning_commit_error(error: anyhow::Error) -> axum::response::Response {
-    if error.downcast_ref::<exm_core::learning_candidates::LearningCommitUnconfirmed>().is_some() {
+    if error
+        .downcast_ref::<exm_core::learning_candidates::LearningCommitUnconfirmed>()
+        .is_some()
+    {
         (StatusCode::CONFLICT, Json(json!({"error":exm_core::tools::redact_str(&error.to_string()), "code":"learning_commit_unconfirmed",
             "category":"conflict", "commitUnconfirmed":true, "replayAllowed":false, "retryAutomatically":false}))).into_response()
     } else {
-        (StatusCode::BAD_REQUEST, Json(json!({"error":error.to_string()}))).into_response()
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":error.to_string()})),
+        )
+            .into_response()
     }
 }
 
@@ -329,7 +341,9 @@ fn learning_promotion_json(promotion: &exm_core::learning_candidates::Promotion)
 
 fn learning_candidate_json(candidate: &exm_core::learning_candidates::LearningCandidate) -> Value {
     let mut projected = json!(candidate);
-    if let Some(promotion) = &candidate.promotion { projected["promotion"] = learning_promotion_json(promotion); }
+    if let Some(promotion) = &candidate.promotion {
+        projected["promotion"] = learning_promotion_json(promotion);
+    }
     projected
 }
 
@@ -339,16 +353,36 @@ mod learning_receipt_contract_tests {
 
     #[test]
     fn rest转正投影保留未知标记且不授予重放权_旧回执错误码同样保守() {
-        let mut receipt = exm_core::learning_candidates::Promotion { ok: false, commit_unconfirmed: true,
-            ref_id: String::new(), version: None, at: "fixture-time".into(), error: Some("需要核验".into()) };
-        for code in [None, Some("memory_commit_unconfirmed"), Some("skill_commit_unconfirmed"), Some("learning_commit_unconfirmed")] {
-            if let Some(code) = code { receipt.commit_unconfirmed = false; receipt.error = Some(format!("{code}：需要核验")); }
+        let mut receipt = exm_core::learning_candidates::Promotion {
+            ok: false,
+            commit_unconfirmed: true,
+            ref_id: String::new(),
+            version: None,
+            at: "fixture-time".into(),
+            error: Some("需要核验".into()),
+        };
+        for code in [
+            None,
+            Some("memory_commit_unconfirmed"),
+            Some("skill_commit_unconfirmed"),
+            Some("learning_commit_unconfirmed"),
+        ] {
+            if let Some(code) = code {
+                receipt.commit_unconfirmed = false;
+                receipt.error = Some(format!("{code}：需要核验"));
+            }
             let projected = learning_promotion_json(&receipt);
-            assert_eq!(projected["commitUnconfirmed"], true); assert_eq!(projected["replayAllowed"], false);
-            assert_eq!(projected["ok"], false); assert!(projected["version"].is_null()); assert_eq!(projected["refId"], "");
+            assert_eq!(projected["commitUnconfirmed"], true);
+            assert_eq!(projected["replayAllowed"], false);
+            assert_eq!(projected["ok"], false);
+            assert!(projected["version"].is_null());
+            assert_eq!(projected["refId"], "");
         }
         receipt.error = Some("格式校验拒绝".into());
-        assert_eq!(learning_promotion_json(&receipt)["commitUnconfirmed"], false);
+        assert_eq!(
+            learning_promotion_json(&receipt)["commitUnconfirmed"],
+            false
+        );
     }
 }
 

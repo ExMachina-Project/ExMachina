@@ -278,7 +278,10 @@ mod history_tests {
         let err = core.undo_session(&s.id, 1, false).await.unwrap_err();
         assert!(err.to_string().contains("处理中"), "应拒绝：{err}");
         let err = core.fork_session(&s.id, 1).unwrap_err();
-        assert!(err.to_string().contains("处理中"), "分支也须锁定同一轮：{err}");
+        assert!(
+            err.to_string().contains("处理中"),
+            "分支也须锁定同一轮：{err}"
+        );
         drop(guard);
         // 空闲后可撤销
         assert!(core.undo_session(&s.id, 1, false).await.is_ok());
@@ -487,7 +490,9 @@ mod plan_tests {
     #[tokio::test]
     async fn 计划审批_批准经approvals通道回放落地() {
         let core = plan_core();
-        let s = core.create_channel_session("计划", &core.registry.active_scope()).unwrap();
+        let s = core
+            .create_channel_session("计划", &core.registry.active_scope())
+            .unwrap();
         core.set_plan_mode(&s.id, true);
         assert!(crate::plan::is_plan_mode(&s.id));
         // 拦截一次写（filesystem write）→ 1 条计划 + 关联审批单
@@ -576,61 +581,146 @@ mod plan_tests {
 
     #[tokio::test]
     async fn 计划回放逐项复核原输入_未开始条目保留且批准事件不是成功回执() {
-        let core = plan_core(); let session = core.create_channel_session("guarded replay", &core.registry.active_scope()).unwrap();
+        let core = plan_core();
+        let session = core
+            .create_channel_session("guarded replay", &core.registry.active_scope())
+            .unwrap();
         core.set_plan_mode(&session.id, true);
         for path in ["first.txt", "unstarted.txt"] {
-            crate::plan::push_item(&session.id, crate::plan::to_plan_item(crate::types::ToolName::Filesystem,
-                &serde_json::json!({"op":"write","path":path,"content":"fixture"})));
+            crate::plan::push_item(
+                &session.id,
+                crate::plan::to_plan_item(
+                    crate::types::ToolName::Filesystem,
+                    &serde_json::json!({"op":"write","path":path,"content":"fixture"}),
+                ),
+            );
         }
-        let result = core.plan_approve_guarded(&session.id, &|| {
-            anyhow::ensure!(!core.config().workspace_root.join("first.txt").exists(), "原输入已换绑"); Ok(())
-        }).await;
-        assert!(result.err().expect("应拒绝已换绑的输入").to_string().contains("换绑"));
+        let result = core
+            .plan_approve_guarded(&session.id, &|| {
+                anyhow::ensure!(
+                    !core.config().workspace_root.join("first.txt").exists(),
+                    "原输入已换绑"
+                );
+                Ok(())
+            })
+            .await;
+        assert!(result
+            .err()
+            .expect("应拒绝已换绑的输入")
+            .to_string()
+            .contains("换绑"));
         assert!(core.config().workspace_root.join("first.txt").is_file());
         assert!(!core.config().workspace_root.join("unstarted.txt").exists());
-        let remaining = core.plan_list(&session.id); assert_eq!(remaining.len(), 1); assert_eq!(remaining[0].target, "unstarted.txt");
-        assert!(crate::plan::is_plan_mode(&session.id)); crate::plan::approve(&session.id);
+        let remaining = core.plan_list(&session.id);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].target, "unstarted.txt");
+        assert!(crate::plan::is_plan_mode(&session.id));
+        crate::plan::approve(&session.id);
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
 
     #[tokio::test]
     async fn 审批等待另一决定时原输入失效_不返回旧单据或执行新决定() {
-        let core = plan_core(); let session = core.create_session("approval fence").unwrap();
-        let request = crate::types::ApprovalRequest { id: crate::types::new_id(), session_id: session.id.clone(), node_id: None,
-            agent_id: "fixture".into(), command: "must-not-execute".into(), status: "pending".into(), result: None,
-            created_at: crate::types::now_iso(), decided_at: None, origin_user: Some("fixture".into()), origin_role: None, meta_json: None };
+        let core = plan_core();
+        let session = core.create_session("approval fence").unwrap();
+        let request = crate::types::ApprovalRequest {
+            id: crate::types::new_id(),
+            session_id: session.id.clone(),
+            node_id: None,
+            agent_id: "fixture".into(),
+            command: "must-not-execute".into(),
+            status: "pending".into(),
+            result: None,
+            created_at: crate::types::now_iso(),
+            decided_at: None,
+            origin_user: Some("fixture".into()),
+            origin_role: None,
+            meta_json: None,
+        };
         core.store.add_approval(&request).unwrap();
         let valid = std::sync::atomic::AtomicBool::new(true);
-        let check = || { anyhow::ensure!(valid.load(std::sync::atomic::Ordering::SeqCst), "原输入已换绑"); Ok(()) };
-        assert!(core.approval_decide_scoped_guarded(&request.id, ApprovalScope::Once { approve: false }, "other-session", &check).await.is_err());
-        let lock = Arc::new(tokio::sync::Mutex::new(())); core.approval_locks.lock().insert(request.id.clone(), lock.clone());
+        let check = || {
+            anyhow::ensure!(
+                valid.load(std::sync::atomic::Ordering::SeqCst),
+                "原输入已换绑"
+            );
+            Ok(())
+        };
+        assert!(core
+            .approval_decide_scoped_guarded(
+                &request.id,
+                ApprovalScope::Once { approve: false },
+                "other-session",
+                &check
+            )
+            .await
+            .is_err());
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        core.approval_locks
+            .lock()
+            .insert(request.id.clone(), lock.clone());
         let held = lock.lock().await;
-        let decision = core.approval_decide_scoped_guarded(&request.id, ApprovalScope::Once { approve: false }, &session.id, &check);
+        let decision = core.approval_decide_scoped_guarded(
+            &request.id,
+            ApprovalScope::Once { approve: false },
+            &session.id,
+            &check,
+        );
         tokio::pin!(decision);
         std::future::poll_fn(|cx| {
             assert!(std::future::Future::poll(decision.as_mut(), cx).is_pending());
             std::task::Poll::Ready(())
-        }).await;
-        valid.store(false, std::sync::atomic::Ordering::SeqCst); drop(held);
-        let error = tokio::time::timeout(std::time::Duration::from_secs(2), decision).await.unwrap().unwrap_err();
-        assert!(error.to_string().contains("换绑")); assert_eq!(core.approval_get(&request.id).unwrap().unwrap().status, "pending");
+        })
+        .await;
+        valid.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(held);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), decision)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("换绑"));
+        assert_eq!(
+            core.approval_get(&request.id).unwrap().unwrap().status,
+            "pending"
+        );
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
 
     #[tokio::test]
     async fn 队列批次等会话锁后复核原输入_失效不消费队首() {
-        let core = plan_core(); let session = core.create_session("frozen queue lock").unwrap();
+        let core = plan_core();
+        let session = core.create_session("frozen queue lock").unwrap();
         crate::task_queue::enqueue(&session.id, "must remain queued", "queued", "").unwrap();
-        let lock = core.run_lock(&session.id); let held = lock.lock().await;
-        let valid = Arc::new(std::sync::atomic::AtomicBool::new(true)); let flag = valid.clone();
+        let lock = core.run_lock(&session.id);
+        let held = lock.lock().await;
+        let valid = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = valid.clone();
         let mut events = core.events.subscribe();
-        core.start_task_queue_batch_guarded(&session.id, ToolScope::Chat, "fixture", Arc::new(move || {
-            anyhow::ensure!(flag.load(std::sync::atomic::Ordering::SeqCst), "原输入流已换绑"); Ok(())
-        })).await.unwrap();
-        valid.store(false, std::sync::atomic::Ordering::SeqCst); drop(held);
+        core.start_task_queue_batch_guarded(
+            &session.id,
+            ToolScope::Chat,
+            "fixture",
+            Arc::new(move || {
+                anyhow::ensure!(
+                    flag.load(std::sync::atomic::Ordering::SeqCst),
+                    "原输入流已换绑"
+                );
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap();
+        valid.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(held);
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while !crate::task_queue::batch(&session.id).is_some_and(|batch| batch.status == "blocked") { events.recv().await.unwrap(); }
-        }).await.unwrap();
+            while !crate::task_queue::batch(&session.id)
+                .is_some_and(|batch| batch.status == "blocked")
+            {
+                events.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(crate::task_queue::list(&session.id)[0].status, "queued");
         assert!(core.store.list_messages(&session.id, 0).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
@@ -638,25 +728,64 @@ mod plan_tests {
 
     #[tokio::test]
     async fn 队列后台任务显式继承原作用域和模型调用者_下一项前再次复核() {
-        let core = plan_core(); let session = core.create_session("frozen queue scope").unwrap();
-        for text in ["只需简短回复收到", "不得在原绑定失效后继续"] { crate::task_queue::enqueue(&session.id, text, "queued", "").unwrap(); }
-        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0)); let seen = checks.clone();
-        let sid = session.id.clone(); let registry = core.registry.clone(); let group = session.group_id.clone();
+        let core = plan_core();
+        let session = core.create_session("frozen queue scope").unwrap();
+        for text in ["只需简短回复收到", "不得在原绑定失效后继续"] {
+            crate::task_queue::enqueue(&session.id, text, "queued", "").unwrap();
+        }
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = checks.clone();
+        let sid = session.id.clone();
+        let registry = core.registry.clone();
+        let group = session.group_id.clone();
         let mut events = core.events.subscribe();
-        core.start_task_queue_batch_guarded(&session.id, ToolScope::Chat, "fixture", Arc::new(move || {
-            let count = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if count >= 2 {
-                anyhow::ensure!(registry.active_scope() == group, "后台runner未继承原对象");
-                anyhow::ensure!(crate::registry::round_scope_decl::ROUND_SCOPE.try_with(|scope| scope.is_some()).unwrap_or(false), "后台runner缺少显式对象作用域");
-                anyhow::ensure!(crate::model_routing::caller().is_some_and(|caller| caller.session_id == sid), "后台runner缺少原模型调用者");
-            }
-            anyhow::ensure!(count < 3, "原输入在第一项结束后失效"); Ok(())
-        })).await.unwrap();
+        core.start_task_queue_batch_guarded(
+            &session.id,
+            ToolScope::Chat,
+            "fixture",
+            Arc::new(move || {
+                let count = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if count >= 2 {
+                    anyhow::ensure!(registry.active_scope() == group, "后台runner未继承原对象");
+                    anyhow::ensure!(
+                        crate::registry::round_scope_decl::ROUND_SCOPE
+                            .try_with(|scope| scope.is_some())
+                            .unwrap_or(false),
+                        "后台runner缺少显式对象作用域"
+                    );
+                    anyhow::ensure!(
+                        crate::model_routing::caller()
+                            .is_some_and(|caller| caller.session_id == sid),
+                        "后台runner缺少原模型调用者"
+                    );
+                }
+                anyhow::ensure!(count < 3, "原输入在第一项结束后失效");
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !crate::task_queue::batch(&session.id).is_some_and(|batch| batch.status == "blocked") { events.recv().await.unwrap(); }
-        }).await.unwrap();
-        let tasks = crate::task_queue::list(&session.id); assert_eq!(tasks[0].status, "done"); assert_eq!(tasks[1].status, "queued");
-        assert_eq!(core.store.list_messages(&session.id, 0).unwrap().iter().filter(|message| message.agent_id.as_deref() == Some("queue:auto")).count(), 1);
+            while !crate::task_queue::batch(&session.id)
+                .is_some_and(|batch| batch.status == "blocked")
+            {
+                events.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let tasks = crate::task_queue::list(&session.id);
+        assert_eq!(tasks[0].status, "done");
+        assert_eq!(tasks[1].status, "queued");
+        assert_eq!(
+            core.store
+                .list_messages(&session.id, 0)
+                .unwrap()
+                .iter()
+                .filter(|message| message.agent_id.as_deref() == Some("queue:auto"))
+                .count(),
+            1
+        );
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
 

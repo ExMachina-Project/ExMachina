@@ -27,13 +27,23 @@ fn terminal_parameters(interactive_supported: bool) -> serde_json::Value {
         "required": []
     });
     if !interactive_supported {
-        let properties = parameters["properties"].as_object_mut().expect("静态终端schema对象");
-        properties.insert("op".into(), serde_json::json!({"type":"string","enum":["run","poll","kill","list"],
-            "description":"默认run；当前平台仅普通前台/后台终端，不提供PTY交互子操作"}));
+        let properties = parameters["properties"]
+            .as_object_mut()
+            .expect("静态终端schema对象");
+        properties.insert(
+            "op".into(),
+            serde_json::json!({"type":"string","enum":["run","poll","kill","list"],
+            "description":"默认run；当前平台仅普通前台/后台终端，不提供PTY交互子操作"}),
+        );
         properties.insert("interactive".into(), serde_json::json!({"type":"boolean","const":false,
             "description":"当前平台缺少可中断PTY I/O与有界回收后端，仅允许false；不切换runner冒充交互终端"}));
-        properties.insert("taskId".into(), serde_json::json!({"type":"string","description":"op=poll/kill时的普通后台任务id"}));
-        for key in ["data", "cols", "rows"] { properties.remove(key); }
+        properties.insert(
+            "taskId".into(),
+            serde_json::json!({"type":"string","description":"op=poll/kill时的普通后台任务id"}),
+        );
+        for key in ["data", "cols", "rows"] {
+            properties.remove(key);
+        }
     }
     parameters
 }
@@ -532,7 +542,9 @@ impl ToolGateway {
                 .filter(|s| s.name != ToolName::ContextCompact.key())
                 .collect()
         };
-        if !context_pruning { specs.retain(|spec| !matches!(spec.name.as_str(), "context_view" | "context_prune")); }
+        if !context_pruning {
+            specs.retain(|spec| !matches!(spec.name.as_str(), "context_view" | "context_prune"));
+        }
         // meta 工具组（实验性 metaAgent）:关闭时从下发面剔除（allowlist 里有也不下发了
         // ——工具面承诺与执行一致性;开启时注入三件套,无需逐个编成授权）
         if !meta_agent {
@@ -553,21 +565,50 @@ mod terminal_platform_tests {
 
     #[test]
     fn non_unix_schema_keeps_plain_terminal_without_advertising_unavailable_pty_operations() {
-        let parameters = terminal_parameters(false); let properties = parameters["properties"].as_object().unwrap();
-        assert_eq!(properties["op"]["enum"], serde_json::json!(["run", "poll", "kill", "list"]));
+        let parameters = terminal_parameters(false);
+        let properties = parameters["properties"].as_object().unwrap();
+        assert_eq!(
+            properties["op"]["enum"],
+            serde_json::json!(["run", "poll", "kill", "list"])
+        );
         assert_eq!(properties["interactive"]["const"], false);
-        for key in ["data", "cols", "rows"] { assert!(!properties.contains_key(key)); }
-        for key in ["command", "background", "timeoutSecs", "taskId", "cursor", "limitBytes", "waitMs"] { assert!(properties.contains_key(key)); }
+        for key in ["data", "cols", "rows"] {
+            assert!(!properties.contains_key(key));
+        }
+        for key in [
+            "command",
+            "background",
+            "timeoutSecs",
+            "taskId",
+            "cursor",
+            "limitBytes",
+            "waitMs",
+        ] {
+            assert!(properties.contains_key(key));
+        }
     }
 
     #[test]
     fn unix_schema_reports_bounded_input_without_claiming_a_verified_backend() {
-        let parameters = terminal_parameters(true); let properties = parameters["properties"].as_object().unwrap();
-        assert_eq!(properties["op"]["enum"], serde_json::json!(["run", "poll", "kill", "list", "write", "resize", "eof"]));
+        let parameters = terminal_parameters(true);
+        let properties = parameters["properties"].as_object().unwrap();
+        assert_eq!(
+            properties["op"]["enum"],
+            serde_json::json!(["run", "poll", "kill", "list", "write", "resize", "eof"])
+        );
         assert_eq!(properties["data"]["x-exm-maxBytes"], 32768);
         assert!(properties["interactive"].get("const").is_none());
-        let specs = ToolGateway::tool_specs(&[ToolName::Terminal], false, false, false, false, false, false);
-        assert_eq!(specs.len(), 1); assert_eq!(specs[0].parameters, terminal_parameters(cfg!(unix)));
+        let specs = ToolGateway::tool_specs(
+            &[ToolName::Terminal],
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].parameters, terminal_parameters(cfg!(unix)));
         assert!(ToolGateway::tool_specs(&[], false, false, false, false, false, false).is_empty());
     }
 }

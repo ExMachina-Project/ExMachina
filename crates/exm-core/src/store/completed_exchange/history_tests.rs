@@ -221,7 +221,10 @@ async fn forked_history_preserves_verified_answers_but_not_parent_cursors() {
     assert_eq!(inherited.verified_answer_count(), 1);
     let parent = cursor(&fixture.store, session);
     assert!(inherited.completed_since(&parent).is_err());
-    assert_eq!(inherited.baseline_cursor().unwrap().snapshot_id(), parent.snapshot_id());
+    assert_eq!(
+        inherited.baseline_cursor().unwrap().snapshot_id(),
+        parent.snapshot_id()
+    );
     let first = complete(&fixture.store, &branch.id).await;
     assert_eq!(first.turn, 1);
     assert_eq!(view(&fixture.store, &branch.id).verified_answer_count(), 2);

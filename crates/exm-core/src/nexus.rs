@@ -16,10 +16,10 @@ use anyhow::{Context, Result};
 
 mod cli;
 mod leases;
-pub(crate) use leases::LinkLeases;
 #[cfg(test)]
 pub(crate) use cli::cli_fixture;
 pub use cli::{execute_cli_agent, validate_cli_settings};
+pub(crate) use leases::LinkLeases;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 900;
 /// probe（连通性测试）的单请求超时：探测不该等执行级超时

@@ -21,23 +21,23 @@ pub mod ambient_media;
 pub mod channel_test;
 pub mod channel_util;
 pub mod connections_api;
+mod context_pruning_api;
+mod device_api;
 pub mod discord;
 pub mod identity;
+mod instruction_memory_api;
 pub mod limits;
 pub mod llm_admin;
 pub mod matrix;
-mod model_routing;
+mod media_api;
 mod memory_graph_api;
-mod peer_api;
-mod context_pruning_api;
-mod instruction_memory_api;
 mod memory_graph_migration;
+mod model_routing;
 pub mod napcat;
 pub mod napcat_tools;
 pub mod nexus_api;
-mod device_api;
-mod media_api;
 pub mod openapi;
+mod peer_api;
 pub mod plan_mode_tools;
 pub mod platform;
 pub mod plugin_admin;
@@ -233,8 +233,8 @@ async fn auth_middleware(
         // /api/asset*（内联预览与下载两个端点），其余 API 维持「仅头部」
         // 口径不降级。
         .or_else(|| {
-            let is_asset_get =
-                req.method() == axum::http::Method::GET && matches!(path, "/api/asset" | "/api/asset/download");
+            let is_asset_get = req.method() == axum::http::Method::GET
+                && matches!(path, "/api/asset" | "/api/asset/download");
             if !is_asset_get {
                 return None;
             }
@@ -355,7 +355,10 @@ pub fn build_router(core: Arc<Core>) -> Router {
             axum::routing::put(update_group).delete(delete_group),
         )
         .route("/api/groups/:id/activate", post(activate_group))
-        .route("/api/groups/:id/type", put(groups_admin::convert_group_type))
+        .route(
+            "/api/groups/:id/type",
+            put(groups_admin::convert_group_type),
+        )
         .route(
             "/api/groups/:id/self-optimize",
             put(set_group_self_optimize),
@@ -536,8 +539,12 @@ pub async fn serve(core: Arc<Core>, port: u16, host: Option<&str>) -> anyhow::Re
 }
 
 /// 副本只能由本地宿主显式传入；默认serve不登记、不复制、不迁移。
-pub async fn serve_with_graph_copy(core: Arc<Core>, port: u16, host: Option<&str>,
-    migration_copy: Option<Arc<exm_core::memory::graph::GraphMigrationCopy>>) -> anyhow::Result<()> {
+pub async fn serve_with_graph_copy(
+    core: Arc<Core>,
+    port: u16,
+    host: Option<&str>,
+    migration_copy: Option<Arc<exm_core::memory::graph::GraphMigrationCopy>>,
+) -> anyhow::Result<()> {
     core.attach_session_send_executor();
     platform::spawn_cron_scheduler(core.clone());
     // 回收站周期清理（spec: trash-retention；1h 间隔 + 启动错峰，supervisor 同款模式）
@@ -675,7 +682,9 @@ pub async fn serve_with_graph_copy(core: Arc<Core>, port: u16, host: Option<&str
         });
     }
     let mut router = build_router(core.clone());
-    if let Some(copy) = migration_copy { router = router.layer(axum::Extension(copy)); }
+    if let Some(copy) = migration_copy {
+        router = router.layer(axum::Extension(copy));
+    }
     // 默认监听 0.0.0.0，公网可访问（避免「能跑起来」但远程访问不到的尴尬）。
     // 本地严格隔离可设环境变量 EXM_HOST=127.0.0.1 或显式传 Some("127.0.0.1")。
     let host_str: String = match host {

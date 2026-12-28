@@ -352,9 +352,14 @@ impl ToolGateway {
         session_id: &str,
         args: &serde_json::Value,
     ) -> ToolResult {
-        if !args.as_object().is_some_and(|args| args.keys().all(|key| matches!(
-            key.as_str(), "task" | "tools" | "timeoutSecs" | "background" | "op" | "spawnId"
-        ))) {
+        if !args.as_object().is_some_and(|args| {
+            args.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "task" | "tools" | "timeoutSecs" | "background" | "op" | "spawnId"
+                )
+            })
+        }) {
             return ToolResult::err("spawn 不接受额外参数，连结体、模型和工作区由宿主绑定");
         }
         // 后台回收面（spec: subagent-spawn 异步并行）：status/list 不走派生流程，
@@ -429,8 +434,11 @@ impl ToolGateway {
         );
         // 不继承父视图/人工裁决权；被显式委派的片段工具只读子执行独立scope。
         // 旧全量压缩与meta管理仍不进入委派，递归和桌面操作另行禁止。
-        let pruning = self.context_experiments().is_some_and(|experiments| experiments.context_pruning);
-        let builtin_specs = ToolGateway::tool_specs_experiments(builtin_specs, false, false, false, pruning);
+        let pruning = self
+            .context_experiments()
+            .is_some_and(|experiments| experiments.context_pruning);
+        let builtin_specs =
+            ToolGateway::tool_specs_experiments(builtin_specs, false, false, false, pruning);
         let available_builtins: std::collections::HashSet<String> =
             builtin_specs.iter().map(|spec| spec.name.clone()).collect();
         let forbidden_builtin = |tool: ToolName| {
@@ -689,7 +697,9 @@ impl ToolGateway {
         if !self.context_experiments().is_some_and(|e| {
             e.dynamic_compaction && !e.sliding_context_window && !e.context_pruning
         }) {
-            return Ok(ToolResult::err("仅在动态压缩开启且滑动窗口和片段剔除关闭时可主动压缩"));
+            return Ok(ToolResult::err(
+                "仅在动态压缩开启且滑动窗口和片段剔除关闭时可主动压缩",
+            ));
         }
         if self.context_source_disabled(session_id, crate::context_files::SourceKind::Retrieval) {
             return Ok(ToolResult::err("会话摘要来源已禁用"));
@@ -704,20 +714,32 @@ impl ToolGateway {
         let Ok(options) = serde_json::from_value::<Options>(args.clone()) else {
             return Ok(ToolResult::err("主动压缩只接受 keepRecent 和 note"));
         };
-        let keep = options.keep_recent.unwrap_or(crate::compaction::COMPACT_KEEP as u64).clamp(2, 100) as usize;
+        let keep = options
+            .keep_recent
+            .unwrap_or(crate::compaction::COMPACT_KEEP as u64)
+            .clamp(2, 100) as usize;
         let history = crate::compaction::RollingHistory::manual(
-            &self.store, session_id, keep, Some(agent_id),
+            &self.store,
+            session_id,
+            keep,
+            Some(agent_id),
         )?;
         if !history.needs_summary() {
             return Ok(ToolResult::ok("窗口外没有可压缩的历史，无需压缩。"));
         }
         let fallback = self.compactor.read().clone();
         let target = self.agent_aux_model_full(
-            crate::model_routing::ModelPurpose::Summary, "压缩会话历史", fallback,
+            crate::model_routing::ModelPurpose::Summary,
+            "压缩会话历史",
+            fallback,
         );
-        let response = history.request_checked(self, session_id, &options.note, target).await?;
+        let response = history
+            .request_checked(self, session_id, &options.note, target)
+            .await?;
         let Some((summary, n)) = history.finish_manual(&self.store, session_id, response)? else {
-            return Ok(ToolResult::err("未获得有效摘要，保留原有摘要和未覆盖的历史。"));
+            return Ok(ToolResult::err(
+                "未获得有效摘要，保留原有摘要和未覆盖的历史。",
+            ));
         };
         crate::context_pruning::execution::note_manual_summary(agent_id, session_id);
         self.emit_and_persist(CoreEvent {

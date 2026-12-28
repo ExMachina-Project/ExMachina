@@ -72,8 +72,14 @@ struct SummaryAtTurn {
 
 impl SummaryAtTurn {
     fn capture(source: &Session) -> Option<Self> {
-        (source.rolling_summary.is_some() || source.summary_upto.is_some() || source.summary_cursor.is_some())
-            .then(|| Self { text: source.rolling_summary.clone(), upto: source.summary_upto, cursor: source.summary_cursor.clone() })
+        (source.rolling_summary.is_some()
+            || source.summary_upto.is_some()
+            || source.summary_cursor.is_some())
+        .then(|| Self {
+            text: source.rolling_summary.clone(),
+            upto: source.summary_upto,
+            cursor: source.summary_cursor.clone(),
+        })
     }
 
     fn restore(saved: Option<&Self>, target: &mut Session) {
@@ -295,7 +301,10 @@ impl SqliteHistory {
     fn verify_rows(&self, rows: &[ChatMessage]) -> Result<Vec<CompletedSnapshot>> {
         let index = EvidenceRows::new(&self.session.id, rows)?;
         let mut completed = if let Some(base) = &self.source.base {
-            ensure!(self.source.origin == Origin::Copied, "SQLite继承依据来源不符");
+            ensure!(
+                self.source.origin == Origin::Copied,
+                "SQLite继承依据来源不符"
+            );
             base.verify(Some(&self.source.domain()?), rows)?;
             base.positions(&self.session)?
         } else {
@@ -304,7 +313,10 @@ impl SqliteHistory {
         let mut previous = self.source.base.as_ref().map_or(0, |base| base.count);
         let mut last_prefix = None;
         for (turn, seal) in self.turns.iter().zip(&self.seals) {
-            ensure!(turn.message_count >= previous && turn.message_count <= rows.len(), "SQLite快照原文缺失或早于继承前缀");
+            ensure!(
+                turn.message_count >= previous && turn.message_count <= rows.len(),
+                "SQLite快照原文缺失或早于继承前缀"
+            );
             if let Some(seal) = seal {
                 last_prefix = Some((turn.message_count, &seal.prefix));
                 if let Some(proof) = &seal.completed {
@@ -335,9 +347,10 @@ impl SqliteHistory {
             "SQLite归档或内部会话不可提供完成进度"
         );
         ensure!(
-            self.source.base.is_some() || (self.source.origin != Origin::Copied
-                && self.session.parent_session.is_none()
-                && self.session.parent_upto.is_none()),
+            self.source.base.is_some()
+                || (self.source.origin != Origin::Copied
+                    && self.session.parent_session.is_none()
+                    && self.session.parent_upto.is_none()),
             CompletionHistoryUnavailable::Inherited
         );
         let completed = self.verify_rows(rows)?;
@@ -430,8 +443,11 @@ impl SqliteHistory {
             }
             ensure!(
                 start.history == Some(self.manifest()?)
-                    && proof.before() >= self.turns.last().map_or_else(
-                        || self.source.base.as_ref().map_or(0, |base| base.count), |turn| turn.message_count),
+                    && proof.before()
+                        >= self.turns.last().map_or_else(
+                            || self.source.base.as_ref().map_or(0, |base| base.count),
+                            |turn| turn.message_count
+                        ),
                 "SQLite问答的前序历史已变化或复用了前轮原文"
             );
         }
@@ -475,7 +491,9 @@ impl SqliteHistory {
         copies: &[ChatMessage],
     ) -> Result<Option<ForkCheckpoint>> {
         ensure!(
-            self.source.cycle.is_none() && self.source.origin != Origin::Copied && self.source.base.is_none(),
+            self.source.cycle.is_none()
+                && self.source.origin != Origin::Copied
+                && self.source.base.is_none(),
             "SQLite分支目标已有周期或继承记录，不覆盖"
         );
         self.source.origin = Origin::Copied;
@@ -487,18 +505,27 @@ impl SqliteHistory {
         }
         let source = Self::load(conn, parent)?.context("SQLite分支原会话缺失")?;
         let turn = self.session.parent_upto.context("SQLite分支没有选定时点")?;
-        ensure!(self.session.parent_session.as_deref() == Some(parent)
-            && self.session.archived_at.is_none() && self.session.collaboration_id.is_none()
-            && self.session.workspace == source.session.workspace
-            && self.session.memory_partition == source.session.memory_partition
-            && self.session.group_id == source.session.group_id
-            && self.session.group_type == source.session.group_type
-            && digest(&self.session.group_snapshot)? == digest(&source.session.group_snapshot)?,
-            "SQLite分支归属、项目或时点不符");
+        ensure!(
+            self.session.parent_session.as_deref() == Some(parent)
+                && self.session.archived_at.is_none()
+                && self.session.collaboration_id.is_none()
+                && self.session.workspace == source.session.workspace
+                && self.session.memory_partition == source.session.memory_partition
+                && self.session.group_id == source.session.group_id
+                && self.session.group_type == source.session.group_type
+                && digest(&self.session.group_snapshot)? == digest(&source.session.group_snapshot)?,
+            "SQLite分支归属、项目或时点不符"
+        );
         let history = source.view(root, original)?;
         let selected = if let Some(index) = turn.checked_sub(1) {
-            let selected = source.turns.get(index).context("SQLite分支选定轮次不存在")?;
-            ensure!(selected.message_count == copies.len(), "SQLite分支与选定轮次的原文边界不符");
+            let selected = source
+                .turns
+                .get(index)
+                .context("SQLite分支选定轮次不存在")?;
+            ensure!(
+                selected.message_count == copies.len(),
+                "SQLite分支与选定轮次的原文边界不符"
+            );
             Some((selected, source.seals[index].as_ref()))
         } else {
             ensure!(copies.is_empty(), "SQLite分支起点不能携带原文");
@@ -506,30 +533,54 @@ impl SqliteHistory {
         };
         let seal = selected.and_then(|(_, seal)| seal);
         if let Some(seal) = seal {
-            ensure!(seal.prefix == digest(&&original[..copies.len()])?, "SQLite分支原文与选定快照不符");
+            ensure!(
+                seal.prefix == digest(&&original[..copies.len()])?,
+                "SQLite分支原文与选定快照不符"
+            );
         }
-        SummaryAtTurn::restore(seal.and_then(|seal| seal.summary.as_ref()), &mut self.session);
+        SummaryAtTurn::restore(
+            seal.and_then(|seal| seal.summary.as_ref()),
+            &mut self.session,
+        );
         self.session.ledger = seal.and_then(|s| s.ledger.clone()).unwrap_or_default();
         cycle::verify_summary_boundary(&self.session, &original[..copies.len()])?;
         let original_summary = cycle::summary_version(&self.session)?;
         if self.session.summary_cursor.is_some() {
-            let upto = self.session.summary_upto.context("SQLite分支摘要缺少覆盖边界")?;
+            let upto = self
+                .session
+                .summary_upto
+                .context("SQLite分支摘要缺少覆盖边界")?;
             self.session.summary_cursor = Some(copies[upto - 1].id.clone());
         }
         cycle::verify_summary_boundary(&self.session, copies)?;
         if seal.is_some() || turn == 0 {
             let domain = self.source.domain()?;
             let base = match selected {
-                Some((selected, _)) => BranchBase::capture(&self.session, copies, domain.clone(), Some((&history, selected)))?,
+                Some((selected, _)) => BranchBase::capture(
+                    &self.session,
+                    copies,
+                    domain.clone(),
+                    Some((&history, selected)),
+                )?,
                 None => BranchBase::at_start(&self.session, domain.clone())?,
             };
             let saved = seal.and_then(|s| s.cycle.as_ref());
-            ensure!(saved.is_none() || source.source.cycle.is_some(), "SQLite分支的父周期丢失");
+            ensure!(
+                saved.is_none() || source.source.cycle.is_some(),
+                "SQLite分支的父周期丢失"
+            );
             let legacy_missing = seal.is_some_and(|s| s.ledger.is_none() && s.summary.is_none())
                 && saved.is_some_and(|cycle| cycle.verify_summary(&self.session).is_err());
-            let plan = cycle::prepare_branch(&self.session, &base, &original_summary,
-                source.source.cycle.as_ref(), if legacy_missing { None } else { saved })?;
-            self.source.cycle = plan.map(|plan| plan.bind(&self.session, domain, self.source.lineage.clone())).transpose()?;
+            let plan = cycle::prepare_branch(
+                &self.session,
+                &base,
+                &original_summary,
+                source.source.cycle.as_ref(),
+                if legacy_missing { None } else { saved },
+            )?;
+            self.source.cycle = plan
+                .map(|plan| plan.bind(&self.session, domain, self.source.lineage.clone()))
+                .transpose()?;
             self.source.base = Some(base);
             self.view(root, copies)?;
         }

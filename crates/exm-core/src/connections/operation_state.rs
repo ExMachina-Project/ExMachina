@@ -365,7 +365,9 @@ impl HostChange {
     }
     /// 同步协议的实际完整回读；不虚构远端 task ID，也不自动判定效果/验收。
     pub(crate) fn adapter_result(evidence: HostEvidenceRef) -> Self {
-        Self(ChangeData::AdapterResult { evidence: evidence.0 })
+        Self(ChangeData::AdapterResult {
+            evidence: evidence.0,
+        })
     }
     pub(crate) fn transition(execution: ExecutionState) -> Self {
         Self(ChangeData::Transition { execution })
@@ -475,11 +477,17 @@ impl ConnectionOperation {
             && matches!(self.effect, EffectState::Applied | EffectState::NotApplied)
     }
     pub(super) fn has_evidence(&self, record_ref: &str, provenance: EvidenceProvenance) -> bool {
-        let matches = |evidence: &EvidenceData| evidence.record_ref == record_ref && evidence.provenance == provenance;
+        let matches = |evidence: &EvidenceData| {
+            evidence.record_ref == record_ref && evidence.provenance == provenance
+        };
         self.changes.iter().any(|change| match change {
-            ChangeData::AdapterResult { evidence } | ChangeData::Observe { evidence, .. }
-                | ChangeData::Effect { evidence, .. } | ChangeData::Cancel { evidence, .. } => matches(evidence),
-            ChangeData::Evaluate { receipt, required, .. } => receipt.iter().chain(required).any(matches),
+            ChangeData::AdapterResult { evidence }
+            | ChangeData::Observe { evidence, .. }
+            | ChangeData::Effect { evidence, .. }
+            | ChangeData::Cancel { evidence, .. } => matches(evidence),
+            ChangeData::Evaluate {
+                receipt, required, ..
+            } => receipt.iter().chain(required).any(matches),
             _ => false,
         })
     }
@@ -526,11 +534,19 @@ impl ConnectionOperation {
             }
             ChangeData::AdapterResult { evidence } => {
                 evidence.validate(&self.identity)?;
-                ensure!(evidence.provenance == EvidenceProvenance::AdapterReadback
-                    && !self.admission_closed() && self.effect != EffectState::NotSent
-                    && matches!(self.execution, ExecutionState::Queued | ExecutionState::Accepted
-                        | ExecutionState::Running | ExecutionState::AwaitingInput),
-                    "同步结果须来自已发送原操作的完整适配器回读");
+                ensure!(
+                    evidence.provenance == EvidenceProvenance::AdapterReadback
+                        && !self.admission_closed()
+                        && self.effect != EffectState::NotSent
+                        && matches!(
+                            self.execution,
+                            ExecutionState::Queued
+                                | ExecutionState::Accepted
+                                | ExecutionState::Running
+                                | ExecutionState::AwaitingInput
+                        ),
+                    "同步结果须来自已发送原操作的完整适配器回读"
+                );
                 self.execution = ExecutionState::ResultReceived;
             }
             ChangeData::Transition { execution } => {
@@ -689,8 +705,13 @@ impl ConnectionOperation {
         ensure!(bytes.len() <= MAX_SNAPSHOT_BYTES, "操作状态快照过大");
         let snapshot: TrustedSnapshot = serde_json::from_slice(bytes)?;
         ensure!(
-            matches!(snapshot.schema_version, 2 | SCHEMA_VERSION) && snapshot.changes.len() <= MAX_EVENTS
-                && (snapshot.schema_version == SCHEMA_VERSION || !snapshot.changes.iter().any(|change| matches!(change, ChangeData::AdapterResult { .. }))),
+            matches!(snapshot.schema_version, 2 | SCHEMA_VERSION)
+                && snapshot.changes.len() <= MAX_EVENTS
+                && (snapshot.schema_version == SCHEMA_VERSION
+                    || !snapshot
+                        .changes
+                        .iter()
+                        .any(|change| matches!(change, ChangeData::AdapterResult { .. }))),
             "操作快照版本或记录数量无效"
         );
         let identity = OperationIdentity::validated(snapshot.identity)?;
@@ -772,20 +793,36 @@ mod tests {
         let mut op = operation();
         change(&mut op, HostChange::transition(ExecutionState::Queued)).unwrap();
         let evidence = proof(&op, EvidenceProvenance::AdapterReadback);
-        assert!(change(&mut op, HostChange::adapter_result(evidence.clone())).is_err(), "未发送不能认领结果");
+        assert!(
+            change(&mut op, HostChange::adapter_result(evidence.clone())).is_err(),
+            "未发送不能认领结果"
+        );
         change(&mut op, HostChange::dispatch_started()).unwrap();
         let remote_report = proof(&op, EvidenceProvenance::RemoteReport);
         assert!(change(&mut op, HostChange::adapter_result(remote_report)).is_err());
         change(&mut op, HostChange::adapter_result(evidence)).unwrap();
         assert_eq!(op.execution(), ExecutionState::ResultReceived);
-        assert_eq!(op.effect(), EffectState::Unknown); assert!(!op.is_success()); assert!(op.remote().is_none());
+        assert_eq!(op.effect(), EffectState::Unknown);
+        assert!(!op.is_success());
+        assert!(op.remote().is_none());
         let bytes = op.trusted_snapshot().unwrap();
         let restored = ConnectionOperation::restore_trusted(INSTANCE, &bytes).unwrap();
         assert_eq!(restored, op);
-        let mut downgrade: Value = serde_json::from_slice(&bytes).unwrap(); downgrade["schemaVersion"] = 2.into();
-        assert!(ConnectionOperation::restore_trusted(INSTANCE, &serde_json::to_vec(&downgrade).unwrap()).is_err());
-        let mut legacy: Value = serde_json::from_slice(&operation().trusted_snapshot().unwrap()).unwrap(); legacy["schemaVersion"] = 2.into();
-        assert!(ConnectionOperation::restore_trusted(INSTANCE, &serde_json::to_vec(&legacy).unwrap()).is_ok());
+        let mut downgrade: Value = serde_json::from_slice(&bytes).unwrap();
+        downgrade["schemaVersion"] = 2.into();
+        assert!(ConnectionOperation::restore_trusted(
+            INSTANCE,
+            &serde_json::to_vec(&downgrade).unwrap()
+        )
+        .is_err());
+        let mut legacy: Value =
+            serde_json::from_slice(&operation().trusted_snapshot().unwrap()).unwrap();
+        legacy["schemaVersion"] = 2.into();
+        assert!(ConnectionOperation::restore_trusted(
+            INSTANCE,
+            &serde_json::to_vec(&legacy).unwrap()
+        )
+        .is_ok());
     }
     fn change(op: &mut ConnectionOperation, change: HostChange) -> Result<()> {
         op.record_host(op.revision(), change)

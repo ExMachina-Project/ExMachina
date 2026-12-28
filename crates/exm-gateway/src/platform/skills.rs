@@ -4,13 +4,27 @@
 
 use super::*;
 
-pub(super) fn skill_error_response(error: anyhow::Error, fallback: StatusCode) -> axum::response::Response {
-    if error.downcast_ref::<exm_core::registry::SkillCommitUnconfirmed>().is_some() {
-        return (StatusCode::CONFLICT, Json(json!({"error":exm_core::tools::redact_str(&error.to_string()),
+pub(super) fn skill_error_response(
+    error: anyhow::Error,
+    fallback: StatusCode,
+) -> axum::response::Response {
+    if error
+        .downcast_ref::<exm_core::registry::SkillCommitUnconfirmed>()
+        .is_some()
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(
+                json!({"error":exm_core::tools::redact_str(&error.to_string()),
             "code":"skill_commit_unconfirmed", "category":"conflict", "commitUnconfirmed":true,
-            "replayAllowed":false, "retryAutomatically":false}))).into_response();
+            "replayAllowed":false, "retryAutomatically":false}),
+            ),
+        )
+            .into_response();
     }
-    let conflict = error.downcast_ref::<exm_core::registry::SkillVersionConflict>().is_some();
+    let conflict = error
+        .downcast_ref::<exm_core::registry::SkillVersionConflict>()
+        .is_some();
     (if conflict { StatusCode::CONFLICT } else { fallback }, Json(json!({
         "error":exm_core::tools::redact_str(&error.to_string()),
         "category":if conflict { "conflict" } else if fallback.is_client_error() { "invalid_args" } else { "internal" },
@@ -66,8 +80,18 @@ pub async fn create_skill(
             .collect(),
         created_at: exm_core::types::now_iso(),
         source: "manual".into(),
-        required_tools: b.required_tools.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
-        dependencies: b.dependencies.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        required_tools: b
+            .required_tools
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        dependencies: b
+            .dependencies
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
         ..Default::default()
     };
     match st.core.add_skill(skill) {
@@ -80,7 +104,8 @@ pub async fn create_skill(
 
 /// PUT只编辑原版本内容，不从请求重建source/visibility/创建身份，版本冲突不自动重试。
 pub async fn update_skill(
-    State(st): State<AppState>, Path(id): Path<String>,
+    State(st): State<AppState>,
+    Path(id): Path<String>,
     Json(update): Json<exm_core::types::SkillContentUpdate>,
 ) -> impl IntoResponse {
     match st.core.skill_update_content(&id, &update) {
@@ -116,7 +141,11 @@ pub async fn import_skill(
 ) -> impl IntoResponse {
     const MAX_BYTES: usize = 512 * 1024;
     if b.content.is_some() == b.url.is_some() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "content 与 url 必须且只能提供一个" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "content 与 url 必须且只能提供一个" })),
+        )
+            .into_response();
     }
     let raw = if let Some(c) = b.content.as_deref().filter(|c| !c.trim().is_empty()) {
         c.to_string()
@@ -161,25 +190,48 @@ pub async fn import_skill(
             )
                 .into_response();
         }
-        if resp.content_length().is_some_and(|size| size > MAX_BYTES as u64) {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "SKILL.md 超过512 KiB上限" }))).into_response();
+        if resp
+            .content_length()
+            .is_some_and(|size| size > MAX_BYTES as u64)
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "SKILL.md 超过512 KiB上限" })),
+            )
+                .into_response();
         }
         let mut bytes = Vec::new();
         loop {
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
                     if bytes.len().saturating_add(chunk.len()) > MAX_BYTES {
-                        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "SKILL.md 超过512 KiB上限" }))).into_response();
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": "SKILL.md 超过512 KiB上限" })),
+                        )
+                            .into_response();
                     }
                     bytes.extend_from_slice(&chunk);
                 }
                 Ok(None) => break,
-                Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "SKILL.md响应未完整读取；未导入" }))).into_response(),
+                Err(_) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "error": "SKILL.md响应未完整读取；未导入" })),
+                    )
+                        .into_response()
+                }
             }
         }
         match String::from_utf8(bytes) {
             Ok(raw) => raw,
-            Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "SKILL.md必须为完整UTF-8文本" }))).into_response(),
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "SKILL.md必须为完整UTF-8文本" })),
+                )
+                    .into_response()
+            }
         }
     } else {
         return (
@@ -189,7 +241,11 @@ pub async fn import_skill(
             .into_response();
     };
     if raw.len() > MAX_BYTES {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "SKILL.md 超过512 KiB上限" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "SKILL.md 超过512 KiB上限" })),
+        )
+            .into_response();
     }
     match st.core.import_skill_md(&raw) {
         Ok(skill) => Json(serde_json::to_value(skill).unwrap_or(Value::Null)).into_response(),
@@ -241,20 +297,29 @@ mod commit_error_tests {
     async fn 技能未知提交保留类型跨上下文映射为冲突_不返回普通参数拒绝() {
         // 这里只验证错误契约映射；真实发布/删除晚期故障由 Core 的隔离屏障覆盖。
         for fallback in [StatusCode::BAD_REQUEST, StatusCode::INTERNAL_SERVER_ERROR] {
-            let error = anyhow::Error::new(exm_core::registry::SkillCommitUnconfirmed).context("治理入口上下文");
+            let error = anyhow::Error::new(exm_core::registry::SkillCommitUnconfirmed)
+                .context("治理入口上下文");
             let response = skill_error_response(error, fallback);
             assert_eq!(response.status(), StatusCode::CONFLICT);
-            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
             let json: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(json["code"], "skill_commit_unconfirmed"); assert_eq!(json["category"], "conflict");
-            assert_eq!(json["commitUnconfirmed"], true); assert_eq!(json["replayAllowed"], false);
+            assert_eq!(json["code"], "skill_commit_unconfirmed");
+            assert_eq!(json["category"], "conflict");
+            assert_eq!(json["commitUnconfirmed"], true);
+            assert_eq!(json["replayAllowed"], false);
             assert_eq!(json["retryAutomatically"], false);
             assert!(json.get("version").is_none() && json.get("instructions").is_none());
         }
-        let response = skill_error_response(anyhow::anyhow!("格式校验拒绝"), StatusCode::BAD_REQUEST);
+        let response =
+            skill_error_response(anyhow::anyhow!("格式校验拒绝"), StatusCode::BAD_REQUEST);
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
         let json: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(json["category"], "invalid_args"); assert!(json.get("commitUnconfirmed").is_none());
+        assert_eq!(json["category"], "invalid_args");
+        assert!(json.get("commitUnconfirmed").is_none());
     }
 }

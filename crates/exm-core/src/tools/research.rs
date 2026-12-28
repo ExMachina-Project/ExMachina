@@ -1491,11 +1491,17 @@ mod research_tool_tests {
         let rig = rig_with_search(true);
         // 同一调用者已为显式 spawn 绑定 CLI。研究内部只读检索仍须走原执行器，
         // 否则下方六个真实的检索回执不会产生。
-        rig.gw.registry.update_agent("orch-1", &crate::registry::AgentPatch {
-            link: Some(Some("unused-cli".into())),
-            link_mode: Some(crate::types::LinkMode::Subagent),
-            ..Default::default()
-        }).unwrap();
+        rig.gw
+            .registry
+            .update_agent(
+                "orch-1",
+                &crate::registry::AgentPatch {
+                    link: Some(Some("unused-cli".into())),
+                    link_mode: Some(crate::types::LinkMode::Subagent),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         rig.gw.set_research_llm(
             Arc::new(ScriptedProvider {
                 responses: vec![
@@ -1529,7 +1535,8 @@ mod research_tool_tests {
                 if arrivals.fetch_add(1, Ordering::SeqCst) < 2 {
                     first_pair.wait().await;
                 }
-                let result = fixture_search_call(&child, "https://example.test/source", "事实").await;
+                let result =
+                    fixture_search_call(&child, "https://example.test/source", "事实").await;
                 active.fetch_sub(1, Ordering::SeqCst);
                 completed.fetch_add(1, Ordering::SeqCst);
                 result
@@ -1556,13 +1563,27 @@ mod research_tool_tests {
             // 平台尚无耐久来源证明，不能把已完成的检索和本地报告冒充成功交付。
             assert!(!result.ok);
             let error = result.error.unwrap();
-            assert!(error.starts_with("发件箱登记失败：session_source_unsupported:"), "{error}");
-            let reports = std::fs::read_dir(rig.dir.join(".exmachina/outbox")).unwrap()
-                .map(|file| file.unwrap().path()).collect::<Vec<_>>();
+            assert!(
+                error.starts_with("发件箱登记失败：session_source_unsupported:"),
+                "{error}"
+            );
+            let reports = std::fs::read_dir(rig.dir.join(".exmachina/outbox"))
+                .unwrap()
+                .map(|file| file.unwrap().path())
+                .collect::<Vec<_>>();
             assert_eq!(reports.len(), 1);
-            assert!(std::fs::read_to_string(&reports[0]).unwrap().contains("https://example.test/source"));
-            assert!(!rig.store.list_events(&session).unwrap().iter().any(|event|
-                matches!(event["payload"]["type"].as_str(), Some("research.finished" | "research.partial"))));
+            assert!(std::fs::read_to_string(&reports[0])
+                .unwrap()
+                .contains("https://example.test/source"));
+            assert!(!rig
+                .store
+                .list_events(&session)
+                .unwrap()
+                .iter()
+                .any(|event| matches!(
+                    event["payload"]["type"].as_str(),
+                    Some("research.finished" | "research.partial")
+                )));
         }
     }
 

@@ -32,39 +32,83 @@ pub struct RoutingPreview {
 
 /// 图抽取固定本次解析的完整档案/模型和provider对象，不进入fallback链。
 pub(crate) struct GraphSummaryModel {
-    pub provider: Arc<dyn LlmProvider>, pub model: String, pub reference: String,
-    agent_id: String, profile: String, policy: Vec<u8>,
+    pub provider: Arc<dyn LlmProvider>,
+    pub model: String,
+    pub reference: String,
+    agent_id: String,
+    profile: String,
+    policy: Vec<u8>,
 }
 
 impl Orchestrator {
-    pub(crate) fn graph_summary_model(&self, agent_id: &str, session_id: &str) -> anyhow::Result<GraphSummaryModel> {
-        let caller = crate::model_routing::caller().ok_or_else(|| anyhow::anyhow!("图Summary缺少原调用者"))?;
-        anyhow::ensure!(caller.agent_id == agent_id && caller.session_id == session_id && self.config_snapshot.read().memory_enabled,
-            "图Summary不是本次原调用者或深层记忆已关闭");
-        let def = self.routing_agent(agent_id).ok_or_else(|| anyhow::anyhow!("原调用者已不存在"))?;
+    pub(crate) fn graph_summary_model(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+    ) -> anyhow::Result<GraphSummaryModel> {
+        let caller = crate::model_routing::caller()
+            .ok_or_else(|| anyhow::anyhow!("图Summary缺少原调用者"))?;
+        anyhow::ensure!(
+            caller.agent_id == agent_id
+                && caller.session_id == session_id
+                && self.config_snapshot.read().memory_enabled,
+            "图Summary不是本次原调用者或深层记忆已关闭"
+        );
+        let def = self
+            .routing_agent(agent_id)
+            .ok_or_else(|| anyhow::anyhow!("原调用者已不存在"))?;
         let preview = self.routing_preview(&def, ModelPurpose::Summary);
         // 图预算只预留一次提取调用，不隐式增加自动选择器的调用与未知费用。
-        anyhow::ensure!(preview.assignment.mode == AssignmentMode::Fixed && preview.assignment.model.contains('/'),
-            "图提取须固定完整档案/模型，不调用自动选择器、继承不明模型或fallback");
+        anyhow::ensure!(
+            preview.assignment.mode == AssignmentMode::Fixed
+                && preview.assignment.model.contains('/'),
+            "图提取须固定完整档案/模型，不调用自动选择器、继承不明模型或fallback"
+        );
         let policy = serde_json::to_vec(&preview)?;
         // 不经过可重新读取策略并触发选择器的通用解析器。即使配置并发变化，也只
         // 解析这一份固定快照，再在发送前核对策略及provider实例，不增加隐式调用。
-        let (profile, provider, model) = self.model_pool.resolve_full(&preview.assignment.model)
+        let (profile, provider, model) = self
+            .model_pool
+            .resolve_full(&preview.assignment.model)
             .ok_or_else(|| anyhow::anyhow!("固定Summary完整档案/模型不可用，不选择替代模型"))?;
         let reference = format!("{profile}/{model}");
-        let selected = GraphSummaryModel { provider, model, reference, agent_id: agent_id.into(), profile, policy };
-        self.check_graph_summary_model(&selected)?; Ok(selected)
+        let selected = GraphSummaryModel {
+            provider,
+            model,
+            reference,
+            agent_id: agent_id.into(),
+            profile,
+            policy,
+        };
+        self.check_graph_summary_model(&selected)?;
+        Ok(selected)
     }
 
-    pub(crate) fn check_graph_summary_model(&self, selected: &GraphSummaryModel) -> anyhow::Result<()> {
+    pub(crate) fn check_graph_summary_model(
+        &self,
+        selected: &GraphSummaryModel,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(self.config_snapshot.read().memory_enabled, "深层记忆已关闭");
-        let def = self.routing_agent(&selected.agent_id).ok_or_else(|| anyhow::anyhow!("原调用者已不存在"))?;
-        anyhow::ensure!(serde_json::to_vec(&self.routing_preview(&def, ModelPurpose::Summary))? == selected.policy,
-            "Summary路由策略已变化，不能发送先前领取的模型请求");
-        let current = if selected.profile.is_empty() { (self.orch_provider.clone(), self.orch_model.clone()) }
-            else { self.model_pool.resolve_full(&selected.reference).map(|(_, provider, model)| (provider, model))
-                .ok_or_else(|| anyhow::anyhow!("固定模型已不可用"))? };
-        anyhow::ensure!(current.1 == selected.model && Arc::ptr_eq(&current.0, &selected.provider), "固定模型/端点实例已变化");
+        let def = self
+            .routing_agent(&selected.agent_id)
+            .ok_or_else(|| anyhow::anyhow!("原调用者已不存在"))?;
+        anyhow::ensure!(
+            serde_json::to_vec(&self.routing_preview(&def, ModelPurpose::Summary))?
+                == selected.policy,
+            "Summary路由策略已变化，不能发送先前领取的模型请求"
+        );
+        let current = if selected.profile.is_empty() {
+            (self.orch_provider.clone(), self.orch_model.clone())
+        } else {
+            self.model_pool
+                .resolve_full(&selected.reference)
+                .map(|(_, provider, model)| (provider, model))
+                .ok_or_else(|| anyhow::anyhow!("固定模型已不可用"))?
+        };
+        anyhow::ensure!(
+            current.1 == selected.model && Arc::ptr_eq(&current.0, &selected.provider),
+            "固定模型/端点实例已变化"
+        );
         Ok(())
     }
     /// Ordinary requests resolve the window of each actual candidate during
@@ -76,9 +120,14 @@ impl Orchestrator {
         if self.context_experiments().context_pruning {
             return self.pruning_budget(chain);
         }
-        let [(profile, _, model)] = chain.candidates.as_slice() else { return None };
-        self.model_pool.context_window(profile, model)
-            .map(|window| super::request_context::input_chars(window, self.tools.context_budget_ratio()))
+        let [(profile, _, model)] = chain.candidates.as_slice() else {
+            return None;
+        };
+        self.model_pool
+            .context_window(profile, model)
+            .map(|window| {
+                super::request_context::input_chars(window, self.tools.context_budget_ratio())
+            })
     }
 
     /// Auxiliary calls before a chat round (voice input, proactive evaluation) use the
@@ -180,8 +229,11 @@ impl Orchestrator {
         Ok((provider, model))
     }
 
-    pub(crate) async fn caller_model_full(&self, purpose: ModelPurpose, task: &str)
-        -> anyhow::Result<(String, Arc<dyn LlmProvider>, String)> {
+    pub(crate) async fn caller_model_full(
+        &self,
+        purpose: ModelPurpose,
+        task: &str,
+    ) -> anyhow::Result<(String, Arc<dyn LlmProvider>, String)> {
         let caller = crate::model_routing::caller();
         let def = match &caller {
             Some(c) => self.routing_agent(&c.agent_id),
@@ -189,7 +241,8 @@ impl Orchestrator {
         }
         .ok_or_else(|| anyhow::anyhow!("没有可用的调用智能体"))?;
         let session = caller.as_ref().map(|c| c.session_id.as_str()).unwrap_or("");
-        self.resolve_agent_model(&def, purpose, task, session, None).await
+        self.resolve_agent_model(&def, purpose, task, session, None)
+            .await
     }
 
     pub fn bind_model_tools(self: &Arc<Self>) {
@@ -516,9 +569,17 @@ impl Orchestrator {
             .and_then(|hint| self.model_pool.resolve_full(&hint))
             .or_else(|| {
                 let profile = self.model_pool.active_id();
-                self.model_pool.entry(&profile).map(|(provider, model)| (profile, provider, model))
+                self.model_pool
+                    .entry(&profile)
+                    .map(|(provider, model)| (profile, provider, model))
             })
-            .unwrap_or_else(|| (String::new(), self.orch_provider.clone(), self.orch_model.clone()))
+            .unwrap_or_else(|| {
+                (
+                    String::new(),
+                    self.orch_provider.clone(),
+                    self.orch_model.clone(),
+                )
+            })
     }
 
     pub fn validate_model_selection(
@@ -568,9 +629,12 @@ impl Orchestrator {
         let preview = self.routing_preview(def, purpose);
         let policy = serde_json::to_vec(&preview)?;
         let validate = || -> anyhow::Result<()> {
-            fence.check()?; self.tools.validate_context_policy_current()?;
-            anyhow::ensure!(serde_json::to_vec(&self.routing_preview(def, purpose))? == policy,
-                "原模型分配策略已变化，不能使用旧候选或重新选型");
+            fence.check()?;
+            self.tools.validate_context_policy_current()?;
+            anyhow::ensure!(
+                serde_json::to_vec(&self.routing_preview(def, purpose))? == policy,
+                "原模型分配策略已变化，不能使用旧候选或重新选型"
+            );
             Ok(())
         };
         validate()?;
@@ -593,7 +657,10 @@ impl Orchestrator {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
                 let selection_current = || -> anyhow::Result<()> {
                     validate()?;
-                    anyhow::ensure!(tokio::time::Instant::now() < deadline, "原模型分配决策已过截止");
+                    anyhow::ensure!(
+                        tokio::time::Instant::now() < deadline,
+                        "原模型分配决策已过截止"
+                    );
                     Ok(())
                 };
                 let mut request = ChatRequest::new(model.clone(), vec![ChatMessage::system(
@@ -601,18 +668,30 @@ impl Orchestrator {
                     ChatMessage::user(serde_json::json!({"agent":def.identifier,"purpose":purpose,"task":task.chars().take(6000).collect::<String>(),"instructions":preview.instructions,"candidates":preview.candidates}).to_string())]);
                 request.max_tokens = Some(512);
                 let response = if crate::peer::current().is_some() {
-                    tokio::time::timeout_at(deadline, crate::peer::chat_checked(provider.as_ref(), request, || selection_current())).await
-                        .map_err(|_| anyhow::anyhow!("原模型分配决策超时；未知用量不重发"))??
-                } else { tokio::select! {
-                    biased;
-                    _ = crate::round_trace::wait_for_cancel(fence.cancellation()) => anyhow::bail!("原模型分配决策已停止"),
-                    response = crate::provider::chat_single_attempt_checked(provider.as_ref(), request, deadline, 256 * 1024, || selection_current()) => response?,
-                } };
+                    tokio::time::timeout_at(
+                        deadline,
+                        crate::peer::chat_checked(provider.as_ref(), request, || {
+                            selection_current()
+                        }),
+                    )
+                    .await
+                    .map_err(|_| anyhow::anyhow!("原模型分配决策超时；未知用量不重发"))??
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = crate::round_trace::wait_for_cancel(fence.cancellation()) => anyhow::bail!("原模型分配决策已停止"),
+                        response = crate::provider::chat_single_attempt_checked(provider.as_ref(), request, deadline, 256 * 1024, || selection_current()) => response?,
+                    }
+                };
                 self.tools.record_model_response_usage(
                     session,
                     response.prompt_tokens,
                     response.completion_tokens,
-                    &if profile.is_empty() { model.clone() } else { format!("{profile}/{model}") },
+                    &if profile.is_empty() {
+                        model.clone()
+                    } else {
+                        format!("{profile}/{model}")
+                    },
                 )?;
                 selection_current()?;
                 let value = parse::extract_json(&response.content)

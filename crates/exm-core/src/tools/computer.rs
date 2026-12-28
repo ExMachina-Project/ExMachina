@@ -239,7 +239,11 @@ impl ToolGateway {
                         .map(|p| p.display().to_string().replace('\\', "/"))
                         .unwrap_or_else(|_| shot.path.clone());
                     // 仅登记原会话来源；失败不能继续暴露为可交付图像。
-                    if self.store.outbox_push(session_id, "image", &rel, "屏幕截图").is_err() {
+                    if self
+                        .store
+                        .outbox_push(session_id, "image", &rel, "屏幕截图")
+                        .is_err()
+                    {
                         return ToolResult::err("截屏已保存，但原会话耐久来源登记失败；未发布预览或外发引用，不自动重试");
                     }
                     ToolResult::ok(format!(

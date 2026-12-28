@@ -691,7 +691,11 @@ pub struct TemplateInfo {
 /// 缺省只兼容旧层级组；未知类型必须反序列化失败，不能降格执行。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum GroupType { #[default] Hierarchical, Peer }
+pub enum GroupType {
+    #[default]
+    Hierarchical,
+    Peer,
+}
 
 /// 智能体组元数据：组是隔离与切换的基本单位（docs/09）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -731,12 +735,26 @@ pub struct GroupMeta {
 impl GroupMeta {
     pub fn validate_members(&self, members: &[AgentDefinition]) -> anyhow::Result<()> {
         if self.group_type == GroupType::Peer {
-            anyhow::ensure!(!self.builtin && self.primary.is_none(), "平级组不能是内置组或设置固定primary");
-            let ids: std::collections::BTreeSet<_> = members.iter().map(|member| &member.identifier).collect();
-            anyhow::ensure!(members.len() >= 2 && ids.len() == members.len(), "平级组须至少两位不重复成员");
-            anyhow::ensure!(!self.self_optimize_enabled(), "平级协作不授予自动修改编成权");
-            anyhow::ensure!(members.iter().all(|member| member.link_mode == LinkMode::Delegate),
-                "平级协作不支持 CLI 后台或子代理");
+            anyhow::ensure!(
+                !self.builtin && self.primary.is_none(),
+                "平级组不能是内置组或设置固定primary"
+            );
+            let ids: std::collections::BTreeSet<_> =
+                members.iter().map(|member| &member.identifier).collect();
+            anyhow::ensure!(
+                members.len() >= 2 && ids.len() == members.len(),
+                "平级组须至少两位不重复成员"
+            );
+            anyhow::ensure!(
+                !self.self_optimize_enabled(),
+                "平级协作不授予自动修改编成权"
+            );
+            anyhow::ensure!(
+                members
+                    .iter()
+                    .all(|member| member.link_mode == LinkMode::Delegate),
+                "平级协作不支持 CLI 后台或子代理"
+            );
         }
         Ok(())
     }
@@ -772,7 +790,9 @@ pub enum LinkMode {
 }
 
 impl LinkMode {
-    fn is_delegate(&self) -> bool { *self == Self::Delegate }
+    fn is_delegate(&self) -> bool {
+        *self == Self::Delegate
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1430,7 +1450,12 @@ pub struct LearningAgentScope {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "binding", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    content = "binding",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum SkillVisibility {
     /// 仅显式全局治理批准的学习候选使用；不是由空agents推断。
     Global,

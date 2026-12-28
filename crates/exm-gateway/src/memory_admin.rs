@@ -112,10 +112,16 @@ impl MemoryScope {
 }
 
 impl exm_core::memory::graph::GraphManagementAuthority for MemoryScope {
-    fn can_read_domain(&self, domain: &exm_core::memory::graph::GraphDomain) -> anyhow::Result<bool> {
+    fn can_read_domain(
+        &self,
+        domain: &exm_core::memory::graph::GraphDomain,
+    ) -> anyhow::Result<bool> {
         // 管理投影仍冻结本次对象；它不转换成Agent视角，也不证明执行或模型外发权限。
         Ok(domain.group_id.as_deref().is_none_or(|id| id == self.group)
-            && self.agent.as_deref().is_none_or(|agent| domain.agent_id.as_deref().is_none_or(|id| id == agent)))
+            && self
+                .agent
+                .as_deref()
+                .is_none_or(|agent| domain.agent_id.as_deref().is_none_or(|id| id == agent)))
     }
 }
 
@@ -124,32 +130,69 @@ impl exm_core::memory::graph::GraphManagementAuthority for MemoryScope {
 pub(crate) struct MemoryGraphQuery {
     #[serde(rename = "target")]
     _target: Option<String>,
-    q: Option<String>, seed: Option<String>, seed_kind: Option<String>,
+    q: Option<String>,
+    seed: Option<String>,
+    seed_kind: Option<String>,
     include_inactive: Option<bool>,
-    max_hops: Option<usize>, max_nodes: Option<usize>, max_edges: Option<usize>, max_text_bytes: Option<usize>,
+    max_hops: Option<usize>,
+    max_nodes: Option<usize>,
+    max_edges: Option<usize>,
+    max_text_bytes: Option<usize>,
 }
 
 /// 只读管理邻域；不接收project/session/actor范围，不迁移、抽取、探测或调用模型。
 pub(crate) async fn memory_graph(
-    State(st): State<AppState>, scope: MemoryScope, headers: axum::http::HeaderMap,
+    State(st): State<AppState>,
+    scope: MemoryScope,
+    headers: axum::http::HeaderMap,
     migration_copy: Option<axum::Extension<Arc<exm_core::memory::graph::GraphMigrationCopy>>>,
     Query(q): Query<MemoryGraphQuery>,
 ) -> axum::response::Response {
     use exm_core::memory::graph::{GraphAvailability, GraphNodeRef, GraphQuery, GraphQueryLimits};
-    if let Err(response) = crate::memory_graph_api::require_admin(&st, &headers) { return response; }
-    if !scope.explicit { return (StatusCode::BAD_REQUEST, Json(json!({"error":"图管理读取须明确target","code":"invalid_scope"}))).into_response(); }
+    if let Err(response) = crate::memory_graph_api::require_admin(&st, &headers) {
+        return response;
+    }
+    if !scope.explicit {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"图管理读取须明确target","code":"invalid_scope"})),
+        )
+            .into_response();
+    }
     let cfg = st.core.config();
     let defaults = GraphQueryLimits::default();
-    let limits = GraphQueryLimits { max_hops: q.max_hops.unwrap_or(defaults.max_hops), max_nodes: q.max_nodes.unwrap_or(defaults.max_nodes),
-        max_edges: q.max_edges.unwrap_or(defaults.max_edges), max_text_bytes: q.max_text_bytes.unwrap_or(defaults.max_text_bytes) };
-    if limits.validate().is_err() || q.q.as_ref().is_some_and(|value| value.chars().count() > 256)
-        || q.seed.as_ref().is_some_and(|value| value.is_empty() || value.len() > 128) {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error":"记忆图查询超过范围或硬上限"}))).into_response();
+    let limits = GraphQueryLimits {
+        max_hops: q.max_hops.unwrap_or(defaults.max_hops),
+        max_nodes: q.max_nodes.unwrap_or(defaults.max_nodes),
+        max_edges: q.max_edges.unwrap_or(defaults.max_edges),
+        max_text_bytes: q.max_text_bytes.unwrap_or(defaults.max_text_bytes),
+    };
+    if limits.validate().is_err()
+        || q.q
+            .as_ref()
+            .is_some_and(|value| value.chars().count() > 256)
+        || q.seed
+            .as_ref()
+            .is_some_and(|value| value.is_empty() || value.len() > 128)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"记忆图查询超过范围或硬上限"})),
+        )
+            .into_response();
     }
     let seeds = match (q.seed, q.seed_kind.as_deref()) {
-        (None, None) => vec![], (Some(id), Some("source")) => vec![GraphNodeRef::Source(id)],
-        (Some(id), Some("entity")) => vec![GraphNodeRef::Entity(id)], (Some(id), Some("assertion")) => vec![GraphNodeRef::Assertion(id)],
-        _ => return (StatusCode::BAD_REQUEST, Json(json!({"error":"邻域种子须包含合法seed和seedKind"}))).into_response(),
+        (None, None) => vec![],
+        (Some(id), Some("source")) => vec![GraphNodeRef::Source(id)],
+        (Some(id), Some("entity")) => vec![GraphNodeRef::Entity(id)],
+        (Some(id), Some("assertion")) => vec![GraphNodeRef::Assertion(id)],
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"邻域种子须包含合法seed和seedKind"})),
+            )
+                .into_response()
+        }
     };
     let response = |state: &str, graph: Value| {
         let editable = cfg.memory_enabled && state == "ready" && scope.explicit;
@@ -157,9 +200,20 @@ pub(crate) async fn memory_graph(
             "managementCapabilities":{"edit":editable,"migration":cfg.memory_enabled && migration_copy.is_some(),
                 "scopeRepair":cfg.memory_enabled && cfg!(unix) && scope.explicit && state == "ready"},"graph":graph})).into_response()
     };
-    if !cfg.memory_enabled { return response("file_mode", Value::Null); }
-    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|duration| u64::try_from(duration.as_millis()).ok());
-    let Some(at_ms) = now_ms else { return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"宿主时间不可用"}))).into_response(); };
+    if !cfg.memory_enabled {
+        return response("file_mode", Value::Null);
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok());
+    let Some(at_ms) = now_ms else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"宿主时间不可用"})),
+        )
+            .into_response();
+    };
     let search = q.q.filter(|value| !value.trim().is_empty());
     match st.core.memory_graph_query(&scope, q._target.as_deref().unwrap_or_default(), &GraphQuery { seeds, seed_scores: Default::default(), search,
         include_inactive: q.include_inactive.unwrap_or(false), at_ms, limits }) {
@@ -307,7 +361,13 @@ pub(crate) async fn add_memory(
         }
     }
     let result = if scope.explicit {
-        scope.rendered(&st.core, st.core.memory.remember(&draft).inspect(|entry| st.core.memory_graph_source_accepted(entry)))
+        scope.rendered(
+            &st.core,
+            st.core
+                .memory
+                .remember(&draft)
+                .inspect(|entry| st.core.memory_graph_source_accepted(entry)),
+        )
     } else if b.global {
         st.core.memory_remember_global(draft)
     } else {
@@ -706,7 +766,8 @@ pub(crate) async fn memory_versions(
         Ok(snapshot) => {
             let visible = snapshot.current.as_ref().or(snapshot.forgotten.as_ref());
             if (scope.explicit && visible.is_none_or(|entry| !scope.visible(entry)))
-                || (snapshot.versions.is_empty() && visible.is_none()) {
+                || (snapshot.versions.is_empty() && visible.is_none())
+            {
                 return (
                     StatusCode::NOT_FOUND,
                     Json(json!({ "error": "当前对象下不存在该记忆" })),

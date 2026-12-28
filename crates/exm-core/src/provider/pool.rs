@@ -104,12 +104,20 @@ impl ModelPool {
         global: std::sync::Arc<dyn LlmProvider>,
     ) -> (String, std::sync::Arc<dyn LlmProvider>, String) {
         let channel = &cfg.llm;
-        let same = cfg.llm_profiles.iter().find(|p| p.id == self.active_id).is_some_and(|p| {
-            p.id == cfg.active_profile && !p.id.is_empty() && p.model == channel.model
-                && p.base_url == channel.base_url && p.api_format == channel.api_format
-                && p.client_identity == channel.client_identity
-                && p.api_key == channel.api_key && p.api_keys == channel.api_keys
-        });
+        let same = cfg
+            .llm_profiles
+            .iter()
+            .find(|p| p.id == self.active_id)
+            .is_some_and(|p| {
+                p.id == cfg.active_profile
+                    && !p.id.is_empty()
+                    && p.model == channel.model
+                    && p.base_url == channel.base_url
+                    && p.api_format == channel.api_format
+                    && p.client_identity == channel.client_identity
+                    && p.api_key == channel.api_key
+                    && p.api_keys == channel.api_keys
+            });
         if same {
             if let Some((provider, model)) = self.entries.get(&self.active_id) {
                 if model == &channel.model {

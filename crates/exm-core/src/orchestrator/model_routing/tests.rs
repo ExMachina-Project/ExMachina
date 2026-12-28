@@ -245,18 +245,22 @@ async fn bound_routing_never_borrows_a_different_target_when_the_owner_disappear
     reg.upsert_single(solo, None).unwrap();
     assert!(f.router.routing_agent("solo").is_some());
     let scope = &crate::registry::round_scope_decl::ROUND_SCOPE;
-    scope.scope(Some(("policy".into(), None)), async {
-        assert!(f.router.routing_agent("commander").is_some());
-        assert!(f.router.routing_agent("solo").is_none());
-    }).await;
-    scope.scope(Some(("policy".into(), Some("solo".into()))), async {
-        assert!(f.router.routing_agent("commander").is_none());
-        assert_eq!(reg.primary().unwrap().identifier, "solo");
-        reg.remove_single("solo").unwrap();
-        assert!(reg.primary().is_none());
-        assert!(f.router.routing_agent("solo").is_none());
-        assert!(f.router.routing_agent("commander").is_none());
-    }).await;
+    scope
+        .scope(Some(("policy".into(), None)), async {
+            assert!(f.router.routing_agent("commander").is_some());
+            assert!(f.router.routing_agent("solo").is_none());
+        })
+        .await;
+    scope
+        .scope(Some(("policy".into(), Some("solo".into()))), async {
+            assert!(f.router.routing_agent("commander").is_none());
+            assert_eq!(reg.primary().unwrap().identifier, "solo");
+            reg.remove_single("solo").unwrap();
+            assert!(reg.primary().is_none());
+            assert!(f.router.routing_agent("solo").is_none());
+            assert!(f.router.routing_agent("commander").is_none());
+        })
+        .await;
     assert_eq!(reg.primary().unwrap().identifier, "commander");
 }
 

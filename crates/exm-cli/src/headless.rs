@@ -109,7 +109,10 @@ pub async fn run_headless(core: &Arc<Core>, opts: HeadlessOptions) -> HeadlessOu
     });
 
     // 单轮执行；失败 = 退出码 1（执行失败），错误按格式分流输出
-    if let Err(e) = core.chat_local_user(&sid, &opts.text, exm_core::command::CommandEntry::Cli).await {
+    if let Err(e) = core
+        .chat_local_user(&sid, &opts.text, exm_core::command::CommandEntry::Cli)
+        .await
+    {
         pump.abort();
         return render_failure(fmt, &sid, e.to_string());
     }

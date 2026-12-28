@@ -29,22 +29,33 @@ pub async fn list_approvals(
             Ok(root) => Some(root),
             Err(response) => return response,
         }
-    } else { None };
+    } else {
+        None
+    };
     // 浏览过滤不改变裁决来源；在 take 之前按原审批会话解析对象。
-    let result = st.core.approval_list(q.status.as_deref(), 1000).and_then(|items| {
-        let mut visible = Vec::new();
-        for item in items {
-            let workspace = st.core.approval_workspace(&item)?;
-            if workspace.as_deref() != root.as_deref().and_then(|path| path.to_str()) { continue; }
-            if let Some(target) = q.target.as_deref() {
-                let session = st.core.store.get_session(&item.session_id)?;
-                if !session.is_some_and(|session| session.group_id == target) { continue; }
+    let result = st
+        .core
+        .approval_list(q.status.as_deref(), 1000)
+        .and_then(|items| {
+            let mut visible = Vec::new();
+            for item in items {
+                let workspace = st.core.approval_workspace(&item)?;
+                if workspace.as_deref() != root.as_deref().and_then(|path| path.to_str()) {
+                    continue;
+                }
+                if let Some(target) = q.target.as_deref() {
+                    let session = st.core.store.get_session(&item.session_id)?;
+                    if !session.is_some_and(|session| session.group_id == target) {
+                        continue;
+                    }
+                }
+                visible.push(item);
+                if visible.len() >= limit {
+                    break;
+                }
             }
-            visible.push(item);
-            if visible.len() >= limit { break; }
-        }
-        Ok(visible)
-    });
+            Ok(visible)
+        });
     match result {
         Ok(items) => Json(serde_json::to_value(items).unwrap_or(Value::Null)).into_response(),
         Err(e) => (
@@ -99,8 +110,12 @@ pub async fn deny_request(State(st): State<AppState>, Path(id): Path<String>) ->
 }
 
 fn decision_error(id: &str, error: anyhow::Error) -> axum::response::Response {
-    if let Some(device) = error.downcast_ref::<exm_core::device::DeviceError>()
-        .filter(|device| device.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed) {
+    if let Some(device) = error
+        .downcast_ref::<exm_core::device::DeviceError>()
+        .filter(|device| {
+            device.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed
+        })
+    {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"approvalId":id,"requestId":device.request_id,
             "code":"device_commit_unconfirmed","commitUnconfirmed":true,"actionMayHaveCompleted":true,
             "retryAutomatically":false,"replayAllowed":false,
@@ -111,7 +126,11 @@ fn decision_error(id: &str, error: anyhow::Error) -> axum::response::Response {
             "commitUnconfirmed":false,"actionMayHaveCompleted":true,"retryAutomatically":false,"replayAllowed":false,
             "error":"审批动作可能已执行，但后续配置授权因原快照变化被拒绝；先显式核验原审批，不重放原命令或覆盖新配置"}))).into_response();
     }
-    (StatusCode::NOT_FOUND, Json(json!({"error":error.to_string(),"retryAutomatically":false,"replayAllowed":false}))).into_response()
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"error":error.to_string(),"retryAutomatically":false,"replayAllowed":false})),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

@@ -27,9 +27,12 @@ mod service_owner;
 mod session_source;
 mod turn_history;
 pub(crate) use session_source::binding as session_binding;
-pub(crate) use turn_history::{cycle, BranchBase};
 pub use turn_history::TurnCommitUnconfirmed;
-pub(crate) use turn_history::{check_snapshot_ref, ensure_history_ready, publish_history, validate_snapshot, CheckpointSeal, PreparedCheckpoint};
+pub(crate) use turn_history::{
+    check_snapshot_ref, ensure_history_ready, publish_history, validate_snapshot, CheckpointSeal,
+    PreparedCheckpoint,
+};
+pub(crate) use turn_history::{cycle, BranchBase};
 pub(crate) mod channel_flow;
 pub(crate) use service_owner::ServiceOwnerLease;
 
@@ -57,15 +60,24 @@ pub struct Store {
     /// 追加与来源回填/归档共用，避免重写覆盖并发用户输入。
     message_lock: std::sync::Arc<Mutex<()>>,
     flow_locks: channel_flow::FlowLocks,
-    service_owners: Mutex<std::collections::BTreeMap<ServiceOwner, std::sync::Weak<ServiceOwnerLease>>>,
+    service_owners:
+        Mutex<std::collections::BTreeMap<ServiceOwner, std::sync::Weak<ServiceOwnerLease>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum ServiceOwner { Devices, ExecutionBackend, MediaDelivery }
+pub(crate) enum ServiceOwner {
+    Devices,
+    ExecutionBackend,
+    MediaDelivery,
+}
 impl ServiceOwner {
     #[cfg(unix)]
     fn name(&self) -> &'static str {
-        match self { Self::Devices => "device_admission", Self::ExecutionBackend => "execution_backend", Self::MediaDelivery => "media_delivery" }
+        match self {
+            Self::Devices => "device_admission",
+            Self::ExecutionBackend => "execution_backend",
+            Self::MediaDelivery => "media_delivery",
+        }
     }
 }
 
@@ -222,79 +234,161 @@ impl Store {
 
     pub(crate) fn require_active_media_source(&self, session: &str) -> Result<()> {
         ensure_history_ready(&self.db, session)?;
-        anyhow::ensure!(!crate::media_delivery::sources::retired(&self.db, session)?, "原会话媒体来源已退役；历史消息不恢复读取权");
+        anyhow::ensure!(
+            !crate::media_delivery::sources::retired(&self.db, session)?,
+            "原会话媒体来源已退役；历史消息不恢复读取权"
+        );
         Ok(())
     }
 
-    pub(crate) fn execution_backend_jobs(&self) -> Result<crate::exec_backend::ledger::PersistedJobs> {
+    pub(crate) fn execution_backend_jobs(
+        &self,
+    ) -> Result<crate::exec_backend::ledger::PersistedJobs> {
         self.read_service_ledger(ServiceOwner::ExecutionBackend, "jobs.json", 8 * 1024 * 1024)
     }
 
-    pub(crate) fn save_execution_backend_jobs(&self, jobs: &crate::exec_backend::ledger::PersistedJobs) -> Result<()> {
-        self.replace_service_ledger(ServiceOwner::ExecutionBackend, "jobs.json", jobs, 8 * 1024 * 1024)
+    pub(crate) fn save_execution_backend_jobs(
+        &self,
+        jobs: &crate::exec_backend::ledger::PersistedJobs,
+    ) -> Result<()> {
+        self.replace_service_ledger(
+            ServiceOwner::ExecutionBackend,
+            "jobs.json",
+            jobs,
+            8 * 1024 * 1024,
+        )
     }
 
     pub(crate) fn media_delivery_state(&self) -> Result<crate::media_delivery::PersistedMedia> {
         self.read_service_ledger(ServiceOwner::MediaDelivery, "state.json", 8 * 1024 * 1024)
     }
 
-    pub(crate) fn save_media_delivery_state(&self, state: &crate::media_delivery::PersistedMedia) -> Result<()> {
-        self.replace_service_ledger(ServiceOwner::MediaDelivery, "state.json", state, 8 * 1024 * 1024)
+    pub(crate) fn save_media_delivery_state(
+        &self,
+        state: &crate::media_delivery::PersistedMedia,
+    ) -> Result<()> {
+        self.replace_service_ledger(
+            ServiceOwner::MediaDelivery,
+            "state.json",
+            state,
+            8 * 1024 * 1024,
+        )
     }
 
-    pub(crate) fn append_media_audit(&self, session: &str, record: &serde_json::Value) -> Result<()> {
+    pub(crate) fn append_media_audit(
+        &self,
+        session: &str,
+        record: &serde_json::Value,
+    ) -> Result<()> {
         let _guard = self.action_lock.lock();
         let owner = self.service_owner(ServiceOwner::MediaDelivery)?;
-        let previous: Vec<serde_json::Value> = self.db.read_lines_complete_bounded("media_audit", session, 16 * 1024 * 1024)?;
-        let size = previous.iter().try_fold(0usize, |size, row| -> Result<usize> { Ok(size + serde_json::to_vec(row)?.len() + 1) })?;
-        anyhow::ensure!(size + serde_json::to_vec(record)?.len() + 1 <= 16 * 1024 * 1024, "媒体耐久审计已达上限，不删除原证据继续外发");
-        self.db.append_line_durable("media_audit", session, record)?;
+        let previous: Vec<serde_json::Value> =
+            self.db
+                .read_lines_complete_bounded("media_audit", session, 16 * 1024 * 1024)?;
+        let size = previous
+            .iter()
+            .try_fold(0usize, |size, row| -> Result<usize> {
+                Ok(size + serde_json::to_vec(row)?.len() + 1)
+            })?;
+        anyhow::ensure!(
+            size + serde_json::to_vec(record)?.len() + 1 <= 16 * 1024 * 1024,
+            "媒体耐久审计已达上限，不删除原证据继续外发"
+        );
+        self.db
+            .append_line_durable("media_audit", session, record)?;
         owner.check()
     }
 
     pub(crate) fn device_pending(&self, request: &str, pending: bool) -> Result<()> {
         let _guard = self.action_lock.lock();
-        anyhow::ensure!(!request.is_empty() && request.len() <= 128 && !request.chars().any(char::is_control), "设备请求引用无效");
+        anyhow::ensure!(
+            !request.is_empty() && request.len() <= 128 && !request.chars().any(char::is_control),
+            "设备请求引用无效"
+        );
         let mut active = self.pending_devices()?;
         if pending {
-            anyhow::ensure!(active.len() < 256 || active.contains(request), "设备耐久未知预留已达上限");
+            anyhow::ensure!(
+                active.len() < 256 || active.contains(request),
+                "设备耐久未知预留已达上限"
+            );
             active.insert(request.to_owned());
-        } else { active.remove(request); }
+        } else {
+            active.remove(request);
+        }
         self.replace_service_ledger(ServiceOwner::Devices, "active.json", &active, 128 * 1024)
     }
 
     pub(crate) fn pending_devices(&self) -> Result<std::collections::BTreeSet<String>> {
-        let active: std::collections::BTreeSet<String> = self.read_service_ledger(ServiceOwner::Devices, "active.json", 128 * 1024)?;
-        anyhow::ensure!(active.len() <= 256 && active.iter().all(|id| !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)), "设备耐久预留损坏");
+        let active: std::collections::BTreeSet<String> =
+            self.read_service_ledger(ServiceOwner::Devices, "active.json", 128 * 1024)?;
+        anyhow::ensure!(
+            active.len() <= 256
+                && active.iter().all(|id| !id.is_empty()
+                    && id.len() <= 128
+                    && !id.chars().any(char::is_control)),
+            "设备耐久预留损坏"
+        );
         Ok(active)
     }
 
-    pub(crate) fn append_device_audit(&self, event: &crate::device::DeviceAuditEvent) -> Result<()> {
+    pub(crate) fn append_device_audit(
+        &self,
+        event: &crate::device::DeviceAuditEvent,
+    ) -> Result<()> {
         let _guard = self.action_lock.lock();
         let owner = self.service_owner(ServiceOwner::Devices)?;
         let previous = self.device_audits()?;
-        let size = previous.iter().try_fold(0usize, |size, event| -> Result<usize> { Ok(size + serde_json::to_vec(event)?.len() + 1) })?;
-        anyhow::ensure!(size + serde_json::to_vec(event)?.len() + 1 <= 16 * 1024 * 1024, "设备耐久审计已达上限，停止准入而非丢弃旧证据");
-        self.db.append_line_durable("device_audit", "events", event)?;
+        let size = previous
+            .iter()
+            .try_fold(0usize, |size, event| -> Result<usize> {
+                Ok(size + serde_json::to_vec(event)?.len() + 1)
+            })?;
+        anyhow::ensure!(
+            size + serde_json::to_vec(event)?.len() + 1 <= 16 * 1024 * 1024,
+            "设备耐久审计已达上限，停止准入而非丢弃旧证据"
+        );
+        self.db
+            .append_line_durable("device_audit", "events", event)?;
         owner.check()
     }
 
     pub(crate) fn device_audits(&self) -> Result<Vec<crate::device::DeviceAuditEvent>> {
-        self.db.read_lines_complete_bounded("device_audit", "events", 16 * 1024 * 1024)
+        self.db
+            .read_lines_complete_bounded("device_audit", "events", 16 * 1024 * 1024)
     }
 
     /// 调用方必须持有目录设备独占宿主以及management/transition门。
-    pub(crate) fn verify_device_pending(&self, expected: &std::collections::BTreeSet<String>, evidence: &crate::device::DeviceAuditEvent) -> Result<()> {
+    pub(crate) fn verify_device_pending(
+        &self,
+        expected: &std::collections::BTreeSet<String>,
+        evidence: &crate::device::DeviceAuditEvent,
+    ) -> Result<()> {
         let _guard = self.action_lock.lock();
         let _owner = self.service_owner(ServiceOwner::Devices)?;
         let current = self.pending_devices()?;
-        anyhow::ensure!(!current.is_empty() && &current == expected, "设备未知预留CAS冲突或无需核验");
+        anyhow::ensure!(
+            !current.is_empty() && &current == expected,
+            "设备未知预留CAS冲突或无需核验"
+        );
         let previous = self.device_audits()?;
-        let size = previous.iter().try_fold(0usize, |size, event| -> Result<usize> { Ok(size + serde_json::to_vec(event)?.len() + 1) })?;
-        anyhow::ensure!(size + serde_json::to_vec(evidence)?.len() + 1 <= 16 * 1024 * 1024, "审计日志已满；保留原始证据，不自动截断或修复");
+        let size = previous
+            .iter()
+            .try_fold(0usize, |size, event| -> Result<usize> {
+                Ok(size + serde_json::to_vec(event)?.len() + 1)
+            })?;
+        anyhow::ensure!(
+            size + serde_json::to_vec(evidence)?.len() + 1 <= 16 * 1024 * 1024,
+            "审计日志已满；保留原始证据，不自动截断或修复"
+        );
         // 先保存核验凭据，最后清除已逐项核实的完整集合；不逐条清零以免局部提交。
-        self.db.append_line_durable("device_audit", "events", evidence)?;
-        self.replace_service_ledger(ServiceOwner::Devices, "active.json", &std::collections::BTreeSet::<String>::new(), 128 * 1024)
+        self.db
+            .append_line_durable("device_audit", "events", evidence)?;
+        self.replace_service_ledger(
+            ServiceOwner::Devices,
+            "active.json",
+            &std::collections::BTreeSet::<String>::new(),
+            128 * 1024,
+        )
     }
 
     pub(crate) fn insert_tool_action(
@@ -321,7 +415,10 @@ impl Store {
         crate::execution_actions::read(&self.db, session_id)
     }
 
-    pub(crate) fn bounded_tool_actions(&self, session_id: &str) -> Result<Vec<crate::execution_actions::ToolActionRecord>> {
+    pub(crate) fn bounded_tool_actions(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::execution_actions::ToolActionRecord>> {
         let _lock = self.action_lock.lock();
         crate::execution_actions::read_bounded(&self.db, session_id)
     }
@@ -359,16 +456,31 @@ impl Store {
         self.create_typed_session(title, group_id, workspace, collaboration_id, None)
     }
 
-    pub(crate) fn create_typed_session(&self, title: &str, group_id: &str, workspace: Option<String>,
-        collaboration_id: Option<String>, group_snapshot: Option<GroupMeta>) -> Result<Session> {
-        let session = Self::fresh_typed_session(title, group_id, workspace, collaboration_id, group_snapshot);
+    pub(crate) fn create_typed_session(
+        &self,
+        title: &str,
+        group_id: &str,
+        workspace: Option<String>,
+        collaboration_id: Option<String>,
+        group_snapshot: Option<GroupMeta>,
+    ) -> Result<Session> {
+        let session =
+            Self::fresh_typed_session(title, group_id, workspace, collaboration_id, group_snapshot);
         self.put_session_with_source_generation(&session, false)?;
         Ok(session)
     }
 
-    fn fresh_typed_session(title: &str, group_id: &str, workspace: Option<String>,
-        collaboration_id: Option<String>, group_snapshot: Option<GroupMeta>) -> Session {
-        let group_type = group_snapshot.as_ref().map(|meta| meta.group_type).unwrap_or_default();
+    fn fresh_typed_session(
+        title: &str,
+        group_id: &str,
+        workspace: Option<String>,
+        collaboration_id: Option<String>,
+        group_snapshot: Option<GroupMeta>,
+    ) -> Session {
+        let group_type = group_snapshot
+            .as_ref()
+            .map(|meta| meta.group_type)
+            .unwrap_or_default();
         let id = new_id();
         let now = now_iso();
         let memory_partition = if collaboration_id.is_some() {
@@ -412,11 +524,20 @@ impl Store {
 
     /// 重置候选只继承原对象/项目/记忆分区与执行快照，不继承旧消息、摘要或材料来源。
     /// 先完整耐久保存未绑定候选；后续归档或流换绑失败不把候选当作执行许可。
-    pub(crate) fn create_channel_reset_candidate(&self, title: &str, original: &Session) -> Result<Session> {
+    pub(crate) fn create_channel_reset_candidate(
+        &self,
+        title: &str,
+        original: &Session,
+    ) -> Result<Session> {
         let _ledger = self.ledger_lock.lock();
         self.check_channel_session(original)?;
-        let mut candidate = Self::fresh_typed_session(title, &original.group_id, original.workspace.clone(),
-            None, original.group_snapshot.clone());
+        let mut candidate = Self::fresh_typed_session(
+            title,
+            &original.group_id,
+            original.workspace.clone(),
+            None,
+            original.group_snapshot.clone(),
+        );
         candidate.group_type = original.group_type;
         candidate.memory_partition = original.memory_partition.clone();
         self.check_channel_session(original)?;
@@ -495,12 +616,24 @@ impl Store {
     /// 已写快照仍与未转换前一致，重试不会把新类型写入旧会话。
     pub(crate) fn freeze_group_session_semantics(&self, meta: &GroupMeta) -> Result<()> {
         let _guard = self.ledger_lock.lock();
-        let sessions = self.db.list_strict::<Session>("sessions", 2 * 1024 * 1024)?;
-        anyhow::ensure!(sessions.iter().all(|(key, session)| key == &session.id), "旧会话文档键/身份不一致，禁止转换");
-        for mut session in sessions.into_iter().map(|(_, session)| session).filter(|session| session.group_id == meta.id) {
+        let sessions = self
+            .db
+            .list_strict::<Session>("sessions", 2 * 1024 * 1024)?;
+        anyhow::ensure!(
+            sessions.iter().all(|(key, session)| key == &session.id),
+            "旧会话文档键/身份不一致，禁止转换"
+        );
+        for mut session in sessions
+            .into_iter()
+            .map(|(_, session)| session)
+            .filter(|session| session.group_id == meta.id)
+        {
             ensure_history_ready(&self.db, &session.id)?;
             if session.group_snapshot.is_none() {
-                anyhow::ensure!(session.group_type == meta.group_type, "旧会话类型已不一致，须人工核验后才能转换组");
+                anyhow::ensure!(
+                    session.group_type == meta.group_type,
+                    "旧会话类型已不一致，须人工核验后才能转换组"
+                );
                 session.group_snapshot = Some(meta.clone());
                 self.put_session_with_source_generation(&session, true)?;
             }
@@ -542,27 +675,43 @@ impl Store {
 
     /// 只核对控制回执的原目的快照，可含本次操作产生的归档态；不授予执行或材料读取权。
     pub fn check_channel_control_receipt(&self, original: &Session) -> Result<()> {
-        anyhow::ensure!(original.collaboration_id.is_none() && (original.parent_session.is_none() || original.parent_upto.is_some()),
-            "派发或协作会话不是通道输入目的地");
+        anyhow::ensure!(
+            original.collaboration_id.is_none()
+                && (original.parent_session.is_none() || original.parent_upto.is_some()),
+            "派发或协作会话不是通道输入目的地"
+        );
         self.check_session_binding(original)
     }
 
     /// 学习可以来自派发或协作会话，但只能在其冻结私域中使用；不借用通道执行准入。
     pub(crate) fn check_learning_session(&self, original: &Session) -> Result<()> {
-        anyhow::ensure!(original.archived_at.is_none(), "归档来源不接纳新的学习或注入");
+        anyhow::ensure!(
+            original.archived_at.is_none(),
+            "归档来源不接纳新的学习或注入"
+        );
         self.check_session_binding(original)
     }
 
     fn check_session_binding(&self, original: &Session) -> Result<()> {
         self.require_active_media_source(&original.id)?;
-        let current = self.get_session(&original.id)?.ok_or_else(|| anyhow::anyhow!("原通道会话不存在"))?;
-        anyhow::ensure!(current.id == original.id && current.created_at == original.created_at && current.group_id == original.group_id
-            && current.group_type == original.group_type && current.workspace == original.workspace
-            && crate::context_pruning::digest(&current.group_snapshot)? == crate::context_pruning::digest(&original.group_snapshot)?
-            && current.memory_partition == original.memory_partition
-            && current.parent_session == original.parent_session && current.parent_upto == original.parent_upto
-            && current.archived_at == original.archived_at && current.collaboration_id == original.collaboration_id,
-            "原会话已归档、退役或改绑；不转移输入、材料、学习来源或回帖到新会话");
+        let current = self
+            .get_session(&original.id)?
+            .ok_or_else(|| anyhow::anyhow!("原通道会话不存在"))?;
+        anyhow::ensure!(
+            current.id == original.id
+                && current.created_at == original.created_at
+                && current.group_id == original.group_id
+                && current.group_type == original.group_type
+                && current.workspace == original.workspace
+                && crate::context_pruning::digest(&current.group_snapshot)?
+                    == crate::context_pruning::digest(&original.group_snapshot)?
+                && current.memory_partition == original.memory_partition
+                && current.parent_session == original.parent_session
+                && current.parent_upto == original.parent_upto
+                && current.archived_at == original.archived_at
+                && current.collaboration_id == original.collaboration_id,
+            "原会话已归档、退役或改绑；不转移输入、材料、学习来源或回帖到新会话"
+        );
         Ok(())
     }
 
@@ -571,7 +720,9 @@ impl Store {
         let _messages = self.message_lock.lock();
         let _ledger = self.ledger_lock.lock();
         self.check_channel_session(original)?;
-        let mut archived = self.get_session(&original.id)?.ok_or_else(|| anyhow::anyhow!("原会话不存在"))?;
+        let mut archived = self
+            .get_session(&original.id)?
+            .ok_or_else(|| anyhow::anyhow!("原会话不存在"))?;
         archived.archived_at = Some(now_iso());
         self.put_session_with_source_generation(&archived, true)?;
         Ok(archived)
@@ -609,7 +760,10 @@ impl Store {
         let mut published = Vec::new();
         for session in self.db.list::<Session>("sessions")? {
             if turn_history::history_ready(&self.db, &session.id)?
-                && !crate::media_delivery::sources::retired(&self.db, &session.id)? { published.push(session); }
+                && !crate::media_delivery::sources::retired(&self.db, &session.id)?
+            {
+                published.push(session);
+            }
         }
         Ok(published)
     }
@@ -737,28 +891,47 @@ impl Store {
         session_id: &str,
         partition: Option<&str>,
     ) -> Result<()> {
-        self.set_session_memory_partition_from(session_id, partition, None).map(|_| ())
+        self.set_session_memory_partition_from(session_id, partition, None)
+            .map(|_| ())
     }
 
     /// 入站只可在冻结之前同步一次；等待锁期间的私域/归属修改不能被旧快照覆盖。
-    pub fn set_session_memory_partition_checked(&self, original: &Session, partition: Option<&str>) -> Result<Session> {
+    pub fn set_session_memory_partition_checked(
+        &self,
+        original: &Session,
+        partition: Option<&str>,
+    ) -> Result<Session> {
         self.set_session_memory_partition_from(&original.id, partition, Some(original))
     }
 
-    fn set_session_memory_partition_from(&self, session_id: &str, partition: Option<&str>, expected: Option<&Session>) -> Result<Session> {
+    fn set_session_memory_partition_from(
+        &self,
+        session_id: &str,
+        partition: Option<&str>,
+        expected: Option<&Session>,
+    ) -> Result<Session> {
         let _guard = self.ledger_lock.lock();
         let mut session = match self.get_session(session_id)? {
             Some(s) => s,
             None => anyhow::bail!("会话不存在: {session_id}"),
         };
         if let Some(original) = expected {
-            anyhow::ensure!(session.id == original.id && session.created_at == original.created_at
-                && session.group_id == original.group_id && session.group_type == original.group_type
-                && crate::context_pruning::digest(&session.group_snapshot)? == crate::context_pruning::digest(&original.group_snapshot)?
-                && session.workspace == original.workspace && session.memory_partition == original.memory_partition
-                && session.parent_session == original.parent_session && session.parent_upto == original.parent_upto
-                && session.collaboration_id == original.collaboration_id && session.collaboration_id.is_none()
-                && session.archived_at.is_none(), "原会话在入站分区同步前已变化；不覆盖后来的私域或归属");
+            anyhow::ensure!(
+                session.id == original.id
+                    && session.created_at == original.created_at
+                    && session.group_id == original.group_id
+                    && session.group_type == original.group_type
+                    && crate::context_pruning::digest(&session.group_snapshot)?
+                        == crate::context_pruning::digest(&original.group_snapshot)?
+                    && session.workspace == original.workspace
+                    && session.memory_partition == original.memory_partition
+                    && session.parent_session == original.parent_session
+                    && session.parent_upto == original.parent_upto
+                    && session.collaboration_id == original.collaboration_id
+                    && session.collaboration_id.is_none()
+                    && session.archived_at.is_none(),
+                "原会话在入站分区同步前已变化；不覆盖后来的私域或归属"
+            );
         }
         let requested = partition
             .map(str::trim)
@@ -769,10 +942,15 @@ impl Store {
             session.memory_partition.clone()
         } else if let Some(workspace) = session.workspace.as_deref() {
             Some(match requested {
-                Some(partition) => format!("project-channel-{}", crate::context_pruning::digest(&(&session.group_id, workspace, partition))?),
+                Some(partition) => format!(
+                    "project-channel-{}",
+                    crate::context_pruning::digest(&(&session.group_id, workspace, partition))?
+                ),
                 None => project_memory_partition(&session.group_id, workspace),
             })
-        } else { requested };
+        } else {
+            requested
+        };
         if session.memory_partition == next {
             return Ok(session);
         }
@@ -833,12 +1011,22 @@ impl Store {
     }
 
     /// 治理入口须区分完整空清单与读取/解码失败，不能跳过损坏行后裁决旧状态。
-    pub fn try_list_learning_candidates(&self) -> Result<Vec<crate::learning_candidates::LearningCandidate>> {
+    pub fn try_list_learning_candidates(
+        &self,
+    ) -> Result<Vec<crate::learning_candidates::LearningCandidate>> {
         let coordination = crate::learning_candidates::records_coordination(self)?;
         let closed = coordination.lock();
-        if *closed { return Err(crate::learning_candidates::LearningCommitUnconfirmed { operation: "原生候选账本已关闩，不猜测当前状态" }.into()); }
+        if *closed {
+            return Err(crate::learning_candidates::LearningCommitUnconfirmed {
+                operation: "原生候选账本已关闩，不猜测当前状态",
+            }
+            .into());
+        }
         crate::learning_candidates::fold_records(self.db.read_lines_complete_bounded(
-            "learning_candidates", "all", crate::learning_candidates::MAX_LEDGER_BYTES)?)
+            "learning_candidates",
+            "all",
+            crate::learning_candidates::MAX_LEDGER_BYTES,
+        )?)
     }
 
     /// 追加候选行。
@@ -849,8 +1037,11 @@ impl Store {
         self.append_learning_record_checked(candidate, &|| Ok(()))
     }
 
-    pub(crate) fn append_learning_candidate_checked(&self, candidate: &crate::learning_candidates::LearningCandidate,
-        check: &dyn Fn() -> Result<()>) -> Result<()> {
+    pub(crate) fn append_learning_candidate_checked(
+        &self,
+        candidate: &crate::learning_candidates::LearningCandidate,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         self.append_learning_record_checked(candidate, check)
     }
 
@@ -862,37 +1053,75 @@ impl Store {
         self.append_learning_record_checked(candidate, &|| Ok(()))
     }
 
-    pub(crate) fn update_learning_candidate_checked(&self, candidate: &crate::learning_candidates::LearningCandidate,
-        check: &dyn Fn() -> Result<()>) -> Result<()> {
+    pub(crate) fn update_learning_candidate_checked(
+        &self,
+        candidate: &crate::learning_candidates::LearningCandidate,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         self.append_learning_record_checked(candidate, check)
     }
 
-    fn append_learning_record_checked(&self, candidate: &crate::learning_candidates::LearningCandidate,
-        check: &dyn Fn() -> Result<()>) -> Result<()> {
+    fn append_learning_record_checked(
+        &self,
+        candidate: &crate::learning_candidates::LearningCandidate,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         use crate::learning_candidates::MAX_LEDGER_BYTES;
         let coordination = crate::learning_candidates::records_coordination(self)?;
         let mut closed = coordination.lock();
-        if *closed { return Err(crate::learning_candidates::LearningCommitUnconfirmed { operation: "原生候选账本已关闩，不重放写入" }.into()); }
+        if *closed {
+            return Err(crate::learning_candidates::LearningCommitUnconfirmed {
+                operation: "原生候选账本已关闩，不重放写入",
+            }
+            .into());
+        }
         // 治理层在同根协调锁内调用；不向损坏/截断的旧账本追加一条看似可用的新尾行。
-        let mut records = self.db.read_lines_complete_bounded::<crate::learning_candidates::LearningCandidate>("learning_candidates", "all", MAX_LEDGER_BYTES)?;
+        let mut records = self
+            .db
+            .read_lines_complete_bounded::<crate::learning_candidates::LearningCandidate>(
+                "learning_candidates",
+                "all",
+                MAX_LEDGER_BYTES,
+            )?;
         records.push(candidate.clone());
         crate::learning_candidates::fold_records(records)?;
         let path = self.db.root().join("learning_candidates/all.jsonl");
         let bytes = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => {
-                anyhow::ensure!(metadata.is_file() && !metadata.file_type().is_symlink(), "候选账本不是常规文件");
+                anyhow::ensure!(
+                    metadata.is_file() && !metadata.file_type().is_symlink(),
+                    "候选账本不是常规文件"
+                );
                 metadata.len()
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => return Err(error.into()),
         };
-        anyhow::ensure!(bytes.saturating_add(serde_json::to_vec(candidate)?.len() as u64).saturating_add(1) <= MAX_LEDGER_BYTES as u64,
-            "候选账本已满；不删除旧决定或写入不可完整读取的新记录");
+        anyhow::ensure!(
+            bytes
+                .saturating_add(serde_json::to_vec(candidate)?.len() as u64)
+                .saturating_add(1)
+                <= MAX_LEDGER_BYTES as u64,
+            "候选账本已满；不删除旧决定或写入不可完整读取的新记录"
+        );
         // 等待原生账本锁和完整解析之后再核权；拒绝仍属于未写入，不冒充提交未知。
         check()?;
-        if self.db.append_lines_durable_bounded("learning_candidates", "all", std::slice::from_ref(candidate), bytes, MAX_LEDGER_BYTES).is_err() {
+        if self
+            .db
+            .append_lines_durable_bounded(
+                "learning_candidates",
+                "all",
+                std::slice::from_ref(candidate),
+                bytes,
+                MAX_LEDGER_BYTES,
+            )
+            .is_err()
+        {
             *closed = true;
-            return Err(crate::learning_candidates::LearningCommitUnconfirmed { operation: "原生候选账本追加未确认" }.into());
+            return Err(crate::learning_candidates::LearningCommitUnconfirmed {
+                operation: "原生候选账本追加未确认",
+            }
+            .into());
         }
         Ok(())
     }
@@ -972,10 +1201,19 @@ impl Store {
         statements: Vec<Statement>,
         turn: Option<usize>,
     ) -> Result<ChatMessage> {
-        self.persist_message(Self::new_message(session_id, role, agent_id, statements, turn), false)
+        self.persist_message(
+            Self::new_message(session_id, role, agent_id, statements, turn),
+            false,
+        )
     }
 
-    pub(crate) fn new_message(session_id: &str, role: MessageRole, agent_id: Option<&str>, statements: Vec<Statement>, turn: Option<usize>) -> ChatMessage {
+    pub(crate) fn new_message(
+        session_id: &str,
+        role: MessageRole,
+        agent_id: Option<&str>,
+        statements: Vec<Statement>,
+        turn: Option<usize>,
+    ) -> ChatMessage {
         ChatMessage {
             id: new_id(),
             session_id: session_id.to_string(),
@@ -998,18 +1236,31 @@ impl Store {
     fn persist_message(&self, msg: ChatMessage, full: bool) -> Result<ChatMessage> {
         let mut msg = redact_chat_message(msg);
         if msg.role == MessageRole::User {
-            if full { msg.turn = Some(self.next_message_turn(&msg.session_id)?); }
-            crate::instruction_memory::service::persist_message(self.root(), &msg, |authority, write| {
-                if let Some(authority) = authority {
-                    return self.persist_instruction_input(&msg, authority, write);
-                }
-                let _guard = self.message_lock.lock();
-                if full { anyhow::ensure!(msg.turn == Some(self.next_message_turn(&msg.session_id)?), "用户过程消息轮次已变化"); }
-                self.append_message_locked(&msg, full)
-            })?;
+            if full {
+                msg.turn = Some(self.next_message_turn(&msg.session_id)?);
+            }
+            crate::instruction_memory::service::persist_message(
+                self.root(),
+                &msg,
+                |authority, write| {
+                    if let Some(authority) = authority {
+                        return self.persist_instruction_input(&msg, authority, write);
+                    }
+                    let _guard = self.message_lock.lock();
+                    if full {
+                        anyhow::ensure!(
+                            msg.turn == Some(self.next_message_turn(&msg.session_id)?),
+                            "用户过程消息轮次已变化"
+                        );
+                    }
+                    self.append_message_locked(&msg, full)
+                },
+            )?;
         } else {
             let _guard = self.message_lock.lock();
-            if full { msg.turn = Some(self.next_message_turn(&msg.session_id)?); }
+            if full {
+                msg.turn = Some(self.next_message_turn(&msg.session_id)?);
+            }
             self.append_message_locked(&msg, full)?;
         }
         Ok(msg)
@@ -1017,13 +1268,19 @@ impl Store {
 
     fn append_message_locked(&self, msg: &ChatMessage, full: bool) -> Result<()> {
         self.require_active_media_source(&msg.session_id)?;
-        if full && cfg!(unix) { self.db.append_line_durable("messages", &msg.session_id, msg) }
-        else { self.db.append_line("messages", &msg.session_id, msg) }
+        if full && cfg!(unix) {
+            self.db
+                .append_line_durable("messages", &msg.session_id, msg)
+        } else {
+            self.db.append_line("messages", &msg.session_id, msg)
+        }
     }
 
     fn next_message_turn(&self, session: &str) -> Result<usize> {
-        self.latest_turn_snapshot(session)?.map_or(0, |snapshot| snapshot.turn)
-            .checked_add(1).ok_or_else(|| anyhow::anyhow!("轮次耗尽"))
+        self.latest_turn_snapshot(session)?
+            .map_or(0, |snapshot| snapshot.turn)
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("轮次耗尽"))
     }
 
     /// 带过程数据的消息落盘（思维链 + 工具轨迹 + 有序步骤；过程收起栏的数据来源）
@@ -1058,72 +1315,130 @@ impl Store {
     }
 
     /// 调用方持指令协调锁；幂等与新输入均按消息→元数据锁复核原宿主。
-    pub(crate) fn persist_instruction_input(&self, message: &ChatMessage,
+    pub(crate) fn persist_instruction_input(
+        &self,
+        message: &ChatMessage,
         authority: &crate::instruction_memory::authority::Authority,
-        write: crate::instruction_memory::service::InputPersistence) -> Result<()> {
-        use crate::instruction_memory::service::{InputPersistence, verify_existing_input};
+        write: crate::instruction_memory::service::InputPersistence,
+    ) -> Result<()> {
+        use crate::instruction_memory::service::{verify_existing_input, InputPersistence};
         let _messages = self.message_lock.lock();
         let _ledger = self.ledger_lock.lock();
-        let original = crate::instruction_memory::service::user_session(self, &authority.project, &message.session_id)?;
+        let original = crate::instruction_memory::service::user_session(
+            self,
+            &authority.project,
+            &message.session_id,
+        )?;
         authority.check_current_source(self, &original)?;
         authority.check_source(message)?;
         match write {
             InputPersistence::VerifyExisting => {
                 let messages = self.context_source_messages(&message.session_id)?;
-                let existing = messages.iter().find(|existing| existing.id == message.id)
+                let existing = messages
+                    .iter()
+                    .find(|existing| existing.id == message.id)
                     .ok_or_else(|| anyhow::anyhow!("已接纳指令的原消息已删除；不重放或补造原文"))?;
                 verify_existing_input(message, existing)
             }
             InputPersistence::Append { durable } => {
                 if let Some(turn) = message.turn {
-                    anyhow::ensure!(turn == self.next_message_turn(&message.session_id)?, "新指令原消息轮次已变化");
+                    anyhow::ensure!(
+                        turn == self.next_message_turn(&message.session_id)?,
+                        "新指令原消息轮次已变化"
+                    );
                 }
                 let messages = self.context_source_messages(&message.session_id)?;
-                anyhow::ensure!(!messages.iter().any(|existing| existing.id == message.id),
-                    "可信输入原消息已存在，不覆盖或重复追加");
-                let bytes = messages.iter().try_fold(0usize, |total, existing| -> Result<usize> {
-                    Ok(total.saturating_add(serde_json::to_vec(existing)?.len()).saturating_add(1))
-                })?;
-                anyhow::ensure!(bytes.saturating_add(serde_json::to_vec(message)?.len()).saturating_add(1) <= 16 * 1024 * 1024,
-                    "可信输入超过完整来源保留上限，未追加不可完整核验的原文");
-                if durable { self.db.append_line_durable("messages", &message.session_id, message) }
-                else { self.db.append_line("messages", &message.session_id, message) }
+                anyhow::ensure!(
+                    !messages.iter().any(|existing| existing.id == message.id),
+                    "可信输入原消息已存在，不覆盖或重复追加"
+                );
+                let bytes =
+                    messages
+                        .iter()
+                        .try_fold(0usize, |total, existing| -> Result<usize> {
+                            Ok(total
+                                .saturating_add(serde_json::to_vec(existing)?.len())
+                                .saturating_add(1))
+                        })?;
+                anyhow::ensure!(
+                    bytes
+                        .saturating_add(serde_json::to_vec(message)?.len())
+                        .saturating_add(1)
+                        <= 16 * 1024 * 1024,
+                    "可信输入超过完整来源保留上限，未追加不可完整核验的原文"
+                );
+                if durable {
+                    self.db
+                        .append_line_durable("messages", &message.session_id, message)
+                } else {
+                    self.db
+                        .append_line("messages", &message.session_id, message)
+                }
             }
         }
     }
 
     /// 调用方已持指令协调锁；只持久这条人工原文，不重新进入指令接纳。
     /// 与普通追加、附件/过程回填、归档共用消息锁，防止完整重写吞掉修订来源。
-    pub(crate) fn append_instruction_revision(&self, message: &ChatMessage,
-        authority: &crate::instruction_memory::authority::Authority) -> Result<()> {
+    pub(crate) fn append_instruction_revision(
+        &self,
+        message: &ChatMessage,
+        authority: &crate::instruction_memory::authority::Authority,
+    ) -> Result<()> {
         self.append_instruction_revision_checked(message, authority, &|| Ok(()))
     }
 
-    pub(crate) fn append_instruction_revision_checked(&self, message: &ChatMessage,
-        authority: &crate::instruction_memory::authority::Authority, current: &dyn Fn() -> Result<()>) -> Result<()> {
+    pub(crate) fn append_instruction_revision_checked(
+        &self,
+        message: &ChatMessage,
+        authority: &crate::instruction_memory::authority::Authority,
+        current: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         let _guard = self.message_lock.lock();
         let _ledger = self.ledger_lock.lock();
         current()?;
         self.require_active_media_source(&message.session_id)?;
-        let original = self.get_session(&message.session_id)?.ok_or_else(|| anyhow::anyhow!("人工指令修订缺少原用户会话"))?;
+        let original = self
+            .get_session(&message.session_id)?
+            .ok_or_else(|| anyhow::anyhow!("人工指令修订缺少原用户会话"))?;
         authority.check_current_source(self, &original)?;
         authority.check_source(message)?;
-        anyhow::ensure!(message.role == MessageRole::User && original.archived_at.is_none(), "原用户会话已归档；未追加人工指令修订");
+        anyhow::ensure!(
+            message.role == MessageRole::User && original.archived_at.is_none(),
+            "原用户会话已归档；未追加人工指令修订"
+        );
         let mut messages = self.context_source_messages(&message.session_id)?;
-        anyhow::ensure!(!messages.iter().any(|existing| existing.id == message.id), "人工指令修订来源已存在，不重复追加");
+        anyhow::ensure!(
+            !messages.iter().any(|existing| existing.id == message.id),
+            "人工指令修订来源已存在，不重复追加"
+        );
         messages.push(message.clone());
-        anyhow::ensure!(serde_json::to_vec(&messages)?.len() <= 16 * 1024 * 1024, "人工指令修订超过完整来源保留上限");
-        self.db.rewrite_lines_durable_checked("messages", &message.session_id, &messages, &|| {
-            current()?; authority.check_current_source(self, &original)
-        })
+        anyhow::ensure!(
+            serde_json::to_vec(&messages)?.len() <= 16 * 1024 * 1024,
+            "人工指令修订超过完整来源保留上限"
+        );
+        self.db
+            .rewrite_lines_durable_checked("messages", &message.session_id, &messages, &|| {
+                current()?;
+                authority.check_current_source(self, &original)
+            })
     }
 
     /// 请求来源不得沿用普通列表的坏行跳过或窗口截取语义。
     pub(crate) fn context_source_messages(&self, session_id: &str) -> Result<Vec<ChatMessage>> {
         ensure_history_ready(&self.db, session_id)?;
-        let messages: Vec<ChatMessage> = self.db.read_lines_complete_bounded("messages", session_id, 16 * 1024 * 1024)?;
+        let messages: Vec<ChatMessage> =
+            self.db
+                .read_lines_complete_bounded("messages", session_id, 16 * 1024 * 1024)?;
         let mut ids = std::collections::BTreeSet::new();
-        anyhow::ensure!(messages.iter().all(|message| message.session_id == session_id && !message.id.is_empty() && ids.insert(&message.id)), "上下文原消息归属或唯一性不符");
+        anyhow::ensure!(
+            messages
+                .iter()
+                .all(|message| message.session_id == session_id
+                    && !message.id.is_empty()
+                    && ids.insert(&message.id)),
+            "上下文原消息归属或唯一性不符"
+        );
         Ok(messages)
     }
 
@@ -1132,15 +1447,25 @@ impl Store {
     pub(crate) fn inbound_source_messages(&self, session_id: &str) -> Result<Vec<ChatMessage>> {
         let _guard = self.message_lock.lock();
         self.require_active_media_source(session_id)?;
-        let mut messages: Vec<ChatMessage> = self.db.read_lines_complete_bounded("message_archive", session_id, 16 * 1024 * 1024)?;
+        let mut messages: Vec<ChatMessage> =
+            self.db
+                .read_lines_complete_bounded("message_archive", session_id, 16 * 1024 * 1024)?;
         messages.extend(self.context_source_messages(session_id)?);
-        let mut unique = std::collections::BTreeMap::<String, Vec<u8>>::new(); let mut total = 0usize;
+        let mut unique = std::collections::BTreeMap::<String, Vec<u8>>::new();
+        let mut total = 0usize;
         for message in &messages {
-            anyhow::ensure!(message.session_id == session_id && !message.id.is_empty(), "入站历史原消息归属无效");
-            let bytes = serde_json::to_vec(message)?; total = total.saturating_add(bytes.len());
+            anyhow::ensure!(
+                message.session_id == session_id && !message.id.is_empty(),
+                "入站历史原消息归属无效"
+            );
+            let bytes = serde_json::to_vec(message)?;
+            total = total.saturating_add(bytes.len());
             anyhow::ensure!(total <= 16 * 1024 * 1024, "入站历史来源超过完整读取上限");
             if let Some(previous) = unique.insert(message.id.clone(), bytes.clone()) {
-                anyhow::ensure!(previous == bytes, "入站归档与当前消息存在冲突版本；不推断材料归属");
+                anyhow::ensure!(
+                    previous == bytes,
+                    "入站归档与当前消息存在冲突版本；不推断材料归属"
+                );
             }
         }
         Ok(messages)
@@ -1153,24 +1478,44 @@ impl Store {
         message_id: &str,
         items: Vec<crate::types::InboundAttachment>,
     ) {
-        if self.attach_inbound_checked(session_id, message_id, items).is_err() {
+        if self
+            .attach_inbound_checked(session_id, message_id, items)
+            .is_err()
+        {
             eprintln!("[store] 入站附件回填失败（消息 {message_id}）");
         }
     }
 
-    pub fn attach_inbound_checked(&self, session_id: &str, message_id: &str,
-        mut items: Vec<crate::types::InboundAttachment>) -> Result<()> {
-        if items.is_empty() { return Ok(()); }
+    pub fn attach_inbound_checked(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        mut items: Vec<crate::types::InboundAttachment>,
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
         let _guard = self.message_lock.lock();
         self.require_active_media_source(session_id)?;
-        anyhow::ensure!(self.get_session(session_id)?.is_some(), "入站原会话不存在，不能回填来源");
+        anyhow::ensure!(
+            self.get_session(session_id)?.is_some(),
+            "入站原会话不存在，不能回填来源"
+        );
         for item in &mut items {
-            anyhow::ensure!(item.source_session.as_deref().is_none_or(|source| source == session_id), "不能把其他原会话的附件重新标成此次入站");
+            anyhow::ensure!(
+                item.source_session
+                    .as_deref()
+                    .is_none_or(|source| source == session_id),
+                "不能把其他原会话的附件重新标成此次入站"
+            );
             item.source_session = Some(session_id.into());
         }
         let mut all = self.context_source_messages(session_id)?;
         let sealed = self.confirmed_message_count(session_id)?;
-        let slot = all.iter_mut().skip(sealed).find(|message| message.id == message_id && message.role == MessageRole::User)
+        let slot = all
+            .iter_mut()
+            .skip(sealed)
+            .find(|message| message.id == message_id && message.role == MessageRole::User)
             .ok_or_else(|| anyhow::anyhow!("入站原用户消息不存在或已归档；没有确认来源落盘"))?;
         slot.attachments.extend(items);
         self.db.rewrite_lines_durable("messages", session_id, &all)
@@ -1216,7 +1561,9 @@ impl Store {
                 .filter(|s| s.workspace.is_none())
                 .collect()
         };
-        if let Some(target) = target { sessions.retain(|session| session.group_id == target); }
+        if let Some(target) = target {
+            sessions.retain(|session| session.group_id == target);
+        }
         sessions.truncate(200);
         let mut hits: Vec<SessionSearchHit> = Vec::new();
         for s in sessions {
@@ -1276,37 +1623,65 @@ impl Store {
         let _guard = self.message_lock.lock();
         self.require_active_media_source(session_id)?;
         let all = self.context_source_messages(session_id)?;
-        anyhow::ensure!(self.confirmed_message_count(session_id)? <= keep,
-            "不能单独截断已确认轮次，请使用会话撤销");
-        if keep >= all.len() { return Ok(0); }
+        anyhow::ensure!(
+            self.confirmed_message_count(session_id)? <= keep,
+            "不能单独截断已确认轮次，请使用会话撤销"
+        );
+        if keep >= all.len() {
+            return Ok(0);
+        }
         let archive = self.prepare_archive(session_id, &all[keep..])?;
-        publish_history(&self.db, session_id, "truncate", 0, || self.truncate_locked(session_id, all, keep, archive))
+        publish_history(&self.db, session_id, "truncate", 0, || {
+            self.truncate_locked(session_id, all, keep, archive)
+        })
     }
 
-    fn prepare_archive(&self, session_id: &str, removed: &[ChatMessage]) -> Result<Vec<ChatMessage>> {
+    fn prepare_archive(
+        &self,
+        session_id: &str,
+        removed: &[ChatMessage],
+    ) -> Result<Vec<ChatMessage>> {
         let mut archive = self.list_archived_messages(session_id)?;
         archive.extend_from_slice(removed);
         let mut ids = std::collections::BTreeSet::new();
-        anyhow::ensure!(archive.iter().all(|message| message.session_id == session_id && !message.id.is_empty() && ids.insert(&message.id)),
-            "消息归档包含重复身份或不属于原会话");
-        anyhow::ensure!(serde_json::to_vec(&archive)?.len() <= 16 * 1024 * 1024, "原消息归档超过完整读取上限，未截断历史");
+        anyhow::ensure!(
+            archive
+                .iter()
+                .all(|message| message.session_id == session_id
+                    && !message.id.is_empty()
+                    && ids.insert(&message.id)),
+            "消息归档包含重复身份或不属于原会话"
+        );
+        anyhow::ensure!(
+            serde_json::to_vec(&archive)?.len() <= 16 * 1024 * 1024,
+            "原消息归档超过完整读取上限，未截断历史"
+        );
         Ok(archive)
     }
 
-    fn truncate_locked(&self, session_id: &str, mut all: Vec<ChatMessage>, keep: usize, archive: Vec<ChatMessage>) -> Result<usize> {
+    fn truncate_locked(
+        &self,
+        session_id: &str,
+        mut all: Vec<ChatMessage>,
+        keep: usize,
+        archive: Vec<ChatMessage>,
+    ) -> Result<usize> {
         if keep >= all.len() {
             return Ok(0);
         }
         let n = all.len() - keep;
         all.truncate(keep);
-        self.db.rewrite_lines_durable("message_archive", session_id, &archive)?;
-        self.db.rewrite_lines_durable("messages", session_id, &all)?;
+        self.db
+            .rewrite_lines_durable("message_archive", session_id, &archive)?;
+        self.db
+            .rewrite_lines_durable("messages", session_id, &all)?;
         Ok(n)
     }
 
     /// 被截断内容的归档视图（undo / 编辑重发的可查留痕）
     pub fn list_archived_messages(&self, session_id: &str) -> Result<Vec<ChatMessage>> {
-        self.db.read_lines_complete_bounded("message_archive", session_id, 16 * 1024 * 1024)
+        self.db
+            .read_lines_complete_bounded("message_archive", session_id, 16 * 1024 * 1024)
     }
 
     /// 复制会话历史前缀（fork 用）：把 src 的前 keep 条消息复制为 dst 的活跃历史
@@ -1319,23 +1694,44 @@ impl Store {
         let _guard = self.message_lock.lock();
         self.require_active_media_source(src_session)?;
         self.require_active_media_source(dst_session)?;
-        anyhow::ensure!(src_session != dst_session && self.history_version(dst_session)?.is_none() && self.context_source_messages(dst_session)?.is_empty()
-            && self.latest_turn_snapshot(dst_session)?.is_none(), "分支目标已有历史，不可覆盖");
+        anyhow::ensure!(
+            src_session != dst_session
+                && self.history_version(dst_session)?.is_none()
+                && self.context_source_messages(dst_session)?.is_empty()
+                && self.latest_turn_snapshot(dst_session)?.is_none(),
+            "分支目标已有历史，不可覆盖"
+        );
         let all = self.context_source_messages(src_session)?;
         let prefix = Self::branch_messages(src_session, dst_session, all, keep)?;
-        self.db.rewrite_lines_durable("messages", dst_session, &prefix)?;
+        self.db
+            .rewrite_lines_durable("messages", dst_session, &prefix)?;
         Ok(prefix.len())
     }
 
-    fn branch_messages(src_session: &str, dst_session: &str, all: Vec<ChatMessage>, keep: usize) -> Result<Vec<ChatMessage>> {
+    fn branch_messages(
+        src_session: &str,
+        dst_session: &str,
+        all: Vec<ChatMessage>,
+        keep: usize,
+    ) -> Result<Vec<ChatMessage>> {
         anyhow::ensure!(keep <= all.len(), "分支所需原文不完整");
-        let prefix: Vec<ChatMessage> = all.into_iter().take(keep).map(|mut message| {
-            for attachment in &mut message.attachments {
-                if attachment.source_session.is_none() { attachment.source_session = Some(src_session.into()); }
-            }
-            message.session_id = dst_session.into(); message
-        }).collect();
-        anyhow::ensure!(serde_json::to_vec(&prefix)?.len() <= 16 * 1024 * 1024, "分支消息超出完整读取上限");
+        let prefix: Vec<ChatMessage> = all
+            .into_iter()
+            .take(keep)
+            .map(|mut message| {
+                for attachment in &mut message.attachments {
+                    if attachment.source_session.is_none() {
+                        attachment.source_session = Some(src_session.into());
+                    }
+                }
+                message.session_id = dst_session.into();
+                message
+            })
+            .collect();
+        anyhow::ensure!(
+            serde_json::to_vec(&prefix)?.len() <= 16 * 1024 * 1024,
+            "分支消息超出完整读取上限"
+        );
         Ok(prefix)
     }
 
@@ -1344,8 +1740,12 @@ impl Store {
         let _guard = self.message_lock.lock();
         self.require_active_media_source(session_id)?;
         let item = serde_json::json!({ "ref": format!("{date}/{rel}"), "at": now_iso() });
-        if cfg!(unix) { self.db.append_line_durable("turn_checkpoints", session_id, &item) }
-        else { self.db.append_line("turn_checkpoints", session_id, &item) }
+        if cfg!(unix) {
+            self.db
+                .append_line_durable("turn_checkpoints", session_id, &item)
+        } else {
+            self.db.append_line("turn_checkpoints", session_id, &item)
+        }
     }
 
     /// 独立工作流取走引用；对话收束由轮次提交在发布后再清空。
@@ -1501,8 +1901,11 @@ impl Store {
 
     /// 学习等准入面使用完整账本，不沿用展示清单的坏行跳过或截断语义。
     pub fn list_evidence_complete(&self, session_id: &str) -> Result<Vec<serde_json::Value>> {
-        crate::learning_candidates::validate_evidence_ledger(session_id,
-            self.db.read_lines_complete_bounded("evidence", session_id, 4 * 1024 * 1024)?)
+        crate::learning_candidates::validate_evidence_ledger(
+            session_id,
+            self.db
+                .read_lines_complete_bounded("evidence", session_id, 4 * 1024 * 1024)?,
+        )
     }
 
     /// 尽力而为审计（P2-6 吞错收敛）：审计落库失败不打断业务主流程，
@@ -1666,9 +2069,20 @@ impl Store {
     }
 
     /// 新受管请求的已知回执先耐久；失败不能把真实调用解释为未发生或重发。
-    pub(crate) fn add_usage_durable(&self, session_id: &str, prompt: u64, completion: u64, model: &str) -> Result<()> {
-        anyhow::ensure!(prompt.checked_add(completion).is_some(), "模型用量溢出，不能伪造已结算记录");
-        if prompt == 0 && completion == 0 { return Ok(()); }
+    pub(crate) fn add_usage_durable(
+        &self,
+        session_id: &str,
+        prompt: u64,
+        completion: u64,
+        model: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            prompt.checked_add(completion).is_some(),
+            "模型用量溢出，不能伪造已结算记录"
+        );
+        if prompt == 0 && completion == 0 {
+            return Ok(());
+        }
         self.append_usage(session_id, &serde_json::json!({
             "id":new_id(),"promptTokens":prompt,"completionTokens":completion,"model":model,"createdAt":now_iso()
         }), true)
@@ -1676,9 +2090,22 @@ impl Store {
 
     /// 同根peer协调锁内调用；携精确claim身份，不能充当其他维护用途的结算证明。
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn add_peer_model_usage(&self, session: &str, attempt: &str, run: &str, instance: &str,
-        prompt: u64, completion: u64, model: &str) -> Result<()> {
-        anyhow::ensure!(prompt.checked_add(completion).is_some_and(|tokens| tokens > 0), "peer模型用量未知或溢出");
+    pub(crate) fn add_peer_model_usage(
+        &self,
+        session: &str,
+        attempt: &str,
+        run: &str,
+        instance: &str,
+        prompt: u64,
+        completion: u64,
+        model: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            prompt
+                .checked_add(completion)
+                .is_some_and(|tokens| tokens > 0),
+            "peer模型用量未知或溢出"
+        );
         self.append_usage(session, &serde_json::json!({
             "id":attempt,"runId":run,"instanceId":instance,"kind":"peer_model","promptTokens":prompt,
             "completionTokens":completion,"model":model,"createdAt":now_iso()
@@ -1688,11 +2115,26 @@ impl Store {
     /// peer 指令/片段维护使用共同治理的同一 attempt ID；原根只记一份真实用量。
     /// 用途由已冻结的 peer 领取记录选择，不能在回执阶段把普通模型调用改签为维护。
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn add_peer_maintenance_usage(&self, session: &str, attempt: &str, run: &str, instance: &str,
-        prompt: u64, completion: u64, model: &str, purpose: crate::peer::PeerMaintenancePurpose) -> Result<()> {
-        anyhow::ensure!(prompt.checked_add(completion).is_some_and(|tokens| tokens > 0),
-            "peer维护用途或真实用量无效，保留原未知预留");
-        for value in [session, attempt, run, instance] { crate::context_pruning::reference(value)?; }
+    pub(crate) fn add_peer_maintenance_usage(
+        &self,
+        session: &str,
+        attempt: &str,
+        run: &str,
+        instance: &str,
+        prompt: u64,
+        completion: u64,
+        model: &str,
+        purpose: crate::peer::PeerMaintenancePurpose,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            prompt
+                .checked_add(completion)
+                .is_some_and(|tokens| tokens > 0),
+            "peer维护用途或真实用量无效，保留原未知预留"
+        );
+        for value in [session, attempt, run, instance] {
+            crate::context_pruning::reference(value)?;
+        }
         self.append_usage(session, &serde_json::json!({
             "id":attempt,"runId":run,"instanceId":instance,"kind":purpose.as_str(),"promptTokens":prompt,
             "completionTokens":completion,"model":model,"createdAt":now_iso()
@@ -1701,22 +2143,67 @@ impl Store {
 
     /// 会话累计用量：(prompt, completion, 调用次数)
     pub(crate) fn usage_total_checked(&self, session_id: &str) -> Result<(u64, u64, usize)> {
-        let lines: Vec<serde_json::Value> = self.db.read_lines_complete_bounded("usage", session_id, 16 * 1024 * 1024)?;
-        let mut prompt = 0u64; let mut completion = 0u64;
+        let lines: Vec<serde_json::Value> =
+            self.db
+                .read_lines_complete_bounded("usage", session_id, 16 * 1024 * 1024)?;
+        let mut prompt = 0u64;
+        let mut completion = 0u64;
         for line in &lines {
-            prompt = prompt.checked_add(line.get("promptTokens").and_then(|value| value.as_u64()).ok_or_else(|| anyhow::anyhow!("用量台账缺promptTokens"))?).ok_or_else(|| anyhow::anyhow!("用量求和溢出"))?;
-            completion = completion.checked_add(line.get("completionTokens").and_then(|value| value.as_u64()).ok_or_else(|| anyhow::anyhow!("用量台账缺completionTokens"))?).ok_or_else(|| anyhow::anyhow!("用量求和溢出"))?;
+            prompt = prompt
+                .checked_add(
+                    line.get("promptTokens")
+                        .and_then(|value| value.as_u64())
+                        .ok_or_else(|| anyhow::anyhow!("用量台账缺promptTokens"))?,
+                )
+                .ok_or_else(|| anyhow::anyhow!("用量求和溢出"))?;
+            completion = completion
+                .checked_add(
+                    line.get("completionTokens")
+                        .and_then(|value| value.as_u64())
+                        .ok_or_else(|| anyhow::anyhow!("用量台账缺completionTokens"))?,
+                )
+                .ok_or_else(|| anyhow::anyhow!("用量求和溢出"))?;
         }
         Ok((prompt, completion, lines.len()))
     }
 
     /// 治理调用的已知用量先耐久，再允许解除其未知预留；失败不得重放。
-    pub(crate) fn add_governance_usage(&self, session_id: &str, attempt: &str, prompt: u64, completion: u64, model: &str) -> Result<()> {
-        self.add_maintenance_usage(session_id, attempt, prompt, completion, model, "context_pruning")
+    pub(crate) fn add_governance_usage(
+        &self,
+        session_id: &str,
+        attempt: &str,
+        prompt: u64,
+        completion: u64,
+        model: &str,
+    ) -> Result<()> {
+        self.add_maintenance_usage(
+            session_id,
+            attempt,
+            prompt,
+            completion,
+            model,
+            "context_pruning",
+        )
     }
-    pub(crate) fn add_maintenance_usage(&self, session_id: &str, attempt: &str, prompt: u64, completion: u64, model: &str, kind: &str) -> Result<()> {
-        anyhow::ensure!(prompt.checked_add(completion).is_some_and(|total| total > 0), "治理用量未知或溢出");
-        anyhow::ensure!(matches!(kind, "context_pruning" | "instruction_memory"), "未知维护用量类型");
+    pub(crate) fn add_maintenance_usage(
+        &self,
+        session_id: &str,
+        attempt: &str,
+        prompt: u64,
+        completion: u64,
+        model: &str,
+        kind: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            prompt
+                .checked_add(completion)
+                .is_some_and(|total| total > 0),
+            "治理用量未知或溢出"
+        );
+        anyhow::ensure!(
+            matches!(kind, "context_pruning" | "instruction_memory"),
+            "未知维护用量类型"
+        );
         self.append_usage(session_id, &serde_json::json!({
             "id":attempt,"promptTokens":prompt,"completionTokens":completion,"model":model,"createdAt":now_iso(),"kind":kind
         }), true)
@@ -1762,9 +2249,14 @@ impl Store {
             _ => anyhow::bail!("不是受管发布准备事件"),
         };
         let owner = self.service_owner(service)?;
-        let mut safe = env.clone(); safe.payload = crate::tools::redact_observation(&safe.payload);
-        anyhow::ensure!(serde_json::to_vec(&safe)?.len() <= 16 * 1024, "发布准备事件超过元数据上限");
-        self.db.append_line_durable("events", &safe.session_id, &safe)?;
+        let mut safe = env.clone();
+        safe.payload = crate::tools::redact_observation(&safe.payload);
+        anyhow::ensure!(
+            serde_json::to_vec(&safe)?.len() <= 16 * 1024,
+            "发布准备事件超过元数据上限"
+        );
+        self.db
+            .append_line_durable("events", &safe.session_id, &safe)?;
         owner.check()
     }
 
@@ -1884,7 +2376,10 @@ impl Store {
         {
             let _messages = self.message_lock.lock();
             let _ledger = self.ledger_lock.lock();
-            anyhow::ensure!(self.get_session(id)?.is_none_or(|session| session.id == id), "删除目标与原会话身份不符");
+            anyhow::ensure!(
+                self.get_session(id)?.is_none_or(|session| session.id == id),
+                "删除目标与原会话身份不符"
+            );
             let _guard = self.action_lock.lock();
             crate::media_delivery::sources::retire(&self.db, id)?;
         }
@@ -1966,7 +2461,9 @@ impl Store {
         caption: &str,
     ) -> Result<()> {
         let _guard = self.action_lock.lock();
-        let session = self.get_session(session_id)?.ok_or_else(|| anyhow::anyhow!("没有原会话，不能登记媒体来源"))?;
+        let session = self
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow::anyhow!("没有原会话，不能登记媒体来源"))?;
         anyhow::ensure!(session.id == session_id, "原会话引用不匹配");
         crate::media_delivery::sources::push_bound(&self.db, self, &session, kind, path, caption)
     }
@@ -1984,13 +2481,19 @@ impl Store {
     }
 
     /// 来源先于排空耐久留存；事件仅提供原会话显式所有权的兼容补充。
-    pub(crate) fn media_artifact_sources(&self, session_id: &str) -> Result<Vec<serde_json::Value>> {
+    pub(crate) fn media_artifact_sources(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<serde_json::Value>> {
         let _guard = self.action_lock.lock();
         crate::media_delivery::sources::inventory(&self.db, session_id)
     }
 
     /// 当前来源投影与内部原始历史分离；缺耐久绑定不补签当前会话。
-    pub(crate) fn media_artifact_sources_bound(&self, session: &Session) -> Result<Vec<serde_json::Value>> {
+    pub(crate) fn media_artifact_sources_bound(
+        &self,
+        session: &Session,
+    ) -> Result<Vec<serde_json::Value>> {
         let _guard = self.action_lock.lock();
         crate::media_delivery::sources::inventory_bound(&self.db, self, session)
     }
@@ -2003,7 +2506,10 @@ impl Store {
 
     /// Event projection never converts an incomplete durable source read into
     /// a successful empty inventory. No paths or raw storage errors escape.
-    pub(crate) fn outbox_event_snapshot(&self, session_id: &str) -> (Vec<serde_json::Value>, &'static str) {
+    pub(crate) fn outbox_event_snapshot(
+        &self,
+        session_id: &str,
+    ) -> (Vec<serde_json::Value>, &'static str) {
         match self.outbox_drain(session_id) {
             Ok(rows) => (rows, "registered_not_revalidated"),
             Err(_) => (Vec::new(), "unavailable"),
@@ -2229,124 +2735,212 @@ mod store_tests {
     #[cfg(unix)]
     #[test]
     fn 服务owner_同目录互斥且硬链接_符号链接和特殊锁文件均拒绝() {
-        for directory in [ServiceOwner::Devices, ServiceOwner::ExecutionBackend, ServiceOwner::MediaDelivery] {
-            let root = std::path::PathBuf::from("/tmp/opencode").join(format!("service-owner-{}", new_id()));
-            let first = Store::open(&root).unwrap(); let second = Store::open(&root).unwrap();
+        for directory in [
+            ServiceOwner::Devices,
+            ServiceOwner::ExecutionBackend,
+            ServiceOwner::MediaDelivery,
+        ] {
+            let root = std::path::PathBuf::from("/tmp/opencode")
+                .join(format!("service-owner-{}", new_id()));
+            let first = Store::open(&root).unwrap();
+            let second = Store::open(&root).unwrap();
             let lease = first.acquire_service_owner(directory).unwrap();
-            assert!(second.acquire_service_owner(directory).is_err(), "独立Store不能取得同目录写宿主");
+            assert!(
+                second.acquire_service_owner(directory).is_err(),
+                "独立Store不能取得同目录写宿主"
+            );
             drop(lease);
-            let lease = second.acquire_service_owner(directory).unwrap(); drop(lease);
+            let lease = second.acquire_service_owner(directory).unwrap();
+            drop(lease);
             let lock = root.join(directory.name()).join("owner.lock");
-            let alias = root.join("hardlink-alias"); std::fs::hard_link(&lock, &alias).unwrap();
-            assert!(first.acquire_service_owner(directory).is_err(), "已有第二个硬链接的锁不能作为独立owner");
-            std::fs::remove_file(alias).unwrap(); std::fs::remove_file(&lock).unwrap();
-            let untouched = root.join("untouched"); std::fs::write(&untouched, b"unchanged").unwrap();
+            let alias = root.join("hardlink-alias");
+            std::fs::hard_link(&lock, &alias).unwrap();
+            assert!(
+                first.acquire_service_owner(directory).is_err(),
+                "已有第二个硬链接的锁不能作为独立owner"
+            );
+            std::fs::remove_file(alias).unwrap();
+            std::fs::remove_file(&lock).unwrap();
+            let untouched = root.join("untouched");
+            std::fs::write(&untouched, b"unchanged").unwrap();
             std::os::unix::fs::symlink(&untouched, &lock).unwrap();
             assert!(first.acquire_service_owner(directory).is_err());
             assert_eq!(std::fs::read(&untouched).unwrap(), b"unchanged");
-            std::fs::remove_file(&lock).unwrap(); std::fs::create_dir(&lock).unwrap();
+            std::fs::remove_file(&lock).unwrap();
+            std::fs::create_dir(&lock).unwrap();
             assert!(first.acquire_service_owner(directory).is_err());
-            drop(first); drop(second); std::fs::remove_dir_all(root).unwrap();
+            drop(first);
+            drop(second);
+            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn 服务owner_拒绝目录重定向且不在目标目录初始化账本() {
-        for directory in [ServiceOwner::Devices, ServiceOwner::ExecutionBackend, ServiceOwner::MediaDelivery] {
-            let root = std::path::PathBuf::from("/tmp/opencode").join(format!("service-owner-dir-{}", new_id()));
-            let outside = root.join("unrelated"); std::fs::create_dir_all(&outside).unwrap();
+        for directory in [
+            ServiceOwner::Devices,
+            ServiceOwner::ExecutionBackend,
+            ServiceOwner::MediaDelivery,
+        ] {
+            let root = std::path::PathBuf::from("/tmp/opencode")
+                .join(format!("service-owner-dir-{}", new_id()));
+            let outside = root.join("unrelated");
+            std::fs::create_dir_all(&outside).unwrap();
             let store = Store::open(&root).unwrap();
             std::os::unix::fs::symlink(&outside, root.join(directory.name())).unwrap();
             assert!(store.acquire_service_owner(directory).is_err());
             assert_eq!(std::fs::read_dir(outside).unwrap().count(), 0);
-            drop(store); std::fs::remove_dir_all(root).unwrap();
+            drop(store);
+            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn 服务owner_锁文件丢失不能在旧句柄存活或显式重开时重建() {
-        for directory in [ServiceOwner::Devices, ServiceOwner::ExecutionBackend, ServiceOwner::MediaDelivery] {
-            let root = std::path::PathBuf::from("/tmp/opencode").join(format!("service-owner-missing-lock-{}", new_id()));
-            let first = Store::open(&root).unwrap(); let second = Store::open(&root).unwrap();
+        for directory in [
+            ServiceOwner::Devices,
+            ServiceOwner::ExecutionBackend,
+            ServiceOwner::MediaDelivery,
+        ] {
+            let root = std::path::PathBuf::from("/tmp/opencode")
+                .join(format!("service-owner-missing-lock-{}", new_id()));
+            let first = Store::open(&root).unwrap();
+            let second = Store::open(&root).unwrap();
             let lease = first.acquire_service_owner(directory).unwrap();
             let path = root.join(directory.name()).join("owner.lock");
             std::fs::remove_file(&path).unwrap();
-            assert!(second.acquire_service_owner(directory).is_err()); assert!(!path.exists());
+            assert!(second.acquire_service_owner(directory).is_err());
+            assert!(!path.exists());
             drop(lease);
-            assert!(second.acquire_service_owner(directory).is_err()); assert!(!path.exists(), "释放旧句柄不等于准许修复锁证据");
-            drop(first); drop(second); std::fs::remove_dir_all(root).unwrap();
+            assert!(second.acquire_service_owner(directory).is_err());
+            assert!(!path.exists(), "释放旧句柄不等于准许修复锁证据");
+            drop(first);
+            drop(second);
+            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn 服务账本_持锁后目录重定向_锁替换与账本丢失均不能越界提交或重建() {
-        for (service, filename) in [(ServiceOwner::Devices, "active.json"), (ServiceOwner::ExecutionBackend, "jobs.json"),
-            (ServiceOwner::MediaDelivery, "state.json")] {
-            let root = std::path::PathBuf::from("/tmp/opencode").join(format!("service-owner-write-{}", new_id()));
-            let store = Store::open(&root).unwrap(); let lease = store.acquire_service_owner(service).unwrap();
+        for (service, filename) in [
+            (ServiceOwner::Devices, "active.json"),
+            (ServiceOwner::ExecutionBackend, "jobs.json"),
+            (ServiceOwner::MediaDelivery, "state.json"),
+        ] {
+            let root = std::path::PathBuf::from("/tmp/opencode")
+                .join(format!("service-owner-write-{}", new_id()));
+            let store = Store::open(&root).unwrap();
+            let lease = store.acquire_service_owner(service).unwrap();
             let original: serde_json::Value = lease.read(filename, 8 * 1024 * 1024).unwrap();
-            let directory = root.join(service.name()); let moved = root.join("original-evidence");
-            let outside = root.join("unrelated"); std::fs::create_dir(&outside).unwrap();
-            std::fs::rename(&directory, &moved).unwrap(); std::os::unix::fs::symlink(&outside, &directory).unwrap();
+            let directory = root.join(service.name());
+            let moved = root.join("original-evidence");
+            let outside = root.join("unrelated");
+            std::fs::create_dir(&outside).unwrap();
+            std::fs::rename(&directory, &moved).unwrap();
+            std::os::unix::fs::symlink(&outside, &directory).unwrap();
             assert!(lease.replace(filename, &original, 8 * 1024 * 1024).is_err());
-            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "只能经原目录句柄写账本；不能跟随重定向");
-            std::fs::remove_file(&directory).unwrap(); std::fs::rename(&moved, &directory).unwrap();
-            let ledger = directory.join(filename); std::fs::remove_file(&ledger).unwrap();
-            assert!(lease.replace(filename, &original, 8 * 1024 * 1024).is_err()); assert!(!ledger.exists());
+            assert_eq!(
+                std::fs::read_dir(&outside).unwrap().count(),
+                0,
+                "只能经原目录句柄写账本；不能跟随重定向"
+            );
+            std::fs::remove_file(&directory).unwrap();
+            std::fs::rename(&moved, &directory).unwrap();
+            let ledger = directory.join(filename);
+            std::fs::remove_file(&ledger).unwrap();
+            assert!(lease.replace(filename, &original, 8 * 1024 * 1024).is_err());
+            assert!(!ledger.exists());
             std::fs::remove_file(directory.join("owner.lock")).unwrap();
             std::fs::write(directory.join("owner.lock"), b"replacement inode").unwrap();
             assert!(lease.check().is_err());
-            drop(lease); drop(store); std::fs::remove_dir_all(root).unwrap();
+            drop(lease);
+            drop(store);
+            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn 服务owner_独立lease延长独占而Store仅存弱引用_无宿主不能写账本() {
-        let root = std::path::PathBuf::from("/tmp/opencode").join(format!("service-owner-lifetime-{}", new_id()));
-        let first = Store::open(&root).unwrap(); let second = Store::open(&root).unwrap();
-        assert!(first.save_media_delivery_state(&crate::media_delivery::PersistedMedia::empty()).is_err());
+        let root = std::path::PathBuf::from("/tmp/opencode")
+            .join(format!("service-owner-lifetime-{}", new_id()));
+        let first = Store::open(&root).unwrap();
+        let second = Store::open(&root).unwrap();
+        assert!(first
+            .save_media_delivery_state(&crate::media_delivery::PersistedMedia::empty())
+            .is_err());
         assert!(!root.join("media_delivery").exists());
-        let lease = first.acquire_service_owner(ServiceOwner::MediaDelivery).unwrap(); let inflight = lease.clone();
-        drop(lease); drop(first);
-        assert!(second.acquire_service_owner(ServiceOwner::MediaDelivery).is_err());
+        let lease = first
+            .acquire_service_owner(ServiceOwner::MediaDelivery)
+            .unwrap();
+        let inflight = lease.clone();
+        drop(lease);
+        drop(first);
+        assert!(second
+            .acquire_service_owner(ServiceOwner::MediaDelivery)
+            .is_err());
         drop(inflight);
-        let reopened = second.acquire_service_owner(ServiceOwner::MediaDelivery).unwrap();
+        let reopened = second
+            .acquire_service_owner(ServiceOwner::MediaDelivery)
+            .unwrap();
         assert!(second.media_delivery_state().is_ok());
         drop(reopened);
-        assert!(second.save_media_delivery_state(&crate::media_delivery::PersistedMedia::empty()).is_err());
-        drop(second); std::fs::remove_dir_all(root).unwrap();
+        assert!(second
+            .save_media_delivery_state(&crate::media_delivery::PersistedMedia::empty())
+            .is_err());
+        drop(second);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn 服务owner_账本inode替换或移走后即使还原路径当前宿主仍永久失效() {
-        for (service, filename) in [(ServiceOwner::Devices, "active.json"), (ServiceOwner::ExecutionBackend, "jobs.json"),
-            (ServiceOwner::MediaDelivery, "state.json")] {
+        for (service, filename) in [
+            (ServiceOwner::Devices, "active.json"),
+            (ServiceOwner::ExecutionBackend, "jobs.json"),
+            (ServiceOwner::MediaDelivery, "state.json"),
+        ] {
             for fault in ["replace", "missing", "directory"] {
-                let root = std::path::PathBuf::from("/tmp/opencode").join(format!("service-owner-anchor-{}", new_id()));
-                let store = Store::open(&root).unwrap(); let lease = store.acquire_service_owner(service).unwrap();
+                let root = std::path::PathBuf::from("/tmp/opencode")
+                    .join(format!("service-owner-anchor-{}", new_id()));
+                let store = Store::open(&root).unwrap();
+                let lease = store.acquire_service_owner(service).unwrap();
                 let original: serde_json::Value = lease.read(filename, 8 * 1024 * 1024).unwrap();
-                let directory = root.join(service.name()); let path = directory.join(filename);
+                let directory = root.join(service.name());
+                let path = directory.join(filename);
                 let moved = root.join("retained-original");
                 if fault == "directory" {
-                    std::fs::rename(&directory, &moved).unwrap(); std::fs::create_dir(&directory).unwrap();
+                    std::fs::rename(&directory, &moved).unwrap();
+                    std::fs::create_dir(&directory).unwrap();
                 } else {
                     std::fs::rename(&path, &moved).unwrap();
-                    if fault == "replace" { std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap(); }
+                    if fault == "replace" {
+                        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+                    }
                 }
-                assert!(lease.check().is_err()); assert!(lease.read::<serde_json::Value>(filename, 8 * 1024 * 1024).is_err());
+                assert!(lease.check().is_err());
+                assert!(lease
+                    .read::<serde_json::Value>(filename, 8 * 1024 * 1024)
+                    .is_err());
                 if fault == "directory" {
-                    std::fs::remove_dir(&directory).unwrap(); std::fs::rename(&moved, &directory).unwrap();
+                    std::fs::remove_dir(&directory).unwrap();
+                    std::fs::rename(&moved, &directory).unwrap();
                 } else {
-                    if path.exists() { std::fs::remove_file(&path).unwrap(); }
+                    if path.exists() {
+                        std::fs::remove_file(&path).unwrap();
+                    }
                     std::fs::rename(&moved, &path).unwrap();
                 }
-                assert!(lease.replace(filename, &original, 8 * 1024 * 1024).is_err(), "恢复同一旧inode也不能在线恢复准入");
-                drop(lease); drop(store); std::fs::remove_dir_all(root).unwrap();
+                assert!(
+                    lease.replace(filename, &original, 8 * 1024 * 1024).is_err(),
+                    "恢复同一旧inode也不能在线恢复准入"
+                );
+                drop(lease);
+                drop(store);
+                std::fs::remove_dir_all(root).unwrap();
             }
         }
     }
@@ -2354,37 +2948,75 @@ mod store_tests {
     #[cfg(unix)]
     #[test]
     fn 服务owner_完整替换更新本宿主锚点_显式重开只读已有完整账本() {
-        for (service, name) in [(ServiceOwner::Devices, "active.json"), (ServiceOwner::ExecutionBackend, "jobs.json"),
-            (ServiceOwner::MediaDelivery, "state.json")] {
-            let root = std::path::PathBuf::from("/tmp/opencode").join(format!("service-owner-replace-{}", new_id()));
-            let store = Store::open(&root).unwrap(); let lease = store.acquire_service_owner(service).unwrap();
+        for (service, name) in [
+            (ServiceOwner::Devices, "active.json"),
+            (ServiceOwner::ExecutionBackend, "jobs.json"),
+            (ServiceOwner::MediaDelivery, "state.json"),
+        ] {
+            let root = std::path::PathBuf::from("/tmp/opencode")
+                .join(format!("service-owner-replace-{}", new_id()));
+            let store = Store::open(&root).unwrap();
+            let lease = store.acquire_service_owner(service).unwrap();
             let original: serde_json::Value = lease.read(name, 8 * 1024 * 1024).unwrap();
             for _ in 0..3 {
-                lease.replace(name, &original, 8 * 1024 * 1024).unwrap(); lease.check().unwrap();
-                assert_eq!(lease.read::<serde_json::Value>(name, 8 * 1024 * 1024).unwrap(), original);
+                lease.replace(name, &original, 8 * 1024 * 1024).unwrap();
+                lease.check().unwrap();
+                assert_eq!(
+                    lease
+                        .read::<serde_json::Value>(name, 8 * 1024 * 1024)
+                        .unwrap(),
+                    original
+                );
             }
             drop(lease);
             let reopened = store.acquire_service_owner(service).unwrap();
-            assert_eq!(reopened.read::<serde_json::Value>(name, 8 * 1024 * 1024).unwrap(), original);
-            drop(reopened); drop(store); std::fs::remove_dir_all(root).unwrap();
+            assert_eq!(
+                reopened
+                    .read::<serde_json::Value>(name, 8 * 1024 * 1024)
+                    .unwrap(),
+                original
+            );
+            drop(reopened);
+            drop(store);
+            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn 服务owner_初始化遗留半目录或丢失账本不能自动补齐_任何服务都拒绝() {
-        for (service, name) in [(ServiceOwner::Devices, "active.json"), (ServiceOwner::ExecutionBackend, "jobs.json"),
-            (ServiceOwner::MediaDelivery, "state.json")] {
+        for (service, name) in [
+            (ServiceOwner::Devices, "active.json"),
+            (ServiceOwner::ExecutionBackend, "jobs.json"),
+            (ServiceOwner::MediaDelivery, "state.json"),
+        ] {
             for has_lock in [false, true] {
-                let root = std::path::PathBuf::from("/tmp/opencode").join(format!("service-owner-partial-{}", new_id()));
-                let store = Store::open(&root).unwrap(); let directory = root.join(service.name());
+                let root = std::path::PathBuf::from("/tmp/opencode")
+                    .join(format!("service-owner-partial-{}", new_id()));
+                let store = Store::open(&root).unwrap();
+                let directory = root.join(service.name());
                 std::fs::create_dir(&directory).unwrap();
-                if has_lock { std::fs::write(directory.join("owner.lock"), b"retained-owner-evidence").unwrap(); }
+                if has_lock {
+                    std::fs::write(directory.join("owner.lock"), b"retained-owner-evidence")
+                        .unwrap();
+                }
                 assert!(store.acquire_service_owner(service).is_err());
-                assert!(!directory.join(name).exists(), "已有半目录不能初始化为空账本");
-                assert_eq!(std::fs::read_dir(&directory).unwrap().count(), usize::from(has_lock));
-                if has_lock { assert_eq!(std::fs::read(directory.join("owner.lock")).unwrap(), b"retained-owner-evidence"); }
-                drop(store); std::fs::remove_dir_all(root).unwrap();
+                assert!(
+                    !directory.join(name).exists(),
+                    "已有半目录不能初始化为空账本"
+                );
+                assert_eq!(
+                    std::fs::read_dir(&directory).unwrap().count(),
+                    usize::from(has_lock)
+                );
+                if has_lock {
+                    assert_eq!(
+                        std::fs::read(directory.join("owner.lock")).unwrap(),
+                        b"retained-owner-evidence"
+                    );
+                }
+                drop(store);
+                std::fs::remove_dir_all(root).unwrap();
             }
         }
     }
@@ -2549,11 +3181,22 @@ mod store_tests {
             items[0].get("path").and_then(|v| v.as_str()),
             Some("shot.png")
         );
-        assert_eq!(store.outbox_snapshot(&child.id).unwrap().len(), 1, "子展示队列不能被父会话消费");
+        assert_eq!(
+            store.outbox_snapshot(&child.id).unwrap().len(),
+            1,
+            "子展示队列不能被父会话消费"
+        );
         let original = store.media_artifact_sources(&main.id).unwrap();
-        assert_eq!(original.len(), 1, "重复排空登记只保留同一来源，不因归档副本重复计数");
+        assert_eq!(
+            original.len(),
+            1,
+            "重复排空登记只保留同一来源，不因归档副本重复计数"
+        );
         assert_eq!(original[0]["sourceSession"], main.id);
-        assert_eq!(store.media_artifact_sources(&child.id).unwrap()[0]["path"], "output/a.svg");
+        assert_eq!(
+            store.media_artifact_sources(&child.id).unwrap()[0]["path"],
+            "output/a.svg"
+        );
         assert!(store
             .outbox_drain_with_children(&main.id)
             .unwrap()

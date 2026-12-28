@@ -136,7 +136,10 @@ impl Core {
         let _guard = lock
             .try_lock()
             .map_err(|_| anyhow::anyhow!("会话正在处理中，请等待当前任务完成后再撤销"))?;
-        anyhow::ensure!(!crate::round_trace::is_running(session_id), "会话正在处理中，请等待当前任务完成后再撤销");
+        anyhow::ensure!(
+            !crate::round_trace::is_running(session_id),
+            "会话正在处理中，请等待当前任务完成后再撤销"
+        );
         let session = self
             .store
             .get_session(session_id)?
@@ -235,8 +238,13 @@ impl Core {
     /// 组归属（= 权限与成员上下文）继承，原会话不变。返回新会话。
     pub fn fork_session(&self, session_id: &str, upto_turn: usize) -> anyhow::Result<Session> {
         let lock = self.run_lock(session_id);
-        let _guard = lock.try_lock().map_err(|_| anyhow::anyhow!("会话正在处理中，请等待当前任务完成后再分叉"))?;
-        anyhow::ensure!(!crate::round_trace::is_running(session_id), "会话正在处理中，请等待当前任务完成后再分叉");
+        let _guard = lock
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("会话正在处理中，请等待当前任务完成后再分叉"))?;
+        anyhow::ensure!(
+            !crate::round_trace::is_running(session_id),
+            "会话正在处理中，请等待当前任务完成后再分叉"
+        );
         let src = self
             .store
             .get_session(session_id)?
@@ -256,7 +264,7 @@ impl Core {
             workspace: src.workspace.clone(),
             collaboration_id: None,
             memory_partition: src.memory_partition.clone(), // 记忆分区随会话继承
-            rolling_summary: None, // 仅可由同代检查点填充
+            rolling_summary: None,                          // 仅可由同代检查点填充
             summary_upto: None,
             summary_cursor: None,
             parent_session: Some(src.id.clone()),
@@ -270,7 +278,10 @@ impl Core {
             created_at: now.clone(),
             updated_at: now,
         };
-        let copied = self.store.restore_turn(&src, upto_turn, Some(&mut fork))?.cursor;
+        let copied = self
+            .store
+            .restore_turn(&src, upto_turn, Some(&mut fork))?
+            .cursor;
         self.store.audit_tool_best_effort(
             "webui",
             "session_fork",
@@ -296,18 +307,33 @@ impl Core {
         if !crate::round_trace::is_running(session_id) {
             anyhow::bail!("该会话当前没有运行中的任务");
         }
-        let stopped_peer_sessions = if let Some(session) = self.store.get_session(session_id)?.filter(|session| session.group_type == GroupType::Peer) {
+        let stopped_peer_sessions = if let Some(session) = self
+            .store
+            .get_session(session_id)?
+            .filter(|session| session.group_type == GroupType::Peer)
+        {
             crate::peer::PeerStore::open(self.store.clone())?.stop_bound_session(&session)?
-        } else { Vec::new() };
+        } else {
+            Vec::new()
+        };
         crate::round_trace::request_cancel(session_id);
-        let connection_stop = crate::connections::operation_ledger::ConnectionOperationLedger::open_existing(&self.config().data_dir)
-            .and_then(|ledger| ledger.map(|ledger| ledger.close_session(session_id)).transpose());
+        let connection_stop =
+            crate::connections::operation_ledger::ConnectionOperationLedger::open_existing(
+                &self.config().data_dir,
+            )
+            .and_then(|ledger| {
+                ledger
+                    .map(|ledger| ledger.close_session(session_id))
+                    .transpose()
+            });
         let tools = self.orchestrator().tools.clone();
         for child in stopped_peer_sessions {
             self.devices().end_session(&child);
             self.media_delivery.stop_session(&child);
-            tools.cancel_background_session(&child); tools.cancel_spawn_children(&child);
-            self.cancel_pending_approvals(&child); self.mcp.close_session(&child);
+            tools.cancel_background_session(&child);
+            tools.cancel_spawn_children(&child);
+            self.cancel_pending_approvals(&child);
+            self.mcp.close_session(&child);
         }
         tools.cancel_background_session(session_id);
         self.mcp.close_session(session_id);
@@ -484,20 +510,50 @@ impl Core {
         let gid = self.registry.active_scope();
         self.create_session_for_target_in(title, &gid, None)
     }
-    pub fn create_session_for_target_in(&self, title: &str, target: &str, workspace: Option<String>) -> anyhow::Result<Session> {
+    pub fn create_session_for_target_in(
+        &self,
+        title: &str,
+        target: &str,
+        workspace: Option<String>,
+    ) -> anyhow::Result<Session> {
         self.create_bound_target_session(title, target, workspace, None)
     }
-    pub(crate) fn create_bound_target_session(&self, title: &str, target: &str, workspace: Option<String>, collaboration_id: Option<String>) -> anyhow::Result<Session> {
+    pub(crate) fn create_bound_target_session(
+        &self,
+        title: &str,
+        target: &str,
+        workspace: Option<String>,
+        collaboration_id: Option<String>,
+    ) -> anyhow::Result<Session> {
         self.registry.with_group_type(target, |snapshot| {
-            let workspace = if let Some(meta) = snapshot.as_ref().filter(|meta| meta.group_type == GroupType::Peer) {
+            let workspace = if let Some(meta) = snapshot
+                .as_ref()
+                .filter(|meta| meta.group_type == GroupType::Peer)
+            {
                 // 新会话才取已配置对象/宿主根；旧会话执行从不重读侧栏或cwd补归属。
-                let configured = meta.workspace.as_ref().map(std::path::PathBuf::from)
-                    .map(|path| if path.is_absolute() { path } else { self.config().workspace_root.join(path) })
+                let configured = meta
+                    .workspace
+                    .as_ref()
+                    .map(std::path::PathBuf::from)
+                    .map(|path| {
+                        if path.is_absolute() {
+                            path
+                        } else {
+                            self.config().workspace_root.join(path)
+                        }
+                    })
                     .unwrap_or_else(|| self.config().workspace_root.clone());
                 let path = workspace.unwrap_or_else(|| configured.to_string_lossy().into_owned());
-                Some(crate::workspace::pinned(&path)?.to_string_lossy().into_owned())
-            } else { workspace };
-            self.store.create_typed_session(title, target, workspace, collaboration_id, snapshot)
+                Some(
+                    crate::workspace::pinned(&path)?
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            } else {
+                workspace
+            };
+            self.store
+                .create_typed_session(title, target, workspace, collaboration_id, snapshot)
         })
     }
     pub fn list_sessions(&self) -> anyhow::Result<Vec<Session>> {

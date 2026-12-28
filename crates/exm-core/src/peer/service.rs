@@ -12,7 +12,11 @@ impl Core {
     }
     pub fn peer_runs(&self, workspace: &str, session_id: &str) -> Result<Vec<PeerRunSummary>> {
         self.peer_user_session(workspace, session_id)?;
-        Ok(PeerStore::open(self.store.clone())?.list(session_id)?.into_iter().map(|run| run.summary()).collect())
+        Ok(PeerStore::open(self.store.clone())?
+            .list(session_id)?
+            .into_iter()
+            .map(|run| run.summary())
+            .collect())
     }
     pub fn peer_run(&self, workspace: &str, session_id: &str, run_id: &str) -> Result<PeerRunView> {
         self.peer_user_session(workspace, session_id)?;

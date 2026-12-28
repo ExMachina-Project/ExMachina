@@ -672,10 +672,16 @@ mod context_endpoint_tests {
     }
 
     fn submit_real_candidate_with_goal(
-        c: &exm_core::Core, title: &str, triggers: &[&str], source_goal: &str,
+        c: &exm_core::Core,
+        title: &str,
+        triggers: &[&str],
+        source_goal: &str,
     ) -> exm_core::learning_candidates::LearningCandidate {
         use exm_core::learning_candidates::{CandidateDraft, CandidateEvidenceKind};
-        let ws = c.config().workspace_root.join(format!("learning-fixture-{}", uuid::Uuid::new_v4()));
+        let ws = c
+            .config()
+            .workspace_root
+            .join(format!("learning-fixture-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("ARTIFACT.md"), "artifact").unwrap();
         let session = c
@@ -799,57 +805,105 @@ mod context_endpoint_tests {
 
     #[tokio::test]
     async fn 学习账本关闩后清单与裁决均返回稳定未知冲突_不能换入口补票() {
-        let (c, _dirs) = core_guarded(); let core = std::sync::Arc::new(c);
+        let (c, _dirs) = core_guarded();
+        let core = std::sync::Arc::new(c);
         let candidate = submit_real_candidate(&core, "候选账本关闭回归", &["未知冲突"]);
         let book = exm_core::learning_candidates::CandidateBook::new(&core.store);
-        book.decide(&candidate.id, true, "fixture-owner", None).unwrap();
+        book.decide(&candidate.id, true, "fixture-owner", None)
+            .unwrap();
         // 契约夹具：非法成功回执被原生校验拒绝，候选协调者进入未知关闭态。
         // 不以这份夹具声称真实载体已写入；真实晚期失败由 Core 故障回归覆盖。
-        assert!(book.record_promotion(&candidate.id, exm_core::learning_candidates::Promotion { ok: true,
-            commit_unconfirmed: false, ref_id: String::new(), version: Some(1), at: "fixture-time".into(), error: None }).is_err());
+        assert!(book
+            .record_promotion(
+                &candidate.id,
+                exm_core::learning_candidates::Promotion {
+                    ok: true,
+                    commit_unconfirmed: false,
+                    ref_id: String::new(),
+                    version: Some(1),
+                    at: "fixture-time".into(),
+                    error: None
+                }
+            )
+            .is_err());
         let path = core.config().data_dir.join("learning_candidates/all.jsonl");
         let before = std::fs::read(&path).unwrap();
         let router = app_from_arc(core.clone());
         let requests = [
-            Request::builder().uri("/api/learning/candidates").body(Body::empty()).unwrap(),
-            Request::builder().method("POST").uri(format!("/api/learning/candidates/{}", candidate.id))
-                .header("content-type", "application/json").body(Body::from(r#"{"action":"approve"}"#)).unwrap(),
-            Request::builder().method("POST").uri(format!("/api/learning/candidates/{}", candidate.id))
-                .header("content-type", "application/json").body(Body::from(r#"{"action":"reject"}"#)).unwrap(),
+            Request::builder()
+                .uri("/api/learning/candidates")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/learning/candidates/{}", candidate.id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"action":"approve"}"#))
+                .unwrap(),
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/learning/candidates/{}", candidate.id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"action":"reject"}"#))
+                .unwrap(),
         ];
         for request in requests {
             let response = router.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::CONFLICT);
             let json = body_json(response).await;
             assert_eq!(json["code"], "learning_commit_unconfirmed");
-            assert_eq!(json["commitUnconfirmed"], true); assert_eq!(json["replayAllowed"], false);
+            assert_eq!(json["commitUnconfirmed"], true);
+            assert_eq!(json["replayAllowed"], false);
             assert!(json.get("promotion").is_none() && json.get("candidates").is_none());
             assert!(!json.to_string().contains(&candidate.content));
         }
-        assert_eq!(std::fs::read(&path).unwrap(), before, "其他入口不得补写回执或重放裁决");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "其他入口不得补写回执或重放裁决"
+        );
     }
 
     #[tokio::test]
     async fn 学习候选REST清单对旧未知回执也禁止重放_读取不改写原账本() {
-        for code in ["memory_commit_unconfirmed", "skill_commit_unconfirmed", "learning_commit_unconfirmed"] {
-            let (core, _dirs) = core_guarded(); let core = std::sync::Arc::new(core);
+        for code in [
+            "memory_commit_unconfirmed",
+            "skill_commit_unconfirmed",
+            "learning_commit_unconfirmed",
+        ] {
+            let (core, _dirs) = core_guarded();
+            let core = std::sync::Arc::new(core);
             let candidate = submit_real_candidate(&core, "只核验旧回执投影", &["旧回执投影"]);
             let book = exm_core::learning_candidates::CandidateBook::new(&core.store);
-            book.decide(&candidate.id, true, "fixture-owner", None).unwrap();
+            book.decide(&candidate.id, true, "fixture-owner", None)
+                .unwrap();
             // 仅构造既有未知回执格式的兼容夹具，不冒称载体已写入或真实故障已验收。
-            let receipt = serde_json::from_value(serde_json::json!({"ok":false, "refId":"", "version":null,
-                "at":"fixture-time", "error":format!("{code}：需要独立核验")})).unwrap();
+            let receipt =
+                serde_json::from_value(serde_json::json!({"ok":false, "refId":"", "version":null,
+                "at":"fixture-time", "error":format!("{code}：需要独立核验")}))
+                .unwrap();
             book.record_promotion(&candidate.id, receipt).unwrap();
             let path = core.config().data_dir.join("learning_candidates/all.jsonl");
             let before = std::fs::read(&path).unwrap();
-            let response = app_from_arc(core.clone()).oneshot(Request::builder().uri("/api/learning/candidates?status=approved")
-                .body(Body::empty()).unwrap()).await.unwrap();
+            let response = app_from_arc(core.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/learning/candidates?status=approved")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
-            let json = body_json(response).await; assert_eq!(json["count"], 1);
+            let json = body_json(response).await;
+            assert_eq!(json["count"], 1);
             let promotion = &json["candidates"][0]["promotion"];
-            assert_eq!(promotion["ok"], false); assert_eq!(promotion["commitUnconfirmed"], true);
-            assert_eq!(promotion["replayAllowed"], false); assert_eq!(promotion["at"], "fixture-time");
-            assert!(promotion["version"].is_null()); assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(promotion["ok"], false);
+            assert_eq!(promotion["commitUnconfirmed"], true);
+            assert_eq!(promotion["replayAllowed"], false);
+            assert_eq!(promotion["at"], "fixture-time");
+            assert!(promotion["version"].is_null());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
         }
     }
 
@@ -957,9 +1011,18 @@ mod context_endpoint_tests {
     async fn 学习候选_转正失败_接口回执如实且裁决保留() {
         let (c, _dirs) = core_guarded();
         let c = std::sync::Arc::new(c);
-        let cand = submit_real_candidate_with_goal(&c, "看起来没问题的经验", &["构建"], "原任务第一行\n原任务第二行");
-        let mut tampered = cand.clone(); tampered.content = "部署时用 API_KEY=sk-abcdefghijklmnopqr 直连".into();
-        assert!(c.store.update_learning_candidate(&tampered).is_err(), "候选改写本身必须在裁决前拒绝");
+        let cand = submit_real_candidate_with_goal(
+            &c,
+            "看起来没问题的经验",
+            &["构建"],
+            "原任务第一行\n原任务第二行",
+        );
+        let mut tampered = cand.clone();
+        tampered.content = "部署时用 API_KEY=sk-abcdefghijklmnopqr 直连".into();
+        assert!(
+            c.store.update_learning_candidate(&tampered).is_err(),
+            "候选改写本身必须在裁决前拒绝"
+        );
 
         let app = app_from_arc(c.clone());
         let resp = app
@@ -1126,59 +1189,148 @@ mod context_endpoint_tests {
         #[tokio::test]
         async fn 技能内容编辑保留冻结来源_版本冲突不覆盖_导入导出往返保留范围() {
             let (c, _dirs) = core_guarded();
-            let mut skill = exm_core::types::SkillDef { id: "scoped-edit-api".into(), name: "冻结范围技能".into(),
-                instructions: "原始正文".into(), source: "learning".into(), agents: vec!["worker".into()],
-                required_tools: vec!["read".into()], dependencies: vec!["git".into()], ..Default::default() };
-            let binding = exm_core::types::LearningSourceScope { version: 1,
-                source_session: "frozen-session".into(), source_created_at: "frozen-created".into(), source_generation: None,
-                domain: "b".repeat(64), session_only: true, agent: Some(exm_core::types::LearningAgentScope {
-                    version: 1, identifier: "worker".into(), definition: "c".repeat(64),
-                    registration: exm_core::types::new_id(), group_created_at: None }) };
+            let mut skill = exm_core::types::SkillDef {
+                id: "scoped-edit-api".into(),
+                name: "冻结范围技能".into(),
+                instructions: "原始正文".into(),
+                source: "learning".into(),
+                agents: vec!["worker".into()],
+                required_tools: vec!["read".into()],
+                dependencies: vec!["git".into()],
+                ..Default::default()
+            };
+            let binding = exm_core::types::LearningSourceScope {
+                version: 1,
+                source_session: "frozen-session".into(),
+                source_created_at: "frozen-created".into(),
+                source_generation: None,
+                domain: "b".repeat(64),
+                session_only: true,
+                agent: Some(exm_core::types::LearningAgentScope {
+                    version: 1,
+                    identifier: "worker".into(),
+                    definition: "c".repeat(64),
+                    registration: exm_core::types::new_id(),
+                    group_created_at: None,
+                }),
+            };
             skill.visibility = Some(exm_core::types::SkillVisibility::Scoped(binding.clone()));
             skill = c.skill_write_versioned(&skill).unwrap();
             let c = std::sync::Arc::new(c);
             let app = app_from_arc(c.clone());
-            let edit = |version: u64, body: &str| Request::builder().method("PUT")
-                .uri("/api/skills/scoped-edit-api").header("content-type", "application/json")
-                .body(Body::from(serde_json::json!({ "expectedVersion": version, "name": "编辑后的名称",
-                    "instructions": body }).to_string())).unwrap();
-            let resp = app.clone().oneshot(edit(skill.version, "编辑后正文")).await.unwrap();
+            let edit = |version: u64, body: &str| {
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/skills/scoped-edit-api")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "expectedVersion": version, "name": "编辑后的名称",
+                    "instructions": body })
+                        .to_string(),
+                    ))
+                    .unwrap()
+            };
+            let resp = app
+                .clone()
+                .oneshot(edit(skill.version, "编辑后正文"))
+                .await
+                .unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
-            let written: exm_core::types::SkillDef = serde_json::from_value(body_json(resp).await).unwrap();
+            let written: exm_core::types::SkillDef =
+                serde_json::from_value(body_json(resp).await).unwrap();
             assert_eq!(written.version, skill.version + 1);
             assert_eq!(written.visibility, skill.visibility);
-            assert_eq!(written.source, "learning"); assert_eq!(written.agents, vec!["worker"]);
+            assert_eq!(written.source, "learning");
+            assert_eq!(written.agents, vec!["worker"]);
 
-            let history = app.clone().oneshot(Request::builder().uri("/api/skills/scoped-edit-api/versions")
-                .body(Body::empty()).unwrap()).await.unwrap();
+            let history = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/skills/scoped-edit-api/versions")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
             assert_eq!(history.status(), StatusCode::OK);
             let history = body_json(history).await;
             assert_eq!(history["current"], written.version);
-            assert_eq!(history["versions"][0]["visibility"], serde_json::to_value(&skill.visibility).unwrap());
-            assert_eq!(history["versions"][1]["visibility"], serde_json::to_value(&written.visibility).unwrap());
-            assert_eq!(history["versions"][1]["requiredTools"], serde_json::json!(["read"]));
-            assert_eq!(history["versions"][1]["dependencies"], serde_json::json!(["git"]));
+            assert_eq!(
+                history["versions"][0]["visibility"],
+                serde_json::to_value(&skill.visibility).unwrap()
+            );
+            assert_eq!(
+                history["versions"][1]["visibility"],
+                serde_json::to_value(&written.visibility).unwrap()
+            );
+            assert_eq!(
+                history["versions"][1]["requiredTools"],
+                serde_json::json!(["read"])
+            );
+            assert_eq!(
+                history["versions"][1]["dependencies"],
+                serde_json::json!(["git"])
+            );
 
-            let resp = app.clone().oneshot(edit(skill.version, "迟到正文不能覆盖")).await.unwrap();
+            let resp = app
+                .clone()
+                .oneshot(edit(skill.version, "迟到正文不能覆盖"))
+                .await
+                .unwrap();
             assert_eq!(resp.status(), StatusCode::CONFLICT);
             let conflict = body_json(resp).await;
-            assert_eq!(conflict["category"], "conflict"); assert_eq!(conflict["retryAutomatically"], false);
-            assert_eq!(c.skills().unwrap().into_iter().find(|item| item.id == skill.id).unwrap().instructions, "编辑后正文");
+            assert_eq!(conflict["category"], "conflict");
+            assert_eq!(conflict["retryAutomatically"], false);
+            assert_eq!(
+                c.skills()
+                    .unwrap()
+                    .into_iter()
+                    .find(|item| item.id == skill.id)
+                    .unwrap()
+                    .instructions,
+                "编辑后正文"
+            );
 
-            let export = app.clone().oneshot(Request::builder().uri("/api/skills/scoped-edit-api/export")
-                .body(Body::empty()).unwrap()).await.unwrap();
+            let export = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/skills/scoped-edit-api/export")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
             assert_eq!(export.status(), StatusCode::OK);
-            let raw = axum::body::to_bytes(export.into_body(), 1024 * 1024).await.unwrap();
+            let raw = axum::body::to_bytes(export.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
             let text = String::from_utf8(raw.to_vec()).unwrap();
-            let visibility = serde_json::to_string(&exm_core::types::SkillVisibility::Scoped(binding.clone())).unwrap();
+            let visibility =
+                serde_json::to_string(&exm_core::types::SkillVisibility::Scoped(binding.clone()))
+                    .unwrap();
             assert!(text.contains(visibility.as_str()));
 
-            let imported = app.clone().oneshot(Request::builder().method("POST").uri("/api/skills/import")
-                .header("content-type", "application/json").body(Body::from(serde_json::json!({"content":text}).to_string())).unwrap())
-                .await.unwrap();
+            let imported = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/skills/import")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::json!({"content":text}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
             assert_eq!(imported.status(), StatusCode::OK);
-            let imported: exm_core::types::SkillDef = serde_json::from_value(body_json(imported).await).unwrap();
-            assert_eq!(imported.visibility, Some(exm_core::types::SkillVisibility::Scoped(binding)));
+            let imported: exm_core::types::SkillDef =
+                serde_json::from_value(body_json(imported).await).unwrap();
+            assert_eq!(
+                imported.visibility,
+                Some(exm_core::types::SkillVisibility::Scoped(binding))
+            );
             assert_eq!(imported.version, written.version + 1);
             assert_eq!(imported.required_tools, vec!["read"]);
             assert_eq!(imported.dependencies, vec!["git"]);
@@ -2047,13 +2199,31 @@ mod context_endpoint_tests {
                 );
                 assert_eq!(hist[0].title, "记忆转正新内容");
                 assert_eq!(hist[0].body, "新内容：只在维护窗口内发布");
-                assert_eq!(hist[0].source_ref.as_deref(), Some(format!("learning-candidate:{}", fresh.id).as_str()));
-                assert_eq!(hist[0].learning_source_scope, fresh.source_binding, "持久历史保留完整冻结来源");
-                let versions_response = app.clone().oneshot(Request::builder()
-                    .uri(format!("/api/memory/{ref_id}/versions")).body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(
+                    hist[0].source_ref.as_deref(),
+                    Some(format!("learning-candidate:{}", fresh.id).as_str())
+                );
+                assert_eq!(
+                    hist[0].learning_source_scope, fresh.source_binding,
+                    "持久历史保留完整冻结来源"
+                );
+                let versions_response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/memory/{ref_id}/versions"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
                 let versions_json = body_json(versions_response).await;
-                assert!(versions_json["versions"][0].get("learningSourceScope").is_none(),
-                    "公开历史投影不泄漏会话标识或宿主登记代际");
+                assert!(
+                    versions_json["versions"][0]
+                        .get("learningSourceScope")
+                        .is_none(),
+                    "公开历史投影不泄漏会话标识或宿主登记代际"
+                );
                 // 追溯线索：这条记忆是从哪次候选转正来的（审计链，不是仅靠事件）
                 let entry = c
                     .memory_get_entry(&ref_id)

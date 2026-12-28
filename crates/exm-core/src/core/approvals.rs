@@ -218,43 +218,93 @@ impl Core {
 
     /// 通道裁决只可处理原会话的单据；等另一决定收束后也须重验原输入。
     /// 已开始的动作保留真实回执，不因迟到失权而丢弃证据或重新执行。
-    pub async fn approval_decide_scoped_guarded(&self, id: &str, decision: ApprovalScope, session: &str,
-        check: &(dyn Fn() -> anyhow::Result<()> + Send + Sync)) -> anyhow::Result<ApprovalRequest> {
+    pub async fn approval_decide_scoped_guarded(
+        &self,
+        id: &str,
+        decision: ApprovalScope,
+        session: &str,
+        check: &(dyn Fn() -> anyhow::Result<()> + Send + Sync),
+    ) -> anyhow::Result<ApprovalRequest> {
         check()?;
-        let original = self.store.get_session(session)?.ok_or_else(|| anyhow::anyhow!("原审批会话不存在"))?;
+        let original = self
+            .store
+            .get_session(session)?
+            .ok_or_else(|| anyhow::anyhow!("原审批会话不存在"))?;
         self.check_channel_session(&original)?;
-        if decision.is_approve() { anyhow::ensure!(original.workspace.is_some(), "原审批会话没有冻结项目；不借用当前侧栏执行写操作"); }
-        let validate = || -> anyhow::Result<()> { check()?; self.check_channel_session(&original) };
-        let result = self.with_control_session_scope(&original,
-            self.approval_decide_scoped_inner(id, decision, Some((session, &validate)))).await;
+        if decision.is_approve() {
+            anyhow::ensure!(
+                original.workspace.is_some(),
+                "原审批会话没有冻结项目；不借用当前侧栏执行写操作"
+            );
+        }
+        let validate = || -> anyhow::Result<()> {
+            check()?;
+            self.check_channel_session(&original)
+        };
+        let result = self
+            .with_control_session_scope(
+                &original,
+                self.approval_decide_scoped_inner(id, decision, Some((session, &validate))),
+            )
+            .await;
         validate()?;
         result
     }
 
     /// 快捷控制路径不经过chat入口，须显式恢复原对象、组快照和调用者；
     /// 不修改全局选择，也不把当前侧栏作为已删除对象的替身。
-    async fn with_control_session_scope<T>(&self, original: &Session,
-        work: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    async fn with_control_session_scope<T>(
+        &self,
+        original: &Session,
+        work: impl std::future::Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
         self.check_channel_session(original)?;
-        let _group_run = self.registry.begin_group_run(&original.group_id, original.group_type, original.group_snapshot.as_ref())?;
-        let context = crate::core::sessions::parse_session_scope(&self.registry, &original.group_id)
-            .ok_or_else(|| anyhow::anyhow!("原控制对象已不存在；不回退当前侧栏"))?;
-        let workspace = original.workspace.as_deref().map(crate::workspace::pinned).transpose()?;
-        crate::workspace::scope(workspace,
-            crate::registry::round_scope_decl::ROUND_SCOPE.scope(Some(context),
-                crate::registry::round_scope_decl::ROUND_GROUP_META.scope(original.group_snapshot.clone(), async {
-                    let caller = crate::model_routing::ModelCaller { agent_id: self.orchestrator().orch_id(), session_id: original.id.clone() };
-                    crate::model_routing::MODEL_CALLER.scope(caller, work).await
-                }))).await
+        let _group_run = self.registry.begin_group_run(
+            &original.group_id,
+            original.group_type,
+            original.group_snapshot.as_ref(),
+        )?;
+        let context =
+            crate::core::sessions::parse_session_scope(&self.registry, &original.group_id)
+                .ok_or_else(|| anyhow::anyhow!("原控制对象已不存在；不回退当前侧栏"))?;
+        let workspace = original
+            .workspace
+            .as_deref()
+            .map(crate::workspace::pinned)
+            .transpose()?;
+        crate::workspace::scope(
+            workspace,
+            crate::registry::round_scope_decl::ROUND_SCOPE.scope(
+                Some(context),
+                crate::registry::round_scope_decl::ROUND_GROUP_META.scope(
+                    original.group_snapshot.clone(),
+                    async {
+                        let caller = crate::model_routing::ModelCaller {
+                            agent_id: self.orchestrator().orch_id(),
+                            session_id: original.id.clone(),
+                        };
+                        crate::model_routing::MODEL_CALLER.scope(caller, work).await
+                    },
+                ),
+            ),
+        )
+        .await
     }
 
-    async fn approval_decide_scoped_inner(&self, id: &str, decision: ApprovalScope,
-        fence: Option<(&str, &(dyn Fn() -> anyhow::Result<()> + Send + Sync))>) -> anyhow::Result<ApprovalRequest> {
+    async fn approval_decide_scoped_inner(
+        &self,
+        id: &str,
+        decision: ApprovalScope,
+        fence: Option<(&str, &(dyn Fn() -> anyhow::Result<()> + Send + Sync))>,
+    ) -> anyhow::Result<ApprovalRequest> {
         let validate = |request: Option<&ApprovalRequest>| -> anyhow::Result<()> {
             if let Some((session, check)) = fence {
                 check()?;
                 if let Some(request) = request {
-                    anyhow::ensure!(!session.is_empty() && request.session_id == session, "审批单不属于原输入会话");
+                    anyhow::ensure!(
+                        !session.is_empty() && request.session_id == session,
+                        "审批单不属于原输入会话"
+                    );
                 }
             }
             Ok(())
@@ -328,20 +378,30 @@ impl Core {
         // 不在管理点击里建立网络；操作服务仍须重验 grant/材料/预算和实际效果。
         let has_connection_action = req.command.starts_with("[connection]")
             || req.meta_json.as_deref().is_some_and(|raw| {
-                serde_json::from_str::<serde_json::Value>(raw).ok()
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
                     .is_some_and(|metadata| metadata.get("connectionAction").is_some())
             });
         if has_connection_action {
-            use crate::connections::approval::{ConnectionApprovalAction, ConnectionApprovalDecision};
+            use crate::connections::approval::{
+                ConnectionApprovalAction, ConnectionApprovalDecision,
+            };
             let action = ConnectionApprovalAction::from_request(&req)?;
             let config = self.config();
             let now = crate::types::now_ms();
             if approve {
-                anyhow::ensure!(config.experiments.connection_fabric.enabled, "统一连接新操作尚未启用");
-                let grants = crate::connections::authorization::ConnectionGrantStore::open(&config.data_dir)?;
+                anyhow::ensure!(
+                    config.experiments.connection_fabric.enabled,
+                    "统一连接新操作尚未启用"
+                );
+                let grants = crate::connections::authorization::ConnectionGrantStore::open(
+                    &config.data_dir,
+                )?;
                 grants.check_approval_current(&action, now)?;
             }
-            let ledger = crate::connections::operation_ledger::ConnectionOperationLedger::open(&config.data_dir)?;
+            let ledger = crate::connections::operation_ledger::ConnectionOperationLedger::open(
+                &config.data_dir,
+            )?;
             let decision = ledger.record_approval_decision(&action, approve, now)?;
             req.decided_at = Some(now_iso());
             match decision {
@@ -538,7 +598,9 @@ impl Core {
                                     }
                                     // 执行回执保留，但配置拒绝/提交未知不能降格为授权成功。
                                     if let Err(save_error) = self.store.update_approval(&req) {
-                                        return Err(error.context(format!("执行已完成，审批回执保存亦失败：{save_error}")));
+                                        return Err(error.context(format!(
+                                            "执行已完成，审批回执保存亦失败：{save_error}"
+                                        )));
                                     }
                                     self.emit_approval_resolved(&req);
                                     return Err(error);
@@ -806,7 +868,9 @@ impl Core {
                                     ));
                                 }
                                 if let Err(save_error) = self.store.update_approval(&req) {
-                                    return Err(error.context(format!("执行已完成，审批回执保存亦失败：{save_error}")));
+                                    return Err(error.context(format!(
+                                        "执行已完成，审批回执保存亦失败：{save_error}"
+                                    )));
                                 }
                                 self.emit_approval_resolved(&req);
                                 return Err(error);
@@ -959,21 +1023,36 @@ impl Core {
     }
 
     /// 逐项回放复核原会话；失权后未开始条目留在原清单，不移交新流或自动重放。
-    pub async fn plan_approve_guarded(&self, session_id: &str,
-        check: &(dyn Fn() -> anyhow::Result<()> + Send + Sync))
-        -> anyhow::Result<Vec<(crate::plan::PlanItem, crate::tools::ToolResult)>> {
+    pub async fn plan_approve_guarded(
+        &self,
+        session_id: &str,
+        check: &(dyn Fn() -> anyhow::Result<()> + Send + Sync),
+    ) -> anyhow::Result<Vec<(crate::plan::PlanItem, crate::tools::ToolResult)>> {
         check()?;
-        let original = self.store.get_session(session_id)?.ok_or_else(|| anyhow::anyhow!("原计划会话不存在"))?;
-        anyhow::ensure!(original.workspace.is_some(), "原计划会话没有冻结项目；不回退当前侧栏回放写操作");
-        let validate = || -> anyhow::Result<()> { check()?; self.check_channel_session(&original) };
-        let result = self.with_control_session_scope(&original, self.plan_approve_inner(session_id, &validate)).await;
+        let original = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow::anyhow!("原计划会话不存在"))?;
+        anyhow::ensure!(
+            original.workspace.is_some(),
+            "原计划会话没有冻结项目；不回退当前侧栏回放写操作"
+        );
+        let validate = || -> anyhow::Result<()> {
+            check()?;
+            self.check_channel_session(&original)
+        };
+        let result = self
+            .with_control_session_scope(&original, self.plan_approve_inner(session_id, &validate))
+            .await;
         validate()?;
         result
     }
 
-    async fn plan_approve_inner(&self, session_id: &str,
-        check: &(dyn Fn() -> anyhow::Result<()> + Send + Sync))
-        -> anyhow::Result<Vec<(crate::plan::PlanItem, crate::tools::ToolResult)>> {
+    async fn plan_approve_inner(
+        &self,
+        session_id: &str,
+        check: &(dyn Fn() -> anyhow::Result<()> + Send + Sync),
+    ) -> anyhow::Result<Vec<(crate::plan::PlanItem, crate::tools::ToolResult)>> {
         check()?;
         let items = crate::plan::approve(session_id);
         if items.is_empty() {
@@ -991,7 +1070,9 @@ impl Core {
         while let Some(item) = pending.next() {
             if let Err(error) = check() {
                 crate::plan::push_item(session_id, item);
-                for unstarted in pending { crate::plan::push_item(session_id, unstarted); }
+                for unstarted in pending {
+                    crate::plan::push_item(session_id, unstarted);
+                }
                 crate::plan::set_plan_mode(session_id, true);
                 interrupted = Some(error);
                 break;
@@ -1019,16 +1100,32 @@ impl Core {
         if let Some(ap_id) = crate::plan::take_pending_approval(session_id) {
             if let Some(mut ap) = self.store.get_approval(&ap_id)? {
                 if ap.status == "pending" {
-                    ap.status = if interrupted.is_none() && out.iter().all(|(_, result)| result.ok) { "executed" } else { "failed" }.into();
+                    ap.status = if interrupted.is_none() && out.iter().all(|(_, result)| result.ok)
+                    {
+                        "executed"
+                    } else {
+                        "failed"
+                    }
+                    .into();
                     ap.decided_at = Some(now_iso());
-                    ap.result = Some(if interrupted.is_some() { "原输入绑定失效；已开始条目保留回执，未开始条目仍在原清单" }
-                        else if out.iter().all(|(_, result)| result.ok) { "计划已回放执行" } else { "计划回放含失败条目，未全部执行成功" }.into());
+                    ap.result = Some(
+                        if interrupted.is_some() {
+                            "原输入绑定失效；已开始条目保留回执，未开始条目仍在原清单"
+                        } else if out.iter().all(|(_, result)| result.ok) {
+                            "计划已回放执行"
+                        } else {
+                            "计划回放含失败条目，未全部执行成功"
+                        }
+                        .into(),
+                    );
                     self.store.update_approval(&ap)?;
                     self.emit_approval_resolved(&ap);
                 }
             }
         }
-        if let Some(error) = interrupted { return Err(error); }
+        if let Some(error) = interrupted {
+            return Err(error);
+        }
         check()?;
         Ok(out)
     }

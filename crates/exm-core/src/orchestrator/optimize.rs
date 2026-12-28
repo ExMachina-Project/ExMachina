@@ -202,12 +202,12 @@ impl Orchestrator {
             .agent_stats(1000)?
             .into_iter()
             .find(|s| s.agent_id == identifier);
-        let lessons = self.memory.list_filtered(
-            Some(MemoryKind::Lesson),
-            Some(identifier),
-            20,
-            Some(&gid),
-        )?.into_iter().filter(|entry| !entry.is_learning()).collect::<Vec<_>>();
+        let lessons = self
+            .memory
+            .list_filtered(Some(MemoryKind::Lesson), Some(identifier), 20, Some(&gid))?
+            .into_iter()
+            .filter(|entry| !entry.is_learning())
+            .collect::<Vec<_>>();
 
         let stat_line = stats
             .as_ref()

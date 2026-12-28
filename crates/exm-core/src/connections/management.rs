@@ -15,7 +15,10 @@ pub struct AdminRelationMutation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AdminRelationAction { Upsert, Remove }
+pub enum AdminRelationAction {
+    Upsert,
+    Remove,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

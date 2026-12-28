@@ -9,14 +9,23 @@ pub(crate) struct AgentListQuery {
     target: Option<String>,
 }
 
-pub(crate) async fn list_agents(State(st): State<AppState>, Query(q): Query<AgentListQuery>) -> impl IntoResponse {
+pub(crate) async fn list_agents(
+    State(st): State<AppState>,
+    Query(q): Query<AgentListQuery>,
+) -> impl IntoResponse {
     let reg = st.core.registry();
     let agents = match q.target.as_deref() {
         None => reg.list_active(),
         Some(target) => match target.strip_prefix("single:") {
             Some(id) if reg.single_exists(id) => reg.single(id).into_iter().collect(),
             None if reg.group_exists(target) => reg.agents_in_group(target),
-            _ => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "操作对象不存在" }))).into_response(),
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "操作对象不存在" })),
+                )
+                    .into_response()
+            }
         },
     };
     Json(json!(agents)).into_response()
@@ -100,11 +109,21 @@ pub(crate) async fn create_agent(
     State(st): State<AppState>,
     Json(b): Json<CreateAgentBody>,
 ) -> impl IntoResponse {
-    let group = b.group.clone().unwrap_or_else(|| st.core.registry().active_group());
-    let (link, link_mode) = match crate::nexus_api::create_binding(&st, b.link.as_deref(), b.link_mode, Some(&group)) {
-        Ok(binding) => binding,
-        Err(error) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": error.to_string() }))).into_response(),
-    };
+    let group = b
+        .group
+        .clone()
+        .unwrap_or_else(|| st.core.registry().active_group());
+    let (link, link_mode) =
+        match crate::nexus_api::create_binding(&st, b.link.as_deref(), b.link_mode, Some(&group)) {
+            Ok(binding) => binding,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": error.to_string() })),
+                )
+                    .into_response()
+            }
+        };
     // 模板创建:工具面/能力/提示词由模板提供,仅 identifier 必填(name/description 缺省用模板默认)
     if let Some(tpl) = b
         .template
@@ -123,8 +142,14 @@ pub(crate) async fn create_agent(
         let result = st
             .core
             .registry()
-            .create_agent_from_template_with_link(&gid, tpl, &b.identifier, &b.name, &b.description,
-                link.map(|id| (id, link_mode)))
+            .create_agent_from_template_with_link(
+                &gid,
+                tpl,
+                &b.identifier,
+                &b.name,
+                &b.description,
+                link.map(|id| (id, link_mode)),
+            )
             .inspect(|saved| {
                 if was_empty {
                     let _ = st.core.registry().set_primary(&gid, &saved.identifier);
@@ -259,10 +284,20 @@ pub(crate) async fn update_agent(
     Json(b): Json<AgentUpdateBody>,
 ) -> impl IntoResponse {
     let target = b.target.clone();
-    match crate::nexus_api::update_binding(&st, target.as_deref(), &identifier, &b.into_patch(), |_, _| Ok(())) {
+    match crate::nexus_api::update_binding(
+        &st,
+        target.as_deref(),
+        &identifier,
+        &b.into_patch(),
+        |_, _| Ok(()),
+    ) {
         Ok((_, saved)) => Json(serde_json::to_value(saved).unwrap_or(Value::Null)).into_response(),
         Err(e) => (
-            if e.to_string().starts_with("绑定冲突") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST },
+            if e.to_string().starts_with("绑定冲突") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            },
             Json(json!({ "error": e.to_string() })),
         )
             .into_response(),

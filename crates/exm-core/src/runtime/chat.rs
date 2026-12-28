@@ -85,12 +85,30 @@ impl AgentRuntime {
     /// Dispatch node loop with the effective model input budget when known.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_with_context_budget<F>(
-        &self, def: &AgentDefinition, order: &DispatchOrder, chain: crate::provider::ModelChain,
-        session_id: &str, trace: &str, attach_images: bool, scope: ToolScope,
-        context_budget_chars: Option<usize>, on_delta: F,
-    ) -> anyhow::Result<SyncReport> where F: FnMut(StreamDelta) {
+        &self,
+        def: &AgentDefinition,
+        order: &DispatchOrder,
+        chain: crate::provider::ModelChain,
+        session_id: &str,
+        trace: &str,
+        attach_images: bool,
+        scope: ToolScope,
+        context_budget_chars: Option<usize>,
+        on_delta: F,
+    ) -> anyhow::Result<SyncReport>
+    where
+        F: FnMut(StreamDelta),
+    {
         let request = Box::pin(self.execute_with_context_budget_inner(
-            def, order, chain, session_id, trace, attach_images, scope, context_budget_chars, on_delta,
+            def,
+            order,
+            chain,
+            session_id,
+            trace,
+            attach_images,
+            scope,
+            context_budget_chars,
+            on_delta,
         ));
         crate::context_pruning::execution::scope(&def.identifier, session_id, trace, request).await
     }
@@ -184,7 +202,9 @@ impl AgentRuntime {
             .into_iter()
             .filter(|tool| specialist_allowlist.contains(tool))
             .collect::<Vec<_>>();
-        if !attach_images { scoped_allowlist.retain(|tool| *tool != ToolName::DeviceCameraCapture); }
+        if !attach_images {
+            scoped_allowlist.retain(|tool| *tool != ToolName::DeviceCameraCapture);
+        }
         if scope.allows_tools() {
             system_prompt.push_str("\n\n");
             system_prompt.push_str(TASK_PROGRESS_NOTE);
@@ -221,7 +241,11 @@ impl AgentRuntime {
             specs.extend(self.tools.mcp().tool_snapshot_for(&def.identifier));
             // 会话级注入工具（视频观看会话等按会话收窄的插件工具）
             specs.extend(self.tools.session_tool_specs(session_id));
-            specs.extend(self.tools.device_tool_specs(&def.identifier, session_id, &scoped_allowlist));
+            specs.extend(self.tools.device_tool_specs(
+                &def.identifier,
+                session_id,
+                &scoped_allowlist,
+            ));
         }
         self.tools
             .filter_delegated_tool_specs(session_id, &mut specs);
@@ -232,10 +256,14 @@ impl AgentRuntime {
             system_prompt.push_str(&tool_surface_note(&names));
         }
         let order_json = serde_json::to_string_pretty(order)?;
-        let pruning_history = if self.experiments.context_pruning { self.tools.pruning_execution_history(&def.identifier, session_id).await? } else { Vec::new() };
-        let mut messages = vec![
-            ChatMessage::system(system_prompt),
-        ];
+        let pruning_history = if self.experiments.context_pruning {
+            self.tools
+                .pruning_execution_history(&def.identifier, session_id)
+                .await?
+        } else {
+            Vec::new()
+        };
+        let mut messages = vec![ChatMessage::system(system_prompt)];
         messages.extend(pruning_history);
         messages.push(ChatMessage::user(format!(
                 "【要求】以下是本节点的调度指令（DispatchOrder）。严格在边界内执行，最终只输出 SyncReport JSON。\n```json\n{order_json}\n```"
@@ -360,7 +388,14 @@ impl AgentRuntime {
                     if let Some((tool, args)) = parse::as_tool_call(&raw) {
                         let result = self
                             .tools
-                            .execute_named_checked(&def.identifier, trace, &scoped_allowlist, tool.key(), &args, None)
+                            .execute_named_checked(
+                                &def.identifier,
+                                trace,
+                                &scoped_allowlist,
+                                tool.key(),
+                                &args,
+                                None,
+                            )
                             .await?;
                         messages.push(ChatMessage::assistant(text));
                         let feedback = if result.ok {
@@ -454,8 +489,12 @@ impl AgentRuntime {
             let final_response = match final_response {
                 Ok(response) => Some(response),
                 Err(error) => {
-                    if error.is::<BudgetBlocked>() || error.is::<crate::tools::ModelUsageCommitUnconfirmed>() || crate::peer::current().is_some()
-                        || self.experiments.context_pruning || self.experiments.instruction_memory {
+                    if error.is::<BudgetBlocked>()
+                        || error.is::<crate::tools::ModelUsageCommitUnconfirmed>()
+                        || crate::peer::current().is_some()
+                        || self.experiments.context_pruning
+                        || self.experiments.instruction_memory
+                    {
                         return Err(error);
                     }
                     None
@@ -725,23 +764,68 @@ impl AgentRuntime {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn chat_execute_with_context_budget_outcome<F>(
-        &self, def: &AgentDefinition, system_prompt: String, history: Vec<ChatMessage>, session_id: &str, trace: &str,
-        chain: crate::provider::ModelChain, attach_images: bool, scope: ToolScope, already_has_context: bool,
-        context_budget_chars: Option<usize>, on_delta: F,
-    ) -> anyhow::Result<ChatExecutionOutcome> where F: FnMut(StreamDelta) {
-        self.chat_execute_in_context(def, system_prompt, history, session_id, trace, chain, attach_images,
-            scope, already_has_context, RequestContext::with_limit(context_budget_chars), on_delta).await
+        &self,
+        def: &AgentDefinition,
+        system_prompt: String,
+        history: Vec<ChatMessage>,
+        session_id: &str,
+        trace: &str,
+        chain: crate::provider::ModelChain,
+        attach_images: bool,
+        scope: ToolScope,
+        already_has_context: bool,
+        context_budget_chars: Option<usize>,
+        on_delta: F,
+    ) -> anyhow::Result<ChatExecutionOutcome>
+    where
+        F: FnMut(StreamDelta),
+    {
+        self.chat_execute_in_context(
+            def,
+            system_prompt,
+            history,
+            session_id,
+            trace,
+            chain,
+            attach_images,
+            scope,
+            already_has_context,
+            RequestContext::with_limit(context_budget_chars),
+            on_delta,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn chat_execute_in_context<F>(
-        &self, def: &AgentDefinition, system_prompt: String, history: Vec<ChatMessage>, session_id: &str, trace: &str,
-        chain: crate::provider::ModelChain, attach_images: bool, scope: ToolScope, already_has_context: bool,
-        context: RequestContext, on_delta: F,
-    ) -> anyhow::Result<ChatExecutionOutcome> where F: FnMut(StreamDelta) {
+        &self,
+        def: &AgentDefinition,
+        system_prompt: String,
+        history: Vec<ChatMessage>,
+        session_id: &str,
+        trace: &str,
+        chain: crate::provider::ModelChain,
+        attach_images: bool,
+        scope: ToolScope,
+        already_has_context: bool,
+        context: RequestContext,
+        on_delta: F,
+    ) -> anyhow::Result<ChatExecutionOutcome>
+    where
+        F: FnMut(StreamDelta),
+    {
         let request = Box::pin(self.chat_execute_with_context_budget_outcome_inner(
-            def, system_prompt, history, session_id, trace, chain, attach_images, scope,
-            already_has_context, context, on_delta,
+            def,
+            system_prompt,
+            history,
+            session_id,
+            trace,
+            chain,
+            attach_images,
+            scope,
+            already_has_context,
+            context,
+            on_delta,
         ));
         crate::context_pruning::execution::scope(&def.identifier, session_id, trace, request).await
     }
@@ -767,8 +851,19 @@ impl AgentRuntime {
         let agent_hint = Some(def.identifier.clone());
         let mut system_prompt = system_prompt;
         if let Some(intent) = history.iter().rev().find(|message| message.role == "user") {
-            let memory = self.tools.memory_prompt_for_session(&def.identifier, session_id, &intent.content, 8000);
-            if !memory.is_empty() { context.append(&mut system_prompt, OptionalBlock::Memory, &format!("\n\n{memory}")); }
+            let memory = self.tools.memory_prompt_for_session(
+                &def.identifier,
+                session_id,
+                &intent.content,
+                8000,
+            );
+            if !memory.is_empty() {
+                context.append(
+                    &mut system_prompt,
+                    OptionalBlock::Memory,
+                    &format!("\n\n{memory}"),
+                );
+            }
         }
         // 单轮工具预算清零（agent-budget-audit）：每轮用户输入一个新预算周期
         self.tools.reset_turn_tool_budget(session_id);
@@ -793,7 +888,11 @@ impl AgentRuntime {
                     &def.identifier,
                     intent,
                 ) {
-                    context.append(&mut system_prompt, OptionalBlock::Skills, &format!("\n\n{}", injection.summary));
+                    context.append(
+                        &mut system_prompt,
+                        OptionalBlock::Skills,
+                        &format!("\n\n{}", injection.summary),
+                    );
                 }
             }
         }
@@ -879,7 +978,9 @@ impl AgentRuntime {
             self.registry.active_group_meta().as_ref(),
             scope,
         );
-        if !attach_images { scoped_allowlist.retain(|tool| *tool != ToolName::DeviceCameraCapture); }
+        if !attach_images {
+            scoped_allowlist.retain(|tool| *tool != ToolName::DeviceCameraCapture);
+        }
         if scope.allows_tools() {
             system_prompt.push_str("\n\n");
             system_prompt.push_str(TASK_PROGRESS_NOTE);
@@ -915,7 +1016,11 @@ impl AgentRuntime {
             specs.extend(self.tools.mcp().tool_snapshot_for(&def.identifier));
             // 会话级注入工具（视频观看会话等按会话收窄的插件工具）
             specs.extend(self.tools.session_tool_specs(session_id));
-            specs.extend(self.tools.device_tool_specs(&def.identifier, session_id, &scoped_allowlist));
+            specs.extend(self.tools.device_tool_specs(
+                &def.identifier,
+                session_id,
+                &scoped_allowlist,
+            ));
         }
         self.tools
             .filter_delegated_tool_specs(session_id, &mut specs);
@@ -1052,7 +1157,14 @@ impl AgentRuntime {
                     if let Some((tool, args)) = parse::as_tool_call(&raw) {
                         let result = self
                             .tools
-                            .execute_named_checked(&def.identifier, trace, &scoped_allowlist, tool.key(), &args, None)
+                            .execute_named_checked(
+                                &def.identifier,
+                                trace,
+                                &scoped_allowlist,
+                                tool.key(),
+                                &args,
+                                None,
+                            )
                             .await?;
                         done_tools.push(tool.key().to_string());
                         messages.push(ChatMessage::assistant(text));
@@ -1231,11 +1343,15 @@ impl AgentRuntime {
         let validate = || -> anyhow::Result<()> {
             fence.check()?;
             self.tools.validate_context_policy_current()?;
-            anyhow::ensure!(tokio::time::Instant::now() < deadline, "原策略检查请求已过截止");
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "原策略检查请求已过截止"
+            );
             Ok(())
         };
         validate()?;
-        let evidence_session = crate::context_pruning::execution::active_trace(session_id).unwrap_or_else(|| session_id.into());
+        let evidence_session = crate::context_pruning::execution::active_trace(session_id)
+            .unwrap_or_else(|| session_id.into());
         let trace = crate::round_trace::snapshot_tool_trace(&evidence_session);
         let target = self
             .tools
@@ -1247,9 +1363,18 @@ impl AgentRuntime {
             .await;
         let (profile, provider, model) = match target {
             Ok(target) => target,
-            Err(error) if error.is::<crate::tools::ModelUsageCommitUnconfirmed>() || crate::peer::current().is_some()
-                || self.experiments.context_pruning || self.experiments.instruction_memory => return Err(error),
-            Err(_) => { validate()?; return Ok(None); }
+            Err(error)
+                if error.is::<crate::tools::ModelUsageCommitUnconfirmed>()
+                    || crate::peer::current().is_some()
+                    || self.experiments.context_pruning
+                    || self.experiments.instruction_memory =>
+            {
+                return Err(error)
+            }
+            Err(_) => {
+                validate()?;
+                return Ok(None);
+            }
         };
         validate()?;
         let mut req = crate::provider::ChatRequest::new(
@@ -1275,17 +1400,45 @@ impl AgentRuntime {
         };
         let out = match response {
             Ok(response) => response,
-            Err(error) if crate::peer::current().is_some() || self.experiments.context_pruning || self.experiments.instruction_memory
-                || error.is::<crate::tools::ModelUsageCommitUnconfirmed>() => return Err(error),
-            Err(_) => { validate()?; return Ok(None); }
+            Err(error)
+                if crate::peer::current().is_some()
+                    || self.experiments.context_pruning
+                    || self.experiments.instruction_memory
+                    || error.is::<crate::tools::ModelUsageCommitUnconfirmed>() =>
+            {
+                return Err(error)
+            }
+            Err(_) => {
+                validate()?;
+                return Ok(None);
+            }
         };
-        let model_reference = if profile.is_empty() { model.clone() } else { format!("{profile}/{model}") };
-        self.tools.record_model_response_usage(session_id, out.prompt_tokens, out.completion_tokens, &model_reference)?;
+        let model_reference = if profile.is_empty() {
+            model.clone()
+        } else {
+            format!("{profile}/{model}")
+        };
+        self.tools.record_model_response_usage(
+            session_id,
+            out.prompt_tokens,
+            out.completion_tokens,
+            &model_reference,
+        )?;
         validate()?;
         let trimmed = out.content.trim();
-        let Some((start, end)) = trimmed.find('{').zip(trimmed.rfind('}')).filter(|(start, end)| start <= end) else { return Ok(None); };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]) else { return Ok(None); };
-        let Some(strategy) = v.get("strategy").and_then(serde_json::Value::as_str) else { return Ok(None); };
+        let Some((start, end)) = trimmed
+            .find('{')
+            .zip(trimmed.rfind('}'))
+            .filter(|(start, end)| start <= end)
+        else {
+            return Ok(None);
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]) else {
+            return Ok(None);
+        };
+        let Some(strategy) = v.get("strategy").and_then(serde_json::Value::as_str) else {
+            return Ok(None);
+        };
         let note = v
             .get("note")
             .and_then(|x| x.as_str())

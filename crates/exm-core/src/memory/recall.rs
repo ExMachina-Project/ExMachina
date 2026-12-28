@@ -2,16 +2,28 @@
 
 use super::*;
 
-fn recall_visible(entry: &MemoryEntry, scope: Option<&str>, layer: AgentLayer<'_>, group: Option<&str>,
-    boundary: Option<&graph::GraphAgentContext>, learning_visible: Option<&dyn Fn(&MemoryEntry) -> Result<bool>>) -> Result<bool> {
+fn recall_visible(
+    entry: &MemoryEntry,
+    scope: Option<&str>,
+    layer: AgentLayer<'_>,
+    group: Option<&str>,
+    boundary: Option<&graph::GraphAgentContext>,
+    learning_visible: Option<&dyn Fn(&MemoryEntry) -> Result<bool>>,
+) -> Result<bool> {
     if entry.is_learning() {
-        let Some(check) = learning_visible else { return Ok(false); };
-        if !check(entry)? { return Ok(false); }
+        let Some(check) = learning_visible else {
+            return Ok(false);
+        };
+        if !check(entry)? {
+            return Ok(false);
+        }
     }
-    Ok(scope.is_none_or(|scope| entry.scope == scope || entry.scope == "global" || entry.scope == "project")
-        && group.is_none_or(|group| entry.group_id.as_deref().is_none_or(|id| id == group))
+    Ok(scope.is_none_or(|scope| {
+        entry.scope == scope || entry.scope == "global" || entry.scope == "project"
+    }) && group.is_none_or(|group| entry.group_id.as_deref().is_none_or(|id| id == group))
         && match layer {
-            AgentLayer::All => true, AgentLayer::SharedOnly => entry.agent_id.is_none(),
+            AgentLayer::All => true,
+            AgentLayer::SharedOnly => entry.agent_id.is_none(),
             AgentLayer::Agent(agent) => entry.agent_id.as_deref().is_none_or(|id| id == agent),
         }
         && boundary.is_none_or(|context| context.can_read(&graph::GraphDomain::from_legacy(entry))))
@@ -28,7 +40,17 @@ impl MemoryStore {
         group: Option<&str>,
         qe: Option<&[f32]>,
     ) -> anyhow::Result<Vec<RecallHit>> {
-        self.recall_filtered(query, limit, scope, AgentLayer::SharedOnly, group, qe, None, None, None)
+        self.recall_filtered(
+            query,
+            limit,
+            scope,
+            AgentLayer::SharedOnly,
+            group,
+            qe,
+            None,
+            None,
+            None,
+        )
     }
 
     /// 全量检索（管理视角：群体 + 所有个体私有；组维度按 `group` 过滤）
@@ -39,7 +61,17 @@ impl MemoryStore {
         group: Option<&str>,
         qe: Option<&[f32]>,
     ) -> anyhow::Result<Vec<RecallHit>> {
-        self.recall_filtered(query, limit, None, AgentLayer::All, group, qe, None, None, None)
+        self.recall_filtered(
+            query,
+            limit,
+            None,
+            AgentLayer::All,
+            group,
+            qe,
+            None,
+            None,
+            None,
+        )
     }
 
     /// 个体检索：该智能体的私有记忆（agent_id 匹配）+ 群体记忆，个体条目加成
@@ -90,10 +122,25 @@ impl MemoryStore {
 
     /// 图种子沿用同一词项/同模型空间打分，但在候选归一化和语义兜底之前先施加
     /// 完整项目/会话边界，不能让不可见词项命中压低分数或阻止合法语义兜底。
-    pub(super) fn recall_graph_seeds_checked(&self, context: &graph::GraphAgentContext, query: &str,
-        limit: usize, embedding: Option<(&str, &[f32])>, learning_visible: &dyn Fn(&MemoryEntry) -> Result<bool>) -> Result<Vec<RecallHit>> {
-        self.recall_filtered(query, limit, None, AgentLayer::All, None,
-            embedding.map(|(_, vector)| vector), embedding.map(|(model, _)| model), Some(context), Some(learning_visible))
+    pub(super) fn recall_graph_seeds_checked(
+        &self,
+        context: &graph::GraphAgentContext,
+        query: &str,
+        limit: usize,
+        embedding: Option<(&str, &[f32])>,
+        learning_visible: &dyn Fn(&MemoryEntry) -> Result<bool>,
+    ) -> Result<Vec<RecallHit>> {
+        self.recall_filtered(
+            query,
+            limit,
+            None,
+            AgentLayer::All,
+            None,
+            embedding.map(|(_, vector)| vector),
+            embedding.map(|(model, _)| model),
+            Some(context),
+            Some(learning_visible),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -117,7 +164,14 @@ impl MemoryStore {
             // 空查询（无有效词项）回退「近期列表」：回退不是免检通道——
             // 分层（个体/群体）与 scope 过滤必须照常生效，
             // 否则个体视角的空查询会把他人私有记忆当「近期」召回（越权泄漏）。
-            return self.recent_layered_locked(limit, group, layer, scope, boundary, learning_visible);
+            return self.recent_layered_locked(
+                limit,
+                group,
+                layer,
+                scope,
+                boundary,
+                learning_visible,
+            );
         }
 
         // 候选：命中任一查询词项的条目 + 命中权重（附词项明细，调试视图 8.4 用）
@@ -139,16 +193,24 @@ impl MemoryStore {
             }
         }
         for id in overlap.keys().cloned().collect::<Vec<_>>() {
-            let Some(entry) = self.get_entry(&id)? else { overlap.remove(&id); continue; };
-            if !recall_visible(&entry, scope, layer, group, boundary, learning_visible)? { overlap.remove(&id); }
-            else { self.history_locked(&entry.id)?; }
+            let Some(entry) = self.get_entry(&id)? else {
+                overlap.remove(&id);
+                continue;
+            };
+            if !recall_visible(&entry, scope, layer, group, boundary, learning_visible)? {
+                overlap.remove(&id);
+            } else {
+                self.history_locked(&entry.id)?;
+            }
         }
         if overlap.is_empty() {
             // 语义兜底：词项无命中但查询向量可用时，扫描已嵌入条目取相似 Top
             if qe.is_some() {
                 let mut sem: Vec<RecallHit> = Vec::new();
                 for e in self.db.list::<MemoryEntry>(ENTRIES)?.into_iter() {
-                    if !recall_visible(&e, scope, layer, group, boundary, learning_visible)? { continue; }
+                    if !recall_visible(&e, scope, layer, group, boundary, learning_visible)? {
+                        continue;
+                    }
                     self.history_locked(&e.id)?;
                     let Some(sim) = e
                         .vector_for(embedding_model)
@@ -177,7 +239,14 @@ impl MemoryStore {
                     return Ok(sem);
                 }
             }
-            return self.recent_layered_locked(limit, group, layer, scope, boundary, learning_visible);
+            return self.recent_layered_locked(
+                limit,
+                group,
+                layer,
+                scope,
+                boundary,
+                learning_visible,
+            );
         }
         let max_overlap = overlap.values().map(|v| v.0).fold(1.0f64, f64::max);
 
@@ -186,7 +255,9 @@ impl MemoryStore {
             let Some(entry) = self.get_entry(&id)? else {
                 continue;
             };
-            if !recall_visible(&entry, scope, layer, group, boundary, learning_visible)? { continue; }
+            if !recall_visible(&entry, scope, layer, group, boundary, learning_visible)? {
+                continue;
+            }
             // 记忆分层过滤（docs/08）：个体 = 归属某智能体的私有记忆；群体 = 无归属共享
             let individual = entry.agent_id.is_some();
             let overlap_ratio = ov / max_overlap;
@@ -249,7 +320,10 @@ impl MemoryStore {
             // 统计只更新同锁内再次核验的当前条目，不用旧副本复活已遗忘来源。
             if let Some(mut current) = self.get_entry(&h.entry.id)? {
                 if !graph::same_source_content(&current, &h.entry)
-                    || !recall_visible(&current, scope, layer, group, boundary, learning_visible)? { continue; }
+                    || !recall_visible(&current, scope, layer, group, boundary, learning_visible)?
+                {
+                    continue;
+                }
                 current.access_count = current.access_count.saturating_add(1);
                 current.last_accessed_at = Some(now_iso());
                 let _ = self.save_entry(&current);
@@ -343,11 +417,19 @@ impl MemoryStore {
 
     /// 调用方已持有同根记忆锁；浅层投影先排除学习条目，不能因未使用的旧学习历史
     /// 故障阻断普通记忆投影。include_learning 仅为管理列表选择，不签发来源访问权。
-    pub(super) fn list_filtered_locked(&self, kind: Option<MemoryKind>, agent: Option<&str>,
-        limit: usize, group: Option<&str>, include_learning: bool) -> Result<Vec<MemoryEntry>> {
+    pub(super) fn list_filtered_locked(
+        &self,
+        kind: Option<MemoryKind>,
+        agent: Option<&str>,
+        limit: usize,
+        group: Option<&str>,
+        include_learning: bool,
+    ) -> Result<Vec<MemoryEntry>> {
         self.ensure_content_available()?;
         let mut entries: Vec<MemoryEntry> = self.db.list(ENTRIES)?;
-        if !include_learning { entries.retain(|entry| !entry.is_learning()); }
+        if !include_learning {
+            entries.retain(|entry| !entry.is_learning());
+        }
         if let Some(k) = kind {
             entries.retain(|e| e.kind == k);
         }
@@ -357,7 +439,9 @@ impl MemoryStore {
         if let Some(g) = group {
             entries.retain(|e| e.group_id.as_deref().is_none_or(|eg| eg == g));
         }
-        for entry in &entries { self.history_locked(&entry.id)?; }
+        for entry in &entries {
+            self.history_locked(&entry.id)?;
+        }
         entries.sort_by(|a, b| {
             b.pinned
                 .cmp(&a.pinned)
@@ -376,14 +460,21 @@ impl MemoryStore {
         self.stats_filtered(None, None)
     }
 
-    pub fn stats_filtered(&self, group: Option<&str>, agent: Option<&str>) -> Result<serde_json::Value> {
+    pub fn stats_filtered(
+        &self,
+        group: Option<&str>,
+        agent: Option<&str>,
+    ) -> Result<serde_json::Value> {
         let _guard = self.write_lock.lock();
         let entries = self.list_filtered_locked(None, agent, usize::MAX, group, true)?;
         let terms = if group.is_none() && agent.is_none() {
             self.db.bucket_key_count(TERMS)?
         } else {
-            entries.iter().flat_map(|e| tokens(&format!("{} {} {}", e.title, e.body, e.tags.join(" "))))
-                .collect::<std::collections::HashSet<_>>().len()
+            entries
+                .iter()
+                .flat_map(|e| tokens(&format!("{} {} {}", e.title, e.body, e.tags.join(" "))))
+                .collect::<std::collections::HashSet<_>>()
+                .len()
         };
         let mut by_kind = serde_json::Map::new();
         for k in MemoryKind::all() {

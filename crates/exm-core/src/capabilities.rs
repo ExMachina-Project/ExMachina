@@ -46,11 +46,20 @@ impl TaskCapability {
 
 /// 仅平台实现事实，不打开PTY、执行探针或据此签发就绪/清理证明。
 fn terminal_interactive_capability(unix_backend: bool) -> TaskCapability {
-    TaskCapability::new("runtime.terminal_interactive",
-        if unix_backend { TaskCapabilityStatus::Unverified } else { TaskCapabilityStatus::Disabled },
-        if unix_backend { "Unix交互终端有静态实现；原master可中断I/O、child非阻塞回收仍须启动时核验，功能未验收" }
-        else { "当前平台没有已接可中断I/O与有界回收PTY后端；interactive=true启动前拒绝，不切换runner" },
-        "普通前台/管道后台终端保持原权限；PTY须通过独立隔离验收，缺后端不得伪报支持")
+    TaskCapability::new(
+        "runtime.terminal_interactive",
+        if unix_backend {
+            TaskCapabilityStatus::Unverified
+        } else {
+            TaskCapabilityStatus::Disabled
+        },
+        if unix_backend {
+            "Unix交互终端有静态实现；原master可中断I/O、child非阻塞回收仍须启动时核验，功能未验收"
+        } else {
+            "当前平台没有已接可中断I/O与有界回收PTY后端；interactive=true启动前拒绝，不切换runner"
+        },
+        "普通前台/管道后台终端保持原权限；PTY须通过独立隔离验收，缺后端不得伪报支持",
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -572,12 +581,21 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn interactive_terminal_platform_fact_never_claims_verified_or_grants_plain_terminal_permission() {
+    fn interactive_terminal_platform_fact_never_claims_verified_or_grants_plain_terminal_permission(
+    ) {
         for unix in [false, true] {
             let fact = terminal_interactive_capability(unix);
             assert_eq!(fact.name, "runtime.terminal_interactive");
-            assert_eq!(fact.status, if unix { TaskCapabilityStatus::Unverified } else { TaskCapabilityStatus::Disabled });
-            assert!(!fact.callable && !fact.verified); assert!(fact.detected.is_none());
+            assert_eq!(
+                fact.status,
+                if unix {
+                    TaskCapabilityStatus::Unverified
+                } else {
+                    TaskCapabilityStatus::Disabled
+                }
+            );
+            assert!(!fact.callable && !fact.verified);
+            assert!(fact.detected.is_none());
         }
     }
 

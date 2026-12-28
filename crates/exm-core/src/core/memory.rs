@@ -18,16 +18,24 @@ impl Core {
     /// 会话的有效记忆命名空间：有分区用分区，否则用当前组。
     /// 注意：这里返回的是**记忆维度**的组键，不改变 registry 的激活组。
     pub fn memory_group_for_session(&self, session_id: &str) -> String {
-        self.store.get_session(session_id).ok().flatten().map(|session| session.memory_partition.unwrap_or(session.group_id))
+        self.store
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .map(|session| session.memory_partition.unwrap_or(session.group_id))
             .unwrap_or_else(|| self.active_group())
     }
     /// 原写入/版本治理成功后登记单条pending来源，不自动选模型或扩大来源范围。
     /// 图失败不伪装原写入回滚；治理事件单独报告未确认，不建议重放原写入。
     pub fn memory_graph_source_accepted(&self, entry: &MemoryEntry) {
-        if !self.config().memory_enabled || entry.kind == MemoryKind::Digest { return; }
+        if !self.config().memory_enabled || entry.kind == MemoryKind::Digest {
+            return;
+        }
         let now = chrono::Utc::now().timestamp_millis().max(1) as u64;
         let state = match self.memory.graph_stage_accepted_source(entry, now) {
-            Ok(Some(_)) => "pending_independent_egress", Ok(None) => return, Err(_) => "registration_not_confirmed",
+            Ok(Some(_)) => "pending_independent_egress",
+            Ok(None) => return,
+            Err(_) => "registration_not_confirmed",
         };
         self.emit_session_event(Self::GOVERNANCE_EVENTS, "memory.graph.source", serde_json::json!({
             "id":entry.id,"version":entry.version_label(),"state":state,"modelCalled":false,"replayAllowed":false,
@@ -171,7 +179,10 @@ impl Core {
         self.memory.history(id)
     }
 
-    pub fn memory_history_snapshot(&self, id: &str) -> anyhow::Result<crate::memory::MemoryHistorySnapshot> {
+    pub fn memory_history_snapshot(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<crate::memory::MemoryHistorySnapshot> {
         self.memory.history_snapshot(id)
     }
 

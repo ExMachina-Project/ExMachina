@@ -18,8 +18,17 @@ mod inbound_media_tests {
         let png = include_bytes!("../../../../webui/public/icon-192.png").to_vec();
         // 媒体落工作区内（save_inbound_media 实际行为）：附件元数据相对化才有意义
         let workspace = core.config().workspace_root.canonicalize().unwrap();
-        let original = core.store.create_session_in("inbound fixture", "exmachina", Some(workspace.display().to_string())).unwrap();
-        let dir = workspace.join(".exmachina/inbox/fixture").join(&original.id);
+        let original = core
+            .store
+            .create_session_in(
+                "inbound fixture",
+                "exmachina",
+                Some(workspace.display().to_string()),
+            )
+            .unwrap();
+        let dir = workspace
+            .join(".exmachina/inbox/fixture")
+            .join(&original.id);
         std::fs::create_dir_all(&dir).unwrap();
         let img = dir.join("shot.png");
         std::fs::write(&img, &png).unwrap();
@@ -56,7 +65,9 @@ mod inbound_media_tests {
         );
         assert!(rels[0].path.contains("shot.png"), "{}", rels[0].path);
         assert_eq!(rels[1].name, "report.txt");
-        assert!(rels.iter().all(|item| item.source_session.as_deref() == Some(original.id.as_str())));
+        assert!(rels
+            .iter()
+            .all(|item| item.source_session.as_deref() == Some(original.id.as_str())));
     }
 
     /// 失败回退：文件缺失 → 注入失败说明而非 panic/丢弃
@@ -103,9 +114,19 @@ mod inbound_media_tests {
         };
         // 旁听媒体已入窗（napcat 闸门前的预下载：既入窗又随 ctx.media 携带）
         let workspace = core.config().workspace_root.canonicalize().unwrap();
-        let original = core.store.create_session_in("ambient fixture", "exmachina", Some(workspace.display().to_string())).unwrap();
-        core.bind_flow_session(&ch.id, "996979629", &original.id).unwrap();
-        let img_dir = workspace.join(".exmachina/inbox/napcat-t").join(&original.id);
+        let original = core
+            .store
+            .create_session_in(
+                "ambient fixture",
+                "exmachina",
+                Some(workspace.display().to_string()),
+            )
+            .unwrap();
+        core.bind_flow_session(&ch.id, "996979629", &original.id)
+            .unwrap();
+        let img_dir = workspace
+            .join(".exmachina/inbox/napcat-t")
+            .join(&original.id);
         std::fs::create_dir_all(&img_dir).unwrap();
         let img = img_dir.join("pic.png");
         let png = include_bytes!("../../../../webui/public/icon-192.png");
@@ -225,8 +246,16 @@ mod dedup_tests {
 
     fn destination(core: &exm_core::Core, channel: &Channel) -> InboundMediaDestination {
         let workspace = core.config().workspace_root.canonicalize().unwrap();
-        let original = core.store.create_session_in("dedup fixture", "exmachina", Some(workspace.display().to_string())).unwrap();
-        core.bind_flow_session(&channel.id, "fixture-chat", &original.id).unwrap();
+        let original = core
+            .store
+            .create_session_in(
+                "dedup fixture",
+                "exmachina",
+                Some(workspace.display().to_string()),
+            )
+            .unwrap();
+        core.bind_flow_session(&channel.id, "fixture-chat", &original.id)
+            .unwrap();
         freeze_inbound_media(core, channel, "fixture-chat").unwrap()
     }
 
@@ -291,37 +320,110 @@ mod dedup_tests {
 
     #[tokio::test]
     async fn 暂存绑定原私域项目与会话_换流不改绑_同项目其他会话不能注入() {
-        let core = test_core(); let ch = ch();
+        let core = test_core();
+        let ch = ch();
         let global = core.config().workspace_root.canonicalize().unwrap();
-        let private = global.join("private-project"); std::fs::create_dir(&private).unwrap();
-        let original = core.store.create_session_in("private original", "exmachina", Some(private.display().to_string())).unwrap();
-        core.bind_flow_session(&ch.id, "private-chat", &original.id).unwrap();
+        let private = global.join("private-project");
+        std::fs::create_dir(&private).unwrap();
+        let original = core
+            .store
+            .create_session_in(
+                "private original",
+                "exmachina",
+                Some(private.display().to_string()),
+            )
+            .unwrap();
+        core.bind_flow_session(&ch.id, "private-chat", &original.id)
+            .unwrap();
         let destination = freeze_inbound_media(&core, &ch, "private-chat").unwrap();
         let png = include_bytes!("../../../../webui/public/icon-192.png").to_vec();
-        let saved = save_inbound_media(&core, Some(&destination), "inbound.png", png.clone()).await.unwrap();
-        assert!(std::path::Path::new(&saved).starts_with(private.join(".exmachina/inbox").join(&ch.id).join(&original.id)));
-        assert!(!global.join(".exmachina/inbox").exists(), "不得从全局根落盘再复制");
-        assert!(core.prepare_inbound_media(&original.id, std::path::Path::new(&saved), "image").is_ok());
-        let other = core.store.create_session_in("other original", "exmachina", Some(private.display().to_string())).unwrap();
-        assert!(core.prepare_inbound_media(&other.id, std::path::Path::new(&saved), "image").is_err());
-        core.bind_flow_session(&ch.id, "private-chat", &other.id).unwrap();
-        assert!(save_inbound_media(&core, Some(&destination), "late.png", png).await.is_none());
-        let legacy = core.store.create_session("legacy without project", "exmachina").unwrap();
-        core.bind_flow_session(&ch.id, "legacy-chat", &legacy.id).unwrap();
+        let saved = save_inbound_media(&core, Some(&destination), "inbound.png", png.clone())
+            .await
+            .unwrap();
+        assert!(std::path::Path::new(&saved).starts_with(
+            private
+                .join(".exmachina/inbox")
+                .join(&ch.id)
+                .join(&original.id)
+        ));
+        assert!(
+            !global.join(".exmachina/inbox").exists(),
+            "不得从全局根落盘再复制"
+        );
+        assert!(core
+            .prepare_inbound_media(&original.id, std::path::Path::new(&saved), "image")
+            .is_ok());
+        let other = core
+            .store
+            .create_session_in(
+                "other original",
+                "exmachina",
+                Some(private.display().to_string()),
+            )
+            .unwrap();
+        assert!(core
+            .prepare_inbound_media(&other.id, std::path::Path::new(&saved), "image")
+            .is_err());
+        core.bind_flow_session(&ch.id, "private-chat", &other.id)
+            .unwrap();
+        assert!(
+            save_inbound_media(&core, Some(&destination), "late.png", png)
+                .await
+                .is_none()
+        );
+        let legacy = core
+            .store
+            .create_session("legacy without project", "exmachina")
+            .unwrap();
+        core.bind_flow_session(&ch.id, "legacy-chat", &legacy.id)
+            .unwrap();
         let legacy_input = freeze_inbound_media(&core, &ch, "legacy-chat").unwrap();
-        assert!(begin_inbound_download(&core, Some(&legacy_input)).is_none(), "只冻结文本身份，缺项目不能下载");
-        assert!(save_inbound_media(&core, Some(&legacy_input), "legacy.txt", b"no-project".to_vec()).await.is_none());
-        assert!(core.store.get_session(&legacy.id).unwrap().unwrap().workspace.is_none());
+        assert!(
+            begin_inbound_download(&core, Some(&legacy_input)).is_none(),
+            "只冻结文本身份，缺项目不能下载"
+        );
+        assert!(save_inbound_media(
+            &core,
+            Some(&legacy_input),
+            "legacy.txt",
+            b"no-project".to_vec()
+        )
+        .await
+        .is_none());
+        assert!(core
+            .store
+            .get_session(&legacy.id)
+            .unwrap()
+            .unwrap()
+            .workspace
+            .is_none());
     }
 
     #[tokio::test]
     async fn 入站批次最多十六项且拒绝无冻结目标_不以新调用重置原批次() {
-        let core = test_core(); let channel = ch(); let destination = destination(&core, &channel);
-        assert!(save_inbound_media(&core, None, "not-saved.txt", b"local".to_vec()).await.is_none());
+        let core = test_core();
+        let channel = ch();
+        let destination = destination(&core, &channel);
+        assert!(
+            save_inbound_media(&core, None, "not-saved.txt", b"local".to_vec())
+                .await
+                .is_none()
+        );
         for index in 0..16 {
-            assert!(save_inbound_media(&core, Some(&destination), "file.txt", format!("item-{index}").into_bytes()).await.is_some());
+            assert!(save_inbound_media(
+                &core,
+                Some(&destination),
+                "file.txt",
+                format!("item-{index}").into_bytes()
+            )
+            .await
+            .is_some());
         }
-        assert!(save_inbound_media(&core, Some(&destination), "extra.txt", b"extra".to_vec()).await.is_none());
+        assert!(
+            save_inbound_media(&core, Some(&destination), "extra.txt", b"extra".to_vec())
+                .await
+                .is_none()
+        );
     }
 
     /// 纯媒体占位在去重后清单上计算：去重剩 1 条仍按 image 生成占位

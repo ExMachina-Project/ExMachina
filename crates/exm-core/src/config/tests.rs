@@ -23,7 +23,8 @@ mod config_tests {
         assert!(cfg.nexus.devices.is_empty(), "新工作区不应自动登记设备");
         for action in ["device.audio.play", "device.camera.capture"] {
             assert!(
-                !crate::types::ToolName::full_set().contains(&crate::types::ToolName::parse(action).unwrap()),
+                !crate::types::ToolName::full_set()
+                    .contains(&crate::types::ToolName::parse(action).unwrap()),
                 "默认工具白名单不应授权设备动作：{action}"
             );
         }

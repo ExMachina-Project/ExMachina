@@ -95,7 +95,9 @@ impl ToolGateway {
                         "原组已经重建或更改类型"
                     );
                 }
-                let current = router.registry.session_agent(&group, &def.identifier)
+                let current = router
+                    .registry
+                    .session_agent(&group, &def.identifier)
                     .context("子代理原调用者已不存在")?;
                 anyhow::ensure!(
                     current.link_mode == LinkMode::Subagent

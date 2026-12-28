@@ -724,15 +724,21 @@ impl CapabilitySnapshot {
         Self::from_declaration(binding_evidence_key(binding)?, descriptor)
     }
 
-    pub(super) fn from_adapter_binding(binding: &super::identity::RegistrationBinding,
-        descriptor: CapabilityDescriptor, generation: String) -> Result<Self> {
+    pub(super) fn from_adapter_binding(
+        binding: &super::identity::RegistrationBinding,
+        descriptor: CapabilityDescriptor,
+        generation: String,
+    ) -> Result<Self> {
         validate_ref(&generation, "adapter observation generation")?;
         let mut snapshot = Self::from_binding(binding, descriptor)?;
         snapshot.scope.adapter_generation = Some(generation);
         Ok(snapshot)
     }
 
-    pub(crate) fn matches_binding(&self, binding: &super::identity::RegistrationBinding) -> Result<bool> {
+    pub(crate) fn matches_binding(
+        &self,
+        binding: &super::identity::RegistrationBinding,
+    ) -> Result<bool> {
         Ok(self.scope.binding_key == binding_evidence_key(binding)?)
     }
 
@@ -849,30 +855,58 @@ impl CapabilitySnapshot {
             .is_some_and(|e| e.is_current(&self.scope, now_ms))
     }
     /// 内部账本留存当前宿主保证的非秘密证据引用，不把声明或过期证据当成证明。
-    pub(super) fn verified_guarantee_reference(&self, guarantee: CapabilityGuarantee, now_ms: u64) -> Option<&str> {
-        self.guarantees.get(&guarantee).filter(|evidence| evidence.is_current(&self.scope, now_ms))
+    pub(super) fn verified_guarantee_reference(
+        &self,
+        guarantee: CapabilityGuarantee,
+        now_ms: u64,
+    ) -> Option<&str> {
+        self.guarantees
+            .get(&guarantee)
+            .filter(|evidence| evidence.is_current(&self.scope, now_ms))
             .map(|evidence| evidence.reference.as_str())
     }
-    pub(super) fn verified_guarantee_expires_at_ms(&self, guarantee: CapabilityGuarantee, now_ms: u64) -> Option<u64> {
-        self.guarantees.get(&guarantee).filter(|evidence| evidence.is_current(&self.scope, now_ms))
+    pub(super) fn verified_guarantee_expires_at_ms(
+        &self,
+        guarantee: CapabilityGuarantee,
+        now_ms: u64,
+    ) -> Option<u64> {
+        self.guarantees
+            .get(&guarantee)
+            .filter(|evidence| evidence.is_current(&self.scope, now_ms))
             .map(|evidence| evidence.expires_at_ms)
     }
 
     /// 当前准入实际依赖的宿主证据窗口；等待锁、解码和必需审计不能延长这些证据。
     /// 不刷新快照或产生授权，调用者仍须通过 check_admission 和真实来源 owner。
-    pub(super) fn admission_expires_at_ms(&self, request: &CapabilityAdmissionRequest<'_>, now_ms: u64) -> Result<u64> {
+    pub(super) fn admission_expires_at_ms(
+        &self,
+        request: &CapabilityAdmissionRequest<'_>,
+        now_ms: u64,
+    ) -> Result<u64> {
         let mut expires_at_ms = u64::MAX;
         for evidence in [&self.detection, &self.verification] {
-            let evidence = evidence.as_ref().filter(|evidence| evidence.is_current(&self.scope, now_ms))
+            let evidence = evidence
+                .as_ref()
+                .filter(|evidence| evidence.is_current(&self.scope, now_ms))
                 .context("当前准入缺少有效宿主证据")?;
             expires_at_ms = expires_at_ms.min(evidence.expires_at_ms);
         }
-        if let Some(evidence) = self.effects_verification.as_ref().filter(|evidence| evidence.is_current(&self.scope, now_ms)) {
+        if let Some(evidence) = self
+            .effects_verification
+            .as_ref()
+            .filter(|evidence| evidence.is_current(&self.scope, now_ms))
+        {
             expires_at_ms = expires_at_ms.min(evidence.expires_at_ms);
         }
-        for guarantee in request.required_guarantees.iter().chain(request.role.required_guarantees()) {
-            expires_at_ms = expires_at_ms.min(self.verified_guarantee_expires_at_ms(*guarantee, now_ms)
-                .context("当前准入所需的独立保证已失效")?);
+        for guarantee in request
+            .required_guarantees
+            .iter()
+            .chain(request.role.required_guarantees())
+        {
+            expires_at_ms = expires_at_ms.min(
+                self.verified_guarantee_expires_at_ms(*guarantee, now_ms)
+                    .context("当前准入所需的独立保证已失效")?,
+            );
         }
         Ok(expires_at_ms)
     }
@@ -1037,7 +1071,10 @@ impl CapabilitySnapshot {
 fn binding_evidence_key(binding: &super::identity::RegistrationBinding) -> Result<String> {
     use sha2::{Digest, Sha256};
     // 仅非秘密身份的完整指纹；不包含参数、凭据或 grant，不是授权票据。
-    Ok(format!("binding:{:x}", Sha256::digest(serde_json::to_vec(binding)?)))
+    Ok(format!(
+        "binding:{:x}",
+        Sha256::digest(serde_json::to_vec(binding)?)
+    ))
 }
 
 /// 来自宿主操作服务的预检请求，不是可反序列化的外部执行请求。
@@ -1664,36 +1701,99 @@ mod tests {
 
     #[test]
     fn 同步完成声明和普通验证不能替代独立保证且旧清单缺省不获得保证() {
-        let mut declaration = descriptor(); declaration.support.synchronous_completion = true;
-        let mut snapshot = CapabilitySnapshot::from_declaration("sync-binding".into(), declaration.clone()).unwrap();
+        let mut declaration = descriptor();
+        declaration.support.synchronous_completion = true;
+        let mut snapshot =
+            CapabilitySnapshot::from_declaration("sync-binding".into(), declaration.clone())
+                .unwrap();
         make_ready(&mut snapshot);
-        assert!(snapshot.verified_guarantee_reference(CapabilityGuarantee::SynchronousCompletion, NOW).is_none());
-        snapshot.record_guarantee(CapabilityGuarantee::SynchronousCompletion,
-            evidence(&snapshot, "sync-completion-proof", CapabilityEvidenceClaim::Guarantee(CapabilityGuarantee::SynchronousCompletion)), NOW).unwrap();
-        assert_eq!(snapshot.verified_guarantee_reference(CapabilityGuarantee::SynchronousCompletion, NOW), Some("sync-completion-proof"));
-        assert!(snapshot.verified_guarantee_reference(CapabilityGuarantee::SynchronousCompletion, EXPIRES).is_none());
-        let mut legacy = serde_json::to_value(declaration).unwrap(); legacy["support"].as_object_mut().unwrap().remove("synchronousCompletion");
-        let legacy: CapabilityDescriptor = serde_json::from_value(legacy).unwrap(); assert!(!legacy.support.synchronous_completion);
+        assert!(snapshot
+            .verified_guarantee_reference(CapabilityGuarantee::SynchronousCompletion, NOW)
+            .is_none());
+        snapshot
+            .record_guarantee(
+                CapabilityGuarantee::SynchronousCompletion,
+                evidence(
+                    &snapshot,
+                    "sync-completion-proof",
+                    CapabilityEvidenceClaim::Guarantee(CapabilityGuarantee::SynchronousCompletion),
+                ),
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(
+            snapshot.verified_guarantee_reference(CapabilityGuarantee::SynchronousCompletion, NOW),
+            Some("sync-completion-proof")
+        );
+        assert!(snapshot
+            .verified_guarantee_reference(CapabilityGuarantee::SynchronousCompletion, EXPIRES)
+            .is_none());
+        let mut legacy = serde_json::to_value(declaration).unwrap();
+        legacy["support"]
+            .as_object_mut()
+            .unwrap()
+            .remove("synchronousCompletion");
+        let legacy: CapabilityDescriptor = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.support.synchronous_completion);
     }
 
     #[test]
     fn 本次准入期限只取当前实际依赖的有效证据和必需保证() {
-        let mut declaration = descriptor(); declaration.support.synchronous_completion = true;
-        let mut snapshot = CapabilitySnapshot::from_declaration("window-binding".into(), declaration).unwrap();
+        let mut declaration = descriptor();
+        declaration.support.synchronous_completion = true;
+        let mut snapshot =
+            CapabilitySnapshot::from_declaration("window-binding".into(), declaration).unwrap();
         make_ready(&mut snapshot);
-        snapshot.record_guarantee(CapabilityGuarantee::SynchronousCompletion,
-            HostCapabilityEvidence::new(snapshot.evidence_scope(), "short-completion-proof".into(), EvidenceOrigin::IsolatedFixture,
-                CapabilityEvidenceClaim::Guarantee(CapabilityGuarantee::SynchronousCompletion), NOW, NOW + 10).unwrap(), NOW).unwrap();
+        snapshot
+            .record_guarantee(
+                CapabilityGuarantee::SynchronousCompletion,
+                HostCapabilityEvidence::new(
+                    snapshot.evidence_scope(),
+                    "short-completion-proof".into(),
+                    EvidenceOrigin::IsolatedFixture,
+                    CapabilityEvidenceClaim::Guarantee(CapabilityGuarantee::SynchronousCompletion),
+                    NOW,
+                    NOW + 10,
+                )
+                .unwrap(),
+                NOW,
+            )
+            .unwrap();
         let input = json!({ "document": "doc-a" });
-        let destination = snapshot.descriptor().data_destinations.first().unwrap().clone();
-        let required = BTreeSet::from([CapabilityGuarantee::SynchronousCompletion]); let optional = BTreeSet::new();
-        let request = CapabilityAdmissionRequest { caller_scope: "window-caller", role: CapabilityRole::ToolProvider,
-            destination: &destination, input: &input, limits: CapabilityLimits::default(), required_guarantees: &required };
-        assert_eq!(snapshot.admission_expires_at_ms(&request, NOW).unwrap(), NOW + 10);
-        assert!(snapshot.admission_expires_at_ms(&request, NOW + 10).is_err());
-        let request = CapabilityAdmissionRequest { required_guarantees: &optional, ..request };
-        assert_eq!(snapshot.admission_expires_at_ms(&request, NOW + 10).unwrap(), EXPIRES,
-            "未用于本次准入的过期可选保证不恢复为有效保证，也不替代其他证据");
+        let destination = snapshot
+            .descriptor()
+            .data_destinations
+            .first()
+            .unwrap()
+            .clone();
+        let required = BTreeSet::from([CapabilityGuarantee::SynchronousCompletion]);
+        let optional = BTreeSet::new();
+        let request = CapabilityAdmissionRequest {
+            caller_scope: "window-caller",
+            role: CapabilityRole::ToolProvider,
+            destination: &destination,
+            input: &input,
+            limits: CapabilityLimits::default(),
+            required_guarantees: &required,
+        };
+        assert_eq!(
+            snapshot.admission_expires_at_ms(&request, NOW).unwrap(),
+            NOW + 10
+        );
+        assert!(snapshot
+            .admission_expires_at_ms(&request, NOW + 10)
+            .is_err());
+        let request = CapabilityAdmissionRequest {
+            required_guarantees: &optional,
+            ..request
+        };
+        assert_eq!(
+            snapshot
+                .admission_expires_at_ms(&request, NOW + 10)
+                .unwrap(),
+            EXPIRES,
+            "未用于本次准入的过期可选保证不恢复为有效保证，也不替代其他证据"
+        );
         assert!(snapshot.admission_expires_at_ms(&request, EXPIRES).is_err());
     }
 

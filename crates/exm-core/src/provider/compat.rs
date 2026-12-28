@@ -218,7 +218,9 @@ impl OpenAiCompatibleProvider {
         request: reqwest::RequestBuilder,
         context: &str,
     ) -> anyhow::Result<reqwest::Response> {
-        if let Some(policy) = bounded::current_single_attempt() { return policy.send(request).await; }
+        if let Some(policy) = bounded::current_single_attempt() {
+            return policy.send(request).await;
+        }
         // Clone once so a retry cannot change the key, model, protocol, identity or body.
         // Only connection establishment failures qualify: a timeout/transmission error
         // after sending may mean the upstream already processed the POST. Never replay it.
@@ -500,7 +502,8 @@ impl OpenAiCompatibleProvider {
                     let limit = req.max_tokens.unwrap_or(desired + 1024);
                     let budget = desired.min(limit.saturating_sub(1024));
                     if budget >= 1024 {
-                        base["thinking"] = serde_json::json!({ "type": "enabled", "budget_tokens": budget });
+                        base["thinking"] =
+                            serde_json::json!({ "type": "enabled", "budget_tokens": budget });
                     }
                     base["max_tokens"] = serde_json::json!(limit);
                 }
@@ -511,9 +514,12 @@ impl OpenAiCompatibleProvider {
                         "high" => 24576,
                         _ => 8192,
                     };
-                    let budget = req.max_tokens.map_or(desired, |limit| desired.min(limit.saturating_sub(1024)));
+                    let budget = req
+                        .max_tokens
+                        .map_or(desired, |limit| desired.min(limit.saturating_sub(1024)));
                     if budget > 0 {
-                        base["generationConfig"]["thinkingConfig"] = serde_json::json!({ "thinkingBudget": budget });
+                        base["generationConfig"]["thinkingConfig"] =
+                            serde_json::json!({ "thinkingBudget": budget });
                     }
                 }
                 _ => {
@@ -1118,8 +1124,11 @@ impl LlmProvider for OpenAiCompatibleProvider {
             .await?;
             let status = resp.status().as_u16();
             if !(200..300).contains(&status) {
-                let text = if single { String::from_utf8_lossy(&bounded::read_chat_bytes(resp).await?).into_owned() }
-                    else { resp.text().await.unwrap_or_default() };
+                let text = if single {
+                    String::from_utf8_lossy(&bounded::read_chat_bytes(resp).await?).into_owned()
+                } else {
+                    resp.text().await.unwrap_or_default()
+                };
                 if Self::is_client_rejection(&text) {
                     anyhow::bail!("{}", Self::rejected_request_summary(status, &text));
                 }
@@ -1170,8 +1179,11 @@ impl LlmProvider for OpenAiCompatibleProvider {
                     ok = Some(r);
                     break;
                 }
-                let text = if single { String::from_utf8_lossy(&bounded::read_chat_bytes(r).await?).into_owned() }
-                    else { r.text().await.unwrap_or_default() };
+                let text = if single {
+                    String::from_utf8_lossy(&bounded::read_chat_bytes(r).await?).into_owned()
+                } else {
+                    r.text().await.unwrap_or_default()
+                };
                 if Self::is_client_rejection(&text) {
                     anyhow::bail!("{}", Self::rejected_request_summary(status, &text));
                 }
@@ -1229,7 +1241,8 @@ impl OpenAiCompatibleProvider {
         let mut response_stream = responses::ResponsesStream::default();
         let mut sse = SseLineDecoder::new();
         let mut done = false;
-        let single = bounded::current_single_attempt(); let mut received = 0usize;
+        let single = bounded::current_single_attempt();
+        let mut received = 0usize;
         let mut stream = resp.bytes_stream();
         while !done {
             let Some(chunk) = stream.next().await else {
@@ -1239,8 +1252,11 @@ impl OpenAiCompatibleProvider {
                 chunk.map_err(|error| Self::transport_error("LLM 流式响应读取失败", error))?;
             if let Some(policy) = &single {
                 received = received.saturating_add(bytes.len());
-                anyhow::ensure!(received <= policy.max_response_bytes && tokio::time::Instant::now() < policy.deadline,
-                    "单次模型流响应超过字节或总时间硬上限");
+                anyhow::ensure!(
+                    received <= policy.max_response_bytes
+                        && tokio::time::Instant::now() < policy.deadline,
+                    "单次模型流响应超过字节或总时间硬上限"
+                );
             }
             for line in sse.feed(&bytes) {
                 if !line.starts_with("data:") {

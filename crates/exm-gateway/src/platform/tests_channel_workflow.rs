@@ -87,7 +87,11 @@ mod channel_workflow_tests {
         let title = format!("channel:{}:{}", ch.id, key);
         let s = core
             .store
-            .create_session_in(&title, "default", Some(core.config().workspace_root.to_string_lossy().into_owned()))
+            .create_session_in(
+                &title,
+                "default",
+                Some(core.config().workspace_root.to_string_lossy().into_owned()),
+            )
             .expect("建立流会话失败");
         let _ = core.bind_flow_session(&ch.id, key, &s.id);
         s.id
@@ -905,7 +909,8 @@ mod channel_workflow_tests {
         ) -> exm_core::learning_candidates::LearningCandidate {
             use exm_core::learning_candidates::{CandidateDraft, CandidateEvidenceKind};
             let session = c.store.get_session(source_session).unwrap().unwrap();
-            let ws = std::path::PathBuf::from(session.workspace.as_deref().expect("学习夹具须冻结项目"));
+            let ws =
+                std::path::PathBuf::from(session.workspace.as_deref().expect("学习夹具须冻结项目"));
             let artifact = format!("learning-artifact-{}.md", uuid::Uuid::new_v4());
             std::fs::write(ws.join(&artifact), "artifact").unwrap();
             exm_core::round_trace::begin(&session.id);
@@ -944,7 +949,10 @@ mod channel_workflow_tests {
             let mut all = core.store.list_learning_candidates();
             let row = all.iter_mut().find(|c| c.id == id).expect("候选应在账本里");
             row.content = "部署时用 API_KEY=sk-abcdefghijklmnopqr 直连".into();
-            assert!(core.store.update_learning_candidate(row).is_err(), "候选正文在提交后不可改写");
+            assert!(
+                core.store.update_learning_candidate(row).is_err(),
+                "候选正文在提交后不可改写"
+            );
         }
 
         #[tokio::test]
@@ -983,7 +991,9 @@ mod channel_workflow_tests {
                 id: "learn-seed".into(),
                 name: "发布流程".into(),
                 instructions: "初版：发布前手工确认".into(),
-                visibility: Some(exm_core::types::SkillVisibility::Scoped(cand.source_binding.clone().unwrap())),
+                visibility: Some(exm_core::types::SkillVisibility::Scoped(
+                    cand.source_binding.clone().unwrap(),
+                )),
                 ..Default::default()
             };
             core.skill_write_versioned(&pre).unwrap();
@@ -1051,7 +1061,13 @@ mod channel_workflow_tests {
 
             // 批准 ≠ 生效：候选多行来源无法作为技能元数据 → 转正失败，回执必须如实说失败，
             // 不得渲染成「已写入」（否则用户以为共享技能/记忆已更新）
-            let leaky = submit_real_ch(&core, &source, "元数据边界验证", &["元数据"], "原任务第一行\n原任务第二行");
+            let leaky = submit_real_ch(
+                &core,
+                &source,
+                "元数据边界验证",
+                &["元数据"],
+                "原任务第一行\n原任务第二行",
+            );
             tamper_to_sensitive(&core, &leaky.id);
             let r = deny_of(
                 admit(

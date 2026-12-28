@@ -48,7 +48,10 @@ impl CompletedSnapshot {
     }
 
     pub(crate) fn inherited(&self, branch: &str) -> Self {
-        Self { inherited_by: Some(branch.to_owned()), ..self.clone() }
+        Self {
+            inherited_by: Some(branch.to_owned()),
+            ..self.clone()
+        }
     }
 }
 
@@ -196,15 +199,22 @@ impl CompletionHistory {
 
     /// 仅筛选已经通过输入、最终答复和快照核对的条目。游标不产生新的完成证据。
     pub(crate) fn inherited_prefix(&self, branch: &str, end: usize) -> Vec<CompletedSnapshot> {
-        self.completed.iter().filter_map(|cursor| cursor.completed.as_ref())
+        self.completed
+            .iter()
+            .filter_map(|cursor| cursor.completed.as_ref())
             .take_while(|position| position.message_count <= end)
-            .map(|position| position.inherited(branch)).collect()
+            .map(|position| position.inherited(branch))
+            .collect()
     }
 
     /// 只在一份已核验的完整答复之后切分，不把本轮输入、工具交互或未完成的问答切成两段。
     pub(crate) fn completed_boundary(&self, limit: usize) -> Option<usize> {
-        self.completed.iter().rev().filter_map(|cursor| cursor.completed.as_ref())
-            .map(|position| position.message_count).find(|&count| count <= limit)
+        self.completed
+            .iter()
+            .rev()
+            .filter_map(|cursor| cursor.completed.as_ref())
+            .map(|position| position.message_count)
+            .find(|&count| count <= limit)
     }
 
     /// 只供已核验耐久周期owner恢复位置；本函数本身不证明该位置曾经发布。

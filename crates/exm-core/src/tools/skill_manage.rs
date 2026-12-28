@@ -318,10 +318,15 @@ mod candidate_gate_tests {
     // Read-only evidence and durable admission have different prerequisites.
     // Check both so a platform refusal cannot make an invalid receipt test pass.
     fn verified(r: &Rig, kind: &str, reference: &str) -> bool {
-        let evidence = parse_evidence(&serde_json::json!({ "evidence": [{ "kind": kind, "reference": reference }] }));
+        let evidence = parse_evidence(
+            &serde_json::json!({ "evidence": [{ "kind": kind, "reference": reference }] }),
+        );
         assert_eq!(evidence.len(), 1);
         let rows = crate::learning_candidates::verify_evidence(
-            &r.store, &r.session, Some(&r._dir.join("ws")), &evidence,
+            &r.store,
+            &r.session,
+            Some(&r._dir.join("ws")),
+            &evidence,
         );
         assert_eq!(rows.len(), 1);
         rows[0].verification == "verified"
@@ -331,8 +336,19 @@ mod candidate_gate_tests {
     fn assert_missing_source_backend(r: &Rig, out: &ToolResult) {
         let source = r.store.get_session(&r.session).unwrap().unwrap();
         let error = r.store.session_source_generation(&source).unwrap_err();
-        assert!(error.to_string().contains("session_source_unsupported"), "{error:#}");
-        assert!(!out.ok && out.error.as_deref().is_some_and(|e| e.contains("来源范围无法冻结")), "{:?}", out.error);
+        assert!(
+            error.to_string().contains("session_source_unsupported"),
+            "{error:#}"
+        );
+        assert!(
+            !out.ok
+                && out
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("来源范围无法冻结")),
+            "{:?}",
+            out.error
+        );
         assert!(r.store.try_list_learning_candidates().unwrap().is_empty());
         assert_eq!(skills_on_disk(r), 0);
     }
@@ -346,12 +362,28 @@ mod candidate_gate_tests {
     #[tokio::test]
     async fn 模型直写_无证据被拒且技能目录不变() {
         let r = rig("no-ev").await;
-        let (validation, _) = crate::learning_candidates::validate_candidate(&r.store, Some(&r._dir.join("ws")),
+        let (validation, _) = crate::learning_candidates::validate_candidate(
+            &r.store,
+            Some(&r._dir.join("ws")),
             &crate::learning_candidates::CandidateDraft {
-                target: "skill", target_id: Some("deploy-x"), title: "部署", content: "直接把密钥写进脚本",
-                scope: "group", triggers: &["部署".into()], source_session: &r.session, source_goal: "s", evidence: &[],
-            });
-        assert!(!validation.ok && validation.reasons.iter().any(|reason| reason.contains("真实证据")));
+                target: "skill",
+                target_id: Some("deploy-x"),
+                title: "部署",
+                content: "直接把密钥写进脚本",
+                scope: "group",
+                triggers: &["部署".into()],
+                source_session: &r.session,
+                source_goal: "s",
+                evidence: &[],
+            },
+        );
+        assert!(
+            !validation.ok
+                && validation
+                    .reasons
+                    .iter()
+                    .any(|reason| reason.contains("真实证据"))
+        );
         let out = r
             .tools
             .execute_named(
@@ -430,7 +462,10 @@ mod candidate_gate_tests {
     async fn 真实回执_仅在来源可冻结时进入候选且不直写() {
         let r = rig("ok").await;
         assert!(verified(&r, "tool_receipt", "ok-call"));
-        assert!(!verified(&r, "test_result", "ok-call"), "只有工具受理，没有原作业完成凭据");
+        assert!(
+            !verified(&r, "test_result", "ok-call"),
+            "只有工具受理，没有原作业完成凭据"
+        );
         let out = r
             .tools
             .execute_named(
@@ -452,18 +487,21 @@ mod candidate_gate_tests {
         assert_missing_source_backend(&r, &out);
         #[cfg(unix)]
         {
-        assert!(out.ok, "真实回执应进入候选：{:?}", out.error);
-        let v: serde_json::Value = serde_json::from_str(&out.output).unwrap();
-        assert_eq!(v["status"], "pending", "提交后是候选态，不是已生效技能");
-        let cand_id = v["candidateId"].as_str().unwrap().to_string();
-        assert_eq!(skills_on_disk(&r), 0, "候选阶段不得写入技能目录");
-        let cands = crate::learning_candidates::CandidateBook::new(&r.store).list(None);
-        let c = cands.iter().find(|c| c.id == cand_id).expect("候选应入账");
-        assert_eq!(c.status, "pending");
-        assert_eq!(c.source_session, r.session, "候选须归属来源会话");
-        assert_eq!(c.evidence.len(), 2);
-        assert_eq!(c.evidence[0].verification, "verified");
-        assert_eq!(c.evidence[1].verification, "unverified", "不能把受理回执当作测试退出证明");
+            assert!(out.ok, "真实回执应进入候选：{:?}", out.error);
+            let v: serde_json::Value = serde_json::from_str(&out.output).unwrap();
+            assert_eq!(v["status"], "pending", "提交后是候选态，不是已生效技能");
+            let cand_id = v["candidateId"].as_str().unwrap().to_string();
+            assert_eq!(skills_on_disk(&r), 0, "候选阶段不得写入技能目录");
+            let cands = crate::learning_candidates::CandidateBook::new(&r.store).list(None);
+            let c = cands.iter().find(|c| c.id == cand_id).expect("候选应入账");
+            assert_eq!(c.status, "pending");
+            assert_eq!(c.source_session, r.session, "候选须归属来源会话");
+            assert_eq!(c.evidence.len(), 2);
+            assert_eq!(c.evidence[0].verification, "verified");
+            assert_eq!(
+                c.evidence[1].verification, "unverified",
+                "不能把受理回执当作测试退出证明"
+            );
         }
         crate::round_trace::end(&r.session);
     }

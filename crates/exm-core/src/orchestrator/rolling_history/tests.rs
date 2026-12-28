@@ -75,8 +75,16 @@ impl LlmProvider for Script {
         };
         Ok(ChatResponse {
             content,
-            prompt_tokens: if matches!(self.reply, Reply::Metered) { 17 } else { 0 },
-            completion_tokens: if matches!(self.reply, Reply::Metered) { 9 } else { 0 },
+            prompt_tokens: if matches!(self.reply, Reply::Metered) {
+                17
+            } else {
+                0
+            },
+            completion_tokens: if matches!(self.reply, Reply::Metered) {
+                9
+            } else {
+                0
+            },
             ..Default::default()
         })
     }
@@ -123,7 +131,11 @@ impl Rig {
     }
 
     fn with_pool(
-        reply: Reply, count: usize, dynamic: bool, model: Option<ModelEntry>, old_chars: usize,
+        reply: Reply,
+        count: usize,
+        dynamic: bool,
+        model: Option<ModelEntry>,
+        old_chars: usize,
         configure: impl FnOnce(&mut ModelPool, &Arc<Script>),
     ) -> Self {
         let base = if cfg!(unix) {
@@ -288,12 +300,18 @@ mod candidate_tests;
 #[tokio::test]
 async fn explicit_context_keeps_every_uncovered_message_until_business_threshold() {
     for route in [Route::Single, Route::Directed, Route::Planning] {
-        let rig = Rig::with_model(Reply::UnknownAndStop, 52, false, Some(ModelEntry {
-            model: "fixed".into(),
-            context_window: 100_000,
-            compaction_trigger: Some(CompactionTrigger::Context { ratio: 0.5 }),
-            ..Default::default()
-        }), 360);
+        let rig = Rig::with_model(
+            Reply::UnknownAndStop,
+            52,
+            false,
+            Some(ModelEntry {
+                model: "fixed".into(),
+                context_window: 100_000,
+                compaction_trigger: Some(CompactionTrigger::Context { ratio: 0.5 }),
+                ..Default::default()
+            }),
+            360,
+        );
         rig.run(route).await.unwrap();
         rig.assert_history(4, 52, "OLD-SUMMARY");
         assert!(rig.script.summaries.lock().is_empty());
@@ -303,14 +321,24 @@ async fn explicit_context_keeps_every_uncovered_message_until_business_threshold
 #[tokio::test]
 async fn explicit_context_records_effective_threshold_and_only_published_rows() {
     for route in [Route::Single, Route::Directed, Route::Planning] {
-        let rig = Rig::with_model(Reply::Summary, 36, false, Some(ModelEntry {
-            model: "fixed".into(),
-            context_window: 10_000,
-            compaction_trigger: Some(CompactionTrigger::Context { ratio: 0.5 }),
-            ..Default::default()
-        }), 16_000);
+        let rig = Rig::with_model(
+            Reply::Summary,
+            36,
+            false,
+            Some(ModelEntry {
+                model: "fixed".into(),
+                context_window: 10_000,
+                compaction_trigger: Some(CompactionTrigger::Context { ratio: 0.5 }),
+                ..Default::default()
+            }),
+            16_000,
+        );
         rig.run(route).await.unwrap();
-        let events = rig.orchestrator.store.list_events(&rig.script.session).unwrap();
+        let events = rig
+            .orchestrator
+            .store
+            .list_events(&rig.script.session)
+            .unwrap();
         let mut compact = events.iter().filter(|e| e["type"] == "context.compact");
         let event = &compact.next().unwrap()["payload"];
         assert!(compact.next().is_none());
@@ -324,7 +352,13 @@ async fn explicit_context_records_effective_threshold_and_only_published_rows() 
         assert_eq!(event["result"], "published");
         assert!(event["beforeTokens"].as_u64().unwrap() >= 4_000);
         assert!(event["afterTokens"].as_u64().unwrap() < 4_000);
-        for private in ["CURRENT-INPUT", "[fixture-", "OLD-SUMMARY", "NEW-SUMMARY", "长"] {
+        for private in [
+            "CURRENT-INPUT",
+            "[fixture-",
+            "OLD-SUMMARY",
+            "NEW-SUMMARY",
+            "长",
+        ] {
             assert!(!event.to_string().contains(private));
         }
         let split = 4 + event["compactedMessages"].as_u64().unwrap() as usize;
@@ -337,15 +371,26 @@ async fn explicit_context_records_effective_threshold_and_only_published_rows() 
 #[tokio::test]
 async fn explicit_turns_never_substitutes_row_count_for_missing_cycle() {
     for route in [Route::Single, Route::Directed, Route::Planning] {
-        let rig = Rig::with_model(Reply::UnknownAndStop, 52, false, Some(ModelEntry {
-            model: "fixed".into(),
-            context_window: 100_000,
-            compaction_trigger: Some(CompactionTrigger::Turns { every: 3 }),
-            ..Default::default()
-        }), 360);
+        let rig = Rig::with_model(
+            Reply::UnknownAndStop,
+            52,
+            false,
+            Some(ModelEntry {
+                model: "fixed".into(),
+                context_window: 100_000,
+                compaction_trigger: Some(CompactionTrigger::Turns { every: 3 }),
+                ..Default::default()
+            }),
+            360,
+        );
         let error = rig.run(route).await.unwrap_err();
-        assert!(matches!(error.downcast_ref::<crate::compaction::trigger::TriggerError>(),
-            Some(crate::compaction::trigger::TriggerError::ProgressUnverified)), "{error:#}");
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::compaction::trigger::TriggerError>(),
+                Some(crate::compaction::trigger::TriggerError::ProgressUnverified)
+            ),
+            "{error:#}"
+        );
         assert!(rig.script.summaries.lock().is_empty());
         assert!(rig.script.business.lock().is_empty());
     }
@@ -370,8 +415,16 @@ async fn larger_threshold_preserves_all_48_uncovered_rows_in_both_views() {
     let rig = Rig::new(Reply::UnknownAndStop, 52);
     let o = &rig.orchestrator;
     let def = o.registry.primary().unwrap();
-    let (_, target) = o.resolve_business_chain(&def, ModelPurpose::Chat, "fixture", &rig.script.session, None)
-        .await.unwrap();
+    let (_, target) = o
+        .resolve_business_chain(
+            &def,
+            ModelPurpose::Chat,
+            "fixture",
+            &rig.script.session,
+            None,
+        )
+        .await
+        .unwrap();
     for base in [CompactParams::direct(), CompactParams::default()] {
         let history = o
             .compact_for_agent(
@@ -512,31 +565,61 @@ async fn manual_summary_requires_scope_and_bills_one_incremental_publication() {
         (&allow[..], serde_json::json!({"sessionId":"other"})),
         (&allow[..], serde_json::json!({"path":"other"})),
     ] {
-        let result = o.tools.execute("fixture-primary", session, scope, ToolName::ContextCompact, &invalid).await;
+        let result = o
+            .tools
+            .execute(
+                "fixture-primary",
+                session,
+                scope,
+                ToolName::ContextCompact,
+                &invalid,
+            )
+            .await;
         assert!(!result.ok);
     }
     assert!(rig.script.summaries.lock().is_empty());
     for index in 0..2 {
-        let result = o.tools.execute_named_checked(
-            "fixture-primary", session, &allow, "context_compact", &args, Some(&format!("call-{index}")),
-        ).await.unwrap();
+        let result = o
+            .tools
+            .execute_named_checked(
+                "fixture-primary",
+                session,
+                &allow,
+                "context_compact",
+                &args,
+                Some(&format!("call-{index}")),
+            )
+            .await
+            .unwrap();
         assert!(result.ok, "{:?}", result.error);
-        assert!(result.output.contains(if index == 0 { "已压缩 4 条" } else { "无需压缩" }));
+        assert!(result.output.contains(if index == 0 {
+            "已压缩 4 条"
+        } else {
+            "无需压缩"
+        }));
     }
     let summaries = rig.script.summaries.lock();
     assert_eq!(summaries.len(), 1);
     assert!(summaries[0].contains("retain decisions"));
     assert!(summaries[0].contains("OLD-SUMMARY"));
     for i in 0..10 {
-        assert_eq!(summaries[0].contains(&format!("[fixture-{i:02}]")), (4..8).contains(&i));
+        assert_eq!(
+            summaries[0].contains(&format!("[fixture-{i:02}]")),
+            (4..8).contains(&i)
+        );
     }
     assert_eq!(o.store.usage_total_checked(session).unwrap(), (17, 9, 1));
-    assert_eq!(o.store.usage_recent(session, 1)[0]["model"], "fixture/fixed");
+    assert_eq!(
+        o.store.usage_recent(session, 1)[0]["model"],
+        "fixture/fixed"
+    );
     let state = o.store.get_session(session).unwrap().unwrap();
     assert_eq!(state.summary_upto, Some(8));
     assert_eq!(state.rolling_summary.as_deref(), Some("NEW-SUMMARY"));
     let events = o.store.list_events(session).unwrap();
-    let mut events = events.iter().filter(|event| event["type"] == "context.compact");
+    let mut events = events
+        .iter()
+        .filter(|event| event["type"] == "context.compact");
     let publication = events.next().unwrap();
     assert_eq!(publication["payload"]["trigger"], "manual");
     assert_eq!(publication["payload"]["compactedMessages"], 4);
@@ -546,31 +629,57 @@ async fn manual_summary_requires_scope_and_bills_one_incremental_publication() {
 #[tokio::test]
 async fn manual_summary_cannot_bypass_experiments_disabled_source_or_directed_history() {
     for mode in ["off", "disabled", "directed", "short"] {
-        let rig = Rig::configured(Reply::UnknownAndStop, if mode == "short" { 6 } else { 10 }, mode != "off");
+        let rig = Rig::configured(
+            Reply::UnknownAndStop,
+            if mode == "short" { 6 } else { 10 },
+            mode != "off",
+        );
         let session = &rig.script.session;
         let _round = crate::round_trace::RoundGuard::begin(session);
         let o = &rig.orchestrator;
         if mode == "disabled" {
-            o.store.set_disabled_context_sources(session, &["retrieval".to_owned()]).unwrap();
+            o.store
+                .set_disabled_context_sources(session, &["retrieval".to_owned()])
+                .unwrap();
         } else if mode == "directed" {
-            o.store.add_message(session, MessageRole::Unit, Some("other"), vec![Statement::report("PRIVATE")]).unwrap();
+            o.store
+                .add_message(
+                    session,
+                    MessageRole::Unit,
+                    Some("other"),
+                    vec![Statement::report("PRIVATE")],
+                )
+                .unwrap();
         }
-        let result = o.tools.execute_named_checked(
-            "fixture-primary", session, &[ToolName::ContextCompact], "context_compact",
-            &serde_json::json!({"keepRecent":2}), None,
-        ).await.unwrap();
+        let result = o
+            .tools
+            .execute_named_checked(
+                "fixture-primary",
+                session,
+                &[ToolName::ContextCompact],
+                "context_compact",
+                &serde_json::json!({"keepRecent":2}),
+                None,
+            )
+            .await
+            .unwrap();
         assert_eq!(result.ok, matches!(mode, "directed" | "short"));
         assert!(!result.output.contains("PRIVATE"));
         assert!(rig.script.summaries.lock().is_empty());
-        assert_eq!(o.store.get_session(session).unwrap().unwrap().summary_upto, Some(4));
+        assert_eq!(
+            o.store.get_session(session).unwrap().unwrap().summary_upto,
+            Some(4)
+        );
     }
 }
 
 #[tokio::test]
 async fn manual_summary_failure_or_unconfirmed_usage_never_reports_publication() {
     for (reply, nested) in [
-        (Reply::KnownFailure, false), (Reply::Empty, false),
-        (Reply::UnknownAndStop, false), (Reply::UnknownAndStop, true),
+        (Reply::KnownFailure, false),
+        (Reply::Empty, false),
+        (Reply::UnknownAndStop, false),
+        (Reply::UnknownAndStop, true),
     ] {
         let rig = Rig::configured(reply, 10, true);
         let session = &rig.script.session;
@@ -578,21 +687,44 @@ async fn manual_summary_failure_or_unconfirmed_usage_never_reports_publication()
         let o = &rig.orchestrator;
         let args = serde_json::json!({"keepRecent": 2});
         let (name, args) = if nested {
-            ("programmatic", serde_json::json!({"steps":[{"tool":"context_compact", "args":args}]}))
-        } else { ("context_compact", args) };
-        let result = o.tools.execute_named_checked(
-            "fixture-primary", session, &[ToolName::ContextCompact, ToolName::Programmatic], name,
-            &args, Some("manual-call"),
-        ).await;
+            (
+                "programmatic",
+                serde_json::json!({"steps":[{"tool":"context_compact", "args":args}]}),
+            )
+        } else {
+            ("context_compact", args)
+        };
+        let result = o
+            .tools
+            .execute_named_checked(
+                "fixture-primary",
+                session,
+                &[ToolName::ContextCompact, ToolName::Programmatic],
+                name,
+                &args,
+                Some("manual-call"),
+            )
+            .await;
         if matches!(reply, Reply::UnknownAndStop) {
             let err = result.err().expect("费用未确认必须终止运行");
-            assert!(err.is::<crate::tools::ModelUsageCommitUnconfirmed>(), "{err:#}");
+            assert!(
+                err.is::<crate::tools::ModelUsageCommitUnconfirmed>(),
+                "{err:#}"
+            );
         } else {
             assert!(!result.unwrap().ok);
         }
         assert_eq!(rig.script.summaries.lock().len(), 1);
         assert!(rig.script.business.lock().is_empty());
-        assert_eq!(o.store.get_session(session).unwrap().unwrap().summary_upto, Some(4));
-        assert!(!o.store.list_events(session).unwrap().iter().any(|e| e["type"] == "context.compact"));
+        assert_eq!(
+            o.store.get_session(session).unwrap().unwrap().summary_upto,
+            Some(4)
+        );
+        assert!(!o
+            .store
+            .list_events(session)
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "context.compact"));
     }
 }

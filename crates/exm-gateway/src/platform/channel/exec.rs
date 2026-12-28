@@ -51,27 +51,73 @@ pub(crate) struct ChannelRun {
 
 impl ChannelRun {
     pub(crate) fn check_binding(&self) -> anyhow::Result<()> {
-        if let Some(original) = &self.frozen_session { self.core.check_channel_session(original)?; }
+        if let Some(original) = &self.frozen_session {
+            self.core.check_channel_session(original)?;
+        }
         if let Some((channel, chat)) = &self.flow {
-            anyhow::ensure!(self.core.flow_active_session(channel, chat).as_deref() == Some(self.session_id.as_str()),
-                "原通道流已换绑；不把在途输入或回复发送到新会话");
+            anyhow::ensure!(
+                self.core.flow_active_session(channel, chat).as_deref()
+                    == Some(self.session_id.as_str()),
+                "原通道流已换绑；不把在途输入或回复发送到新会话"
+            );
         }
         Ok(())
     }
     /// 非模型、非主动插话且仍绑定本流的管理员，才可把本次输入登记为用户约束。
     /// origin仅用于展示，None/im:均不构成控制权证明。
-    fn instruction_context(&self) -> anyhow::Result<Option<exm_core::command_service::CommandTransportContext>> {
-        if !self.core.config().experiments.instruction_memory || self.proactive
-            || self.origin.as_deref().is_some_and(|origin| origin.starts_with("auto:") || origin.starts_with("imctx:") || origin.starts_with("agent:")) { return Ok(None); }
-        let (Some(external), Some((channel, chat))) = (self.external_id.as_deref(), self.flow.as_ref()) else { return Ok(None); };
-        let Some(config) = load_channels(&self.core).into_iter().find(|config| &config.id == channel) else { return Ok(None); };
-        if !super::gate::is_channel_admin(&self.core, &config, external) { return Ok(None); }
-        anyhow::ensure!(self.core.flow_active_session(channel, chat).as_deref() == Some(self.session_id.as_str()), "通道原会话绑定已变化，不能改令到其他会话");
-        let session = self.core.store.get_session(&self.session_id)?.ok_or_else(|| anyhow::anyhow!("原会话不存在"))?;
-        let project = session.workspace.ok_or_else(|| anyhow::anyhow!("原会话没有冻结项目"))?;
-        Ok(Some(exm_core::command_service::CommandTransportContext { entry: exm_core::command::CommandEntry::Chat,
-            actor: exm_core::command::CommandActor { id: format!("channel:{channel}:{external}"), kind: exm_core::command::CommandActorKind::User, roles: vec!["admin".into()] },
-            authenticated: true, session: Some(self.session_id.clone()), project: Some(project), flow: Some(format!("{channel}:{chat}")), capabilities: Vec::new() }))
+    fn instruction_context(
+        &self,
+    ) -> anyhow::Result<Option<exm_core::command_service::CommandTransportContext>> {
+        if !self.core.config().experiments.instruction_memory
+            || self.proactive
+            || self.origin.as_deref().is_some_and(|origin| {
+                origin.starts_with("auto:")
+                    || origin.starts_with("imctx:")
+                    || origin.starts_with("agent:")
+            })
+        {
+            return Ok(None);
+        }
+        let (Some(external), Some((channel, chat))) =
+            (self.external_id.as_deref(), self.flow.as_ref())
+        else {
+            return Ok(None);
+        };
+        let Some(config) = load_channels(&self.core)
+            .into_iter()
+            .find(|config| &config.id == channel)
+        else {
+            return Ok(None);
+        };
+        if !super::gate::is_channel_admin(&self.core, &config, external) {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            self.core.flow_active_session(channel, chat).as_deref()
+                == Some(self.session_id.as_str()),
+            "通道原会话绑定已变化，不能改令到其他会话"
+        );
+        let session = self
+            .core
+            .store
+            .get_session(&self.session_id)?
+            .ok_or_else(|| anyhow::anyhow!("原会话不存在"))?;
+        let project = session
+            .workspace
+            .ok_or_else(|| anyhow::anyhow!("原会话没有冻结项目"))?;
+        Ok(Some(exm_core::command_service::CommandTransportContext {
+            entry: exm_core::command::CommandEntry::Chat,
+            actor: exm_core::command::CommandActor {
+                id: format!("channel:{channel}:{external}"),
+                kind: exm_core::command::CommandActorKind::User,
+                roles: vec!["admin".into()],
+            },
+            authenticated: true,
+            session: Some(self.session_id.clone()),
+            project: Some(project),
+            flow: Some(format!("{channel}:{chat}")),
+            capabilities: Vec::new(),
+        }))
     }
     /// 复用原流绑定，缺绑定时只为新会话选择目标；不切换全局交互上下文。
     /// 返回 (上下文, 运行事件订阅)
@@ -85,24 +131,49 @@ impl ChannelRun {
 
     /// 下载前冻结的输入不得在等待后跟随/reset或新流；失败只报告受阻，不创建替代会话。
     pub(crate) async fn begin_inbound(
-        core: &std::sync::Arc<exm_core::Core>, ch: &Channel, chat_key: &str,
-        destination: Option<&InboundMediaDestination>, flow_name: Option<&str>, is_group: Option<bool>,
+        core: &std::sync::Arc<exm_core::Core>,
+        ch: &Channel,
+        chat_key: &str,
+        destination: Option<&InboundMediaDestination>,
+        flow_name: Option<&str>,
+        is_group: Option<bool>,
     ) -> Option<(Self, tokio::sync::broadcast::Receiver<CoreEvent>)> {
         let Some(destination) = destination else {
-            crate::platform::report_status(&ch.id, "error", "入站原会话未能冻结；不在等待后新建或跟随其他流");
+            crate::platform::report_status(
+                &ch.id,
+                "error",
+                "入站原会话未能冻结；不在等待后新建或跟随其他流",
+            );
             return None;
         };
-        let current = |session: Option<&str>| destination.matches_input(core, &ch.id, chat_key, session);
+        let current =
+            |session: Option<&str>| destination.matches_input(core, &ch.id, chat_key, session);
         if !current(None) {
-            crate::platform::report_status(&ch.id, "error", "入站原流/会话在下载期间变化；未接纳到新会话，也不重发材料");
+            crate::platform::report_status(
+                &ch.id,
+                "error",
+                "入站原流/会话在下载期间变化；未接纳到新会话，也不重发材料",
+            );
             return None;
         }
         // 沿用下载前冻结的确切身份；不重新解析流，也不把后来改变的分区写回旧值。
         let session = destination.original_session()?;
-        let (run, receiver) = Self::finish_begin(core, ch, chat_key, session, flow_name,
-            is_group.unwrap_or(false), false).await?;
+        let (run, receiver) = Self::finish_begin(
+            core,
+            ch,
+            chat_key,
+            session,
+            flow_name,
+            is_group.unwrap_or(false),
+            false,
+        )
+        .await?;
         if !current(Some(run.session_id.as_str())) || run.check_binding().is_err() {
-            crate::platform::report_status(&ch.id, "error", "入站装配后的原绑定复核失败；未注入或执行，不回退其他对象");
+            crate::platform::report_status(
+                &ch.id,
+                "error",
+                "入站装配后的原绑定复核失败；未注入或执行，不回退其他对象",
+            );
             return None;
         }
         Some((run, receiver))
@@ -125,7 +196,9 @@ impl ChannelRun {
             .unwrap_or_else(|| format!("{SINGLE_PREFIX}{}", default_single_id(core)));
         let scope = if let Some(id) = core.flow_active_session(&ch.id, chat_key) {
             core.store.get_session(&id).ok().flatten()?.group_id
-        } else { expected_scope_of(core, &target)? };
+        } else {
+            expected_scope_of(core, &target)?
+        };
         // 聊天流（chat flow）会话定位：流绑定优先——不主动切换时固定复用
         // 同一会话（跨轮上下文与记忆自然延续）。旧数据（按 title 寻址的存量
         // 通道会话）自动认领迁移到流上，行为无缝升级。
@@ -142,12 +215,11 @@ impl ChannelRun {
                 flow_name,
                 is_group.unwrap_or(false),
             )?;
-            core.store
-                .get_session(&sid)
-                .ok()
-                .flatten()
-                .filter(|s| s.archived_at.is_none() && s.collaboration_id.is_none()
-                    && (s.parent_session.is_none() || s.parent_upto.is_some()))
+            core.store.get_session(&sid).ok().flatten().filter(|s| {
+                s.archived_at.is_none()
+                    && s.collaboration_id.is_none()
+                    && (s.parent_session.is_none() || s.parent_upto.is_some())
+            })
         };
         let session = session?;
         Self::finish_begin(
@@ -190,7 +262,10 @@ impl ChannelRun {
         let partition = ch.memory_partition(&scope);
         let session = if synchronize_partition {
             core.check_channel_session(&session).ok()?;
-            let refreshed = core.store.set_session_memory_partition_checked(&session, partition.as_deref()).ok()?;
+            let refreshed = core
+                .store
+                .set_session_memory_partition_checked(&session, partition.as_deref())
+                .ok()?;
             core.check_channel_session(&refreshed).ok()?;
             refreshed
         } else {
@@ -389,10 +464,15 @@ impl ChannelRun {
         text: &str,
         check: impl Fn() -> anyhow::Result<()> + Send + Sync,
     ) {
-        let check_current = || -> anyhow::Result<()> { self.check_binding()?; check() };
+        let check_current = || -> anyhow::Result<()> {
+            self.check_binding()?;
+            check()
+        };
         if let Err(error) = check_current() {
-            self.core.emit_run_error(&self.session_id, &format!("通道输入未接纳：{error}"));
-            self.round_done.store(true, std::sync::atomic::Ordering::Release);
+            self.core
+                .emit_run_error(&self.session_id, &format!("通道输入未接纳：{error}"));
+            self.round_done
+                .store(true, std::sync::atomic::Ordering::Release);
             return;
         }
         // 主动回复降档（im-proactive-scope）：漏斗放行的插话轮次按 Chat 档执行
@@ -421,7 +501,8 @@ impl ChannelRun {
         .await
         {
             self.core.emit_run_error(&self.session_id, &reply);
-            self.round_done.store(true, std::sync::atomic::Ordering::Release);
+            self.round_done
+                .store(true, std::sync::atomic::Ordering::Release);
             return;
         }
         // steering 分流（capability-parity 3.4 / session-steering spec）：会话已有
@@ -440,11 +521,24 @@ impl ChannelRun {
             .is_none_or(|o| !o.starts_with("auto:"));
         let input_context = match self.instruction_context() {
             Ok(context) => context,
-            Err(error) => { self.core.emit_run_error(&self.session_id, &format!("指令输入未接纳：{error}")); self.round_done.store(true, std::sync::atomic::Ordering::Release); return; }
+            Err(error) => {
+                self.core
+                    .emit_run_error(&self.session_id, &format!("指令输入未接纳：{error}"));
+                self.round_done
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return;
+            }
         };
         if human_input {
-            let admission = match &input_context { Some(context) => self.core.admit_user_steering(context, text, self.origin.as_deref()),
-                None => self.core.admit_steering(&self.session_id, text, self.origin.as_deref()) };
+            let admission = match &input_context {
+                Some(context) => {
+                    self.core
+                        .admit_user_steering(context, text, self.origin.as_deref())
+                }
+                None => self
+                    .core
+                    .admit_steering(&self.session_id, text, self.origin.as_deref()),
+            };
             match admission {
                 Ok(exm_core::SteeringAdmission::Running) => {
                     // steering-only 轮次：自己没有执行，round_done 不置位；回帖任务
@@ -496,24 +590,32 @@ impl ChannelRun {
                             limits.quota_tokens
                         ),
                     );
-                    self.round_done.store(true, std::sync::atomic::Ordering::Release);
+                    self.round_done
+                        .store(true, std::sync::atomic::Ordering::Release);
                     return;
                 }
             }
         }
         let _ = limits;
-        let execute = self
-            .core
-            .chat_scoped_origin_guarded(
-                &self.session_id,
-                text,
-                scope,
-                self.origin.as_deref(),
-                &check_current,
-            );
+        let execute = self.core.chat_scoped_origin_guarded(
+            &self.session_id,
+            text,
+            scope,
+            self.origin.as_deref(),
+            &check_current,
+        );
         let result = if let Some(context) = &input_context {
-            exm_core::instruction_memory::with_input_authority(&self.core.store, context, text, execute).await.and_then(|result| result)
-        } else { execute.await };
+            exm_core::instruction_memory::with_input_authority(
+                &self.core.store,
+                context,
+                text,
+                execute,
+            )
+            .await
+            .and_then(|result| result)
+        } else {
+            execute.await
+        };
         if let Err(e) = result {
             eprintln!("[channel:{}] 执行失败：{e}", self.session_id);
         }
@@ -555,22 +657,37 @@ pub(crate) fn is_quick_directive(text: &str) -> bool {
 /// 原轮次在跑（审批等待中），再建一个回帖任务会与原任务争抢同一事件流——
 /// 裁决回帖被重复投递，且原任务提前退出会吞掉原轮最终答复。
 pub(crate) async fn quick_directive_inbound(
-    core: &std::sync::Arc<exm_core::Core>, ch: &Channel, chat_key: &str,
-    destination: Option<&InboundMediaDestination>, external_id: Option<&str>, text: &str,
+    core: &std::sync::Arc<exm_core::Core>,
+    ch: &Channel,
+    chat_key: &str,
+    destination: Option<&InboundMediaDestination>,
+    external_id: Option<&str>,
+    text: &str,
 ) -> Option<String> {
-    if !is_quick_directive(text) { return None; }
-    let Some(input) = destination.filter(|input| input.matches_input(core, &ch.id, chat_key, None)) else {
+    if !is_quick_directive(text) {
+        return None;
+    }
+    let Some(input) = destination.filter(|input| input.matches_input(core, &ch.id, chat_key, None))
+    else {
         return Some("【报告】原输入绑定不可核验；未裁决审批或跟随新流。".into());
     };
     let Some(session) = input.original_session() else {
         return Some("【报告】原输入未绑定会话；未查询或裁决其他会话的审批。".into());
     };
     let current = || -> anyhow::Result<()> {
-        anyhow::ensure!(input.matches_input(core, &ch.id, chat_key, Some(&session.id)), "原裁决输入绑定已失效，不交付旧结果或继续回放");
+        anyhow::ensure!(
+            input.matches_input(core, &ch.id, chat_key, Some(&session.id)),
+            "原裁决输入绑定已失效，不交付旧结果或继续回放"
+        );
         Ok(())
     };
-    let result = quick_directive_reply_checked(core, Some(&session.id), external_id, text, &current).await;
-    if current().is_err() { return Some("【报告】原裁决输入绑定已失效；已开始动作的真实回执保留在原会话，不跟随新流。".into()); }
+    let result =
+        quick_directive_reply_checked(core, Some(&session.id), external_id, text, &current).await;
+    if current().is_err() {
+        return Some(
+            "【报告】原裁决输入绑定已失效；已开始动作的真实回执保留在原会话，不跟随新流。".into(),
+        );
+    }
     result
 }
 
@@ -582,10 +699,16 @@ async fn quick_directive_reply_checked(
     check: &(dyn Fn() -> anyhow::Result<()> + Send + Sync),
 ) -> Option<String> {
     let trimmed = text.trim();
-    if !is_quick_directive(trimmed) { return None; }
-    if check().is_err() { return Some("【报告】原裁决输入绑定已失效，未开始执行。".into()); }
+    if !is_quick_directive(trimmed) {
+        return None;
+    }
+    if check().is_err() {
+        return Some("【报告】原裁决输入绑定已失效，未开始执行。".into());
+    }
     let caller = external_id.filter(|id| !id.trim().is_empty());
-    let Some(caller) = caller else { return Some("【报告】裁决缺少可核验发送者，未执行。".into()); };
+    let Some(caller) = caller else {
+        return Some("【报告】裁决缺少可核验发送者，未执行。".into());
+    };
     // 计划快捷审批（spec plan-mode 跨端审批）：无待审清单时提示当前状态
     // 权限（im-command-auth）：计划批准 = 回放整份写操作清单，与审批单裁决同级——
     // 仅会话来源用户本人或跨通道 admins 可裁。群聊流是共享会话，任何成员
@@ -616,18 +739,29 @@ async fn quick_directive_reply_checked(
         if approve {
             let plan_current = || -> anyhow::Result<()> {
                 check()?;
-                let origin = core.session_origin(session_id).map(|(external, _)| external).unwrap_or_default();
-                let admin = super::channels::load_channels(core).iter().any(|channel| channel.admins.iter().any(|id| id.trim() == caller));
-                anyhow::ensure!(origin == caller || admin, "原计划裁决者已失权，不继续后续条目"); Ok(())
+                let origin = core
+                    .session_origin(session_id)
+                    .map(|(external, _)| external)
+                    .unwrap_or_default();
+                let admin = super::channels::load_channels(core)
+                    .iter()
+                    .any(|channel| channel.admins.iter().any(|id| id.trim() == caller));
+                anyhow::ensure!(
+                    origin == caller || admin,
+                    "原计划裁决者已失权，不继续后续条目"
+                );
+                Ok(())
             };
-            return Some(match core.plan_approve_guarded(session_id, &plan_current).await {
-                Ok(rs) => {
-                    let ok_n = rs.iter().filter(|(_, r)| r.ok).count();
-                    let fail_n = rs.len() - ok_n;
-                    format!("【报告】计划已批准并回放：{ok_n} 条成功，{fail_n} 条失败。")
-                }
-                Err(e) => format!("【警告】计划回放失败：{e}"),
-            });
+            return Some(
+                match core.plan_approve_guarded(session_id, &plan_current).await {
+                    Ok(rs) => {
+                        let ok_n = rs.iter().filter(|(_, r)| r.ok).count();
+                        let fail_n = rs.len() - ok_n;
+                        format!("【报告】计划已批准并回放：{ok_n} 条成功，{fail_n} 条失败。")
+                    }
+                    Err(e) => format!("【警告】计划回放失败：{e}"),
+                },
+            );
         }
         core.plan_reject(session_id);
         return Some("【报告】计划已拒绝（清单保留，可继续修改后再次生成）。".into());
@@ -637,15 +771,23 @@ async fn quick_directive_reply_checked(
     // admins 命中（判权跟人走，跨通道）。通道裁决只走 once 档（档位在文本
     // 界面无法可靠表达，升档去控制台）。
     let (approve, id_input) = parse_approval_directive(trimmed)?;
-    let Some(session_id) = session_id else { return Some("【报告】原输入未绑定会话，未查询审批。".into()); };
+    let Some(session_id) = session_id else {
+        return Some("【报告】原输入未绑定会话，未查询审批。".into());
+    };
     let pendings = match core.approval_list(Some("pending"), 500) {
         Ok(pendings) => pendings,
         Err(_) => return Some("【报告】待审单读取失败；未把读取失败解释为无审批，未执行。".into()),
     };
-    let is_admin = super::channels::load_channels(core).iter().any(|channel| channel.admins.iter().any(|admin| admin.trim() == caller));
+    let is_admin = super::channels::load_channels(core)
+        .iter()
+        .any(|channel| channel.admins.iter().any(|admin| admin.trim() == caller));
     let hits: Vec<exm_core::types::ApprovalRequest> = pendings
         .into_iter()
-        .filter(|a| a.session_id == session_id && (is_admin || a.origin_user.as_deref() == Some(caller)) && a.id.starts_with(&id_input))
+        .filter(|a| {
+            a.session_id == session_id
+                && (is_admin || a.origin_user.as_deref() == Some(caller))
+                && a.id.starts_with(&id_input)
+        })
         .collect();
     let ap = match hits.as_slice() {
         [one] => one.clone(),
@@ -674,10 +816,21 @@ async fn quick_directive_reply_checked(
     }
     let approval_current = || -> anyhow::Result<()> {
         check()?;
-        let request = core.approval_get(&id)?.ok_or_else(|| anyhow::anyhow!("原审批单不可核验"))?;
-        let admin = super::channels::load_channels(core).iter().any(|channel| channel.admins.iter().any(|external| external.trim() == caller));
-        anyhow::ensure!(request.session_id == session_id && (request.origin_user.as_deref() == Some(caller) || admin),
-            "原审批单归属或裁决者权限已变化，不继续执行或交付结果"); Ok(())
+        let request = core
+            .approval_get(&id)?
+            .ok_or_else(|| anyhow::anyhow!("原审批单不可核验"))?;
+        let admin = super::channels::load_channels(core).iter().any(|channel| {
+            channel
+                .admins
+                .iter()
+                .any(|external| external.trim() == caller)
+        });
+        anyhow::ensure!(
+            request.session_id == session_id
+                && (request.origin_user.as_deref() == Some(caller) || admin),
+            "原审批单归属或裁决者权限已变化，不继续执行或交付结果"
+        );
+        Ok(())
     };
     Some(
         match core

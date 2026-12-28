@@ -49,14 +49,21 @@ impl LocalRegistry {
     pub fn active_group_meta(&self) -> Option<GroupMeta> {
         let id = self.active_group();
         let current = self.group_meta(&id)?;
-        let snapshot = round_scope_decl::ROUND_GROUP_META.try_with(Clone::clone).ok().flatten();
+        let snapshot = round_scope_decl::ROUND_GROUP_META
+            .try_with(Clone::clone)
+            .ok()
+            .flatten();
         if let Some(mut snapshot) = snapshot.filter(|snapshot| snapshot.id == id) {
             // 旧会话类型保持，但旧自优化开关不能恢复当前已撤销的管理权限。
-            if !current.self_optimize_enabled() || current.group_type == crate::types::GroupType::Peer {
+            if !current.self_optimize_enabled()
+                || current.group_type == crate::types::GroupType::Peer
+            {
                 snapshot.self_optimize = None;
             }
             Some(snapshot)
-        } else { Some(current) }
+        } else {
+            Some(current)
+        }
     }
 
     pub fn set_active_group(&self, gid: &str) -> anyhow::Result<()> {
@@ -90,7 +97,10 @@ impl LocalRegistry {
         let _admission = self.group_mutation_guard(gid)?;
         let mut groups = self.groups.write();
         let g = groups.get_mut(gid).context("组不存在")?;
-        anyhow::ensure!(!enabled || g.meta.group_type != crate::types::GroupType::Peer, "平级协作不授予自动修改编成权");
+        anyhow::ensure!(
+            !enabled || g.meta.group_type != crate::types::GroupType::Peer,
+            "平级协作不授予自动修改编成权"
+        );
         g.meta.self_optimize = if enabled { Some(true) } else { None };
         let meta_path = g.dir.join("group.json");
         std::fs::write(&meta_path, serde_json::to_string_pretty(&g.meta)?)?;
@@ -105,7 +115,10 @@ impl LocalRegistry {
         let coordination = self.learning_mutation_lock()?;
         let _mutation = coordination.lock();
         let runs = self.group_runs.lock();
-        anyhow::ensure!(runs.get(old_id).copied().unwrap_or(0) == 0, "组任务运行中不能更改组id");
+        anyhow::ensure!(
+            runs.get(old_id).copied().unwrap_or(0) == 0,
+            "组任务运行中不能更改组id"
+        );
         let new_id = new_id.trim();
         if new_id == old_id {
             // 幂等：同 id 直接返回现元数据
@@ -269,7 +282,12 @@ impl LocalRegistry {
         description: &str,
     ) -> anyhow::Result<AgentDefinition> {
         self.create_agent_from_template_with_link(
-            gid, template_id, identifier, name, description, None,
+            gid,
+            template_id,
+            identifier,
+            name,
+            description,
+            None,
         )
     }
 
@@ -393,7 +411,10 @@ impl LocalRegistry {
             anyhow::bail!("组名不能为空");
         }
         let gdir = self.dir.join("groups").join(&gid);
-        anyhow::ensure!(!gdir.exists(), "组目录已存在但未登记；禁止覆盖，须先人工核验");
+        anyhow::ensure!(
+            !gdir.exists(),
+            "组目录已存在但未登记；禁止覆盖，须先人工核验"
+        );
         std::fs::create_dir_all(&gdir)?;
         let meta = GroupMeta {
             group_type: Default::default(),
@@ -422,7 +443,10 @@ impl LocalRegistry {
         let coordination = self.learning_mutation_lock()?;
         let _mutation = coordination.lock();
         let runs = self.group_runs.lock();
-        anyhow::ensure!(runs.get(gid).copied().unwrap_or(0) == 0, "组任务运行中不能删除组");
+        anyhow::ensure!(
+            runs.get(gid).copied().unwrap_or(0) == 0,
+            "组任务运行中不能删除组"
+        );
         if gid == "exmachina" || self.group_meta(gid).map(|m| m.builtin).unwrap_or(false) {
             anyhow::bail!("内置组不可删除");
         }
@@ -462,8 +486,12 @@ impl LocalRegistry {
                 g.dir.join("prompts").join(&d.prompt_file)
             };
             match std::fs::read_to_string(&pp) {
-                Ok(text) => { prompts.insert(d.prompt_file.clone(), serde_json::Value::String(text)); }
-                Err(error) if g.meta.group_type == crate::types::GroupType::Peer => return Err(error).context("平级组提示词不可读，拒绝导出不完整bundle"),
+                Ok(text) => {
+                    prompts.insert(d.prompt_file.clone(), serde_json::Value::String(text));
+                }
+                Err(error) if g.meta.group_type == crate::types::GroupType::Peer => {
+                    return Err(error).context("平级组提示词不可读，拒绝导出不完整bundle")
+                }
                 Err(_) => (),
             }
         }
@@ -494,26 +522,46 @@ impl LocalRegistry {
         );
         // 外派也能调用本机配置的 CLI 或网关。任何 bundle 均不携带本机绑定授权，
         // 包括没有显式 linkMode 的旧定义。完成导入后由管理者显式重新绑定。
-        let mut members: Vec<AgentDefinition> = serde_json::from_value(
-            bundle.get("agents").context("bundle 缺少 agents")?.clone(),
-        ).context("个体定义解析失败")?;
+        let mut members: Vec<AgentDefinition> =
+            serde_json::from_value(bundle.get("agents").context("bundle 缺少 agents")?.clone())
+                .context("个体定义解析失败")?;
         for member in &mut members {
             member.link = None;
             member.link_mode = Default::default();
         }
         let ginfo = bundle.get("group").context("bundle 缺少 group 字段")?;
-        let kind: crate::types::GroupType = serde_json::from_value(ginfo.get("groupType").cloned().unwrap_or(serde_json::json!("hierarchical")))?;
+        let kind: crate::types::GroupType = serde_json::from_value(
+            ginfo
+                .get("groupType")
+                .cloned()
+                .unwrap_or(serde_json::json!("hierarchical")),
+        )?;
         if kind == crate::types::GroupType::Peer {
-            anyhow::ensure!(bundle.get("version").and_then(|v| v.as_u64()) == Some(2)
-                && bundle.get("capability").and_then(|v| v.as_str()) == Some("peer-agent-groups-v1"), "平级组bundle须明确版本2与能力标记");
+            anyhow::ensure!(
+                bundle.get("version").and_then(|v| v.as_u64()) == Some(2)
+                    && bundle.get("capability").and_then(|v| v.as_str())
+                        == Some("peer-agent-groups-v1"),
+                "平级组bundle须明确版本2与能力标记"
+            );
             let mut meta: GroupMeta = serde_json::from_value(ginfo.clone())?;
             meta.id = new_id.unwrap_or_else(|| format!("g-{}", &crate::types::new_id()[..8]));
-            let prompts = bundle.get("prompts").and_then(|value| value.as_object()).cloned().unwrap_or_default();
-            anyhow::ensure!(members.iter().all(|member| prompts.get(&member.prompt_file).is_some_and(|value| value.is_string())),
-                "平级bundle必须包含每位成员的原提示词，不能用模板静默替代");
+            let prompts = bundle
+                .get("prompts")
+                .and_then(|value| value.as_object())
+                .cloned()
+                .unwrap_or_default();
+            anyhow::ensure!(
+                members.iter().all(|member| prompts
+                    .get(&member.prompt_file)
+                    .is_some_and(|value| value.is_string())),
+                "平级bundle必须包含每位成员的原提示词，不能用模板静默替代"
+            );
             return self.publish_peer_group(meta, members, &prompts);
         }
-        anyhow::ensure!(bundle.get("version").and_then(|v| v.as_u64()).unwrap_or(1) == 1, "不支持的组bundle版本");
+        anyhow::ensure!(
+            bundle.get("version").and_then(|v| v.as_u64()).unwrap_or(1) == 1,
+            "不支持的组bundle版本"
+        );
         let name = ginfo
             .get("name")
             .and_then(|v| v.as_str())

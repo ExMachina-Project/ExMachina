@@ -121,28 +121,53 @@ mod branch_tests;
 async fn sqlite_undo_and_edit_reuse_only_the_turn_number_and_preserve_usage() {
     let (fixture, store) = Fixture::new();
     let id = &fixture.session;
-    store.initialize_compaction_cycle(&store.completed_exchange_history(id).unwrap()).unwrap();
+    store
+        .initialize_compaction_cycle(&store.completed_exchange_history(id).unwrap())
+        .unwrap();
     answer(&store, id).await;
-    store.mutate_ledger(id, |l| l.risk.blockers.push("kept".into())).unwrap();
+    store
+        .mutate_ledger(id, |l| l.risk.blockers.push("kept".into()))
+        .unwrap();
     let second = answer(&store, id).await;
     let selected = store.completed_exchange_history(id).unwrap();
-    store.mutate_ledger(id, |l| l.risk.blockers.push("future".into())).unwrap();
+    store
+        .mutate_ledger(id, |l| l.risk.blockers.push("future".into()))
+        .unwrap();
     let third = answer(&store, id).await;
     store.add_usage(id, 57, 21, "fixture").unwrap();
     let history = store.completed_exchange_history(id).unwrap();
-    store.publish_compaction_summary(&history, "future summary", 2).unwrap();
+    store
+        .publish_compaction_summary(&history, "future summary", 2)
+        .unwrap();
     let fourth = answer(&store, id).await;
     assert!(store.restore_turn(&selected, 2).is_err());
     let current = store.completed_exchange_history(id).unwrap();
     assert!(store.restore_turn(&current, 5).is_err());
     let retired = store.restore_turn(&current, 2).unwrap();
-    assert_eq!(retired.iter().map(|t| &t.id).collect::<Vec<_>>(), [&fourth.id, &third.id]);
+    assert_eq!(
+        retired.iter().map(|t| &t.id).collect::<Vec<_>>(),
+        [&fourth.id, &third.id]
+    );
     assert_eq!(store.usage_total(id), (57, 21, 1));
     assert_eq!(store.ledger_of(id).unwrap().risk.blockers, ["kept"]);
-    assert_eq!(store.instruction_messages(id).unwrap().len(), second.message_count);
+    assert_eq!(
+        store.instruction_messages(id).unwrap().len(),
+        second.message_count
+    );
     assert_eq!(store.list_archived_messages(id).unwrap().len(), 4);
-    assert!(store.get_session(id).unwrap().unwrap().rolling_summary.is_none());
-    assert_eq!(store.compaction_cycle_progress(id).unwrap().completed_turns(), 2);
+    assert!(store
+        .get_session(id)
+        .unwrap()
+        .unwrap()
+        .rolling_summary
+        .is_none());
+    assert_eq!(
+        store
+            .compaction_cycle_progress(id)
+            .unwrap()
+            .completed_turns(),
+        2
+    );
     assert!(store.restore_turn(&current, 2).is_err());
     assert!(store.put_turn_snapshot(&third).is_err());
     drop(store);
@@ -151,9 +176,19 @@ async fn sqlite_undo_and_edit_reuse_only_the_turn_number_and_preserve_usage() {
     assert_eq!(replacement.turn, third.turn);
     assert_ne!(replacement.id, third.id);
     let rewritten = store.completed_exchange_history(id).unwrap();
-    assert!(rewritten.completed_since(&selected.baseline_cursor().unwrap()).is_err());
-    assert!(rewritten.completed_since(&current.baseline_cursor().unwrap()).is_err());
-    assert_eq!(store.compaction_cycle_progress(id).unwrap().completed_turns(), 3);
+    assert!(rewritten
+        .completed_since(&selected.baseline_cursor().unwrap())
+        .is_err());
+    assert!(rewritten
+        .completed_since(&current.baseline_cursor().unwrap())
+        .is_err());
+    assert_eq!(
+        store
+            .compaction_cycle_progress(id)
+            .unwrap()
+            .completed_turns(),
+        3
+    );
     assert_eq!(store.usage_total(id), (57, 21, 1));
 }
 
@@ -162,53 +197,124 @@ async fn sqlite_restores_the_selected_summary_and_distinguishes_an_older_unknown
     let (fixture, store) = Fixture::new();
     let id = &fixture.session;
     let legacy = answer(&store, id).await;
-    store.initialize_compaction_cycle(&store.completed_exchange_history(id).unwrap()).unwrap();
+    store
+        .initialize_compaction_cycle(&store.completed_exchange_history(id).unwrap())
+        .unwrap();
     answer(&store, id).await;
-    store.publish_compaction_summary(&store.completed_exchange_history(id).unwrap(), "selected", 2).unwrap();
+    store
+        .publish_compaction_summary(
+            &store.completed_exchange_history(id).unwrap(),
+            "selected",
+            2,
+        )
+        .unwrap();
     let third = answer(&store, id).await;
-    store.publish_compaction_summary(&store.completed_exchange_history(id).unwrap(), "later", 4).unwrap();
+    store
+        .publish_compaction_summary(&store.completed_exchange_history(id).unwrap(), "later", 4)
+        .unwrap();
     answer(&store, id).await;
-    store.restore_turn(&store.completed_exchange_history(id).unwrap(), third.turn).unwrap();
+    store
+        .restore_turn(&store.completed_exchange_history(id).unwrap(), third.turn)
+        .unwrap();
     let restored = store.get_session(id).unwrap().unwrap();
     assert_eq!(restored.rolling_summary.as_deref(), Some("selected"));
     assert_eq!(restored.summary_upto, Some(2));
-    assert_eq!(store.compaction_cycle_progress(id).unwrap().completed_turns(), 1);
-    store.restore_turn(&store.completed_exchange_history(id).unwrap(), legacy.turn).unwrap();
+    assert_eq!(
+        store
+            .compaction_cycle_progress(id)
+            .unwrap()
+            .completed_turns(),
+        1
+    );
+    store
+        .restore_turn(&store.completed_exchange_history(id).unwrap(), legacy.turn)
+        .unwrap();
     assert!(store.compaction_cycle_progress(id).is_err());
-    assert!(store.initialize_compaction_cycle(&store.completed_exchange_history(id).unwrap()).is_err());
-    assert!(store.get_session(id).unwrap().unwrap().rolling_summary.is_none());
+    assert!(store
+        .initialize_compaction_cycle(&store.completed_exchange_history(id).unwrap())
+        .is_err());
+    assert!(store
+        .get_session(id)
+        .unwrap()
+        .unwrap()
+        .rolling_summary
+        .is_none());
 }
 
 #[tokio::test]
 async fn sqlite_zero_turn_fork_and_complete_reset_never_borrow_a_future_summary() {
     let (fixture, store) = Fixture::new();
     let parent = &fixture.session;
-    store.initialize_compaction_cycle(&store.completed_exchange_history(parent).unwrap()).unwrap();
+    store
+        .initialize_compaction_cycle(&store.completed_exchange_history(parent).unwrap())
+        .unwrap();
     answer(&store, parent).await;
     answer(&store, parent).await;
-    store.publish_compaction_summary(&store.completed_exchange_history(parent).unwrap(), "later", 2).unwrap();
+    store
+        .publish_compaction_summary(
+            &store.completed_exchange_history(parent).unwrap(),
+            "later",
+            2,
+        )
+        .unwrap();
     let original = store.completed_exchange_history(parent).unwrap();
     let zero = branch_target(&store, parent, 0);
     assert!(store.copy_messages_prefix(parent, &zero.id, 1).is_err());
     store.copy_messages_prefix(parent, &zero.id, 0).unwrap();
-    assert_eq!(store.compaction_cycle_progress(&zero.id).unwrap().completed_turns(), 0);
-    assert!(store.get_session(&zero.id).unwrap().unwrap().rolling_summary.is_none());
+    assert_eq!(
+        store
+            .compaction_cycle_progress(&zero.id)
+            .unwrap()
+            .completed_turns(),
+        0
+    );
+    assert!(store
+        .get_session(&zero.id)
+        .unwrap()
+        .unwrap()
+        .rolling_summary
+        .is_none());
     assert_eq!(answer(&store, &zero.id).await.turn, 1);
     let branch = branch_target(&store, parent, 2);
     store.copy_messages_prefix(parent, &branch.id, 4).unwrap();
     answer(&store, &branch.id).await;
-    store.restore_turn(&store.completed_exchange_history(&branch.id).unwrap(), 0).unwrap();
+    store
+        .restore_turn(&store.completed_exchange_history(&branch.id).unwrap(), 0)
+        .unwrap();
     assert_eq!(store.list_archived_messages(&branch.id).unwrap().len(), 6);
-    assert_eq!(store.compaction_cycle_progress(&branch.id).unwrap().completed_turns(), 0);
+    assert_eq!(
+        store
+            .compaction_cycle_progress(&branch.id)
+            .unwrap()
+            .completed_turns(),
+        0
+    );
     assert_eq!(store.completed_exchange_history(parent).unwrap(), original);
     store.restore_turn(&original, 0).unwrap();
     drop(store);
     let store = fixture.reopen();
-    assert_eq!(store.compaction_cycle_progress(parent).unwrap().completed_turns(), 0);
-    assert!(store.get_session(parent).unwrap().unwrap().rolling_summary.is_none());
+    assert_eq!(
+        store
+            .compaction_cycle_progress(parent)
+            .unwrap()
+            .completed_turns(),
+        0
+    );
+    assert!(store
+        .get_session(parent)
+        .unwrap()
+        .unwrap()
+        .rolling_summary
+        .is_none());
     for session in [parent, &branch.id] {
         assert_eq!(answer(&store, session).await.turn, 1);
-        assert_eq!(store.compaction_cycle_progress(session).unwrap().completed_turns(), 1);
+        assert_eq!(
+            store
+                .compaction_cycle_progress(session)
+                .unwrap()
+                .completed_turns(),
+            1
+        );
     }
 }
 
@@ -216,7 +322,9 @@ async fn sqlite_zero_turn_fork_and_complete_reset_never_borrow_a_future_summary(
 async fn sqlite_failed_undo_rolls_back_every_table_and_does_not_retire_the_turn() {
     let (fixture, store) = Fixture::new();
     let id = &fixture.session;
-    store.initialize_compaction_cycle(&store.completed_exchange_history(id).unwrap()).unwrap();
+    store
+        .initialize_compaction_cycle(&store.completed_exchange_history(id).unwrap())
+        .unwrap();
     answer(&store, id).await;
     let second = answer(&store, id).await;
     let history = store.completed_exchange_history(id).unwrap();
@@ -227,8 +335,17 @@ async fn sqlite_failed_undo_rolls_back_every_table_and_does_not_retire_the_turn(
     drop(store);
     let store = fixture.reopen();
     assert_eq!(store.completed_exchange_history(id).unwrap(), history);
-    assert_eq!(store.latest_turn_snapshot(id).unwrap().unwrap().id, second.id);
-    assert_eq!(store.compaction_cycle_progress(id).unwrap().completed_turns(), 2);
+    assert_eq!(
+        store.latest_turn_snapshot(id).unwrap().unwrap().id,
+        second.id
+    );
+    assert_eq!(
+        store
+            .compaction_cycle_progress(id)
+            .unwrap()
+            .completed_turns(),
+        2
+    );
     assert!(store.list_archived_messages(id).unwrap().is_empty());
     assert_eq!(store.restore_turn(&history, 1).unwrap().len(), 1);
 }
@@ -237,31 +354,60 @@ async fn sqlite_failed_undo_rolls_back_every_table_and_does_not_retire_the_turn(
 async fn sqlite_branch_uses_only_the_selected_checkpoint_and_remaps_summary_ids() {
     let (fixture, store) = Fixture::new();
     let parent = &fixture.session;
-    store.initialize_compaction_cycle(&store.completed_exchange_history(parent).unwrap()).unwrap();
+    store
+        .initialize_compaction_cycle(&store.completed_exchange_history(parent).unwrap())
+        .unwrap();
     answer(&store, parent).await;
     settle(&store, parent, "failed", false).await;
     let third = answer(&store, parent).await;
     let before = store.completed_exchange_history(parent).unwrap();
-    let published = store.publish_compaction_summary(&before, "one confirmed", 2).unwrap();
+    let published = store
+        .publish_compaction_summary(&before, "one confirmed", 2)
+        .unwrap();
     let fourth = answer(&store, parent).await;
     let parent_rows = store.instruction_messages(parent).unwrap();
     let original = store.completed_exchange_history(parent).unwrap();
     let early = branch_target(&store, parent, 2);
     store.copy_messages_prefix(parent, &early.id, 4).unwrap();
-    assert_eq!(store.compaction_cycle_progress(&early.id).unwrap().completed_turns(), 1);
-    assert!(store.get_session(&early.id).unwrap().unwrap().rolling_summary.is_none());
-    assert_eq!(store.completed_exchange_history(&early.id).unwrap().verified_answer_count(), 1);
+    assert_eq!(
+        store
+            .compaction_cycle_progress(&early.id)
+            .unwrap()
+            .completed_turns(),
+        1
+    );
+    assert!(store
+        .get_session(&early.id)
+        .unwrap()
+        .unwrap()
+        .rolling_summary
+        .is_none());
+    assert_eq!(
+        store
+            .completed_exchange_history(&early.id)
+            .unwrap()
+            .verified_answer_count(),
+        1
+    );
     let child = branch_target(&store, parent, 4);
-    store.copy_messages_prefix(parent, &child.id, fourth.message_count).unwrap();
+    store
+        .copy_messages_prefix(parent, &child.id, fourth.message_count)
+        .unwrap();
     let copied = store.instruction_messages(&child.id).unwrap();
-    assert!(copied.iter().zip(&parent_rows).all(|(a,b)| a.id != b.id && a.session_id == child.id));
+    assert!(copied
+        .iter()
+        .zip(&parent_rows)
+        .all(|(a, b)| a.id != b.id && a.session_id == child.id));
     let session = store.get_session(&child.id).unwrap().unwrap();
     assert_eq!(session.summary_cursor.as_ref(), Some(&copied[1].id));
     assert_eq!(session.summary_upto, Some(2));
     assert_eq!(session.rolling_summary.as_deref(), Some("one confirmed"));
     let current = store.completed_exchange_history(&child.id).unwrap();
     assert_eq!(current.verified_answer_count(), 3);
-    assert_eq!(current.baseline_cursor().unwrap().snapshot_id(), Some(fourth.id.as_str()));
+    assert_eq!(
+        current.baseline_cursor().unwrap().snapshot_id(),
+        Some(fourth.id.as_str())
+    );
     assert!(current.completed_since(published.baseline()).is_err());
     let branch = store.compaction_cycle_progress(&child.id).unwrap();
     assert_eq!(branch.baseline().snapshot_id(), Some(third.id.as_str()));
@@ -271,19 +417,65 @@ async fn sqlite_branch_uses_only_the_selected_checkpoint_and_remaps_summary_ids(
     let first = answer(&store, &child.id).await;
     assert_eq!(first.turn, 1);
     assert_eq!(store.completed_exchange_history(parent).unwrap(), original);
-    store.publish_compaction_summary(&original, "future", 6).unwrap();
+    store
+        .publish_compaction_summary(&original, "future", 6)
+        .unwrap();
     drop(store);
     let store = fixture.reopen();
-    assert_eq!(store.compaction_cycle_progress(&child.id).unwrap().completed_turns(), 2);
+    assert_eq!(
+        store
+            .compaction_cycle_progress(&child.id)
+            .unwrap()
+            .completed_turns(),
+        2
+    );
     let nested = branch_target(&store, &child.id, 1);
-    store.copy_messages_prefix(&child.id, &nested.id, first.message_count).unwrap();
-    assert_eq!(store.compaction_cycle_progress(&nested.id).unwrap().completed_turns(), 2);
+    store
+        .copy_messages_prefix(&child.id, &nested.id, first.message_count)
+        .unwrap();
+    assert_eq!(
+        store
+            .compaction_cycle_progress(&nested.id)
+            .unwrap()
+            .completed_turns(),
+        2
+    );
     let cp = store.completed_exchange_history(&child.id).unwrap();
-    store.publish_compaction_summary(&cp, "child only", 6).unwrap();
-    assert_eq!(store.compaction_cycle_progress(&child.id).unwrap().completed_turns(), 0);
-    assert_eq!(store.get_session(parent).unwrap().unwrap().rolling_summary.as_deref(), Some("future"));
-    assert_eq!(store.get_session(&nested.id).unwrap().unwrap().rolling_summary.as_deref(), Some("one confirmed"));
-    assert_eq!(store.compaction_cycle_progress(&nested.id).unwrap().completed_turns(), 2);
+    store
+        .publish_compaction_summary(&cp, "child only", 6)
+        .unwrap();
+    assert_eq!(
+        store
+            .compaction_cycle_progress(&child.id)
+            .unwrap()
+            .completed_turns(),
+        0
+    );
+    assert_eq!(
+        store
+            .get_session(parent)
+            .unwrap()
+            .unwrap()
+            .rolling_summary
+            .as_deref(),
+        Some("future")
+    );
+    assert_eq!(
+        store
+            .get_session(&nested.id)
+            .unwrap()
+            .unwrap()
+            .rolling_summary
+            .as_deref(),
+        Some("one confirmed")
+    );
+    assert_eq!(
+        store
+            .compaction_cycle_progress(&nested.id)
+            .unwrap()
+            .completed_turns(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -294,7 +486,9 @@ async fn sqlite_branch_refuses_wrong_scope_bad_prefix_and_partial_publication() 
     let mut wrong = branch_target(&store, parent, 1);
     wrong.group_id = "other".into();
     store.insert_session(&wrong).unwrap();
-    assert!(store.copy_messages_prefix(parent, &wrong.id, snap.message_count).is_err());
+    assert!(store
+        .copy_messages_prefix(parent, &wrong.id, snap.message_count)
+        .is_err());
     let target = branch_target(&store, parent, 1);
     assert!(store.copy_messages_prefix(parent, &target.id, 1).is_err());
     assert!(store.instruction_messages(&target.id).unwrap().is_empty());
@@ -302,7 +496,9 @@ async fn sqlite_branch_refuses_wrong_scope_bad_prefix_and_partial_publication() 
         "CREATE TEMP TRIGGER reject_branch AFTER UPDATE ON meta WHEN OLD.k LIKE 'completion-head:%'
          BEGIN SELECT RAISE(ABORT,'synthetic-branch-failure'); END;"
     ).unwrap();
-    let err = store.copy_messages_prefix(parent, &target.id, 2).unwrap_err();
+    let err = store
+        .copy_messages_prefix(parent, &target.id, 2)
+        .unwrap_err();
     assert!(format!("{err:#}").contains("synthetic-branch-failure"));
     drop(store);
     let store = fixture.reopen();
@@ -314,10 +510,23 @@ async fn sqlite_branch_refuses_wrong_scope_bad_prefix_and_partial_publication() 
     assert_eq!(upgraded.source(), CycleBaselineSource::Upgrade);
     assert_eq!(upgraded.baseline().snapshot_id(), Some(snap.id.as_str()));
     assert!(store.truncate_messages(&target.id, 1).is_err());
-    store.conn.lock().execute("UPDATE messages SET agent_id='changed' WHERE session_id=?1 AND seq=2", [&target.id]).unwrap();
+    store
+        .conn
+        .lock()
+        .execute(
+            "UPDATE messages SET agent_id='changed' WHERE session_id=?1 AND seq=2",
+            [&target.id],
+        )
+        .unwrap();
     assert!(store.compaction_cycle_progress(&target.id).is_err());
     assert!(store.capture_exchange_start(&target.id).is_err());
-    assert_eq!(store.completed_exchange_history(parent).unwrap().verified_answer_count(), 1);
+    assert_eq!(
+        store
+            .completed_exchange_history(parent)
+            .unwrap()
+            .verified_answer_count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -325,9 +534,14 @@ async fn sqlite_unbound_copy_cannot_guess_answers_from_a_matching_count() {
     let (fixture, store) = Fixture::new();
     let snap = answer(&store, &fixture.session).await;
     let target = store.create_session("unmanaged", "fixture").unwrap();
-    store.copy_messages_prefix(&fixture.session, &target.id, snap.message_count).unwrap();
+    store
+        .copy_messages_prefix(&fixture.session, &target.id, snap.message_count)
+        .unwrap();
     let error = store.completed_exchange_history(&target.id).unwrap_err();
-    assert!(matches!(error.downcast_ref::<CompletionHistoryUnavailable>(), Some(CompletionHistoryUnavailable::Inherited)));
+    assert!(matches!(
+        error.downcast_ref::<CompletionHistoryUnavailable>(),
+        Some(CompletionHistoryUnavailable::Inherited)
+    ));
 }
 
 #[tokio::test]
@@ -336,42 +550,73 @@ async fn sqlite_summary_commit_advances_the_cycle_independently_of_coverage() {
     let session = &fixture.session;
     let origin = store.completed_exchange_history(session).unwrap();
     store.initialize_compaction_cycle(&origin).unwrap();
-    for _ in 0..8 { answer(&store, session).await; }
+    for _ in 0..8 {
+        answer(&store, session).await;
+    }
     let before = store.completed_exchange_history(session).unwrap();
     let rows = store.instruction_messages(session).unwrap();
     let eighth = store.latest_turn_snapshot(session).unwrap().unwrap();
     for (summary, upto) in [("  ", 6), ("split", 5), ("past end", 18), ("none", 0)] {
-        assert!(store.publish_compaction_summary(&before, summary, upto).is_err());
+        assert!(store
+            .publish_compaction_summary(&before, summary, upto)
+            .is_err());
         assert_eq!(store.completed_exchange_history(session).unwrap(), before);
-        assert_eq!(store.compaction_cycle_progress(session).unwrap().completed_turns(), 8);
+        assert_eq!(
+            store
+                .compaction_cycle_progress(session)
+                .unwrap()
+                .completed_turns(),
+            8
+        );
     }
-    let published = store.publish_compaction_summary(&before, "first three", 6).unwrap();
+    let published = store
+        .publish_compaction_summary(&before, "first three", 6)
+        .unwrap();
     assert_eq!(published.source(), CycleBaselineSource::Governance);
     assert_eq!(published.baseline().snapshot_id(), Some(eighth.id.as_str()));
     assert_eq!(published.completed_turns(), 0);
     assert_eq!(published.revision(), 2);
-    assert!(store.publish_compaction_summary(&before, "late", 8).is_err());
+    assert!(store
+        .publish_compaction_summary(&before, "late", 8)
+        .is_err());
     drop(store);
     let store = fixture.reopen();
     assert_eq!(store.compaction_cycle_progress(session).unwrap(), published);
-    for _ in 0..2 { answer(&store, session).await; }
+    for _ in 0..2 {
+        answer(&store, session).await;
+    }
     let after = store.get_session(session).unwrap().unwrap();
     assert_eq!(after.rolling_summary.as_deref(), Some("first three"));
     assert_eq!(after.summary_cursor.as_ref(), Some(&rows[5].id));
     assert_eq!(after.summary_upto, Some(6));
     let actual = store.instruction_messages(session).unwrap();
-    assert_eq!(crate::context_pruning::digest(&&actual[..16]).unwrap(), before.message_prefix());
+    assert_eq!(
+        crate::context_pruning::digest(&&actual[..16]).unwrap(),
+        before.message_prefix()
+    );
     let history = store.completed_exchange_history(session).unwrap();
     assert_eq!(history.verified_answer_count(), 10);
-    for upto in [4,6] { assert!(store.publish_compaction_summary(&history, "unchanged", upto).is_err()); }
-    assert_eq!(store.compaction_cycle_progress(session).unwrap().completed_turns(), 2);
+    for upto in [4, 6] {
+        assert!(store
+            .publish_compaction_summary(&history, "unchanged", upto)
+            .is_err());
+    }
+    assert_eq!(
+        store
+            .compaction_cycle_progress(session)
+            .unwrap()
+            .completed_turns(),
+        2
+    );
 }
 
 #[tokio::test]
 async fn sqlite_summary_and_cycle_roll_back_together_on_failed_receipt() {
     let (fixture, store) = Fixture::new();
     let session = &fixture.session;
-    store.initialize_compaction_cycle(&store.completed_exchange_history(session).unwrap()).unwrap();
+    store
+        .initialize_compaction_cycle(&store.completed_exchange_history(session).unwrap())
+        .unwrap();
     answer(&store, session).await;
     let before = store.completed_exchange_history(session).unwrap();
     let progress = store.compaction_cycle_progress(session).unwrap();
@@ -379,15 +624,24 @@ async fn sqlite_summary_and_cycle_roll_back_together_on_failed_receipt() {
         "CREATE TEMP TRIGGER reject_summary BEFORE UPDATE ON meta WHEN OLD.k LIKE 'completion-head:%'
          BEGIN SELECT RAISE(ABORT,'synthetic-publication-failure'); END;"
     ).unwrap();
-    let error = store.publish_compaction_summary(&before, "one", 2).unwrap_err();
+    let error = store
+        .publish_compaction_summary(&before, "one", 2)
+        .unwrap_err();
     assert!(format!("{error:#}").contains("synthetic-publication-failure"));
     drop(store);
     let store = fixture.reopen();
     assert_eq!(store.completed_exchange_history(session).unwrap(), before);
     assert_eq!(store.compaction_cycle_progress(session).unwrap(), progress);
-    assert!(store.get_session(session).unwrap().unwrap().rolling_summary.is_none());
+    assert!(store
+        .get_session(session)
+        .unwrap()
+        .unwrap()
+        .rolling_summary
+        .is_none());
     write_pair(&store, session).unwrap();
-    assert!(store.publish_compaction_summary(&before, "stale rows", 2).is_err());
+    assert!(store
+        .publish_compaction_summary(&before, "stale rows", 2)
+        .is_err());
     assert_eq!(store.compaction_cycle_progress(session).unwrap(), progress);
 }
 
@@ -395,14 +649,17 @@ async fn sqlite_summary_and_cycle_roll_back_together_on_failed_receipt() {
 async fn sqlite_concurrent_publishers_only_one_can_consume_a_history_version() {
     let (fixture, store) = Fixture::new();
     let session = &fixture.session;
-    store.initialize_compaction_cycle(&store.completed_exchange_history(session).unwrap()).unwrap();
+    store
+        .initialize_compaction_cycle(&store.completed_exchange_history(session).unwrap())
+        .unwrap();
     answer(&store, session).await;
     let version = store.completed_exchange_history(session).unwrap();
     let barrier = std::sync::Barrier::new(2);
     let other = fixture.reopen();
     let launch = |db: &SqliteStore, text: &'static str| {
         barrier.wait();
-        db.publish_compaction_summary(&version, text, 2).map(|_| text)
+        db.publish_compaction_summary(&version, text, 2)
+            .map(|_| text)
     };
     let winner = std::thread::scope(|scope| {
         let a = scope.spawn(|| launch(&store, "A"));
@@ -411,31 +668,70 @@ async fn sqlite_concurrent_publishers_only_one_can_consume_a_history_version() {
         assert_eq!(accepted.len(), 1);
         accepted[0]
     });
-    assert_eq!(store.get_session(session).unwrap().unwrap().rolling_summary.as_deref(), Some(winner));
-    assert_eq!(other.compaction_cycle_progress(session).unwrap().revision(), 2);
+    assert_eq!(
+        store
+            .get_session(session)
+            .unwrap()
+            .unwrap()
+            .rolling_summary
+            .as_deref(),
+        Some(winner)
+    );
+    assert_eq!(
+        other.compaction_cycle_progress(session).unwrap().revision(),
+        2
+    );
 }
 
 #[tokio::test]
 async fn sqlite_summary_within_active_attempt_does_not_lose_or_double_count_the_answer() {
     let (fixture, store) = Fixture::new();
     let session = &fixture.session;
-    store.initialize_compaction_cycle(&store.completed_exchange_history(session).unwrap()).unwrap();
+    store
+        .initialize_compaction_cycle(&store.completed_exchange_history(session).unwrap())
+        .unwrap();
     answer(&store, session).await;
     let start = store.capture_exchange_start(session).unwrap();
     completed_exchange::scope_from(start, async {
-        let user = store.add_message(session, MessageRole::User, None, vec![Statement::report("current")])?;
+        let user = store.add_message(
+            session,
+            MessageRole::User,
+            None,
+            vec![Statement::report("current")],
+        )?;
         completed_exchange::input(&user, InputKind::Interactive);
         let version = store.completed_exchange_history(session)?;
-        assert!(store.publish_compaction_summary(&version, "current is protected", 3).is_err());
+        assert!(store
+            .publish_compaction_summary(&version, "current is protected", 3)
+            .is_err());
         store.publish_compaction_summary(&version, "previous", 2)?;
-        let reply = store.add_message(session, MessageRole::Orchestrator, None, vec![Statement::report("delivered")])?;
+        let reply = store.add_message(
+            session,
+            MessageRole::Orchestrator,
+            None,
+            vec![Statement::report("delivered")],
+        )?;
         completed_exchange::reply(&reply, CompletionReason::Completed);
         let snap = snapshot(&store, session, "done")?;
         store.put_turn_snapshot(&snap)?;
         store.put_turn_snapshot(&snap)
-    }).await.unwrap();
-    assert_eq!(store.compaction_cycle_progress(session).unwrap().completed_turns(), 1);
-    assert_eq!(store.completed_exchange_history(session).unwrap().verified_answer_count(), 2);
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        store
+            .compaction_cycle_progress(session)
+            .unwrap()
+            .completed_turns(),
+        1
+    );
+    assert_eq!(
+        store
+            .completed_exchange_history(session)
+            .unwrap()
+            .verified_answer_count(),
+        2
+    );
 }
 
 #[tokio::test]

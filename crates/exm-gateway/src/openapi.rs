@@ -11,15 +11,15 @@
 
 use serde_json::{json, Value};
 
+mod context_pruning;
+mod devices;
+mod instructions;
 mod llm;
+mod media;
+mod memory_graph_scope_repair;
 mod model_routing;
 mod nexus;
 mod peer;
-mod context_pruning;
-mod instructions;
-mod devices;
-mod media;
-mod memory_graph_scope_repair;
 
 /// 单端点描述（清单条目）
 pub struct Endpoint {
@@ -520,17 +520,40 @@ fn error_response(description: &str) -> Value {
 /// 生成 OpenAPI 3.1 文档（JSON Value）
 pub fn generate() -> Value {
     let mut schemas = llm::schemas();
-    schemas.as_object_mut().unwrap().extend(nexus::schemas().as_object().unwrap().clone());
+    schemas
+        .as_object_mut()
+        .unwrap()
+        .extend(nexus::schemas().as_object().unwrap().clone());
     schemas
         .as_object_mut()
         .unwrap()
         .extend(model_routing::schemas().as_object().unwrap().clone());
-    schemas.as_object_mut().unwrap().extend(peer::schemas().as_object().unwrap().clone());
-    schemas.as_object_mut().unwrap().extend(context_pruning::schemas().as_object().unwrap().clone());
-    schemas.as_object_mut().unwrap().extend(instructions::schemas().as_object().unwrap().clone());
-    schemas.as_object_mut().unwrap().extend(devices::schemas().as_object().unwrap().clone());
-    schemas.as_object_mut().unwrap().extend(media::schemas().as_object().unwrap().clone());
-    schemas.as_object_mut().unwrap().extend(memory_graph_scope_repair::schemas().as_object().unwrap().clone());
+    schemas
+        .as_object_mut()
+        .unwrap()
+        .extend(peer::schemas().as_object().unwrap().clone());
+    schemas
+        .as_object_mut()
+        .unwrap()
+        .extend(context_pruning::schemas().as_object().unwrap().clone());
+    schemas
+        .as_object_mut()
+        .unwrap()
+        .extend(instructions::schemas().as_object().unwrap().clone());
+    schemas
+        .as_object_mut()
+        .unwrap()
+        .extend(devices::schemas().as_object().unwrap().clone());
+    schemas
+        .as_object_mut()
+        .unwrap()
+        .extend(media::schemas().as_object().unwrap().clone());
+    schemas.as_object_mut().unwrap().extend(
+        memory_graph_scope_repair::schemas()
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
     let mut paths = serde_json::Map::new();
     for ep in endpoints() {
         let entry = paths
@@ -587,16 +610,23 @@ pub fn generate() -> Value {
             op["responses"]["500"] = error_response("配置保存或运行时更新失败");
         }
         if (ep.method, ep.path) == ("post", "/api/llm/profiles") {
-            op["responses"]["409"] = error_response("读取版本缺失、过期或保存并发冲突；拒绝覆盖新配置，须显式重读，不自动重放");
-            op["responses"]["400"] = error_response("请求体、模型身份、窗口或逐模型策略参数无效，未写入配置");
+            op["responses"]["409"] = error_response(
+                "读取版本缺失、过期或保存并发冲突；拒绝覆盖新配置，须显式重读，不自动重放",
+            );
+            op["responses"]["400"] =
+                error_response("请求体、模型身份、窗口或逐模型策略参数无效，未写入配置");
             op["responses"]["501"] = error_response("逐模型触发运行时未就绪；显式覆盖未保存");
-            op["responses"]["503"] = error_response("设备配置或连接回收待核验，优先于版本冲突，禁止自动重放");
+            op["responses"]["503"] =
+                error_response("设备配置或连接回收待核验，优先于版本冲突，禁止自动重放");
         }
         if ep.path == "/api/nexus/edges" {
             op["responses"]["404"] = error_response("智能体或连结体不存在");
             op["responses"]["409"] = error_response("重复绑定或原连结用途已变化");
         }
-        if matches!((ep.method, ep.path), ("post", "/api/nexus/links") | ("delete", "/api/nexus/links/:id")) {
+        if matches!(
+            (ep.method, ep.path),
+            ("post", "/api/nexus/links") | ("delete", "/api/nexus/links/:id")
+        ) {
             op["responses"]["409"] = error_response("配置已变化或绑定清理未完成，请重新核验");
             op["responses"]["503"] = error_response("配置提交状态未确认，禁止自动重试");
             op["responses"]["500"] = error_response("智能连结配置写入失败");

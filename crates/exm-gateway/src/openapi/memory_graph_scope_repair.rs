@@ -5,15 +5,27 @@ use serde_json::{json, Value};
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","additionalProperties":false,"properties":properties,"required":required})
 }
-fn reference(name: &str) -> Value { json!({"$ref":format!("#/components/schemas/{name}")}) }
-fn record_id() -> Value { json!({"type":"string","pattern":"^[A-Za-z0-9_.:-]{1,128}$(?![\\s\\S])"}) }
-fn project_id() -> Value { json!({"type":"string","minLength":1,"maxLength":256,"pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+$(?![\\s\\S])"}) }
-fn revision() -> Value { json!({"type":"integer","minimum":1,"maximum":9_007_199_254_740_990u64}) }
-fn targets() -> Value { json!({"type":"array","minItems":1,"maxItems":256,"items":reference("GraphScopeRepairTarget")}) }
+fn reference(name: &str) -> Value {
+    json!({"$ref":format!("#/components/schemas/{name}")})
+}
+fn record_id() -> Value {
+    json!({"type":"string","pattern":"^[A-Za-z0-9_.:-]{1,128}$(?![\\s\\S])"})
+}
+fn project_id() -> Value {
+    json!({"type":"string","minLength":1,"maxLength":256,"pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+$(?![\\s\\S])"})
+}
+fn revision() -> Value {
+    json!({"type":"integer","minimum":1,"maximum":9_007_199_254_740_990u64})
+}
+fn targets() -> Value {
+    json!({"type":"array","minItems":1,"maxItems":256,"items":reference("GraphScopeRepairTarget")})
+}
 
 pub(super) fn schemas() -> Value {
-    let receipt = object(json!({"changeId":record_id(),"revision":{"type":"integer","minimum":1,"maximum":9_007_199_254_740_991u64},"recordsChanged":{"type":"integer","minimum":1,"maximum":256}}),
-        &["changeId","revision","recordsChanged"]);
+    let receipt = object(
+        json!({"changeId":record_id(),"revision":{"type":"integer","minimum":1,"maximum":9_007_199_254_740_991u64},"recordsChanged":{"type":"integer","minimum":1,"maximum":256}}),
+        &["changeId", "revision", "recordsChanged"],
+    );
     json!({
         "GraphScopeRepairTarget":object(json!({"id":record_id(),"expectedRevision":revision()}), &["id","expectedRevision"]),
         "GraphScopeRepairSourceVersion":object(json!({"id":record_id(),"expectedVersion":revision()}), &["id","expectedVersion"]),
@@ -55,10 +67,19 @@ pub(super) fn decorate_operation(path: &str, operation: &mut Value) {
         {"name":"X-Exm-Workspace","in":"header","required":true,"schema":{"type":"string","minLength":1,"maxLength":12288},
             "description":"百分号编码后的明确批准项目绝对路径；计划projectId须匹配该根的项目键"}
     ]);
-    operation["responses"]["200"]["content"] = json!({"application/json":{"schema":reference(result)}});
-    for (status, description) in [("400","计划或确认输入无效，未扩大批准映射"),("403","缺当前管理身份或独立目标项目/来源授权"),
-        ("404","目标、原来源或批准范围不可见"),("409","图/来源/目标版本或计划摘要变化；仅显式重读"),
-        ("413","请求或引用闭包超限"),("503","归属修复或完成审计待核验；保留屏障和真实证据，不重放")] {
+    operation["responses"]["200"]["content"] =
+        json!({"application/json":{"schema":reference(result)}});
+    for (status, description) in [
+        ("400", "计划或确认输入无效，未扩大批准映射"),
+        ("403", "缺当前管理身份或独立目标项目/来源授权"),
+        ("404", "目标、原来源或批准范围不可见"),
+        ("409", "图/来源/目标版本或计划摘要变化；仅显式重读"),
+        ("413", "请求或引用闭包超限"),
+        (
+            "503",
+            "归属修复或完成审计待核验；保留屏障和真实证据，不重放",
+        ),
+    ] {
         operation["responses"][status] = error_response(description);
     }
 }
@@ -68,16 +89,45 @@ mod tests {
     use super::*;
     #[test]
     fn 专用修复计划schema保留全部版本映射_不混入正文或自动执行票据() {
-        use exm_core::memory::graph::{GraphRecordTarget, GraphScopeRepairPlan, GraphScopeRepairSourceVersion};
-        let plan = GraphScopeRepairPlan { expected_revision: 3, project_id: "explicit-project".into(),
-            targets: vec![GraphRecordTarget { id:"source-a".into(), expected_revision:2 }],
-            source_versions:vec![GraphScopeRepairSourceVersion { id:"source-a".into(), expected_version:1 }], fingerprint:"b".repeat(64) };
-        let value = serde_json::to_value(plan).unwrap(); let schema = schemas(); let plan_schema = &schema["GraphScopeRepairPlan"];
-        let actual: std::collections::BTreeSet<_> = value.as_object().unwrap().keys().map(String::as_str).collect();
-        let expected: std::collections::BTreeSet<_> = plan_schema["required"].as_array().unwrap().iter().map(|name| name.as_str().unwrap()).collect();
-        assert_eq!(actual, expected); assert_eq!(plan_schema["additionalProperties"], false);
+        use exm_core::memory::graph::{
+            GraphRecordTarget, GraphScopeRepairPlan, GraphScopeRepairSourceVersion,
+        };
+        let plan = GraphScopeRepairPlan {
+            expected_revision: 3,
+            project_id: "explicit-project".into(),
+            targets: vec![GraphRecordTarget {
+                id: "source-a".into(),
+                expected_revision: 2,
+            }],
+            source_versions: vec![GraphScopeRepairSourceVersion {
+                id: "source-a".into(),
+                expected_version: 1,
+            }],
+            fingerprint: "b".repeat(64),
+        };
+        let value = serde_json::to_value(plan).unwrap();
+        let schema = schemas();
+        let plan_schema = &schema["GraphScopeRepairPlan"];
+        let actual: std::collections::BTreeSet<_> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected: std::collections::BTreeSet<_> = plan_schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(plan_schema["additionalProperties"], false);
         assert_eq!(plan_schema["properties"]["targets"]["maxItems"], 256);
-        assert_eq!(schema["GraphScopeRepairConfirmRequest"]["properties"]["confirmed"]["const"], true);
-        assert!(plan_schema["properties"].get("body").is_none()); assert!(plan_schema["properties"].get("authority").is_none());
+        assert_eq!(
+            schema["GraphScopeRepairConfirmRequest"]["properties"]["confirmed"]["const"],
+            true
+        );
+        assert!(plan_schema["properties"].get("body").is_none());
+        assert!(plan_schema["properties"].get("authority").is_none());
     }
 }

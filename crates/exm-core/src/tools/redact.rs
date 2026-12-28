@@ -121,11 +121,24 @@ pub fn redact_observation(value: &Value) -> Value {
                         | "childSessionId"
                         | "evidenceSessionId"
                         | "authorizationRevision" => redact_observation(value),
-                        "promptTokens" | "completionTokens" | "inputTokens" | "outputTokens"
-                        | "totalTokens" | "reasoningTokens" | "maxTokens" | "maxSessionTokens"
-                        | "beforeTokens" | "afterTokens" | "tokenBudget" | "token_budget"
-                        | "budgetTokens" | "atTokens" | "windowTokens" | "outputReserveTokens"
-                        | "governanceTokens" | "reservedTokens"
+                        "promptTokens"
+                        | "completionTokens"
+                        | "inputTokens"
+                        | "outputTokens"
+                        | "totalTokens"
+                        | "reasoningTokens"
+                        | "maxTokens"
+                        | "maxSessionTokens"
+                        | "beforeTokens"
+                        | "afterTokens"
+                        | "tokenBudget"
+                        | "token_budget"
+                        | "budgetTokens"
+                        | "atTokens"
+                        | "windowTokens"
+                        | "outputReserveTokens"
+                        | "governanceTokens"
+                        | "reservedTokens"
                             if value.is_number() || value.is_null() =>
                         {
                             value.clone()
@@ -320,7 +333,14 @@ mod tests {
         assert_eq!(safe["args"]["tokenBudget"], "***");
         let secret = redact_observation(&json!({"tokenBudget": "opaque-fixture-secret"}));
         assert_eq!(secret["tokenBudget"], "***");
-        for key in ["budgetTokens", "atTokens", "windowTokens", "outputReserveTokens", "governanceTokens", "reservedTokens"] {
+        for key in [
+            "budgetTokens",
+            "atTokens",
+            "windowTokens",
+            "outputReserveTokens",
+            "governanceTokens",
+            "reservedTokens",
+        ] {
             let value = json!({"threshold":{(key): 2048}, "args":{(key): 2048}, (key): "opaque-fixture-secret"});
             let safe = redact_observation(&value);
             assert_eq!(safe["threshold"][key], 2048);

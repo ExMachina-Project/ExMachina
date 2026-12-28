@@ -24,12 +24,22 @@ impl ToolGateway {
         };
         let applicable = skills
             .into_iter()
-            .filter(|skill| skill.applies_to(agent_id)
-                && crate::skill_selection::visible_in_session(&self.store, skill, Some(session_id), Some(&self.registry)))
+            .filter(|skill| {
+                skill.applies_to(agent_id)
+                    && crate::skill_selection::visible_in_session(
+                        &self.store,
+                        skill,
+                        Some(session_id),
+                        Some(&self.registry),
+                    )
+            })
             .collect::<Vec<_>>();
         // 未授权技能的路径/解析详情也不能经诊断字段泄露；管理界面保留完整诊断。
-        let diagnostics = if diagnostics.is_empty() { Vec::<String>::new() }
-            else { vec!["部分技能不可用；可由治理入口核验".into()] };
+        let diagnostics = if diagnostics.is_empty() {
+            Vec::<String>::new()
+        } else {
+            vec!["部分技能不可用；可由治理入口核验".into()]
+        };
         let requirements = RequirementContext::new(self, agent_id, session_id, &applicable);
         match op {
             "list" | "search" => {
@@ -375,62 +385,150 @@ mod tests {
     #[test]
     fn 私域技能在模型目录搜索正文管理导出及自动注入中使用相同边界() {
         let (gateway, root) = gateway();
-        let project = root.join("frozen-project"); std::fs::create_dir_all(&project).unwrap();
-        let source = gateway.store.create_session_in("private learning", "private-group", Some(project.display().to_string())).unwrap();
-        let other = gateway.store.create_session_in("other project", "private-group", None).unwrap();
-        let scoped = SkillDef { id: "private-scope-skill".into(), name: "私域名称不外泄".into(), triggers: vec!["核验".into()],
-            instructions: "私域正文不外泄".into(), source: "learning".into(),
-            visibility: Some(crate::types::SkillVisibility::Scoped(crate::skill_selection::freeze_source(&gateway.store, &source).unwrap())),
-            ..Default::default() };
+        let project = root.join("frozen-project");
+        std::fs::create_dir_all(&project).unwrap();
+        let source = gateway
+            .store
+            .create_session_in(
+                "private learning",
+                "private-group",
+                Some(project.display().to_string()),
+            )
+            .unwrap();
+        let other = gateway
+            .store
+            .create_session_in("other project", "private-group", None)
+            .unwrap();
+        let scoped = SkillDef {
+            id: "private-scope-skill".into(),
+            name: "私域名称不外泄".into(),
+            triggers: vec!["核验".into()],
+            instructions: "私域正文不外泄".into(),
+            source: "learning".into(),
+            visibility: Some(crate::types::SkillVisibility::Scoped(
+                crate::skill_selection::freeze_source(&gateway.store, &source).unwrap(),
+            )),
+            ..Default::default()
+        };
         gateway.registry.write_skill_versioned(&scoped).unwrap();
         for session in [&source.id, &other.id] {
             let allowed = session == &source.id;
-            for args in [serde_json::json!({"op":"list"}), serde_json::json!({"op":"search", "query":"私域"}),
-                serde_json::json!({"op":"read", "id":scoped.id})] {
+            for args in [
+                serde_json::json!({"op":"list"}),
+                serde_json::json!({"op":"search", "query":"私域"}),
+                serde_json::json!({"op":"read", "id":scoped.id}),
+            ] {
                 let result = gateway.tool_skill_read("coding-agent", session, &args);
-                let exposed = result.output.contains("私域名称不外泄") || result.output.contains("私域正文不外泄");
+                let exposed = result.output.contains("私域名称不外泄")
+                    || result.output.contains("私域正文不外泄");
                 assert_eq!(exposed, allowed, "skill_read {args}");
             }
-            for args in [serde_json::json!({"op":"list"}), serde_json::json!({"op":"export", "id":scoped.id})] {
+            for args in [
+                serde_json::json!({"op":"list"}),
+                serde_json::json!({"op":"export", "id":scoped.id}),
+            ] {
                 let result = gateway.tool_skill_manage("coding-agent", session, &args);
-                assert_eq!(result.output.contains("私域名称不外泄"), allowed, "skill_manage {args}");
+                assert_eq!(
+                    result.output.contains("私域名称不外泄"),
+                    allowed,
+                    "skill_manage {args}"
+                );
             }
-            let injected = crate::skill_selection::discover_for_task(&gateway.registry, &gateway.store, session, "coding-agent", "核验");
-            assert_eq!(injected.iter().any(|item| item.skill.id == scoped.id), allowed);
+            let injected = crate::skill_selection::discover_for_task(
+                &gateway.registry,
+                &gateway.store,
+                session,
+                "coding-agent",
+                "核验",
+            );
+            assert_eq!(
+                injected.iter().any(|item| item.skill.id == scoped.id),
+                allowed
+            );
         }
-        gateway.store.set_session_memory_partition(&source.id, Some("changed-private-scope")).unwrap();
-        let result = gateway.tool_skill_read("coding-agent", &source.id, &serde_json::json!({"op":"read", "id":scoped.id}));
-        assert!(!result.ok); assert!(!result.output.contains("私域正文不外泄"));
+        gateway
+            .store
+            .set_session_memory_partition(&source.id, Some("changed-private-scope"))
+            .unwrap();
+        let result = gateway.tool_skill_read(
+            "coding-agent",
+            &source.id,
+            &serde_json::json!({"op":"read", "id":scoped.id}),
+        );
+        assert!(!result.ok);
+        assert!(!result.output.contains("私域正文不外泄"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn 坏技能历史在模型目录搜索导出和自动注入中均不可旁路_不泄露坏技能诊断() {
         let (gateway, root) = gateway();
-        let first = SkillDef { id: "history-hidden".into(), name: "PRIVATE-HISTORY-NAME".into(),
-            instructions: "PRIVATE-HISTORY-BODY".into(), triggers: vec!["核验".into()], ..Default::default() };
+        let first = SkillDef {
+            id: "history-hidden".into(),
+            name: "PRIVATE-HISTORY-NAME".into(),
+            instructions: "PRIVATE-HISTORY-BODY".into(),
+            triggers: vec!["核验".into()],
+            ..Default::default()
+        };
         gateway.registry.write_skill_versioned(&first).unwrap();
         gateway.registry.write_skill_versioned(&first).unwrap();
         let path = root.join("entities/skills/history-hidden/.history/v1.md");
         let original = std::fs::read(&path).unwrap();
         std::fs::write(&path, "PRIVATE-BROKEN-HISTORY").unwrap();
-        for args in [serde_json::json!({"op":"list"}), serde_json::json!({"op":"search","query":"PRIVATE"}),
-            serde_json::json!({"op":"read","id":first.id})] {
+        for args in [
+            serde_json::json!({"op":"list"}),
+            serde_json::json!({"op":"search","query":"PRIVATE"}),
+            serde_json::json!({"op":"read","id":first.id}),
+        ] {
             let result = gateway.tool_skill_read("coding-agent", "skill-read-session", &args);
-            assert!(!result.output.contains(&first.name) && !result.output.contains(&first.instructions));
-            assert!(!result.output.contains("PRIVATE-BROKEN-HISTORY") && !result.output.contains("v1.md"), "模型诊断不回显隐藏路径或坏历史正文");
+            assert!(
+                !result.output.contains(&first.name)
+                    && !result.output.contains(&first.instructions)
+            );
+            assert!(
+                !result.output.contains("PRIVATE-BROKEN-HISTORY")
+                    && !result.output.contains("v1.md"),
+                "模型诊断不回显隐藏路径或坏历史正文"
+            );
         }
-        for args in [serde_json::json!({"op":"list"}), serde_json::json!({"op":"export","id":first.id})] {
+        for args in [
+            serde_json::json!({"op":"list"}),
+            serde_json::json!({"op":"export","id":first.id}),
+        ] {
             let result = gateway.tool_skill_manage("coding-agent", "skill-read-session", &args);
-            assert!(!result.output.contains(&first.name) && !result.output.contains(&first.instructions));
+            assert!(
+                !result.output.contains(&first.name)
+                    && !result.output.contains(&first.instructions)
+            );
         }
-        assert!(crate::skill_selection::discover_for_task(&gateway.registry, &gateway.store, "skill-read-session", "coding-agent", "核验")
-            .iter().all(|injection| injection.skill.id != first.id));
-        let list = gateway.tool_skill_read("coding-agent", "skill-read-session", &serde_json::json!({"op":"list"}));
-        assert!(list.output.contains("web-verify"), "坏技能不能隐藏其他有效技能或阻断普通对话");
+        assert!(crate::skill_selection::discover_for_task(
+            &gateway.registry,
+            &gateway.store,
+            "skill-read-session",
+            "coding-agent",
+            "核验"
+        )
+        .iter()
+        .all(|injection| injection.skill.id != first.id));
+        let list = gateway.tool_skill_read(
+            "coding-agent",
+            "skill-read-session",
+            &serde_json::json!({"op":"list"}),
+        );
+        assert!(
+            list.output.contains("web-verify"),
+            "坏技能不能隐藏其他有效技能或阻断普通对话"
+        );
         std::fs::write(&path, original).unwrap();
-        let restored = gateway.tool_skill_read("coding-agent", "skill-read-session", &serde_json::json!({"op":"read","id":first.id}));
-        assert!(restored.ok && restored.output.contains(&first.instructions), "明确完整旧链恢复与提交未知关闩不同");
+        let restored = gateway.tool_skill_read(
+            "coding-agent",
+            "skill-read-session",
+            &serde_json::json!({"op":"read","id":first.id}),
+        );
+        assert!(
+            restored.ok && restored.output.contains(&first.instructions),
+            "明确完整旧链恢复与提交未知关闩不同"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

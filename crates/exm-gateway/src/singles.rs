@@ -131,10 +131,17 @@ pub async fn create_single(
     State(st): State<AppState>,
     Json(b): Json<SingleBody>,
 ) -> impl IntoResponse {
-    let (link, link_mode) = match crate::nexus_api::create_binding(&st, b.link.as_deref(), b.link_mode, None) {
-        Ok(binding) => binding,
-        Err(error) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": error.to_string() }))).into_response(),
-    };
+    let (link, link_mode) =
+        match crate::nexus_api::create_binding(&st, b.link.as_deref(), b.link_mode, None) {
+            Ok(binding) => binding,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": error.to_string() })),
+                )
+                    .into_response()
+            }
+        };
     let mut tools = vec![
         exm_core::types::ToolName::Read,
         exm_core::types::ToolName::Filesystem,
@@ -196,13 +203,25 @@ pub async fn update_single(
     Json(b): Json<crate::agents_admin::AgentUpdateBody>,
 ) -> impl IntoResponse {
     if !st.core.registry().single_exists(&id) {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "智能体不存在" }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "智能体不存在" })),
+        )
+            .into_response();
     }
     let target = format!("single:{id}");
-    if b.target.as_deref().is_some_and(|requested| requested != target) {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "操作对象与独立智能体不匹配" }))).into_response();
+    if b.target
+        .as_deref()
+        .is_some_and(|requested| requested != target)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "操作对象与独立智能体不匹配" })),
+        )
+            .into_response();
     }
-    match crate::nexus_api::update_binding(&st, Some(&target), &id, &b.into_patch(), |_, _| Ok(())) {
+    match crate::nexus_api::update_binding(&st, Some(&target), &id, &b.into_patch(), |_, _| Ok(()))
+    {
         Ok((_, saved)) => Json(serde_json::to_value(saved).unwrap_or(Value::Null)).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,

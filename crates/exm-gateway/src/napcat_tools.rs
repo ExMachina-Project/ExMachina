@@ -121,9 +121,11 @@ async fn group_files(
     let Some(gid) = group_id else {
         anyhow::bail!("私聊会话无群文件；请在群聊中使用该工具");
     };
-    let destination = crate::platform::freeze_session_inbound_media(core, ch, &gid.to_string(), session)
-        .ok_or_else(|| anyhow::anyhow!("原群聊绑定已失效；未读取群文件列表"))?;
-    let guard = destination.control_reply_send_guard(core, "", "")
+    let destination =
+        crate::platform::freeze_session_inbound_media(core, ch, &gid.to_string(), session)
+            .ok_or_else(|| anyhow::anyhow!("原群聊绑定已失效；未读取群文件列表"))?;
+    let guard = destination
+        .control_reply_send_guard(core, "", "")
         .ok_or_else(|| anyhow::anyhow!("原群聊读取作用域不可核验"))?;
     let folder = args
         .get("folderId")
@@ -198,8 +200,11 @@ async fn group_file(
     let Some(gid) = group_id else {
         anyhow::bail!("私聊会话无群文件；请在群聊中使用该工具");
     };
-    let destination = crate::platform::freeze_session_inbound_media(core, ch, &gid.to_string(), session)
-        .ok_or_else(|| anyhow::anyhow!("原群聊流已换绑、会话不可用或没有冻结项目；未请求直链或下载文件"))?;
+    let destination =
+        crate::platform::freeze_session_inbound_media(core, ch, &gid.to_string(), session)
+            .ok_or_else(|| {
+                anyhow::anyhow!("原群聊流已换绑、会话不可用或没有冻结项目；未请求直链或下载文件")
+            })?;
     let fid = args
         .get("fileId")
         .and_then(|v| v.as_str())
@@ -207,7 +212,8 @@ async fn group_file(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("缺少 fileId（先用 napcat__group_files 查询）"))?;
     let busid = args.get("busid").and_then(|x| x.as_i64()).unwrap_or(102);
-    let guard = destination.control_reply_send_guard(core, "", "")
+    let guard = destination
+        .control_reply_send_guard(core, "", "")
         .ok_or_else(|| anyhow::anyhow!("原群聊读取作用域不可核验"))?;
     let resp = api_call_checked(
         &ch.id,
@@ -237,13 +243,28 @@ async fn group_file(
         .unwrap_or_else(|| format!("qqfile-{}.bin", exm_core::types::now_ms()));
     let safe: String = sanitize_name(&name);
     let size = bytes.len();
-    let path = crate::platform::save_inbound_media(core, Some(&destination), &safe, bytes).await
+    let path = crate::platform::save_inbound_media(core, Some(&destination), &safe, bytes)
+        .await
         .ok_or_else(|| anyhow::anyhow!("原会话保存未确认；未向新会话交付路径，不自动重试"))?;
-    let original = core.store.get_session(session)?.ok_or_else(|| anyhow::anyhow!("原会话已删除，未交付文件引用"))?;
+    let original = core
+        .store
+        .get_session(session)?
+        .ok_or_else(|| anyhow::anyhow!("原会话已删除，未交付文件引用"))?;
     core.check_channel_session(&original)?;
-    anyhow::ensure!(core.flow_active_session(&ch.id, &gid.to_string()).as_deref() == Some(session), "原群聊流已换绑；不交付旧下载引用");
-    let root = original.workspace.as_deref().ok_or_else(|| anyhow::anyhow!("原会话冻结项目已丢失"))?;
-    let rel = std::path::Path::new(&path).strip_prefix(root)?.to_string_lossy().to_string();
+    anyhow::ensure!(
+        core.flow_active_session(&ch.id, &gid.to_string())
+            .as_deref()
+            == Some(session),
+        "原群聊流已换绑；不交付旧下载引用"
+    );
+    let root = original
+        .workspace
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("原会话冻结项目已丢失"))?;
+    let rel = std::path::Path::new(&path)
+        .strip_prefix(root)?
+        .to_string_lossy()
+        .to_string();
     Ok(format!(
         "已下载 {} → {rel}（原会话项目内相对路径；仅供获准的 read/terminal 加工，未上传、外发或确认验收）",
         human_size(size as i64)
@@ -269,8 +290,14 @@ fn send_file(core: &Core, session: &str, args: serde_json::Value) -> anyhow::Res
         );
     }
     let norm = norm_path.to_string_lossy().replace('\\', "/");
-    let original = core.store.get_session(session)?.ok_or_else(|| anyhow::anyhow!("原会话不存在"))?;
-    let root = original.workspace.as_deref().ok_or_else(|| anyhow::anyhow!("原会话没有冻结项目；不使用全局工作区补归属"))?;
+    let original = core
+        .store
+        .get_session(session)?
+        .ok_or_else(|| anyhow::anyhow!("原会话不存在"))?;
+    let root = original
+        .workspace
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("原会话没有冻结项目；不使用全局工作区补归属"))?;
     let abs = std::path::Path::new(root).join(&norm);
     let meta = std::fs::metadata(&abs).map_err(|_| anyhow::anyhow!("文件不存在：{norm}"))?;
     if meta.is_dir() {

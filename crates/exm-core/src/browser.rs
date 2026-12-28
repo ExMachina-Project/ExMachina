@@ -320,10 +320,15 @@ impl BrowserProfile {
                     Err(error)
                         if matches!(
                             error.raw_os_error().map(|code| code as u32),
-                            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_DIR_NOT_EMPTY)
+                            Some(
+                                ERROR_SHARING_VIOLATION
+                                    | ERROR_LOCK_VIOLATION
+                                    | ERROR_DIR_NOT_EMPTY
+                            )
                         ) =>
                     {
-                        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
                         if remaining.is_zero() {
                             return Err(error);
                         }
@@ -4996,11 +5001,18 @@ impl BrowserSessions {
         entry.close_requested.store(true, Ordering::Release);
         let grace = Duration::from_secs(2);
         let _ = tokio::time::timeout(grace, async {
-            let _ = session.cdp.command("Browser.close", serde_json::json!({}), None, grace).await;
-            while matches!(session.process.child.as_mut().map(Child::try_wait), Some(Ok(None))) {
+            let _ = session
+                .cdp
+                .command("Browser.close", serde_json::json!({}), None, grace)
+                .await;
+            while matches!(
+                session.process.child.as_mut().map(Child::try_wait),
+                Some(Ok(None))
+            ) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await;
+        })
+        .await;
     }
 
     /// Synchronous lifecycle hook used by Core::delete_session. An in-flight
@@ -5186,13 +5198,16 @@ mod cdp_request_policy_tests {
                 workspace_root: workspace.path().to_owned(),
             },
         );
-        let attach = tokio::spawn(cdp.clone().configure_auto_attached_target(serde_json::json!({
-            "params": {
-                "sessionId": "attached-page",
-                "waitingForDebugger": waiting,
-                "targetInfo": { "type": "page" },
-            },
-        })));
+        let attach = tokio::spawn(
+            cdp.clone()
+                .configure_auto_attached_target(serde_json::json!({
+                    "params": {
+                        "sessionId": "attached-page",
+                        "waitingForDebugger": waiting,
+                        "targetInfo": { "type": "page" },
+                    },
+                })),
+        );
 
         let fetch = next_command(&mut socket).await;
         assert_eq!(fetch["method"], "Fetch.enable");
@@ -5222,7 +5237,10 @@ mod cdp_request_policy_tests {
         if fetch_succeeds {
             assert!(disconnected.is_none(), "{disconnected:?}");
         } else {
-            assert!(disconnected.as_deref().unwrap().contains("fixture denied Fetch.enable"));
+            assert!(disconnected
+                .as_deref()
+                .unwrap()
+                .contains("fixture denied Fetch.enable"));
         }
     }
 
@@ -5282,7 +5300,10 @@ mod windows_cleanup_tests {
             let mut profile = BrowserProfile::create(workspace.path()).unwrap();
             let mut command = Command::new(&executable);
             command
-                .args(["--exact", "browser::windows_cleanup_tests::job_child_fixture"])
+                .args([
+                    "--exact",
+                    "browser::windows_cleanup_tests::job_child_fixture",
+                ])
                 .env("EXM_TEST_BROWSER_JOB_PROFILE", &profile.path)
                 .env("EXM_TEST_BROWSER_JOB_ROLE", "leader")
                 .stdin(Stdio::piped())
@@ -5316,7 +5337,10 @@ mod windows_cleanup_tests {
         match std::env::var("EXM_TEST_BROWSER_JOB_ROLE").as_deref() {
             Ok("leader") => {
                 let _descendant = Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "browser::windows_cleanup_tests::job_child_fixture"])
+                    .args([
+                        "--exact",
+                        "browser::windows_cleanup_tests::job_child_fixture",
+                    ])
                     .env("EXM_TEST_BROWSER_JOB_ROLE", "descendant")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())

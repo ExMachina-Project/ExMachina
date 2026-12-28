@@ -254,13 +254,23 @@ impl ConnectionRegistrationStore {
 
     /// 传输同步段内同时检查当前完整登记及凭据引用；None 也须精确匹配“无凭据”。
     /// 不解析秘密，不返回可缓存的执行许可；回调不能重入登记服务。
-    pub(crate) fn with_current_credential<T>(&self, binding: &RegistrationBinding,
-        expected: Option<&CredentialReference>, read: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(crate) fn with_current_credential<T>(
+        &self,
+        binding: &RegistrationBinding,
+        expected: Option<&CredentialReference>,
+        read: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let state = self.inner.state.lock();
         state.registry.validate_binding(binding)?;
-        let current = state.credentials.iter().find(|entry| &entry.connection == binding.connection())
+        let current = state
+            .credentials
+            .iter()
+            .find(|entry| &entry.connection == binding.connection())
             .map(|entry| &entry.credential);
-        ensure!(current == expected, "凭据引用或 revision 已变化，原传输不能发送或交付正文");
+        ensure!(
+            current == expected,
+            "凭据引用或 revision 已变化，原传输不能发送或交付正文"
+        );
         read()
     }
 
@@ -295,7 +305,9 @@ impl ConnectionRegistrationStore {
 
     pub fn set_enabled(&self, reference: &ConnectionRef, enabled: bool) -> Result<()> {
         self.update(|next| next.registry.set_enabled(reference, enabled))?;
-        if !enabled { self.close_operations(reference)?; }
+        if !enabled {
+            self.close_operations(reference)?;
+        }
         Ok(())
     }
 
@@ -310,8 +322,12 @@ impl ConnectionRegistrationStore {
     }
 
     fn close_operations(&self, reference: &ConnectionRef) -> Result<()> {
-        if let Some(ledger) = super::operation_ledger::ConnectionOperationLedger::open_existing(self.inner.db.root())? {
-            ledger.close_for_connection(reference).context("登记已失效，但连接操作停止尚未确认")?;
+        if let Some(ledger) =
+            super::operation_ledger::ConnectionOperationLedger::open_existing(self.inner.db.root())?
+        {
+            ledger
+                .close_for_connection(reference)
+                .context("登记已失效，但连接操作停止尚未确认")?;
         }
         Ok(())
     }
@@ -361,7 +377,10 @@ impl ConnectionRegistrationStore {
             }
             Ok(())
         })?;
-        if self.get(reference).is_some_and(|registration| !registration.is_grant_eligible()) {
+        if self
+            .get(reference)
+            .is_some_and(|registration| !registration.is_grant_eligible())
+        {
             self.close_operations(reference)?;
         }
         Ok(())

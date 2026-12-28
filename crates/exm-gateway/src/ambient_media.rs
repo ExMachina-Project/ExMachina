@@ -9,9 +9,9 @@
 //! 容量语义：每个冻结流/会话/私域一个窗口，最多 4 条、10 分钟过期；
 //! 超限丢最旧。内存态即可——进程重启丢窗口只影响刚发图的旁听，无一致性风险。
 
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-use sha2::{Digest, Sha256};
 
 /// 只由已冻结输入构造；窗口的路径不是后来绑定会话的材料读取授权。
 pub(crate) struct Scope {
@@ -21,7 +21,10 @@ pub(crate) struct Scope {
 
 impl Scope {
     pub(crate) fn new(key: String, current: crate::platform::ReplySendGuard) -> Self {
-        Self { key: format!("{:x}", Sha256::digest(key.as_bytes())), current }
+        Self {
+            key: format!("{:x}", Sha256::digest(key.as_bytes())),
+            current,
+        }
     }
 }
 
@@ -54,15 +57,24 @@ fn windows() -> &'static std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<W
 const MAX_WINDOWS: usize = 256;
 
 /// 只回收确实过期且无人持有的窗口；满额拒绝新窗，不挤掉其他私域的活跃材料。
-fn admit_window(map: &mut HashMap<String, Arc<std::sync::Mutex<Window>>>, key: &str,
-    now: u64) -> Option<Arc<std::sync::Mutex<Window>>> {
+fn admit_window(
+    map: &mut HashMap<String, Arc<std::sync::Mutex<Window>>>,
+    key: &str,
+    now: u64,
+) -> Option<Arc<std::sync::Mutex<Window>>> {
     map.retain(|_, window| {
         let mut saved = lock_std(window);
-        saved.items.retain(|item| now.saturating_sub(item.at_ms) < TTL_MS);
+        saved
+            .items
+            .retain(|item| now.saturating_sub(item.at_ms) < TTL_MS);
         !saved.items.is_empty() || Arc::strong_count(window) > 1
     });
-    if let Some(window) = map.get(key) { return Some(window.clone()); }
-    if map.len() >= MAX_WINDOWS { return None; }
+    if let Some(window) = map.get(key) {
+        return Some(window.clone());
+    }
+    if map.len() >= MAX_WINDOWS {
+        return None;
+    }
     let window = Arc::new(std::sync::Mutex::new(Window::default()));
     map.insert(key.to_owned(), window.clone());
     Some(window)
@@ -79,9 +91,13 @@ pub(crate) fn push(scope: &Scope, items: Vec<(String, String, String)>) {
         return;
     }
     let now = exm_core::types::now_ms();
-    let Some(win) = admit_window(&mut lock_std(windows()), &scope.key, now) else { return; };
+    let Some(win) = admit_window(&mut lock_std(windows()), &scope.key, now) else {
+        return;
+    };
     let mut w = lock_std(&win);
-    if !(scope.current)() { return; }
+    if !(scope.current)() {
+        return;
+    }
     w.items.retain(|m| now.saturating_sub(m.at_ms) < TTL_MS);
     for (kind, path, name) in items {
         w.items.push(AmbientMedia {
@@ -100,7 +116,9 @@ pub(crate) fn push(scope: &Scope, items: Vec<(String, String, String)>) {
 /// @ 轮次取走窗口全部媒体（取走即清——只并入触发轮次一次）。
 /// 返回条目与 `stage_inbound_media` 的 saved 参数同构。
 pub(crate) fn take(scope: &Scope) -> Vec<(String, String, String)> {
-    if !(scope.current)() { return Vec::new(); }
+    if !(scope.current)() {
+        return Vec::new();
+    }
     let win = {
         let map = lock_std(windows());
         map.get(&scope.key).cloned()
@@ -109,7 +127,9 @@ pub(crate) fn take(scope: &Scope) -> Vec<(String, String, String)> {
         return Vec::new();
     };
     let mut w = lock_std(&win);
-    if !(scope.current)() { return Vec::new(); }
+    if !(scope.current)() {
+        return Vec::new();
+    }
     let now = exm_core::types::now_ms();
     w.items.retain(|m| now.saturating_sub(m.at_ms) < TTL_MS);
     w.items
@@ -123,13 +143,17 @@ mod tests {
     use super::*;
 
     fn scope(ch: &str, chat: &str) -> Scope {
-        Scope::new(serde_json::to_string(&(ch, chat)).unwrap(), Arc::new(|| true))
+        Scope::new(
+            serde_json::to_string(&(ch, chat)).unwrap(),
+            Arc::new(|| true),
+        )
     }
 
     /// 入窗 → 取走即清；每流窗口互相隔离
     #[test]
     fn 旁听窗口_入窗取走与流隔离() {
-        let first = scope("ch1", "g1"); let second = scope("ch1", "g2");
+        let first = scope("ch1", "g1");
+        let second = scope("ch1", "g2");
         push(
             &first,
             vec![("image".into(), "/tmp/a.png".into(), "a.png".into())],
@@ -164,14 +188,34 @@ mod tests {
     #[test]
     fn 失权窗口不入窗或取窗_作用域键不拼接歧义() {
         let id = uuid::Uuid::new_v4().to_string();
-        let live = Arc::new(std::sync::atomic::AtomicBool::new(true)); let checked = live.clone();
-        let first = Scope::new(serde_json::to_string(&(&id, "a:b", "c")).unwrap(),
-            Arc::new(move || checked.load(std::sync::atomic::Ordering::Acquire)));
-        let second = Scope::new(serde_json::to_string(&(&id, "a", "b:c")).unwrap(), Arc::new(|| true));
-        push(&first, vec![("image".into(), "/old/private.png".into(), "original.png".into())]);
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let checked = live.clone();
+        let first = Scope::new(
+            serde_json::to_string(&(&id, "a:b", "c")).unwrap(),
+            Arc::new(move || checked.load(std::sync::atomic::Ordering::Acquire)),
+        );
+        let second = Scope::new(
+            serde_json::to_string(&(&id, "a", "b:c")).unwrap(),
+            Arc::new(|| true),
+        );
+        push(
+            &first,
+            vec![(
+                "image".into(),
+                "/old/private.png".into(),
+                "original.png".into(),
+            )],
+        );
         assert!(take(&second).is_empty());
         live.store(false, std::sync::atomic::Ordering::Release);
-        push(&first, vec![("image".into(), "/not/admitted.png".into(), "late.png".into())]);
+        push(
+            &first,
+            vec![(
+                "image".into(),
+                "/not/admitted.png".into(),
+                "late.png".into(),
+            )],
+        );
         assert!(take(&first).is_empty());
         // 只检查本来已存的条目没有被旧消费者取走，也没有加入迟到材料。
         let retained = lock_std(windows()).get(&first.key).cloned().unwrap();
@@ -183,14 +227,21 @@ mod tests {
         let mut map = HashMap::new();
         for index in 0..MAX_WINDOWS {
             let window = admit_window(&mut map, &index.to_string(), 0).unwrap();
-            lock_std(&window).items.push(AmbientMedia { kind: "image".into(), path: "/original/private.png".into(),
-                name: "private.png".into(), at_ms: 0 });
+            lock_std(&window).items.push(AmbientMedia {
+                kind: "image".into(),
+                path: "/original/private.png".into(),
+                name: "private.png".into(),
+                at_ms: 0,
+            });
         }
         assert!(admit_window(&mut map, "too-many", 0).is_none());
         assert_eq!(map.len(), MAX_WINDOWS);
         let held = map.get("0").unwrap().clone();
         assert!(admit_window(&mut map, "new-after-expiry", TTL_MS + 1).is_some());
-        assert!(map.contains_key("0"), "尚有消费者持有的窗不能与新producer分裂");
+        assert!(
+            map.contains_key("0"),
+            "尚有消费者持有的窗不能与新producer分裂"
+        );
         assert!(lock_std(&held).items.is_empty(), "过期材料仍须丢弃");
         drop(held);
         assert!(admit_window(&mut map, "next", TTL_MS + 1).is_some());

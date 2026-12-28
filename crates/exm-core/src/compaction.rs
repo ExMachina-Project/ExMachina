@@ -211,7 +211,8 @@ impl RollingHistory {
         policy: Option<trigger::BusinessPolicy<'_>>,
     ) -> anyhow::Result<Self> {
         let (state, rows, target) = store.summary_input(session_id)?;
-        let rows: Vec<_> = rows.into_iter()
+        let rows: Vec<_> = rows
+            .into_iter()
             .map(crate::store::redact_chat_message)
             .collect();
         // 定向会话只允许看到本个体及指挥体。共享摘要不能证明排除了其他成员。
@@ -221,11 +222,27 @@ impl RollingHistory {
                     row.role == MessageRole::Unit && row.agent_id.as_deref() != Some(agent)
                 })
             });
-        let history = Self::prepare(rows, Some(&state), &params, allow_summary, Some(target), policy)?;
-        if !history.needs_summary() && history.assessment.as_ref().is_some_and(|a| a.decision.reason.is_some()) {
-            let why = if params.sliding { "sliding_window" } else if !allow_summary {
+        let history = Self::prepare(
+            rows,
+            Some(&state),
+            &params,
+            allow_summary,
+            Some(target),
+            policy,
+        )?;
+        if !history.needs_summary()
+            && history
+                .assessment
+                .as_ref()
+                .is_some_and(|a| a.decision.reason.is_some())
+        {
+            let why = if params.sliding {
+                "sliding_window"
+            } else if !allow_summary {
                 "summary_source_unavailable"
-            } else { "no_eligible_prefix" };
+            } else {
+                "no_eligible_prefix"
+            };
             history.report_skip(store, session_id, why);
         }
         Ok(history)
@@ -243,18 +260,29 @@ impl RollingHistory {
             .filter(|_| allow_summary)
             .and_then(|state| valid_summary(&rows, state))
             .map_or((None, 0), |(text, n)| (Some(text), n));
-        let assessment = policy.map(|policy| {
-            // 继承保留既有输入口径。显式占比只估算有效摘要和仍需注入的原文。
-            let chars = match policy.target.compaction_trigger {
-                Some(crate::config::CompactionTrigger::Context { .. }) => history_chars_of(&rows[covered..])
-                    .saturating_add(summary.unwrap_or_default().chars().count()),
-                _ => history_chars_of(&rows),
-            };
-            policy.assess(params.legacy(trigger::LegacyComparison::Rolling), chars, rows.len(),
-                target.as_ref().and_then(|frozen| frozen.completed_turns()))
-        }).transpose()?;
+        let assessment = policy
+            .map(|policy| {
+                // 继承保留既有输入口径。显式占比只估算有效摘要和仍需注入的原文。
+                let chars = match policy.target.compaction_trigger {
+                    Some(crate::config::CompactionTrigger::Context { .. }) => {
+                        history_chars_of(&rows[covered..])
+                            .saturating_add(summary.unwrap_or_default().chars().count())
+                    }
+                    _ => history_chars_of(&rows),
+                };
+                policy.assess(
+                    params.legacy(trigger::LegacyComparison::Rolling),
+                    chars,
+                    rows.len(),
+                    target.as_ref().and_then(|frozen| frozen.completed_turns()),
+                )
+            })
+            .transpose()?;
         let (triggered, trigger) = match &assessment {
-            Some(a) => (a.decision.reason.is_some(), a.decision.reason.map_or("", trigger::RoutineReason::key)),
+            Some(a) => (
+                a.decision.reason.is_some(),
+                a.decision.reason.map_or("", trigger::RoutineReason::key),
+            ),
             None => compact_trigger(&rows, params),
         };
         // 保留窗口是下限。即使是手动压缩、兼容入口或滑动窗口，也不能
@@ -263,7 +291,9 @@ impl RollingHistory {
         while limit > 0 && rows[limit - 1].role == MessageRole::User {
             limit -= 1;
         }
-        let split = target.as_ref().map_or(limit, |target| target.boundary(limit));
+        let split = target
+            .as_ref()
+            .map_or(limit, |target| target.boundary(limit));
         let published = covered;
         if triggered && params.sliding {
             covered = covered.max(split);
@@ -284,21 +314,47 @@ impl RollingHistory {
     }
 
     fn report_skip(&self, store: &Store, session: &str, why: &str) {
-        let Some(assessment) = &self.assessment else { return; };
-        let tokens = crate::budget::est_tokens(self.summary.as_deref().unwrap_or_default().chars().count()
-            .saturating_add(history_chars_of(&self.rows[self.covered..])));
+        let Some(assessment) = &self.assessment else {
+            return;
+        };
+        let tokens = crate::budget::est_tokens(
+            self.summary
+                .as_deref()
+                .unwrap_or_default()
+                .chars()
+                .count()
+                .saturating_add(history_chars_of(&self.rows[self.covered..])),
+        );
         let mut payload = assessment.metadata.clone();
-        payload["trigger"] = serde_json::json!(self.reason.or_else(|| assessment.decision.reason.map(trigger::RoutineReason::key)));
+        payload["trigger"] = serde_json::json!(self
+            .reason
+            .or_else(|| assessment.decision.reason.map(trigger::RoutineReason::key)));
         payload["result"] = serde_json::json!(why);
         payload["beforeTokens"] = if self.sliding && self.published < self.covered {
-            crate::budget::est_tokens(self.summary.as_deref().unwrap_or_default().chars().count()
-                .saturating_add(history_chars_of(&self.rows[self.published..]))).into()
-        } else { tokens.into() };
+            crate::budget::est_tokens(
+                self.summary
+                    .as_deref()
+                    .unwrap_or_default()
+                    .chars()
+                    .count()
+                    .saturating_add(history_chars_of(&self.rows[self.published..])),
+            )
+            .into()
+        } else {
+            tokens.into()
+        };
         payload["afterTokens"] = tokens.into();
         let _ = store.append_event(&crate::types::Envelope {
-            id: crate::types::new_id(), topic: "context".into(), from: "system".into(), to: "session".into(),
-            kind: "context.compact.deferred".into(), session_id: session.to_owned(), task_node_id: None,
-            payload, trace_id: crate::types::new_id(), created_at: crate::types::now_iso(),
+            id: crate::types::new_id(),
+            topic: "context".into(),
+            from: "system".into(),
+            to: "session".into(),
+            kind: "context.compact.deferred".into(),
+            session_id: session.to_owned(),
+            task_node_id: None,
+            payload,
+            trace_id: crate::types::new_id(),
+            created_at: crate::types::now_iso(),
         });
     }
 
@@ -311,14 +367,23 @@ impl RollingHistory {
     }
     pub(crate) fn refresh_manual(&mut self, store: &Store, session: &str) -> anyhow::Result<()> {
         let (source, rows, current) = store.summary_input(session)?;
-        anyhow::ensure!(self.allow_summary && !self.sliding
-            && self.target.as_ref().is_some_and(|target| target.same_source(&current)),
-            "主动压缩后本轮原文或会话来源已变化，未复用陈旧请求");
+        anyhow::ensure!(
+            self.allow_summary
+                && !self.sliding
+                && self
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.same_source(&current)),
+            "主动压缩后本轮原文或会话来源已变化，未复用陈旧请求"
+        );
         let (summary, covered) = valid_summary(&rows, &source)
             .ok_or_else(|| anyhow::anyhow!("主动压缩已报告发布，但新摘要不可核验"))?;
-        anyhow::ensure!(covered > self.published && covered <= self.rows.len()
-            && self.rows[covered - 1].role != MessageRole::User,
-            "主动压缩未覆盖新增的完整问答");
+        anyhow::ensure!(
+            covered > self.published
+                && covered <= self.rows.len()
+                && self.rows[covered - 1].role != MessageRole::User,
+            "主动压缩未覆盖新增的完整问答"
+        );
         self.target = Some(current);
         self.summary = Some(summary.to_owned());
         self.covered = covered;
@@ -327,7 +392,6 @@ impl RollingHistory {
         self.attempted = true;
         Ok(())
     }
-
 
     pub(crate) fn summary(&self) -> Option<&str> {
         self.summary.as_deref()
@@ -339,15 +403,39 @@ impl RollingHistory {
 
     /// A candidate change only re-evaluates this round's frozen source. A known
     /// failure is retried on a later input, never by the next model or tool step.
-    pub(crate) fn retarget(&mut self, params: CompactParams, policy: trigger::BusinessPolicy<'_>) -> anyhow::Result<()> {
-        if self.sliding { self.covered = self.published; }
-        let chars = if matches!(policy.target.compaction_trigger, Some(crate::config::CompactionTrigger::Context { .. })) {
-            history_chars_of(self.uncovered()).saturating_add(self.summary().unwrap_or_default().chars().count())
-        } else { history_chars_of(&self.rows) };
+    pub(crate) fn retarget(
+        &mut self,
+        params: CompactParams,
+        policy: trigger::BusinessPolicy<'_>,
+    ) -> anyhow::Result<()> {
+        if self.sliding {
+            self.covered = self.published;
+        }
+        let chars = if matches!(
+            policy.target.compaction_trigger,
+            Some(crate::config::CompactionTrigger::Context { .. })
+        ) {
+            history_chars_of(self.uncovered())
+                .saturating_add(self.summary().unwrap_or_default().chars().count())
+        } else {
+            history_chars_of(&self.rows)
+        };
         let completed = if self.attempted && self.covered == self.split {
-            self.target.as_ref().and_then(|target| target.completed_turns()).map(|_| 0)
-        } else { self.target.as_ref().and_then(|target| target.completed_turns()) };
-        let assessment = policy.assess(params.legacy(trigger::LegacyComparison::Rolling), chars, self.rows.len(), completed)?;
+            self.target
+                .as_ref()
+                .and_then(|target| target.completed_turns())
+                .map(|_| 0)
+        } else {
+            self.target
+                .as_ref()
+                .and_then(|target| target.completed_turns())
+        };
+        let assessment = policy.assess(
+            params.legacy(trigger::LegacyComparison::Rolling),
+            chars,
+            self.rows.len(),
+            completed,
+        )?;
         if !self.attempted && self.covered < self.split {
             if assessment.decision.reason.is_some() && self.sliding {
                 self.covered = self.split;
@@ -360,12 +448,16 @@ impl RollingHistory {
     }
 
     pub(crate) fn budget_guard(&mut self) -> bool {
-        if self.attempted || self.covered >= self.split { return false; }
+        if self.attempted || self.covered >= self.split {
+            return false;
+        }
         if self.sliding {
             self.covered = self.split;
             return true;
         }
-        if !self.allow_summary { return false; }
+        if !self.allow_summary {
+            return false;
+        }
         self.reason = Some("budget-guard");
         true
     }
@@ -387,7 +479,11 @@ impl RollingHistory {
     }
 
     pub(crate) fn pending_count(&self) -> usize {
-        if self.needs_summary() { self.split - self.covered } else { 0 }
+        if self.needs_summary() {
+            self.split - self.covered
+        } else {
+            0
+        }
     }
 
     pub fn request(&self, model: &str) -> ChatRequest {
@@ -427,7 +523,9 @@ impl RollingHistory {
         response: Option<crate::provider::ChatResponse>,
     ) -> anyhow::Result<Option<(String, usize)>> {
         let count = self.pending_count();
-        let Some(response) = response.filter(|r| !r.content.trim().is_empty() && r.tool_calls.is_empty()) else {
+        let Some(response) =
+            response.filter(|r| !r.content.trim().is_empty() && r.tool_calls.is_empty())
+        else {
             return Ok(None);
         };
         let result = self.finish(store, session, Some(response))?;
@@ -445,7 +543,10 @@ impl RollingHistory {
     }
 
     pub(crate) fn publish_response(
-        &mut self, store: &Store, session_id: &str, response: Option<crate::provider::ChatResponse>,
+        &mut self,
+        store: &Store,
+        session_id: &str,
+        response: Option<crate::provider::ChatResponse>,
     ) -> anyhow::Result<()> {
         self.attempted = true;
         let summary = match response {
@@ -463,7 +564,10 @@ impl RollingHistory {
         let reason = self
             .reason
             .ok_or_else(|| anyhow::anyhow!("没有待压缩的历史"))?;
-        let target = self.target.as_ref().ok_or_else(|| anyhow::anyhow!("摘要缺少领取时的历史依据"))?;
+        let target = self
+            .target
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("摘要缺少领取时的历史依据"))?;
         store.publish_rolling_summary(session_id, target, &summary, self.split)?;
         let before_tokens = crate::budget::est_tokens(
             self.summary.as_deref().unwrap_or_default().chars().count()
@@ -472,7 +576,11 @@ impl RollingHistory {
         let after_tokens = crate::budget::est_tokens(
             summary.chars().count() + history_chars_of(&self.rows[self.split..]),
         );
-        let mut payload = self.assessment.as_ref().map(|a| a.metadata.clone()).unwrap_or_else(|| serde_json::json!({}));
+        let mut payload = self
+            .assessment
+            .as_ref()
+            .map(|a| a.metadata.clone())
+            .unwrap_or_else(|| serde_json::json!({}));
         payload["trigger"] = reason.into();
         payload["result"] = "published".into();
         payload["beforeTokens"] = before_tokens.into();
@@ -569,7 +677,8 @@ pub(crate) fn compaction_needed(
     params: &CompactParams,
 ) -> bool {
     RollingHistory::prepare(msgs.to_vec(), session, params, true, None, None)
-        .expect("继承判定无需显式候选").needs_summary()
+        .expect("继承判定无需显式候选")
+        .needs_summary()
 }
 
 /// 将会话的稳定消息 ID 解析为「已覆盖消息数」。None 表示旧相对游标不可信或已失效。
@@ -615,7 +724,10 @@ pub async fn compact_now(
     keep: usize,
     note: &str,
 ) -> Option<(String, usize)> {
-    try_compact_now(store, provider, model, session_id, keep, note).await.ok().flatten()
+    try_compact_now(store, provider, model, session_id, keep, note)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// 受管调用须保留用量或历史提交状态未知的错误，不能把它们解释为“暂无可压缩内容”。
@@ -933,7 +1045,8 @@ mod tests {
     #[tokio::test]
     async fn stale_rolling_reply_never_overwrites_newer_summary_or_new_messages() {
         let (store, sid) = test_store_with(26);
-        let prepare = || RollingHistory::read(&store, &sid, CompactParams::default(), true, None).unwrap();
+        let prepare =
+            || RollingHistory::read(&store, &sid, CompactParams::default(), true, None).unwrap();
         let first = prepare();
         let stale = prepare();
         let accepted = OkCompacter.chat(first.request("fixture")).await.unwrap();
@@ -942,16 +1055,38 @@ mod tests {
         late.content = "obsolete".into();
         assert!(stale.finish(&store, &sid, Some(late)).is_err());
         let original = store.get_session(&sid).unwrap().unwrap();
-        assert_eq!(original.rolling_summary.as_deref(), Some("合并摘要：目标与结论"));
-        let append = || store.add_message(&sid, MessageRole::User, None, vec![Statement::report("new")]).unwrap();
+        assert_eq!(
+            original.rolling_summary.as_deref(),
+            Some("合并摘要：目标与结论")
+        );
+        let append = || {
+            store
+                .add_message(
+                    &sid,
+                    MessageRole::User,
+                    None,
+                    vec![Statement::report("new")],
+                )
+                .unwrap()
+        };
         append();
-        store.add_message(&sid, MessageRole::Orchestrator, None, vec![Statement::report("answer")]).unwrap();
+        store
+            .add_message(
+                &sid,
+                MessageRole::Orchestrator,
+                None,
+                vec![Statement::report("answer")],
+            )
+            .unwrap();
         let stale = prepare();
         assert!(stale.needs_summary());
         let response = OkCompacter.chat(stale.request("fixture")).await.unwrap();
         append();
         assert!(stale.finish(&store, &sid, Some(response)).is_err());
-        assert_eq!(store.get_session(&sid).unwrap().unwrap().summary_cursor, original.summary_cursor);
+        assert_eq!(
+            store.get_session(&sid).unwrap().unwrap().summary_cursor,
+            original.summary_cursor
+        );
         assert_eq!(store.list_events(&sid).unwrap().len(), 1);
     }
 
@@ -1072,7 +1207,11 @@ mod tests {
             store
                 .add_message(
                     &sid,
-                    if i == 1 { MessageRole::Orchestrator } else { MessageRole::User },
+                    if i == 1 {
+                        MessageRole::Orchestrator
+                    } else {
+                        MessageRole::User
+                    },
                     None,
                     vec![Statement::new(SpeechTag::报告, text)],
                 )
@@ -1151,7 +1290,11 @@ mod tests {
             store
                 .add_message(
                     &sid,
-                    if i == 1 { MessageRole::Orchestrator } else { MessageRole::User },
+                    if i == 1 {
+                        MessageRole::Orchestrator
+                    } else {
+                        MessageRole::User
+                    },
                     None,
                     vec![Statement::new(SpeechTag::报告, text)],
                 )
@@ -1167,9 +1310,15 @@ mod tests {
             compact_now(&store, &next, "m", &sid, 12, "").await,
             Some(("增量摘要".into(), 14))
         );
-        assert_eq!(compact_now(&store, &next, "m", &sid, 2, "").await, None,
-            "再缩小窗口也不能压掉连续未答的十二条输入");
-        assert_eq!(store.get_session(&sid).unwrap().unwrap().summary_upto, Some(522));
+        assert_eq!(
+            compact_now(&store, &next, "m", &sid, 2, "").await,
+            None,
+            "再缩小窗口也不能压掉连续未答的十二条输入"
+        );
+        assert_eq!(
+            store.get_session(&sid).unwrap().unwrap().summary_upto,
+            Some(522)
+        );
         let prompts = prompts.lock();
         assert_eq!(prompts.len(), 2);
         assert!(prompts[1].contains("动态新增事实"));
@@ -1380,7 +1529,11 @@ mod tests {
             store
                 .add_message(
                     &sid,
-                    if i == 2 { MessageRole::Orchestrator } else { MessageRole::User },
+                    if i == 2 {
+                        MessageRole::Orchestrator
+                    } else {
+                        MessageRole::User
+                    },
                     None,
                     vec![Statement::new(
                         SpeechTag::报告,

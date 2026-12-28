@@ -135,37 +135,50 @@ impl Orchestrator {
             let embedding = self.embed_query(text).await;
             // 主智能体也只是原会话成员：保留它自己的私有记忆，但不能以None
             // 或管理scope借到其他个体。与工具/直连/派发共用成员及冻结归属检查。
-            let graph_context = self.tools.memory_context(&primary.identifier, session_id).ok();
+            let graph_context = self
+                .tools
+                .memory_context(&primary.identifier, session_id)
+                .ok();
             if let Some(context) = graph_context {
-              let learning_visible = |entry: &crate::memory::MemoryEntry| crate::skill_selection::visible_memory_in_session(
-                &self.store, &self.registry, entry, session_id, &primary.identifier);
-              if let Ok(recalled) = self.memory.graph_recall_with_model_checked(
-                &context, text, self.memory_recall_limit.clamp(1, 32),
-                embedding.as_ref().map(|(m, v)| (m.as_str(), v.as_slice())),
-                chrono::Utc::now().timestamp_millis().max(1) as u64,
-                crate::memory::graph::GraphQueryLimits::default(), &learning_visible,
-              ) {
-                memory_block = recalled.prompt_block(8000);
-                self.emit(
-                    session_id,
-                    "memory.recall",
-                    serde_json::json!({
-                        "query": text,
-                        "sourceOnly": recalled.graph.source_only,
-                        "sourceOnlyReason": recalled.source_only_reason,
-                        "paths": recalled.graph.paths,
-                        "truncated": recalled.graph.truncated,
-                        "hits": recalled.hits.iter().map(|h| serde_json::json!({
-                            "id": h.entry.id,
-                            "version": h.entry.version_label(),
-                            "kind": h.entry.kind.key(),
-                            "title": h.entry.title,
-                            "score": h.score,
-                            "reasons": h.reasons,
-                        })).collect::<Vec<_>>()
-                    }),
-                );
-              }
+                let learning_visible = |entry: &crate::memory::MemoryEntry| {
+                    crate::skill_selection::visible_memory_in_session(
+                        &self.store,
+                        &self.registry,
+                        entry,
+                        session_id,
+                        &primary.identifier,
+                    )
+                };
+                if let Ok(recalled) = self.memory.graph_recall_with_model_checked(
+                    &context,
+                    text,
+                    self.memory_recall_limit.clamp(1, 32),
+                    embedding.as_ref().map(|(m, v)| (m.as_str(), v.as_slice())),
+                    chrono::Utc::now().timestamp_millis().max(1) as u64,
+                    crate::memory::graph::GraphQueryLimits::default(),
+                    &learning_visible,
+                ) {
+                    memory_block = recalled.prompt_block(8000);
+                    self.emit(
+                        session_id,
+                        "memory.recall",
+                        serde_json::json!({
+                            "query": text,
+                            "sourceOnly": recalled.graph.source_only,
+                            "sourceOnlyReason": recalled.source_only_reason,
+                            "paths": recalled.graph.paths,
+                            "truncated": recalled.graph.truncated,
+                            "hits": recalled.hits.iter().map(|h| serde_json::json!({
+                                "id": h.entry.id,
+                                "version": h.entry.version_label(),
+                                "kind": h.entry.kind.key(),
+                                "title": h.entry.title,
+                                "score": h.score,
+                                "reasons": h.reasons,
+                            })).collect::<Vec<_>>()
+                        }),
+                    );
+                }
             }
         } else {
             // 深层记忆关闭：回落 memory.md 文件记忆（文件记忆模式）；隔离档读独立文件
@@ -207,7 +220,16 @@ impl Orchestrator {
             )
             .await?;
         let mut context = RequestContext::default();
-        let pruning_history = context.begin(self, &primary, session_id, text, HistoryMode::Planning, &target).await?;
+        let pruning_history = context
+            .begin(
+                self,
+                &primary,
+                session_id,
+                text,
+                HistoryMode::Planning,
+                &target,
+            )
+            .await?;
 
         // 输入框定：IM 会话用群聊口径（生产实测：任务框定会让模型把每条命中的
         // 群聊消息当成「用户对我下的指令」，回复像应答机而非参与群聊；群聊
@@ -347,8 +369,14 @@ impl Orchestrator {
         let chain = self
             .resolve_agent_chain(&primary, purpose, task, session_id, None)
             .await?;
-        self.call_orch_stream_with_chain(session_id, messages, visible_tokens, &chain, &mut RequestContext::default())
-            .await
+        self.call_orch_stream_with_chain(
+            session_id,
+            messages,
+            visible_tokens,
+            &chain,
+            &mut RequestContext::default(),
+        )
+        .await
     }
 
     async fn call_orch_stream_with_chain(
@@ -366,33 +394,76 @@ impl Orchestrator {
             .primary()
             .ok_or_else(|| anyhow::anyhow!("当前目标没有主智能体"))?;
         let experiments = self.context_experiments();
-        let managed = experiments.instruction_memory || experiments.context_pruning || crate::peer::current().is_some();
+        let managed = experiments.instruction_memory
+            || experiments.context_pruning
+            || crate::peer::current().is_some();
         let prepared = if managed {
-            Some(context.prepare_managed(Some(self), &self.tools, Some(&primary.identifier), session_id,
-                chain, messages, &[], &experiments).await?)
-        } else { None };
+            Some(
+                context
+                    .prepare_managed(
+                        Some(self),
+                        &self.tools,
+                        Some(&primary.identifier),
+                        session_id,
+                        chain,
+                        messages,
+                        &[],
+                        &experiments,
+                    )
+                    .await?,
+            )
+        } else {
+            None
+        };
         let validate = || -> anyhow::Result<()> {
-            request_fence.check()?; self.tools.validate_context_policy_current()?;
-            if let Some(request) = &prepared { request.validate(&self.tools)?; }
-            anyhow::ensure!(tokio::time::Instant::now() < deadline, "原规划请求截止已到，不请求或交付迟到正文");
+            request_fence.check()?;
+            self.tools.validate_context_policy_current()?;
+            if let Some(request) = &prepared {
+                request.validate(&self.tools)?;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "原规划请求截止已到，不请求或交付迟到正文"
+            );
             Ok(())
         };
         validate()?;
         if let Some(prepared) = &prepared {
-            let (profile, provider, model) = chain.candidates.first().cloned().ok_or_else(|| anyhow::anyhow!("规划请求缺少明确模型"))?;
+            let (profile, provider, model) = chain
+                .candidates
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("规划请求缺少明确模型"))?;
             let mut request = ChatRequest::new(model.clone(), prepared.messages.clone());
             request.max_tokens = Some(prepared.output);
             let response = if crate::peer::current().is_some() {
                 crate::peer::chat_checked(provider.as_ref(), request, || validate()).await?
-            } else { tokio::select! {
-                biased;
-                response = crate::provider::chat_single_attempt_checked(provider.as_ref(), request, deadline, 1024 * 1024, || validate()) => response?,
-                _ = crate::round_trace::wait_for_cancel(request_fence.cancellation()) => anyhow::bail!("原规划请求已停止"),
-            } };
-            let model_reference = if profile.is_empty() { model.clone() } else { format!("{profile}/{model}") };
-            self.tools.record_model_response_usage(session_id, response.prompt_tokens, response.completion_tokens, &model_reference)?;
+            } else {
+                tokio::select! {
+                    biased;
+                    response = crate::provider::chat_single_attempt_checked(provider.as_ref(), request, deadline, 1024 * 1024, || validate()) => response?,
+                    _ = crate::round_trace::wait_for_cancel(request_fence.cancellation()) => anyhow::bail!("原规划请求已停止"),
+                }
+            };
+            let model_reference = if profile.is_empty() {
+                model.clone()
+            } else {
+                format!("{profile}/{model}")
+            };
+            self.tools.record_model_response_usage(
+                session_id,
+                response.prompt_tokens,
+                response.completion_tokens,
+                &model_reference,
+            )?;
             validate()?;
-            if visible_tokens { self.emit(session_id, "orchestrator.token", serde_json::json!({"delta":response.content})); }
+            if visible_tokens {
+                self.emit(
+                    session_id,
+                    "orchestrator.token",
+                    serde_json::json!({"delta":response.content}),
+                );
+            }
             validate()?;
             return Ok(response.content);
         }
@@ -400,7 +471,16 @@ impl Orchestrator {
         let mut last_err: Option<anyhow::Error> = None;
         'candidate: for candidate in candidates {
             validate()?;
-            let prepared = context.prepare(Some(self), &self.tools, session_id, &candidate, messages, &[]).await?;
+            let prepared = context
+                .prepare(
+                    Some(self),
+                    &self.tools,
+                    session_id,
+                    &candidate,
+                    messages,
+                    &[],
+                )
+                .await?;
             validate()?;
             let (pid, provider, model) = candidate;
             let mut req = ChatRequest::new(model.clone(), prepared.messages);
@@ -409,17 +489,32 @@ impl Orchestrator {
             let (tx, mut rx) = unbounded_channel::<StreamDelta>();
             let req_clone = req.clone();
             let stream_provider = provider.clone();
-            let stream_fence = request_fence.clone(); let stream_tools = self.tools.clone();
-            let usage_session = crate::context_pruning::execution::active_trace(session_id).unwrap_or_else(|| session_id.into());
-            let usage_model = if pid.is_empty() { model.clone() } else { format!("{pid}/{model}") };
+            let stream_fence = request_fence.clone();
+            let stream_tools = self.tools.clone();
+            let usage_session = crate::context_pruning::execution::active_trace(session_id)
+                .unwrap_or_else(|| session_id.into());
+            let usage_model = if pid.is_empty() {
+                model.clone()
+            } else {
+                format!("{pid}/{model}")
+            };
             let stream_usage_model = usage_model.clone();
             let mut handle = tokio::spawn(async move {
-                stream_fence.check()?; stream_tools.validate_context_policy_current()?;
-                anyhow::ensure!(tokio::time::Instant::now() < deadline, "原规划流请求已过截止");
+                stream_fence.check()?;
+                stream_tools.validate_context_policy_current()?;
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "原规划流请求已过截止"
+                );
                 let response = stream_provider.stream(req_clone, tx).await?;
                 // spawned流可能在宿主收流等待期间结束；真实回执由原worker先记账，
                 // 不能等主任务join后才确认，亦不能借spawn丢失task-local改记到根会话。
-                stream_tools.record_usage(&usage_session, response.prompt_tokens, response.completion_tokens, &stream_usage_model)?;
+                stream_tools.record_usage(
+                    &usage_session,
+                    response.prompt_tokens,
+                    response.completion_tokens,
+                    &stream_usage_model,
+                )?;
                 Ok::<_, anyhow::Error>(response)
             });
             struct AbortStream(tokio::task::AbortHandle);
@@ -486,11 +581,20 @@ impl Orchestrator {
             }.await;
             if let Err(error) = observation {
                 let error = crate::round_trace::abort_model_worker(&mut handle, error).await;
-                if error.is::<crate::tools::ModelUsageCommitUnconfirmed>() { return Err(error); }
+                if error.is::<crate::tools::ModelUsageCommitUnconfirmed>() {
+                    return Err(error);
+                }
                 validate()?;
-                if !idle_timeout || emitted_delta { return Err(error); }
-                self.emit(session_id, "model.failover", serde_json::json!({ "from": pid, "reason": "stream idle timeout" }));
-                self.failover.cool(&pid, crate::provider::FAILOVER_COOLDOWN_SECS);
+                if !idle_timeout || emitted_delta {
+                    return Err(error);
+                }
+                self.emit(
+                    session_id,
+                    "model.failover",
+                    serde_json::json!({ "from": pid, "reason": "stream idle timeout" }),
+                );
+                self.failover
+                    .cool(&pid, crate::provider::FAILOVER_COOLDOWN_SECS);
                 last_err = Some(error);
                 continue 'candidate;
             }
@@ -502,7 +606,9 @@ impl Orchestrator {
             };
             let completion = match completion {
                 Ok(completion) => completion,
-                Err(error) => return Err(crate::round_trace::abort_model_worker(&mut handle, error).await),
+                Err(error) => {
+                    return Err(crate::round_trace::abort_model_worker(&mut handle, error).await)
+                }
             };
             match completion {
                 Ok(Ok(resp)) => {
@@ -514,7 +620,12 @@ impl Orchestrator {
                             response = crate::provider::chat_single_attempt_checked(provider.as_ref(), req, deadline, 1024 * 1024, || validate()) => response?,
                             _ = crate::round_trace::wait_for_cancel(request_fence.cancellation()) => anyhow::bail!("原规划兼容请求已停止"),
                         };
-                        self.tools.record_model_response_usage(session_id, fallback.prompt_tokens, fallback.completion_tokens, &usage_model)?;
+                        self.tools.record_model_response_usage(
+                            session_id,
+                            fallback.prompt_tokens,
+                            fallback.completion_tokens,
+                            &usage_model,
+                        )?;
                         validate()?;
                         anyhow::ensure!(
                             !fallback.content.trim().is_empty(),
@@ -562,7 +673,9 @@ impl Orchestrator {
                     });
                 }
                 Ok(Err(e)) => {
-                    if e.is::<crate::tools::ModelUsageCommitUnconfirmed>() { return Err(e); }
+                    if e.is::<crate::tools::ModelUsageCommitUnconfirmed>() {
+                        return Err(e);
+                    }
                     validate()?;
                     if emitted_delta || e.to_string().contains("未配置 API Key") {
                         return Err(e);

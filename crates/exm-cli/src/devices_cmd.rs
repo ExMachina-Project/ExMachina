@@ -21,12 +21,19 @@ pub(crate) enum DeviceAction {
     VerifyRecovery { json: String },
 }
 pub(crate) async fn run(core: &Core, session: &str, action: DeviceAction) -> anyhow::Result<()> {
-    let context = core.local_device_context(session,CommandEntry::Cli)?;
+    let context = core.local_device_context(session, CommandEntry::Cli)?;
     match &action {
-        DeviceAction::RecoveryReport => { println!("{}",core.device_recovery_report(&context)?); return Ok(()); }
+        DeviceAction::RecoveryReport => {
+            println!("{}", core.device_recovery_report(&context)?);
+            return Ok(());
+        }
         DeviceAction::VerifyRecovery { json } => {
             anyhow::ensure!(json.len() <= 64 * 1024, "核验输入超限");
-            println!("{}",core.verify_device_recovery(&context,serde_json::from_str(json)?)?); return Ok(());
+            println!(
+                "{}",
+                core.verify_device_recovery(&context, serde_json::from_str(json)?)?
+            );
+            return Ok(());
         }
         _ => {}
     }
@@ -35,8 +42,13 @@ pub(crate) async fn run(core: &Core, session: &str, action: DeviceAction) -> any
         DeviceAction::Manage { json } => format!("manage {json}"),
         DeviceAction::Play { json } => format!("play {json}"),
         DeviceAction::Capture { json } => format!("capture {json}"),
-        DeviceAction::RecoveryReport | DeviceAction::VerifyRecovery { .. } => unreachable!("recovery handled above"),
+        DeviceAction::RecoveryReport | DeviceAction::VerifyRecovery { .. } => {
+            unreachable!("recovery handled above")
+        }
     };
-    println!("{}", crate::command_future(|| core.device_command(&context, &input)).await?);
+    println!(
+        "{}",
+        crate::command_future(|| core.device_command(&context, &input)).await?
+    );
     Ok(())
 }

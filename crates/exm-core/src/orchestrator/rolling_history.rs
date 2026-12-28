@@ -34,7 +34,8 @@ impl Orchestrator {
             .tools
             .context_source_disabled(session, crate::context_files::SourceKind::Retrieval);
         let policy = target.map(|target| crate::compaction::trigger::BusinessPolicy {
-            target, budget_ratio: self.tools.context_budget_ratio(),
+            target,
+            budget_ratio: self.tools.context_budget_ratio(),
         });
         RollingHistory::read_for(&self.store, session, params, allowed, directed, policy)
     }
@@ -47,14 +48,22 @@ impl Orchestrator {
         directed: bool,
         target: &crate::provider::CompactionCandidate,
     ) -> anyhow::Result<RollingHistory> {
-        let mut history = self.rolling_history(session, params,
-            directed.then_some(def.identifier.as_str()), Some(target))?;
-        self.apply_rolling_summary(def, session, &mut history).await?;
+        let mut history = self.rolling_history(
+            session,
+            params,
+            directed.then_some(def.identifier.as_str()),
+            Some(target),
+        )?;
+        self.apply_rolling_summary(def, session, &mut history)
+            .await?;
         Ok(history)
     }
 
     pub(super) async fn apply_rolling_summary(
-        &self, def: &AgentDefinition, session: &str, history: &mut RollingHistory,
+        &self,
+        def: &AgentDefinition,
+        session: &str,
+        history: &mut RollingHistory,
     ) -> anyhow::Result<()> {
         if !history.needs_summary() {
             return Ok(());
@@ -66,7 +75,9 @@ impl Orchestrator {
             session,
             None,
         );
-        let response = history.request_checked(&self.tools, session, "", target).await?;
+        let response = history
+            .request_checked(&self.tools, session, "", target)
+            .await?;
         history.publish_response(&self.store, session, response)
     }
 }
@@ -78,16 +89,21 @@ impl RollingHistory {
         tools: &crate::tools::ToolGateway,
         session: &str,
         note: &str,
-        resolve: impl std::future::Future<Output = anyhow::Result<(
-            String, std::sync::Arc<dyn crate::provider::LlmProvider>, String,
-        )>>,
+        resolve: impl std::future::Future<
+            Output = anyhow::Result<(
+                String,
+                std::sync::Arc<dyn crate::provider::LlmProvider>,
+                String,
+            )>,
+        >,
     ) -> anyhow::Result<Option<crate::provider::ChatResponse>> {
         let fence = crate::round_trace::ModelRequestFence::capture(session);
         let validate = || -> anyhow::Result<()> {
             fence.check()?;
             tools.validate_context_policy_current()?;
             anyhow::ensure!(
-                !tools.context_source_disabled(session, crate::context_files::SourceKind::Retrieval),
+                !tools
+                    .context_source_disabled(session, crate::context_files::SourceKind::Retrieval),
                 "会话摘要来源已禁用"
             );
             Ok(())

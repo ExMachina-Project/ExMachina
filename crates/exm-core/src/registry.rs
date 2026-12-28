@@ -122,10 +122,20 @@ pub struct SkillHistoryRow {
 
 impl From<crate::types::SkillDef> for SkillHistoryRow {
     fn from(skill: crate::types::SkillDef) -> Self {
-        Self { version: skill.version, name: skill.name, description: skill.description,
-            instructions: skill.instructions, source: skill.source, visibility: skill.visibility,
-            agents: skill.agents, triggers: skill.triggers, required_tools: skill.required_tools,
-            dependencies: skill.dependencies, created_at: skill.created_at, updated_at: skill.updated_at }
+        Self {
+            version: skill.version,
+            name: skill.name,
+            description: skill.description,
+            instructions: skill.instructions,
+            source: skill.source,
+            visibility: skill.visibility,
+            agents: skill.agents,
+            triggers: skill.triggers,
+            required_tools: skill.required_tools,
+            dependencies: skill.dependencies,
+            created_at: skill.created_at,
+            updated_at: skill.updated_at,
+        }
     }
 }
 
@@ -187,7 +197,10 @@ impl LocalRegistry {
         let coordination = self.learning_mutation_lock()?;
         let _mutation = coordination.lock();
         let running = self.group_runs.lock();
-        anyhow::ensure!(running.values().all(|count| *count == 0), "组任务运行中不能重载编成或转换类型");
+        anyhow::ensure!(
+            running.values().all(|count| *count == 0),
+            "组任务运行中不能重载编成或转换类型"
+        );
         let mut groups = HashMap::new();
 
         // 组统一放 agents/groups/<gid>/；内置默认组 = groups/default（builtin=true，定义受保护）
@@ -300,8 +313,12 @@ impl LocalRegistry {
         {
             let mut previous = self.singles.write();
             for (id, definition) in previous.iter() {
-                if singles.get(id).map(crate::context_pruning::digest).transpose()?
-                    != Some(crate::context_pruning::digest(definition)?) {
+                if singles
+                    .get(id)
+                    .map(crate::context_pruning::digest)
+                    .transpose()?
+                    != Some(crate::context_pruning::digest(definition)?)
+                {
                     self.retire_learning_registration_locked(&format!("single:{id}"), None, id)?;
                 }
             }
@@ -340,11 +357,21 @@ impl LocalRegistry {
             let mut previous = self.groups.write();
             for (gid, group) in previous.iter() {
                 for (id, definition) in &group.defs {
-                    let same_owner = groups.get(gid).filter(|next| next.meta.created_at == group.meta.created_at
-                        && next.meta.group_type == group.meta.group_type);
-                    if same_owner.and_then(|next| next.defs.get(id)).map(crate::context_pruning::digest).transpose()?
-                        != Some(crate::context_pruning::digest(definition)?) {
-                        self.retire_learning_registration_locked(gid, Some(&group.meta.created_at), id)?;
+                    let same_owner = groups.get(gid).filter(|next| {
+                        next.meta.created_at == group.meta.created_at
+                            && next.meta.group_type == group.meta.group_type
+                    });
+                    if same_owner
+                        .and_then(|next| next.defs.get(id))
+                        .map(crate::context_pruning::digest)
+                        .transpose()?
+                        != Some(crate::context_pruning::digest(definition)?)
+                    {
+                        self.retire_learning_registration_locked(
+                            gid,
+                            Some(&group.meta.created_at),
+                            id,
+                        )?;
                     }
                 }
             }
@@ -398,10 +425,10 @@ impl LocalRegistry {
 // 连结网络/智能体 SOUL/经验优化）、skills（技能包/协议层）按域拆出；
 // 本文件保留 struct 定义与装载/持久化内核（new/reload/load_group/save_meta）。
 mod agents;
-mod learning_scope;
 mod groups;
+mod learning_scope;
 mod peer;
-mod skills;
 mod skill_commit;
+mod skills;
 pub use skill_commit::SkillCommitUnconfirmed;
 pub(crate) use skills::render_skill_md;

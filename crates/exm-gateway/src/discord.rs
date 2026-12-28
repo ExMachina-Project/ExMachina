@@ -11,7 +11,8 @@
 //! 监督循环每 5 秒对账：新增账号拉起会话，删除/停用/token 变更的账号回收任务。
 
 use crate::channel_util::{
-    builtin_command_inbound as builtin_command, classify_attachment, first_seen, media_placeholder, voice_transcript_note,
+    builtin_command_inbound as builtin_command, classify_attachment, first_seen, media_placeholder,
+    voice_transcript_note,
 };
 use crate::platform::{
     admit_inbound, caps, report_status, spawn_reply, Channel, ChannelRun, GateDecision, InboundCtx,
@@ -507,7 +508,9 @@ async fn handle_message(
             .send()
             .await;
     }
-    let Some((run, rx)) = ChannelRun::begin_inbound(core, ch, channel_id, destination, None, None).await else {
+    let Some((run, rx)) =
+        ChannelRun::begin_inbound(core, ch, channel_id, destination, None, None).await
+    else {
         return;
     };
     // 会话来源登记：与其他适配器同口径（绑定身份用 id，未绑定回退通道主体键）——

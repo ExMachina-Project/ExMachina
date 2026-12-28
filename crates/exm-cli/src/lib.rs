@@ -7,20 +7,20 @@ mod backend_cmd;
 pub mod chat;
 mod command_cmd;
 pub mod config_cmd;
+mod context_pruning_cmd;
+mod devices_cmd;
 pub mod doctor;
 pub mod group_cmd;
 pub mod headless;
 pub mod install;
+mod instructions_cmd;
 pub mod knowledge_cmd;
 pub mod learn_cmd;
+mod media_cmd;
 pub mod memory_cmd;
 mod memory_graph_cmd;
-mod peer_cmd;
-mod context_pruning_cmd;
-mod instructions_cmd;
-mod devices_cmd;
-mod media_cmd;
 pub mod panel;
+mod peer_cmd;
 pub mod persona_cmd;
 pub mod platform_cmd;
 pub mod plugin_cmd;
@@ -562,7 +562,10 @@ enum SkillAction {
 #[derive(Subcommand)]
 enum ContextAction {
     /// 管理模型可见片段；不覆盖文件来源管理
-    Prune { #[command(subcommand)] action: context_pruning_cmd::PruneAction },
+    Prune {
+        #[command(subcommand)]
+        action: context_pruning_cmd::PruneAction,
+    },
     /// 列出上下文来源（文件/记忆/检索/技能）及状态、禁用位与缺失原因
     List,
     /// 单个来源的详情
@@ -779,7 +782,10 @@ enum ConfigAction {
 #[derive(Subcommand)]
 enum MemoryAction {
     /// 有界事实图管理；与旧来源JSONL协议分开，迁移仅显式隔离副本
-    Graph { #[command(subcommand)] action: MemoryGraphAction },
+    Graph {
+        #[command(subcommand)]
+        action: MemoryGraphAction,
+    },
     /// 列出记忆条目（--agent 查看该个体可见的：私有 + 群体）
     List {
         #[arg(long)]
@@ -867,33 +873,110 @@ enum MemoryAction {
 #[derive(Subcommand)]
 enum MemoryGraphAction {
     /// 只统计当前明确管理范围的待处理/领取/完成/失败来源，不启动模型
-    Status { #[arg(long)] target: String },
+    Status {
+        #[arg(long)]
+        target: String,
+    },
     /// 核对当前完整域权限后读取明确来源原版本；不抽取、不回滚
-    Source { #[arg(long)] target: String, id: String, #[arg(long)] version: u64 },
+    Source {
+        #[arg(long)]
+        target: String,
+        id: String,
+        #[arg(long)]
+        version: u64,
+    },
     /// 全部图句柄释放后显式重开核验；不重放变更或模型请求
-    Reopen { #[arg(long)] target: String, #[arg(long)] isolated_copy: Option<PathBuf> },
+    Reopen {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        isolated_copy: Option<PathBuf>,
+    },
     /// 只读邻域（不会提取或迁移）；--target必须明确
-    Query { #[arg(long)] target: String, #[arg(long)] q: Option<String>, #[arg(long)] seed: Option<String>,
-        #[arg(long)] include_inactive: bool, #[arg(long, default_value_t = 2)] max_hops: usize },
+    Query {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        q: Option<String>,
+        #[arg(long)]
+        seed: Option<String>,
+        #[arg(long)]
+        include_inactive: bool,
+        #[arg(long, default_value_t = 2)]
+        max_hops: usize,
+    },
     /// 提交与REST相同的闭合CAS请求文件；不要与另一个本地写进程并用
-    Edit { #[arg(long)] target: String, request: PathBuf },
+    Edit {
+        #[arg(long)]
+        target: String,
+        request: PathBuf,
+    },
     /// 专用旧项目归属只读计划；必须显式批准项目与完整目标/版本JSON，不从cwd补值
-    RepairPlan { #[arg(long)] target: String, #[arg(long)] project: String, #[arg(long)] request: PathBuf },
+    RepairPlan {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        request: PathBuf,
+    },
     /// 明确确认完整计划全部来源；普通edit/TUI不获得搬域权，未知结果不得重放
-    RepairConfirm { #[arg(long)] target: String, #[arg(long)] project: String, #[arg(long)] request: PathBuf,
-        #[arg(long)] confirm_all_sources: bool },
+    RepairConfirm {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        confirm_all_sources: bool,
+    },
     /// 隔离旧库预检（不运行模型，不删除原数据）
-    Preflight { #[arg(long)] target: String, #[arg(long)] isolated_copy: PathBuf },
+    Preflight {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        isolated_copy: PathBuf,
+    },
     /// 一批显式来源接纳；摘要/图版本必须来自本副本当前预检
-    Accept { #[arg(long)] target: String, #[arg(long)] isolated_copy: PathBuf, #[arg(long)] expected_revision: u64,
-        #[arg(long)] fingerprint: String, #[arg(long, default_value_t = 64)] batch_size: usize, #[arg(long)] resume: bool },
-    Pause { #[arg(long)] target: String, #[arg(long)] isolated_copy: PathBuf, #[arg(long)] expected_revision: u64 },
+    Accept {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        isolated_copy: PathBuf,
+        #[arg(long)]
+        expected_revision: u64,
+        #[arg(long)]
+        fingerprint: String,
+        #[arg(long, default_value_t = 64)]
+        batch_size: usize,
+        #[arg(long)]
+        resume: bool,
+    },
+    Pause {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        isolated_copy: PathBuf,
+        #[arg(long)]
+        expected_revision: u64,
+    },
     /// 有权限引用闭包备份；不覆盖已有文件，缺省stdout
-    Export { #[arg(long)] target: String, file: Option<PathBuf> },
+    Export {
+        #[arg(long)]
+        target: String,
+        file: Option<PathBuf>,
+    },
     /// 核验备份并列出需人工明确批准的作用域映射（不导入）
     InspectBackup { file: PathBuf },
     /// 只导入到不存在的新隔离目录；不扩大权限域，不覆盖生产/已有目录
-    Import { file: PathBuf, #[arg(long)] mapping: PathBuf, #[arg(long)] destination: PathBuf },
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        mapping: PathBuf,
+        #[arg(long)]
+        destination: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1305,10 +1388,15 @@ fn cli_error_result(category: &str, message: &str) -> String {
 
 fn learning_commit_error_code(message: &str) -> Option<&'static str> {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("learning_commit_unconfirmed") { Some("learning_commit_unconfirmed") }
-    else if lower.contains("skill_commit_unconfirmed") { Some("skill_commit_unconfirmed") }
-    else if lower.contains("memory_commit_unconfirmed") { Some("memory_commit_unconfirmed") }
-    else { None }
+    if lower.contains("learning_commit_unconfirmed") {
+        Some("learning_commit_unconfirmed")
+    } else if lower.contains("skill_commit_unconfirmed") {
+        Some("skill_commit_unconfirmed")
+    } else if lower.contains("memory_commit_unconfirmed") {
+        Some("memory_commit_unconfirmed")
+    } else {
+        None
+    }
 }
 
 fn classify_cli_error(message: &str) -> &'static str {
@@ -1316,7 +1404,8 @@ fn classify_cli_error(message: &str) -> &'static str {
     // 未知提交的「禁止重放」不是权限错误，必须先于自然语言启发式分类。
     if learning_commit_error_code(message).is_some() {
         "conflict"
-    } else if lower.contains("permission") || message.contains("权限") || message.contains("禁止") {
+    } else if lower.contains("permission") || message.contains("权限") || message.contains("禁止")
+    {
         "forbidden"
     } else if lower.contains("unsupported") || message.contains("不支持") {
         "unsupported"
@@ -1720,7 +1809,12 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
             if instruction.trim().is_empty() {
                 anyhow::bail!("steer 指令不能为空");
             }
-            match core.admit_local_user_steering(&session_id, &instruction, exm_core::command::CommandEntry::Cli, Some("cli"))? {
+            match core.admit_local_user_steering(
+                &session_id,
+                &instruction,
+                exm_core::command::CommandEntry::Cli,
+                Some("cli"),
+            )? {
                 exm_core::SteeringAdmission::Running => println!(
                     "{}",
                     serde_json::json!({
@@ -1732,7 +1826,12 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
                     })
                 ),
                 exm_core::SteeringAdmission::Idle => {
-                    core.chat_local_user(&session_id, &instruction, exm_core::command::CommandEntry::Cli).await?;
+                    core.chat_local_user(
+                        &session_id,
+                        &instruction,
+                        exm_core::command::CommandEntry::Cli,
+                    )
+                    .await?;
                     println!(
                         "{}",
                         serde_json::json!({
@@ -1989,10 +2088,19 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
             );
             Ok(())
         }
-        Commands::Gateway { port, host, memory_graph_copy } => {
+        Commands::Gateway {
+            port,
+            host,
+            memory_graph_copy,
+        } => {
             let core = build_core(&workspace)?;
-            let migration_copy = memory_graph_copy.as_deref().map(|copy|
-                exm_core::memory::graph::GraphMigrationCopy::open(&core.config().data_dir, copy).map(Arc::new)).transpose()?;
+            let migration_copy = memory_graph_copy
+                .as_deref()
+                .map(|copy| {
+                    exm_core::memory::graph::GraphMigrationCopy::open(&core.config().data_dir, copy)
+                        .map(Arc::new)
+                })
+                .transpose()?;
             let host_ref = if host.is_empty() {
                 None
             } else {
@@ -2062,7 +2170,12 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
                     )
                     .await;
                     println!("{}", command_cmd::render(&result, format));
-                    if !result.ok || result.events.iter().any(|event| event.kind == "command.audit_completion_pending") {
+                    if !result.ok
+                        || result
+                            .events
+                            .iter()
+                            .any(|event| event.kind == "command.audit_completion_pending")
+                    {
                         return Err(command_cmd::ReportedCommandFailure.into());
                     }
                 }
@@ -2181,21 +2294,83 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
             let core = build_core(&workspace)?;
             match action {
                 MemoryAction::Graph { action } => match action {
-                    MemoryGraphAction::Status { target } => memory_graph_cmd::status(&core, &target),
-                    MemoryGraphAction::Source { target, id, version } => memory_graph_cmd::source(&core, &target, &id, version),
-                    MemoryGraphAction::Reopen { target, isolated_copy } => memory_graph_cmd::reopen(&core, &target, isolated_copy.as_deref()),
-                    MemoryGraphAction::Query { target, q, seed, include_inactive, max_hops } => memory_graph_cmd::query(&core, &target, q, seed, include_inactive, max_hops),
-                    MemoryGraphAction::Edit { target, request } => memory_graph_cmd::edit(&core, &target, &request),
-                    MemoryGraphAction::RepairPlan { target, project, request } => memory_graph_cmd::repair_plan(&core, &target, &project, &request),
-                    MemoryGraphAction::RepairConfirm { target, project, request, confirm_all_sources } =>
-                        memory_graph_cmd::repair_confirm(&core, &target, &project, &request, confirm_all_sources),
-                    MemoryGraphAction::Preflight { target, isolated_copy } => memory_graph_cmd::preflight(&core, &target, &isolated_copy),
-                    MemoryGraphAction::Accept { target, isolated_copy, expected_revision, fingerprint, batch_size, resume } =>
-                        memory_graph_cmd::accept(&core, &target, &isolated_copy, expected_revision, &fingerprint, batch_size, resume),
-                    MemoryGraphAction::Pause { target, isolated_copy, expected_revision } => memory_graph_cmd::pause(&core, &target, &isolated_copy, expected_revision),
-                    MemoryGraphAction::Export { target, file } => memory_graph_cmd::export(&core, &target, file),
-                    MemoryGraphAction::InspectBackup { file } => memory_graph_cmd::inspect_backup(&file),
-                    MemoryGraphAction::Import { file, mapping, destination } => memory_graph_cmd::import(&core, &file, &mapping, &destination),
+                    MemoryGraphAction::Status { target } => {
+                        memory_graph_cmd::status(&core, &target)
+                    }
+                    MemoryGraphAction::Source {
+                        target,
+                        id,
+                        version,
+                    } => memory_graph_cmd::source(&core, &target, &id, version),
+                    MemoryGraphAction::Reopen {
+                        target,
+                        isolated_copy,
+                    } => memory_graph_cmd::reopen(&core, &target, isolated_copy.as_deref()),
+                    MemoryGraphAction::Query {
+                        target,
+                        q,
+                        seed,
+                        include_inactive,
+                        max_hops,
+                    } => {
+                        memory_graph_cmd::query(&core, &target, q, seed, include_inactive, max_hops)
+                    }
+                    MemoryGraphAction::Edit { target, request } => {
+                        memory_graph_cmd::edit(&core, &target, &request)
+                    }
+                    MemoryGraphAction::RepairPlan {
+                        target,
+                        project,
+                        request,
+                    } => memory_graph_cmd::repair_plan(&core, &target, &project, &request),
+                    MemoryGraphAction::RepairConfirm {
+                        target,
+                        project,
+                        request,
+                        confirm_all_sources,
+                    } => memory_graph_cmd::repair_confirm(
+                        &core,
+                        &target,
+                        &project,
+                        &request,
+                        confirm_all_sources,
+                    ),
+                    MemoryGraphAction::Preflight {
+                        target,
+                        isolated_copy,
+                    } => memory_graph_cmd::preflight(&core, &target, &isolated_copy),
+                    MemoryGraphAction::Accept {
+                        target,
+                        isolated_copy,
+                        expected_revision,
+                        fingerprint,
+                        batch_size,
+                        resume,
+                    } => memory_graph_cmd::accept(
+                        &core,
+                        &target,
+                        &isolated_copy,
+                        expected_revision,
+                        &fingerprint,
+                        batch_size,
+                        resume,
+                    ),
+                    MemoryGraphAction::Pause {
+                        target,
+                        isolated_copy,
+                        expected_revision,
+                    } => memory_graph_cmd::pause(&core, &target, &isolated_copy, expected_revision),
+                    MemoryGraphAction::Export { target, file } => {
+                        memory_graph_cmd::export(&core, &target, file)
+                    }
+                    MemoryGraphAction::InspectBackup { file } => {
+                        memory_graph_cmd::inspect_backup(&file)
+                    }
+                    MemoryGraphAction::Import {
+                        file,
+                        mapping,
+                        destination,
+                    } => memory_graph_cmd::import(&core, &file, &mapping, &destination),
                 },
                 MemoryAction::List { kind, agent, limit } => {
                     memory_cmd::run_memory_list(&core, kind, agent.as_deref(), limit)
@@ -2306,7 +2481,9 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
             let core = build_core(&workspace)?;
             let sid = session_id.as_str();
             match action {
-                ContextAction::Prune { action } => context_pruning_cmd::run(&core, sid, action).await,
+                ContextAction::Prune { action } => {
+                    context_pruning_cmd::run(&core, sid, action).await
+                }
                 ContextAction::List => platform_cmd::run_context_list(&core, sid),
                 ContextAction::Detail { key } => platform_cmd::run_context_detail(&core, sid, &key),
                 ContextAction::Refresh { key } => {
@@ -2326,7 +2503,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
         }
         Commands::Devices { session_id, action } => {
             let core = build_core(&workspace)?;
-            devices_cmd::run(&core,&session_id,action).await
+            devices_cmd::run(&core, &session_id, action).await
         }
         Commands::Media { session_id, action } => {
             let core = build_core(&workspace)?;
@@ -2432,10 +2609,20 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
                     description,
                     group_type,
                     members,
-                } => group_cmd::run_create_typed(&core, &name, id, &description, &group_type, members.as_deref()),
-                GroupAction::Convert { id, expected_type, group_type, primary } => {
-                    group_cmd::run_convert(&core, &id, &expected_type, &group_type, primary)
-                }
+                } => group_cmd::run_create_typed(
+                    &core,
+                    &name,
+                    id,
+                    &description,
+                    &group_type,
+                    members.as_deref(),
+                ),
+                GroupAction::Convert {
+                    id,
+                    expected_type,
+                    group_type,
+                    primary,
+                } => group_cmd::run_convert(&core, &id, &expected_type, &group_type, primary),
                 GroupAction::Switch { id } => group_cmd::run_switch(&core, &id),
                 GroupAction::Info { id } => group_cmd::run_info(&core, id),
                 GroupAction::Delete { id } => group_cmd::run_delete(&core, &id),
@@ -2506,28 +2693,93 @@ mod tests {
     #[test]
     fn legacy_project_repair_cli_requires_explicit_target_project_and_plan_file() {
         for action in ["repair-plan", "repair-confirm"] {
-            for args in [vec!["exm", "memory", "graph", action],
-                vec!["exm", "memory", "graph", action, "--target", "single:worker", "--request", "plan.json"],
-                vec!["exm", "memory", "graph", action, "--project", "/approved-project", "--request", "plan.json"]] {
-                assert!(Cli::try_parse_from(args).is_err(), "不能从cwd或当前对象补修复授权");
+            for args in [
+                vec!["exm", "memory", "graph", action],
+                vec![
+                    "exm",
+                    "memory",
+                    "graph",
+                    action,
+                    "--target",
+                    "single:worker",
+                    "--request",
+                    "plan.json",
+                ],
+                vec![
+                    "exm",
+                    "memory",
+                    "graph",
+                    action,
+                    "--project",
+                    "/approved-project",
+                    "--request",
+                    "plan.json",
+                ],
+            ] {
+                assert!(
+                    Cli::try_parse_from(args).is_err(),
+                    "不能从cwd或当前对象补修复授权"
+                );
             }
         }
-        let parsed = Cli::try_parse_from(["exm", "memory", "graph", "repair-plan", "--target", "single:worker",
-            "--project", "/approved-project", "--request", "plan-input.json"]).unwrap();
-        assert!(matches!(parsed.command, Some(Commands::Memory { action:MemoryAction::Graph { action:MemoryGraphAction::RepairPlan {
-            target, project, request } } }) if target == "single:worker" && project == "/approved-project" && request == PathBuf::from("plan-input.json")));
+        let parsed = Cli::try_parse_from([
+            "exm",
+            "memory",
+            "graph",
+            "repair-plan",
+            "--target",
+            "single:worker",
+            "--project",
+            "/approved-project",
+            "--request",
+            "plan-input.json",
+        ])
+        .unwrap();
+        assert!(
+            matches!(parsed.command, Some(Commands::Memory { action:MemoryAction::Graph { action:MemoryGraphAction::RepairPlan {
+            target, project, request } } }) if target == "single:worker" && project == "/approved-project" && request == PathBuf::from("plan-input.json"))
+        );
     }
 
     #[test]
     fn legacy_project_repair_cli_confirmation_is_not_implicitly_approved() {
-        let arguments = ["exm", "memory", "graph", "repair-confirm", "--target", "single:worker",
-            "--project", "/approved-project", "--request", "confirm.json"];
+        let arguments = [
+            "exm",
+            "memory",
+            "graph",
+            "repair-confirm",
+            "--target",
+            "single:worker",
+            "--project",
+            "/approved-project",
+            "--request",
+            "confirm.json",
+        ];
         let parsed = Cli::try_parse_from(arguments).unwrap();
-        assert!(matches!(parsed.command, Some(Commands::Memory { action:MemoryAction::Graph {
-            action:MemoryGraphAction::RepairConfirm { confirm_all_sources:false, .. } } })));
-        let parsed = Cli::try_parse_from(arguments.into_iter().chain(["--confirm-all-sources"])).unwrap();
-        assert!(matches!(parsed.command, Some(Commands::Memory { action:MemoryAction::Graph {
-            action:MemoryGraphAction::RepairConfirm { confirm_all_sources:true, .. } } })));
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Memory {
+                action: MemoryAction::Graph {
+                    action: MemoryGraphAction::RepairConfirm {
+                        confirm_all_sources: false,
+                        ..
+                    }
+                }
+            })
+        ));
+        let parsed =
+            Cli::try_parse_from(arguments.into_iter().chain(["--confirm-all-sources"])).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Memory {
+                action: MemoryAction::Graph {
+                    action: MemoryGraphAction::RepairConfirm {
+                        confirm_all_sources: true,
+                        ..
+                    }
+                }
+            })
+        ));
     }
 
     /// capability-parity 6.6：CLI 技能版本子命令在 clap 目录中可用
@@ -2795,7 +3047,8 @@ mod tests {
         let submitted = core.learning_submit(&draft);
         exm_core::round_trace::end(&session2.id);
         let leaky = submitted.map_err(|x| e("第二条候选过审", x))?;
-        let mut tampered = leaky.clone(); tampered.content = "部署时用 API_KEY=sk-abcdefghijklmnopqr 直连".into();
+        let mut tampered = leaky.clone();
+        tampered.content = "部署时用 API_KEY=sk-abcdefghijklmnopqr 直连".into();
         if core.store.update_learning_candidate(&tampered).is_ok() {
             return Err("候选内容在裁决前不可改写".into());
         }
@@ -2841,19 +3094,37 @@ mod tests {
 
     #[test]
     fn 未知学习或记忆提交的json错误先分类为冲突_保留稳定码并禁止重放() {
-        for code in ["learning_commit_unconfirmed", "memory_commit_unconfirmed", "skill_commit_unconfirmed"] {
+        for code in [
+            "learning_commit_unconfirmed",
+            "memory_commit_unconfirmed",
+            "skill_commit_unconfirmed",
+        ] {
             let message = format!("{code}：可能已有写入，禁止重复提交或核验前重写");
-            assert_eq!(classify_cli_error(&message), "conflict", "不能因禁止二字误判权限拒绝");
-            let result: serde_json::Value = serde_json::from_str(&cli_error_result(classify_cli_error(&message), &message)).unwrap();
-            assert_eq!(result["ok"], false); assert_eq!(result["error"]["category"], "conflict");
-            assert_eq!(result["error"]["code"], code); assert_eq!(result["commitUnconfirmed"], true);
+            assert_eq!(
+                classify_cli_error(&message),
+                "conflict",
+                "不能因禁止二字误判权限拒绝"
+            );
+            let result: serde_json::Value =
+                serde_json::from_str(&cli_error_result(classify_cli_error(&message), &message))
+                    .unwrap();
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["error"]["category"], "conflict");
+            assert_eq!(result["error"]["code"], code);
+            assert_eq!(result["commitUnconfirmed"], true);
             assert_eq!(result["replayAllowed"], false);
-            assert!(result["requestId"].as_str().is_some_and(|id| !id.is_empty()));
+            assert!(result["requestId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()));
         }
         let message = "当前权限不足，禁止写入";
         assert_eq!(classify_cli_error(message), "forbidden");
-        let result: serde_json::Value = serde_json::from_str(&cli_error_result(classify_cli_error(message), message)).unwrap();
-        assert!(result.get("commitUnconfirmed").is_none(), "普通权限拒绝不能伪装成提交未知");
+        let result: serde_json::Value =
+            serde_json::from_str(&cli_error_result(classify_cli_error(message), message)).unwrap();
+        assert!(
+            result.get("commitUnconfirmed").is_none(),
+            "普通权限拒绝不能伪装成提交未知"
+        );
     }
 
     #[test]

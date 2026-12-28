@@ -21,7 +21,10 @@ impl Rig {
     }
 
     fn with_hooks(hooks: crate::config::HooksConfig) -> Self {
-        let root = tempfile::Builder::new().prefix("exm-redaction-").tempdir().unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("exm-redaction-")
+            .tempdir()
+            .unwrap();
         let project = root.path().canonicalize().unwrap();
         let store = Arc::new(Store::open(project.join("data")).unwrap());
         let registry =

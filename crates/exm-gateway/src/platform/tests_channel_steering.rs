@@ -338,7 +338,9 @@ mod channel_steering_tests {
             media: &[],
         };
         match admit(&core, &ch, &admin_ctx).await {
-            GateDecision::Deny(msg) => assert!(msg.contains("已请求停止"), "管理员应请求停止：{msg}"),
+            GateDecision::Deny(msg) => {
+                assert!(msg.contains("已请求停止"), "管理员应请求停止：{msg}")
+            }
             _ => panic!(),
         }
     }

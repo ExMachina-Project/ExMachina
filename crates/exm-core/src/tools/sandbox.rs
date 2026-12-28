@@ -486,7 +486,11 @@ fn resume_browser_thread(pid: u32) -> std::io::Result<()> {
     }
     let tid = found.ok_or_else(|| Error::other("找不到挂起的浏览器线程"))?;
     let thread = unsafe {
-        OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME, 0, tid)
+        OpenThread(
+            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME,
+            0,
+            tid,
+        )
     };
     if thread.is_null() {
         return Err(Error::last_os_error());
@@ -568,10 +572,24 @@ pub(crate) async fn execute_shell_for_session(
     execute_shell_managed(workspace_root, cmd, timeout_secs, opts, cancellation, None).await
 }
 
-pub(super) async fn execute_shell_for_session_evidenced(workspace_root: &Path, cmd: &str, timeout_secs: u64,
-    opts: &ShellOpts, session_id: &str, evidence: Option<super::terminal_jobs::ForegroundTerminalEvidence>) -> ToolResult {
+pub(super) async fn execute_shell_for_session_evidenced(
+    workspace_root: &Path,
+    cmd: &str,
+    timeout_secs: u64,
+    opts: &ShellOpts,
+    session_id: &str,
+    evidence: Option<super::terminal_jobs::ForegroundTerminalEvidence>,
+) -> ToolResult {
     let cancellation = crate::round_trace::subscribe_cancel(session_id);
-    execute_shell_managed(workspace_root, cmd, timeout_secs, opts, cancellation, evidence).await
+    execute_shell_managed(
+        workspace_root,
+        cmd,
+        timeout_secs,
+        opts,
+        cancellation,
+        evidence,
+    )
+    .await
 }
 
 async fn execute_shell_managed(
@@ -612,7 +630,9 @@ async fn execute_shell_managed(
         .await;
     if let Some(evidence) = evidence {
         if evidence.finish(&outcome).is_err() {
-            return ToolResult::err("命令runner已经执行，但原终态/回执保存未确认；不是测试通过证明，禁止自动重跑补证");
+            return ToolResult::err(
+                "命令runner已经执行，但原终态/回执保存未确认；不是测试通过证明，禁止自动重跑补证",
+            );
         }
     }
     let out_buf = out_buf.into_inner();

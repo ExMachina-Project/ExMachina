@@ -49,11 +49,21 @@ pub struct LinkBody {
 impl LinkBody {
     fn resolve(self, cfg: &ExmConfig) -> anyhow::Result<LinkTarget> {
         let id = self.id.trim();
-        anyhow::ensure!(!id.is_empty() && id.len() <= 48 && id.bytes().all(|c| c.is_ascii_alphanumeric()
-            || matches!(c, b'-' | b'_')), "id 须为 1-48 位字母/数字/-/_");
+        anyhow::ensure!(
+            !id.is_empty()
+                && id.len() <= 48
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+            "id 须为 1-48 位字母/数字/-/_"
+        );
         anyhow::ensure!(!self.name.trim().is_empty(), "name 不能为空");
         let before = cfg.nexus.links.iter().find(|link| link.id == id);
-        let kind = self.kind.as_deref().or_else(|| before.map(|link| link.kind.as_str())).unwrap_or("exmachina");
+        let kind = self
+            .kind
+            .as_deref()
+            .or_else(|| before.map(|link| link.kind.as_str()))
+            .unwrap_or("exmachina");
         let previous = before.filter(|link| link.kind == kind);
         let mut link = previous.cloned().unwrap_or_default();
         link.id = id.to_owned();
@@ -61,29 +71,52 @@ impl LinkBody {
         link.kind = kind.to_owned();
         link.enabled = self.enabled.unwrap_or(link.enabled);
         for (field, input) in [
-            (&mut link.endpoint, self.endpoint), (&mut link.command, self.command),
-            (&mut link.cli_model, self.cli_model), (&mut link.cli_profile, self.cli_profile),
-            (&mut link.cli_effort, self.cli_effort), (&mut link.cli_provider, self.cli_provider),
+            (&mut link.endpoint, self.endpoint),
+            (&mut link.command, self.command),
+            (&mut link.cli_model, self.cli_model),
+            (&mut link.cli_profile, self.cli_profile),
+            (&mut link.cli_effort, self.cli_effort),
+            (&mut link.cli_provider, self.cli_provider),
             (&mut link.cli_base_url, self.cli_base_url),
         ] {
-            if let Some(value) = input { *field = value.trim().to_owned(); }
+            if let Some(value) = input {
+                *field = value.trim().to_owned();
+            }
         }
         // 兼容旧客户端留空沿用密钥。密钥仅属于原服务和原程序，切换协议、主机或命令都不复用。
         let supplied = self.api_key.as_deref().unwrap_or_default().trim();
-        if !supplied.is_empty() || !previous.is_some_and(|old| old.endpoint == link.endpoint
-            && old.command == link.command && old.cli_provider == link.cli_provider
-            && old.cli_base_url == link.cli_base_url) {
+        if !supplied.is_empty()
+            || !previous.is_some_and(|old| {
+                old.endpoint == link.endpoint
+                    && old.command == link.command
+                    && old.cli_provider == link.cli_provider
+                    && old.cli_base_url == link.cli_base_url
+            })
+        {
             link.api_key = supplied.to_owned();
         }
         let native = matches!(kind, "codex" | "claude" | "opencode");
-        if native && link.cli_provider.is_empty() && previous.is_some_and(|old| !old.cli_provider.is_empty()) {
+        if native
+            && link.cli_provider.is_empty()
+            && previous.is_some_and(|old| !old.cli_provider.is_empty())
+        {
             anyhow::ensure!(supplied.is_empty(), "恢复 CLI 默认提供商时请移除密钥");
             link.cli_base_url.clear();
             link.api_key.clear();
         }
-        let has_overrides = [&link.cli_provider, &link.cli_base_url, &link.cli_model,
-            &link.cli_profile, &link.cli_effort].iter().any(|value| !value.is_empty());
-        anyhow::ensure!(native || !has_overrides, "只有原生 CLI 支持模型和提供商设置");
+        let has_overrides = [
+            &link.cli_provider,
+            &link.cli_base_url,
+            &link.cli_model,
+            &link.cli_profile,
+            &link.cli_effort,
+        ]
+        .iter()
+        .any(|value| !value.is_empty());
+        anyhow::ensure!(
+            native || !has_overrides,
+            "只有原生 CLI 支持模型和提供商设置"
+        );
         match kind {
             "exmachina" => anyhow::ensure!(!link.endpoint.is_empty(), "请配置网关地址"),
             "custom" => {
@@ -107,7 +140,13 @@ pub async fn save_link(State(st): State<AppState>, Json(b): Json<LinkBody>) -> i
     let expected = st.core.config();
     let link = match b.resolve(&expected) {
         Ok(link) => link,
-        Err(error) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": error.to_string() }))).into_response(),
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": error.to_string() })),
+            )
+                .into_response()
+        }
     };
     let id = link.id.clone();
     let mut cfg: ExmConfig = (*expected).clone();
@@ -151,8 +190,12 @@ pub async fn delete_link(State(st): State<AppState>, Path(id): Path<String>) -> 
     cfg.nexus.links.retain(|l| l.id != id);
     if cfg.nexus.links.len() != before {
         if let Err(error) = st.core.apply_config_if_current(&expected, cfg) {
-            if let Some(device) = error.downcast_ref::<exm_core::device::DeviceError>()
-                .filter(|error| error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed) {
+            if let Some(device) = error
+                .downcast_ref::<exm_core::device::DeviceError>()
+                .filter(|error| {
+                    error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed
+                })
+            {
                 return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok":false,"code":"device_commit_unconfirmed",
                     "requestId":device.request_id,"commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
                     "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"}))).into_response();
@@ -162,23 +205,33 @@ pub async fn delete_link(State(st): State<AppState>, Path(id): Path<String>) -> 
                     "replayAllowed":false,"retryAutomatically":false,
                     "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"}))).into_response();
             }
-            return (StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": exm_core::tools::redact_str(&error.to_string()) }))).into_response();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": exm_core::tools::redact_str(&error.to_string()) })),
+            )
+                .into_response();
         }
     }
     // 目标已不在配置中也不能把上次失败的清理冒充完成。这里只响应本次显式请求，
     // 不自动重试；登记未知或耐久定义与缓存不符仍由原owner拒绝。
     let pruned = match st.core.registry().prune_stale_links(&id) {
         Ok(pruned) => pruned,
-        Err(error) => return (StatusCode::CONFLICT, Json(json!({
-            "ok": false, "linkRemoved": true, "cleanupComplete": false,
-            "error": exm_core::tools::redact_str(&error.to_string()),
-        }))).into_response(),
+        Err(error) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false, "linkRemoved": true, "cleanupComplete": false,
+                    "error": exm_core::tools::redact_str(&error.to_string()),
+                })),
+            )
+                .into_response()
+        }
     };
     if pruned > 0 {
         eprintln!("[nexus] 连结体 {id} 删除：清理 {pruned} 个个体的死绑定");
     }
-    Json(json!({ "ok": true, "pruned": pruned, "linkRemoved": true, "cleanupComplete": true })).into_response()
+    Json(json!({ "ok": true, "pruned": pruned, "linkRemoved": true, "cleanupComplete": true }))
+        .into_response()
 }
 
 /// 连通性测试（POST /api/nexus/links/:id/probe）：验证地址可达 / 鉴权通过 / 命令存在。
@@ -197,7 +250,10 @@ pub async fn probe_link_handler(
 /// 拓扑聚合视图（GET /api/nexus/graph）：节点（连结体）+ 边（个体→连结体绑定）。
 /// 拓扑图与管理页同源（nexus-topology-admin）：节点带名称/类型/启用态，
 /// 边带个体 id/名称与绑定方向（个体 → 连结体，任务转交方向）。
-pub async fn graph(State(st): State<AppState>, headers: axum::http::HeaderMap) -> impl IntoResponse {
+pub async fn graph(
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
     let cfg = st.core.config();
     let nodes: Vec<Value> = cfg
         .nexus
@@ -237,17 +293,29 @@ pub async fn graph(State(st): State<AppState>, headers: axum::http::HeaderMap) -
         }
     }
     let devices = crate::device_api::topology_nodes(&st, &headers);
-    Json(json!({ "nodes": nodes, "edges": edges, "deviceNodesAvailable":devices.is_some(),
-        "deviceNodes":devices.unwrap_or_default() })).into_response()
+    Json(
+        json!({ "nodes": nodes, "edges": edges, "deviceNodesAvailable":devices.is_some(),
+        "deviceNodes":devices.unwrap_or_default() }),
+    )
+    .into_response()
 }
 
 /// 管理写入时验证完整绑定，运行时还须重新检查当前配置和会话授权。
-fn verify_binding(cfg: &ExmConfig, id: Option<&str>, mode: LinkMode, peer: bool) -> anyhow::Result<()> {
+fn verify_binding(
+    cfg: &ExmConfig,
+    id: Option<&str>,
+    mode: LinkMode,
+    peer: bool,
+) -> anyhow::Result<()> {
     let Some(id) = id else {
         anyhow::ensure!(mode == LinkMode::Delegate, "请先选择连结体");
         return Ok(());
     };
-    let link = cfg.nexus.links.iter().find(|link| link.id == id)
+    let link = cfg
+        .nexus
+        .links
+        .iter()
+        .find(|link| link.id == id)
         .ok_or_else(|| anyhow::anyhow!("连结体不存在，请先在「智能连结」添加"))?;
     if mode != LinkMode::Delegate {
         anyhow::ensure!(!peer, "平级组不支持 CLI 子代理或后台");
@@ -257,30 +325,53 @@ fn verify_binding(cfg: &ExmConfig, id: Option<&str>, mode: LinkMode, peer: bool)
     Ok(())
 }
 
-pub(crate) fn create_binding(st: &AppState, link: Option<&str>, mode: Option<LinkMode>, group: Option<&str>)
-    -> anyhow::Result<(Option<String>, LinkMode)> {
+pub(crate) fn create_binding(
+    st: &AppState,
+    link: Option<&str>,
+    mode: Option<LinkMode>,
+    group: Option<&str>,
+) -> anyhow::Result<(Option<String>, LinkMode)> {
     let id = link.map(str::trim).filter(|v| !v.is_empty());
     let mode = mode.unwrap_or_default();
-    let peer = group.and_then(|gid| st.core.registry().group_meta(gid)).is_some_and(|g| g.group_type == GroupType::Peer);
+    let peer = group
+        .and_then(|gid| st.core.registry().group_meta(gid))
+        .is_some_and(|g| g.group_type == GroupType::Peer);
     verify_binding(&st.core.config(), id, mode, peer)?;
     Ok((id.map(str::to_owned), mode))
 }
 
-pub(crate) fn update_binding(st: &AppState, target: Option<&str>, identifier: &str, patch: &exm_core::registry::AgentPatch,
-    condition: impl FnOnce(&AgentDefinition, &AgentDefinition) -> anyhow::Result<()>) -> anyhow::Result<(String, AgentDefinition)> {
+pub(crate) fn update_binding(
+    st: &AppState,
+    target: Option<&str>,
+    identifier: &str,
+    patch: &exm_core::registry::AgentPatch,
+    condition: impl FnOnce(&AgentDefinition, &AgentDefinition) -> anyhow::Result<()>,
+) -> anyhow::Result<(String, AgentDefinition)> {
     let cfg = st.core.config();
     let mut owner = String::new();
-    let definition = st.core.registry().update_agent_in_checked(target, identifier, patch, |old, next, group| {
-        condition(old, next)?;
-        owner = group.map_or_else(|| format!("single:{identifier}"), |g| g.id.clone());
-        if patch.link.is_some() || patch.link_mode.is_some() {
-            anyhow::ensure!(next.link.is_some() || patch.link_mode.unwrap_or_default() == LinkMode::Delegate,
-                "请先选择连结体");
-            verify_binding(&cfg, next.link.as_deref(), next.link_mode,
-                group.is_some_and(|g| g.group_type == GroupType::Peer))?;
-        }
-        Ok(())
-    })?;
+    let definition = st.core.registry().update_agent_in_checked(
+        target,
+        identifier,
+        patch,
+        |old, next, group| {
+            condition(old, next)?;
+            owner = group.map_or_else(|| format!("single:{identifier}"), |g| g.id.clone());
+            if patch.link.is_some() || patch.link_mode.is_some() {
+                anyhow::ensure!(
+                    next.link.is_some()
+                        || patch.link_mode.unwrap_or_default() == LinkMode::Delegate,
+                    "请先选择连结体"
+                );
+                verify_binding(
+                    &cfg,
+                    next.link.as_deref(),
+                    next.link_mode,
+                    group.is_some_and(|g| g.group_type == GroupType::Peer),
+                )?;
+            }
+            Ok(())
+        },
+    )?;
     Ok((owner, definition))
 }
 
@@ -299,7 +390,11 @@ pub async fn edit_edge(State(st): State<AppState>, Json(b): Json<EdgeBody>) -> i
     let id = b.link_id.trim();
     let agent = b.agent_id.trim();
     if id.is_empty() || agent.is_empty() || !matches!(b.action.as_str(), "bind" | "unbind") {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "请指定有效动作、个体和连结体" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "请指定有效动作、个体和连结体" })),
+        )
+            .into_response();
     }
     let binding = b.action == "bind";
     let patch = exm_core::registry::AgentPatch {
@@ -309,10 +404,16 @@ pub async fn edit_edge(State(st): State<AppState>, Json(b): Json<EdgeBody>) -> i
     };
     let result = update_binding(&st, b.target.as_deref(), agent, &patch, |old, next| {
         if binding {
-            anyhow::ensure!(old.link != next.link || old.link_mode != next.link_mode, "绑定冲突：该连结与用途已存在");
+            anyhow::ensure!(
+                old.link != next.link || old.link_mode != next.link_mode,
+                "绑定冲突：该连结与用途已存在"
+            );
         } else {
-            anyhow::ensure!(old.link.as_deref() == Some(id) && b.link_mode.is_none_or(|mode| mode == old.link_mode),
-                "绑定冲突：原连结或用途已变化");
+            anyhow::ensure!(
+                old.link.as_deref() == Some(id)
+                    && b.link_mode.is_none_or(|mode| mode == old.link_mode),
+                "绑定冲突：原连结或用途已变化"
+            );
         }
         Ok(())
     });
@@ -480,7 +581,8 @@ mod tests {
                     prompt_file: String::new(),
                     model_hint: None,
                     model_routing: None,
-                    link: Some("lnk1".into()), link_mode: Default::default(),
+                    link: Some("lnk1".into()),
+                    link_mode: Default::default(),
                     max_steps: None,
                 },
                 None,
@@ -513,28 +615,72 @@ mod tests {
     async fn 删除后登记清理失败如实回执_再次显式删除不因配置已空伪报成功() {
         let st = test_state();
         let mut cfg = (*st.core.config()).clone();
-        cfg.nexus.links.push(LinkTarget { id: "faulted-link".into(), name: "隔离清理故障".into(),
-            kind: "custom".into(), command: "never-called".into(), ..Default::default() });
+        cfg.nexus.links.push(LinkTarget {
+            id: "faulted-link".into(),
+            name: "隔离清理故障".into(),
+            kind: "custom".into(),
+            command: "never-called".into(),
+            ..Default::default()
+        });
         st.core.apply_config(cfg).unwrap();
         let definition = exm_core::types::AgentDefinition {
-            name: "隔离代理".into(), identifier: "cleanup-fault-proxy".into(), domain: "通用".into(),
-            tier: exm_core::types::Tier::Orchestrator, description: "只验证本地清理失败".into(),
-            capabilities: vec![], tools: vec![], when_to_call: String::new(), dependencies: vec![], composable_with: vec![],
-            input_schema: Default::default(), output_schema: Default::default(), prompt_file: String::new(),
-            model_hint: None, model_routing: None, link: Some("faulted-link".into()), link_mode: Default::default(), max_steps: None,
+            name: "隔离代理".into(),
+            identifier: "cleanup-fault-proxy".into(),
+            domain: "通用".into(),
+            tier: exm_core::types::Tier::Orchestrator,
+            description: "只验证本地清理失败".into(),
+            capabilities: vec![],
+            tools: vec![],
+            when_to_call: String::new(),
+            dependencies: vec![],
+            composable_with: vec![],
+            input_schema: Default::default(),
+            output_schema: Default::default(),
+            prompt_file: String::new(),
+            model_hint: None,
+            model_routing: None,
+            link: Some("faulted-link".into()),
+            link_mode: Default::default(),
+            max_steps: None,
         };
         st.core.registry().upsert_single(definition, None).unwrap();
-        let path = st.core.config().agents_dir.join("agents/cleanup-fault-proxy/agent.json");
+        let path = st
+            .core
+            .config()
+            .agents_dir
+            .join("agents/cleanup-fault-proxy/agent.json");
         std::fs::write(&path, "{truncated").unwrap();
         for _ in 0..2 {
-            let (code, response) = call(mk_app(&st), json_req("DELETE", "/api/nexus/links/faulted-link", None)).await;
+            let (code, response) = call(
+                mk_app(&st),
+                json_req("DELETE", "/api/nexus/links/faulted-link", None),
+            )
+            .await;
             assert_eq!(code, StatusCode::CONFLICT, "{response}");
             assert_eq!(response["ok"], false);
             assert_eq!(response["linkRemoved"], true);
             assert_eq!(response["cleanupComplete"], false);
-            assert!(st.core.config().nexus.links.iter().all(|link| link.id != "faulted-link"));
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), "{truncated", "不能覆盖当前坏源后伪报清理成功");
-            assert_eq!(st.core.registry().single("cleanup-fault-proxy").unwrap().link.as_deref(), Some("faulted-link"));
+            assert!(st
+                .core
+                .config()
+                .nexus
+                .links
+                .iter()
+                .all(|link| link.id != "faulted-link"));
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "{truncated",
+                "不能覆盖当前坏源后伪报清理成功"
+            );
+            assert_eq!(
+                st.core
+                    .registry()
+                    .single("cleanup-fault-proxy")
+                    .unwrap()
+                    .link
+                    .as_deref(),
+                Some("faulted-link")
+            );
         }
     }
 

@@ -10,7 +10,10 @@ pub fn routes() -> Router<AppState> {
         // 已删除技能清单（capability-parity 6.6）：回滚恢复入口的数据源
         .route("/api/skills/deleted", get(skill_deleted_list))
         .route("/api/skills/:id/export", get(export_skill))
-        .route("/api/skills/:id", axum::routing::delete(delete_skill).put(update_skill))
+        .route(
+            "/api/skills/:id",
+            axum::routing::delete(delete_skill).put(update_skill),
+        )
         .route("/api/skills/:id/versions", get(skill_versions))
         .route("/api/skills/:id/rollback", post(skill_rollback))
         .route("/api/groups/:id/agents", get(group_agents))

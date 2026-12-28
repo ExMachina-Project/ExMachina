@@ -1,16 +1,20 @@
 //! 可恢复的模型可见投影；原始历史和工具回执永不被本模块修改。
-mod model;
-mod store;
-mod service;
 mod commands;
+pub(crate) mod execution;
+mod model;
 mod protection;
 pub(crate) mod request;
-pub(crate) mod execution;
-pub use service::{ControlRequest, HELP};
-pub use model::{Batch, Decision, FragmentInfo, FragmentState, ProjectionAction, ProjectionState, Proposal};
-pub(crate) use model::{Catalog, wire_chars, digest, history_source_version, legacy_summary, reference};
+mod service;
+mod store;
+pub(crate) use model::{
+    digest, history_source_version, legacy_summary, reference, wire_chars, Catalog,
+};
+pub use model::{
+    Batch, Decision, FragmentInfo, FragmentState, ProjectionAction, ProjectionState, Proposal,
+};
 pub(crate) use protection::ProtectionSnapshot;
-pub(crate) use store::{ProjectionPublication, ProjectionStore, now_ms};
-pub use store::{PruneConflict, PruneCommitUnconfirmed, UserControl};
+pub use service::{ControlRequest, HELP};
+pub(crate) use store::{now_ms, ProjectionPublication, ProjectionStore};
+pub use store::{PruneCommitUnconfirmed, PruneConflict, UserControl};
 #[cfg(test)]
 mod tests;

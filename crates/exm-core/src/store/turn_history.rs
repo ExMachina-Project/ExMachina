@@ -102,17 +102,32 @@ impl BranchBase {
             );
             let positions = history.inherited_prefix(&target.id, rows.len());
             ensure!(positions.len() <= 8192, "分支继承的完整问答超限");
-            Some(InheritedCompletions { checkpoint: checkpoint.id.clone(), positions })
+            Some(InheritedCompletions {
+                checkpoint: checkpoint.id.clone(),
+                positions,
+            })
         } else {
             None
         };
-        let base = Self { count: rows.len(), prefix: digest(&rows)?, domain, inherited, empty_start: None };
-        ensure!(serde_json::to_vec(&base)?.len() <= MAX_TURN_BYTES - 64 * 1024, "分支继承依据超限");
+        let base = Self {
+            count: rows.len(),
+            prefix: digest(&rows)?,
+            domain,
+            inherited,
+            empty_start: None,
+        };
+        ensure!(
+            serde_json::to_vec(&base)?.len() <= MAX_TURN_BYTES - 64 * 1024,
+            "分支继承依据超限"
+        );
         Ok(base)
     }
 
     pub(crate) fn at_start(target: &Session, domain: String) -> Result<Self> {
-        let parent = target.parent_session.as_deref().context("空分支缺少父会话")?;
+        let parent = target
+            .parent_session
+            .as_deref()
+            .context("空分支缺少父会话")?;
         let turn = target.parent_upto.context("空分支缺少原时点")?;
         ensure!(parent != target.id, "分支不能继承自己");
         let mut base = Self::capture(target, &[], domain, None)?;
@@ -120,28 +135,48 @@ impl BranchBase {
         Ok(base)
     }
 
-    pub(crate) fn is_start(&self) -> bool { self.empty_start.is_some() }
+    pub(crate) fn is_start(&self) -> bool {
+        self.empty_start.is_some()
+    }
 
     pub(crate) fn positions(&self, source: &Session) -> Result<Vec<CompletedSnapshot>> {
         let parent = source.parent_session.as_deref().context("分支缺少父会话")?;
         let turn = source.parent_upto.context("分支缺少分叉时点")?;
         if let Some(binding) = &self.empty_start {
-            ensure!(self.count == 0 && self.inherited.is_none() && parent != source.id
-                && *binding == digest(&(&source.id, parent, turn))?, "空分支来源与选定时点不符");
+            ensure!(
+                self.count == 0
+                    && self.inherited.is_none()
+                    && parent != source.id
+                    && *binding == digest(&(&source.id, parent, turn))?,
+                "空分支来源与选定时点不符"
+            );
             return Ok(Vec::new());
         }
-        let inherited = self.inherited.as_ref().context(CompletionHistoryUnavailable::Inherited)?;
-        ensure!(turn > 0 && parent != source.id
-            && inherited.checkpoint.starts_with(&format!("{parent}:{turn}:"))
-            && inherited.positions.len() <= 8192
-            && inherited.positions.iter().all(|position| {
-                position.inherited_by.as_deref() == Some(source.id.as_str())
-                    && position.message_count <= self.count
-            }), "分支继承依据与来源或消息前缀不符");
+        let inherited = self
+            .inherited
+            .as_ref()
+            .context(CompletionHistoryUnavailable::Inherited)?;
+        ensure!(
+            turn > 0
+                && parent != source.id
+                && inherited
+                    .checkpoint
+                    .starts_with(&format!("{parent}:{turn}:"))
+                && inherited.positions.len() <= 8192
+                && inherited.positions.iter().all(|position| {
+                    position.inherited_by.as_deref() == Some(source.id.as_str())
+                        && position.message_count <= self.count
+                }),
+            "分支继承依据与来源或消息前缀不符"
+        );
         Ok(inherited.positions.clone())
     }
 
-    pub(crate) fn verify(&self, domain: Option<&String>, rows: &[crate::types::ChatMessage]) -> Result<()> {
+    pub(crate) fn verify(
+        &self,
+        domain: Option<&String>,
+        rows: &[crate::types::ChatMessage],
+    ) -> Result<()> {
         let prefix = rows.get(..self.count).context("分支继承的原消息缺失")?;
         ensure!(
             domain == Some(&self.domain) && digest(&prefix)? == self.prefix,
@@ -660,7 +695,9 @@ impl Store {
             };
             head.verify_prefix(&records, source, domain.as_ref(), rows)?;
         }
-        if head.manifest.is_empty() { return Ok(None); }
+        if head.manifest.is_empty() {
+            return Ok(None);
+        }
         if head.compaction_cycle.take().is_some() {
             head.manifest = head.manifest(&source.id, &records)?;
         }
@@ -1354,7 +1391,12 @@ impl Store {
             seal.map(|seal| &seal.instruction),
             Some(prefix),
         )?;
-        let projections = projection.prepare_restore(session, &target, snapshot, seal.map(|seal| &seal.projection))?;
+        let projections = projection.prepare_restore(
+            session,
+            &target,
+            snapshot,
+            seal.map(|seal| &seal.projection),
+        )?;
         if instructions.is_some()
             || projections.is_some()
             || seal.is_some_and(|s| s.instruction.is_some() || s.projection.is_some())
@@ -1368,8 +1410,14 @@ impl Store {
             }
         }
         let is_fork = fork.is_some();
-        let inherited = if is_fork && seal.is_some() && generation.is_some()
-            && (source.parent_session.is_none() || head.base.as_ref().is_some_and(|base| base.inherited.is_some() || base.is_start()))
+        let inherited = if is_fork
+            && seal.is_some()
+            && generation.is_some()
+            && (source.parent_session.is_none()
+                || head
+                    .base
+                    .as_ref()
+                    .is_some_and(|base| base.inherited.is_some() || base.is_start()))
         {
             Some(self.completed_exchange_history_locked(session)?)
         } else {
@@ -1407,14 +1455,25 @@ impl Store {
             let mut base = if turn == 0 {
                 BranchBase::at_start(restored, String::new())?
             } else {
-                BranchBase::capture(restored, &branch, String::new(),
-                    inherited.as_ref().zip(records.last().map(|record| &record.snapshot)))?
+                BranchBase::capture(
+                    restored,
+                    &branch,
+                    String::new(),
+                    inherited
+                        .as_ref()
+                        .zip(records.last().map(|record| &record.snapshot)),
+                )?
             };
             if restored_cycle.is_some() {
                 cycle::verify_summary_boundary(restored, &branch)?;
             }
-            let prepared = cycle::prepare_branch(restored, &base, &cycle::summary_version(restored)?,
-                current_cycle.as_ref(), restored_cycle.as_ref())?;
+            let prepared = cycle::prepare_branch(
+                restored,
+                &base,
+                &cycle::summary_version(restored)?,
+                current_cycle.as_ref(),
+                restored_cycle.as_ref(),
+            )?;
             publish_history(&self.db, &target, "fork", turn, || {
                 self.db
                     .rewrite_lines_durable("messages", &target, &branch)?;
@@ -1422,7 +1481,9 @@ impl Store {
                 projection.publish(projections)?;
                 base.domain = self.publish_new_branch(restored)?;
                 let mut head = TurnHead::empty();
-                let cycle = prepared.map(|plan| plan.bind(restored, base.domain.clone(), head.lineage.clone())).transpose()?;
+                let cycle = prepared
+                    .map(|plan| plan.bind(restored, base.domain.clone(), head.lineage.clone()))
+                    .transpose()?;
                 head.base = Some(base);
                 cycle::publish(self, cycle.as_ref())?;
                 cycle::bind_head(&mut head, cycle.as_ref())?;

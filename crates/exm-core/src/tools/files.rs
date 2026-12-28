@@ -920,7 +920,9 @@ impl ToolGateway {
                             .map(|p| p.display().to_string().replace('\\', "/"))
                             .unwrap_or_default();
                         if norm.starts_with(".exmachina/outbox/") {
-                            if let Err(error) = self.store.outbox_push(session_id, "file", &norm, "") {
+                            if let Err(error) =
+                                self.store.outbox_push(session_id, "file", &norm, "")
+                            {
                                 return ToolResult::err(format!("文件已写入，但媒体登记失败：{error}；未进入交付清单或外发，不自动重写文件"));
                             }
                         }

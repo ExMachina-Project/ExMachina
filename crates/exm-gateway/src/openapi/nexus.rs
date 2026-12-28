@@ -32,10 +32,17 @@ pub(super) fn schemas() -> Value {
     });
     let update = json!({"type":"object","properties":patch});
     let props = patch.as_object_mut().unwrap();
-    for field in ["target","tools","capabilities","modelHint"] { props.remove(field); }
-    for field in ["identifier","prompt","model"] { props.insert(field.to_owned(),json!({"type":"string"})); }
-    let create_single = json!({"type":"object","properties":patch,"required":["identifier","name","description"]});
-    for field in ["group","tier","template"] { patch[field] = json!({"type":"string"}); }
+    for field in ["target", "tools", "capabilities", "modelHint"] {
+        props.remove(field);
+    }
+    for field in ["identifier", "prompt", "model"] {
+        props.insert(field.to_owned(), json!({"type":"string"}));
+    }
+    let create_single =
+        json!({"type":"object","properties":patch,"required":["identifier","name","description"]});
+    for field in ["group", "tier", "template"] {
+        patch[field] = json!({"type":"string"});
+    }
     json!({
         "NexusLinkMode":{"type":"string","enum":["delegate","subagent","backend"],"description":"外派任务、按需 spawn 或直接 CLI 后台。旧定义缺省外派。"},
         "NexusLinkInput":{"type":"object","properties":input,"required":["id","name"],"description":"更新时省略的字段保留，切换连结类型后重置专属配置。"},
@@ -107,13 +114,22 @@ mod tests {
         assert_eq!(output["apiKeyConfigured"]["readOnly"], true);
         assert!(output.get("apiKey").is_none());
         assert_eq!(schemas["NexusLinkView"]["additionalProperties"], false);
-        for field in ["cliModel", "cliBaseUrl", "cliProvider", "cliProfile", "cliEffort"] {
+        for field in [
+            "cliModel",
+            "cliBaseUrl",
+            "cliProvider",
+            "cliProfile",
+            "cliEffort",
+        ] {
             assert!(input[field].is_object());
             assert_eq!(input[field], output[field]);
         }
         let list = &schemas["NexusLinkList"];
         assert_eq!(list["properties"]["cliAgentBackend"]["const"], true);
-        assert!(list["required"].as_array().unwrap().contains(&json!("cliAgentBackend")));
+        assert!(list["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("cliAgentBackend")));
         let nodes = &schemas["NexusGraph"]["properties"]["nodes"]["items"];
         assert_eq!(nodes["additionalProperties"], false);
         for private in ["apiKey", "apiKeyConfigured", "cliBaseUrl", "command"] {
@@ -130,11 +146,17 @@ mod tests {
             let operation = &doc["paths"][path][method];
             assert!(!operation["security"].as_array().unwrap().is_empty());
             let response = &operation["responses"]["200"]["content"]["application/json"];
-            assert_eq!(response["schema"]["$ref"], format!("#/components/schemas/{schema}"));
+            assert_eq!(
+                response["schema"]["$ref"],
+                format!("#/components/schemas/{schema}")
+            );
             assert!(schemas[schema].is_object());
             assert!(!response["example"].to_string().contains(r#""apiKey":"#));
             for key in schemas[schema]["required"].as_array().unwrap() {
-                assert!(response["example"].get(key.as_str().unwrap()).is_some(), "{method} {path}: {key}");
+                assert!(
+                    response["example"].get(key.as_str().unwrap()).is_some(),
+                    "{method} {path}: {key}"
+                );
             }
         }
     }
@@ -143,7 +165,10 @@ mod tests {
     fn binding_requests_and_graph_share_the_same_link_mode() {
         let doc = super::super::generate();
         let schemas = &doc["components"]["schemas"];
-        assert_eq!(schemas["NexusLinkMode"]["enum"], json!(["delegate", "subagent", "backend"]));
+        assert_eq!(
+            schemas["NexusLinkMode"]["enum"],
+            json!(["delegate", "subagent", "backend"])
+        );
         let mode = json!({"$ref":"#/components/schemas/NexusLinkMode"});
         for (path, method, schema) in [
             ("/api/nexus/links", "post", "NexusLinkInput"),
@@ -154,7 +179,10 @@ mod tests {
             ("/api/singles/{id}", "put", "AgentDefinitionPatch"),
         ] {
             let content = &doc["paths"][path][method]["requestBody"]["content"]["application/json"];
-            assert_eq!(content["schema"]["$ref"], format!("#/components/schemas/{schema}"));
+            assert_eq!(
+                content["schema"]["$ref"],
+                format!("#/components/schemas/{schema}")
+            );
             if schema == "NexusLinkInput" {
                 assert!(content["example"]["apiKey"].is_string());
                 assert!(content["example"].get("apiKeyConfigured").is_none());

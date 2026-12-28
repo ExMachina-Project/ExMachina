@@ -9,8 +9,13 @@ pub(crate) struct LinkLeases(HashMap<String, watch::Sender<bool>>);
 
 impl LinkLeases {
     pub(crate) fn new(links: &[LinkTarget]) -> Self {
-        Self(links.iter().filter(|link| link.enabled)
-            .map(|link| (link.id.clone(), watch::channel(false).0)).collect())
+        Self(
+            links
+                .iter()
+                .filter(|link| link.enabled)
+                .map(|link| (link.id.clone(), watch::channel(false).0))
+                .collect(),
+        )
     }
 
     /// 只有完全相同的授权才能延续。即使新配置发布结果未知，也不重新开放已撤销的旧请求。
@@ -20,7 +25,8 @@ impl LinkLeases {
             && before.experiments.context_pruning == after.experiments.context_pruning
             && before.experiments.instruction_memory == after.experiments.instruction_memory;
         for (id, gate) in &self.0 {
-            if same_policy && !*gate.borrow()
+            if same_policy
+                && !*gate.borrow()
                 && before.nexus.links.iter().find(|l| &l.id == id)
                     == after.nexus.links.iter().find(|l| &l.id == id)
             {
@@ -33,12 +39,18 @@ impl LinkLeases {
     }
 
     pub(crate) fn check(&self, id: &str) -> Result<()> {
-        ensure!(self.0.get(id).is_some_and(|gate| !*gate.borrow()),
-            "智能连结已停用或设置已变化，请核验原会话");
+        ensure!(
+            self.0.get(id).is_some_and(|gate| !*gate.borrow()),
+            "智能连结已停用或设置已变化，请核验原会话"
+        );
         Ok(())
     }
 
-    pub(crate) async fn run<T>(&self, id: &str, request: impl Future<Output = Result<T>>) -> Result<T> {
+    pub(crate) async fn run<T>(
+        &self,
+        id: &str,
+        request: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         let mut revoked = self.0.get(id).context("智能连结已停用")?.subscribe();
         self.check(id)?;
         let result = tokio::select! {

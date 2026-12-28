@@ -18,9 +18,14 @@ pub(crate) trait ConnectionExecutionPrerequisites: Send + Sync {
 /// 便于用独立隔离 fixture 测试授权/账本，不在生产提供绕过当前状态的默认实现。
 /// 传入窗口包含锁等待、当前握手租约和宿主证据期限；窗口本身不是执行授权。
 pub(crate) trait ConnectionAdmissionAuthority: Send + Sync {
-    fn with_current(&self, request: &ConnectionGrantAdmission<'_>, action: AdapterAction,
-        grant_expires_at_ms: u64, checked_at: tokio::time::Instant,
-        admitted: &mut dyn FnMut(tokio::time::Instant) -> Result<()>) -> Result<()>;
+    fn with_current(
+        &self,
+        request: &ConnectionGrantAdmission<'_>,
+        action: AdapterAction,
+        grant_expires_at_ms: u64,
+        checked_at: tokio::time::Instant,
+        admitted: &mut dyn FnMut(tokio::time::Instant) -> Result<()>,
+    ) -> Result<()>;
 }
 
 /// 共享原 Core 配置锁和来源 owner 的同一注册表，不维护第二份 enabled/能力配置。
@@ -31,29 +36,52 @@ pub(crate) struct ConnectionExecutionGate {
     prerequisites: Arc<dyn ConnectionExecutionPrerequisites>,
 }
 impl ConnectionExecutionGate {
-    pub(crate) fn new(config: Arc<RwLock<Arc<ExmConfig>>>, adapters: Arc<Mutex<ConnectionAdapterRegistry>>,
-        prerequisites: Arc<dyn ConnectionExecutionPrerequisites>) -> Self {
-        Self { config, adapters, prerequisites }
+    pub(crate) fn new(
+        config: Arc<RwLock<Arc<ExmConfig>>>,
+        adapters: Arc<Mutex<ConnectionAdapterRegistry>>,
+        prerequisites: Arc<dyn ConnectionExecutionPrerequisites>,
+    ) -> Self {
+        Self {
+            config,
+            adapters,
+            prerequisites,
+        }
     }
 }
 impl ConnectionAdmissionAuthority for ConnectionExecutionGate {
-    fn with_current(&self, request: &ConnectionGrantAdmission<'_>, action: AdapterAction,
-        grant_expires_at_ms: u64, checked_at: tokio::time::Instant,
-        admitted: &mut dyn FnMut(tokio::time::Instant) -> Result<()>) -> Result<()> {
+    fn with_current(
+        &self,
+        request: &ConnectionGrantAdmission<'_>,
+        action: AdapterAction,
+        grant_expires_at_ms: u64,
+        checked_at: tokio::time::Instant,
+        admitted: &mut dyn FnMut(tokio::time::Instant) -> Result<()>,
+    ) -> Result<()> {
         let mut window = ConnectionAdmissionWindow::new(request, grant_expires_at_ms, checked_at)?;
         let adapters = self.adapters.lock();
-        let (snapshot, expires_at_ms) = adapters.check_current_until(&request.association.binding, request.snapshot.descriptor(), action, window.now_ms()?)?;
+        let (snapshot, expires_at_ms) = adapters.check_current_until(
+            &request.association.binding,
+            request.snapshot.descriptor(),
+            action,
+            window.now_ms()?,
+        )?;
         window.tighten_unix_ms(expires_at_ms)?;
-        ensure!(snapshot == request.snapshot, "不是当前握手轮次及宿主事实快照，不能沿用缓存证据");
+        ensure!(
+            snapshot == request.snapshot,
+            "不是当前握手轮次及宿主事实快照，不能沿用缓存证据"
+        );
         // 来源权限已由外层 grant 准入检查，此后才持有配置读锁，避免 owner 重入配置。
         let config = self.config.read();
         let fabric = &config.experiments.connection_fabric;
         fabric.validate()?;
         ensure!(fabric.enabled, "统一连接操作开关已关闭");
-        ensure!(request.capability.limits.timeout_ms <= fabric.max_operation_secs * 1000
-            && request.capability.limits.max_output_bytes <= fabric.max_result_bytes
-            && request.capability.limits.max_concurrency as u64 <= fabric.max_concurrent_per_connection,
-            "本次能力请求超过当前连接配置限制");
+        ensure!(
+            request.capability.limits.timeout_ms <= fabric.max_operation_secs * 1000
+                && request.capability.limits.max_output_bytes <= fabric.max_result_bytes
+                && request.capability.limits.max_concurrency as u64
+                    <= fabric.max_concurrent_per_connection,
+            "本次能力请求超过当前连接配置限制"
+        );
         self.prerequisites.check_current(request.context, &config)?;
         // 两把状态锁覆盖回调及其账本提交；刷新/关闭不能在检查后抢先生效。
         // 内层结果/审计/提交也消费同一截止，不能只靠外层事后发现握手已经过期。
@@ -65,6 +93,12 @@ impl ConnectionAdmissionAuthority for ConnectionExecutionGate {
 
 pub(super) fn initial_action(role: super::capability::CapabilityRole) -> AdapterAction {
     use super::capability::CapabilityRole;
-    if matches!(role, CapabilityRole::TaskExecutor | CapabilityRole::Collaborator) { AdapterAction::Start }
-    else { AdapterAction::Invoke }
+    if matches!(
+        role,
+        CapabilityRole::TaskExecutor | CapabilityRole::Collaborator
+    ) {
+        AdapterAction::Start
+    } else {
+        AdapterAction::Invoke
+    }
 }

@@ -552,7 +552,9 @@ pub async fn list_channel_flows(
     Query(q): Query<ChannelFlowsQuery>,
 ) -> impl IntoResponse {
     if let Some(target) = q.target.as_deref() {
-        if let Err(error) = crate::operation_scope::validate(&st.core, target) { return error.into_response(); }
+        if let Err(error) = crate::operation_scope::validate(&st.core, target) {
+            return error.into_response();
+        }
     }
     let channels = load_channels(&st.core);
     let flows: Vec<Value> = st
@@ -1052,14 +1054,27 @@ pub async fn channel_inbound(
         .clone()
         .or_else(|| b.sender_id.clone())
         .unwrap_or_else(|| "default".into());
-    if !channel.allowed_chats.is_empty() && !channel.allowed_chats.iter().any(|allowed| allowed == &key) {
-        return (StatusCode::FORBIDDEN, Json(json!({"error":"本会话键不在通道白名单"}))).into_response();
+    if !channel.allowed_chats.is_empty()
+        && !channel.allowed_chats.iter().any(|allowed| allowed == &key)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"本会话键不在通道白名单"})),
+        )
+            .into_response();
     }
     let Some((run, rx)) = ChannelRun::begin(&st.core, &channel, &key).await else {
-        return (StatusCode::CONFLICT, Json(json!({"error":"原流/会话不可用；未改绑或回退其他对象"}))).into_response();
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"原流/会话不可用；未改绑或回退其他对象"})),
+        )
+            .into_response();
     };
     let session_id = run.session_id.clone();
-    let scope_id = run.frozen_session.as_ref().map(|session| session.group_id.clone());
+    let scope_id = run
+        .frozen_session
+        .as_ref()
+        .map(|session| session.group_id.clone());
     // 流预览回写（入站消毒后文本 → 列表展示；失败不影响执行）
     // 消毒审计：webhook 路径此处已有会话，落库挂在会话事件流（事件页可查）
     let (clean_text, findings) = crate::sanitize::sanitize_with(
@@ -1087,18 +1102,38 @@ pub async fn channel_inbound(
         .or_else(|| channel.reply_webhook.clone());
     if let Some(url) = reply_url {
         let bound = run.clone();
-        let _reply = spawn_reply(&run, rx, 4000, move |text| {
-            let url = url.clone(); let bound = bound.clone();
-            async move {
-                if bound.check_binding().is_err() { return; }
-                let Ok(client) = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build() else { return; };
-                let _ = client.post(&url).timeout(std::time::Duration::from_secs(15))
-                    .json(&webhook_reply_payload(text)).send().await;
-            }
-        }, |_| async { false });
+        let _reply = spawn_reply(
+            &run,
+            rx,
+            4000,
+            move |text| {
+                let url = url.clone();
+                let bound = bound.clone();
+                async move {
+                    if bound.check_binding().is_err() {
+                        return;
+                    }
+                    let Ok(client) = reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                    else {
+                        return;
+                    };
+                    let _ = client
+                        .post(&url)
+                        .timeout(std::time::Duration::from_secs(15))
+                        .json(&webhook_reply_payload(text))
+                        .send()
+                        .await;
+                }
+            },
+            |_| async { false },
+        );
     }
     // senderId是桥接载荷，不能伪装成宿主核验过的管理员身份或指令记忆控制权。
-    tokio::spawn(async move { run.run(&clean_text).await; });
+    tokio::spawn(async move {
+        run.run(&clean_text).await;
+    });
     (
         StatusCode::ACCEPTED,
         Json(json!({ "accepted": true, "sessionId": session_id, "group": scope_id })),

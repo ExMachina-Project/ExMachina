@@ -30,7 +30,9 @@ impl IsolatedProject {
                 Err(err) => panic!("create approved acceptance fixture root: {err}"),
             }
             assert_eq!(
-                parent.canonicalize().expect("canonicalize fixture component"),
+                parent
+                    .canonicalize()
+                    .expect("canonicalize fixture component"),
                 parent,
                 "fixture root must not follow a symlink outside the approved tmp tree"
             );

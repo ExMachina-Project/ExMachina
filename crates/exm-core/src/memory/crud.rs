@@ -1,14 +1,20 @@
 //! memory 域分文件（自 memory.rs 按域拆出，纯搬移零行为变更）。
 
-use super::render::{age_days, cap_chars, content_hash, decayed_importance, graph_content_hash_for_entry};
 use super::commit::MAX_MEMORY_HISTORY_BYTES;
+use super::render::{
+    age_days, cap_chars, content_hash, decayed_importance, graph_content_hash_for_entry,
+};
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 type SharedMemoryLock = std::sync::Arc<parking_lot::Mutex<()>>;
-struct OpenMemory { lock: std::sync::Weak<parking_lot::Mutex<()>>, admission_closed: std::sync::Arc<AtomicBool> }
+struct OpenMemory {
+    lock: std::sync::Weak<parking_lot::Mutex<()>>,
+    admission_closed: std::sync::Arc<AtomicBool>,
+}
 type MemoryLockMap = std::collections::HashMap<PathBuf, OpenMemory>;
-static OPEN_MEMORY_LOCKS: std::sync::OnceLock<parking_lot::Mutex<MemoryLockMap>> = std::sync::OnceLock::new();
+static OPEN_MEMORY_LOCKS: std::sync::OnceLock<parking_lot::Mutex<MemoryLockMap>> =
+    std::sync::OnceLock::new();
 
 impl MemoryStore {
     /// `data_dir` 为工作区数据根目录（与 Store 共用，但各自分集合）
@@ -17,18 +23,36 @@ impl MemoryStore {
         let db = FsDb::open(&dir)?;
         let canonical = db.root().canonicalize()?;
         let (write_lock, admission_closed): (SharedMemoryLock, _) = {
-            let mut locks = OPEN_MEMORY_LOCKS.get_or_init(parking_lot::Mutex::default).lock();
-            locks.retain(|_, value| value.lock.strong_count() > 0 || value.admission_closed.load(Ordering::Acquire));
+            let mut locks = OPEN_MEMORY_LOCKS
+                .get_or_init(parking_lot::Mutex::default)
+                .lock();
+            locks.retain(|_, value| {
+                value.lock.strong_count() > 0 || value.admission_closed.load(Ordering::Acquire)
+            });
             if let Some(value) = locks.get(&canonical) {
-                let lock = value.lock.upgrade().unwrap_or_else(|| std::sync::Arc::new(parking_lot::Mutex::new(())));
+                let lock = value
+                    .lock
+                    .upgrade()
+                    .unwrap_or_else(|| std::sync::Arc::new(parking_lot::Mutex::new(())));
                 let admission_closed = value.admission_closed.clone();
-                locks.insert(canonical, OpenMemory { lock: std::sync::Arc::downgrade(&lock), admission_closed: admission_closed.clone() });
+                locks.insert(
+                    canonical,
+                    OpenMemory {
+                        lock: std::sync::Arc::downgrade(&lock),
+                        admission_closed: admission_closed.clone(),
+                    },
+                );
                 (lock, admission_closed)
-            }
-            else {
+            } else {
                 let lock = std::sync::Arc::new(parking_lot::Mutex::new(()));
                 let admission_closed = std::sync::Arc::new(AtomicBool::new(false));
-                locks.insert(canonical, OpenMemory { lock: std::sync::Arc::downgrade(&lock), admission_closed: admission_closed.clone() });
+                locks.insert(
+                    canonical,
+                    OpenMemory {
+                        lock: std::sync::Arc::downgrade(&lock),
+                        admission_closed: admission_closed.clone(),
+                    },
+                );
                 (lock, admission_closed)
             }
         };
@@ -37,7 +61,8 @@ impl MemoryStore {
             dir,
             write_lock,
             admission_closed,
-            #[cfg(test)] fail_content_at: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            fail_content_at: parking_lot::Mutex::new(None),
         })
     }
 
@@ -58,7 +83,11 @@ impl MemoryStore {
         self.remember_checked(draft, &|| Ok(()))
     }
 
-    pub(crate) fn remember_checked(&self, draft: &MemoryDraft, check: &dyn Fn() -> Result<()>) -> Result<MemoryEntry> {
+    pub(crate) fn remember_checked(
+        &self,
+        draft: &MemoryDraft,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<MemoryEntry> {
         // 写路径全程持锁：查哈希与写哈希/写条目必须原子，否则并发同内容去重失效（见 write_lock 注释）
         let _guard = self.write_lock.lock();
         self.ensure_content_available()?;
@@ -70,18 +99,32 @@ impl MemoryStore {
         Self::validate_content(&title, &body)?;
         let domain = graph::GraphDomain::from_draft(draft);
         domain.validate()?;
-        let learning = draft.learning_source_scope.is_some() || is_learning_source_ref(draft.source_ref.as_deref());
-        let hash = graph_content_hash_for_entry(&title, &body, &domain,
-            draft.learning_source_scope.as_ref(), draft.source_ref.as_deref())?;
+        let learning = draft.learning_source_scope.is_some()
+            || is_learning_source_ref(draft.source_ref.as_deref());
+        let hash = graph_content_hash_for_entry(
+            &title,
+            &body,
+            &domain,
+            draft.learning_source_scope.as_ref(),
+            draft.source_ref.as_deref(),
+        )?;
         let legacy_hash = content_hash(&title, &body, draft.group_id.as_deref());
         let now = now_iso();
 
-        let existing = match self.hash_lookup(&hash)? { Some(id) => Some(id), None if !learning => self.hash_lookup(&legacy_hash)?, None => None };
+        let existing = match self.hash_lookup(&hash)? {
+            Some(id) => Some(id),
+            None if !learning => self.hash_lookup(&legacy_hash)?,
+            None => None,
+        };
         if let Some(existing_id) = existing {
             if let Some(mut entry) = self.get_entry(&existing_id)? {
-                if graph::GraphDomain::from_legacy(&entry) == domain && entry.title == title && entry.body == body
+                if graph::GraphDomain::from_legacy(&entry) == domain
+                    && entry.title == title
+                    && entry.body == body
                     && entry.learning_source_scope == draft.learning_source_scope
-                    && entry.is_learning() == learning && (!learning || entry.source_ref == draft.source_ref) {
+                    && entry.is_learning() == learning
+                    && (!learning || entry.source_ref == draft.source_ref)
+                {
                     self.history_locked(&entry.id)?;
                     entry.importance = (entry.importance + 0.08).min(1.0);
                     entry.confidence = entry.confidence.max(draft.confidence.clamp(0.0, 1.0));
@@ -91,7 +134,8 @@ impl MemoryStore {
                     // 不让已撤销的候选借去重命中更新既有记忆。
                     // 内容哈希不变，先修复索引；无新版本也必须确认文档替换耐久，
                     // 否则候选转正不能以普通 put 的未同步结果声称成功。
-                    self.db.put(HASH_INDEX, &hash, &serde_json::json!(entry.id))?;
+                    self.db
+                        .put(HASH_INDEX, &hash, &serde_json::json!(entry.id))?;
                     self.commit_refresh_locked(&entry, check)?;
                     return Ok(entry);
                 }
@@ -125,7 +169,8 @@ impl MemoryStore {
         let prepared = self.prepare_history_locked(None, &entry, "created")?;
         // 先准备可重建索引；正文发布前必须耐久追加历史。
         // 索引失败只留下惰性引用；进入版本提交后任何失败均按可能部分提交关闩。
-        self.db.put(HASH_INDEX, &hash, &serde_json::json!(entry.id))?;
+        self.db
+            .put(HASH_INDEX, &hash, &serde_json::json!(entry.id))?;
         self.index_entry(&entry)?;
         // 与技能原子替换前的复核同口径：只在来源仍可核验时提交条目文档。
         self.commit_content_locked(&entry, prepared, "created", check)?;
@@ -149,27 +194,50 @@ impl MemoryStore {
         let _guard = self.write_lock.lock();
         let versions = self.history_locked(id)?;
         let current = self.get_entry(id)?;
-        let forgotten = if current.is_none() { self.db.get(TOMBSTONES, id)? } else { None };
-        Ok(MemoryHistorySnapshot { versions, current, forgotten })
+        let forgotten = if current.is_none() {
+            self.db.get(TOMBSTONES, id)?
+        } else {
+            None
+        };
+        Ok(MemoryHistorySnapshot {
+            versions,
+            current,
+            forgotten,
+        })
     }
 
     /// 调用方已持有同根记忆协调锁；不得从这里再次进入公开 history。
     pub(super) fn history_locked(&self, id: &str) -> Result<Vec<MemoryHistoryRow>> {
         self.ensure_content_available()?;
-        let rows: Vec<MemoryHistoryRow> = self.db.read_lines_complete_bounded(HISTORY, id, MAX_MEMORY_HISTORY_BYTES)?;
+        let rows: Vec<MemoryHistoryRow> =
+            self.db
+                .read_lines_complete_bounded(HISTORY, id, MAX_MEMORY_HISTORY_BYTES)?;
         let current = self.get_entry(id)?;
-        let forgotten = if current.is_none() { self.db.get::<MemoryEntry>(TOMBSTONES, id)? } else { None };
+        let forgotten = if current.is_none() {
+            self.db.get::<MemoryEntry>(TOMBSTONES, id)?
+        } else {
+            None
+        };
         if current.is_some() {
-            anyhow::ensure!(self.db.get::<MemoryEntry>(TOMBSTONES, id)?.is_none(), "记忆条目与遗忘墓碑同时存在");
+            anyhow::ensure!(
+                self.db.get::<MemoryEntry>(TOMBSTONES, id)?.is_none(),
+                "记忆条目与遗忘墓碑同时存在"
+            );
         }
         match current.as_ref().or(forgotten.as_ref()) {
             Some(base) => {
                 anyhow::ensure!(base.id == id, "记忆墓碑存储键与条目身份不符");
                 base.validate_history_rows(&rows)?;
                 if current.is_some() {
-                    anyhow::ensure!(rows.last().is_none_or(|row| row.change != "forgotten"), "当前条目历史仍处于遗忘终态");
+                    anyhow::ensure!(
+                        rows.last().is_none_or(|row| row.change != "forgotten"),
+                        "当前条目历史仍处于遗忘终态"
+                    );
                 } else {
-                    anyhow::ensure!(rows.last().is_some_and(|row| row.change == "forgotten"), "遗忘墓碑缺少完整终态历史");
+                    anyhow::ensure!(
+                        rows.last().is_some_and(|row| row.change == "forgotten"),
+                        "遗忘墓碑缺少完整终态历史"
+                    );
                 }
             }
             None => anyhow::ensure!(rows.is_empty(), "孤立记忆历史缺少当前条目或遗忘墓碑"),
@@ -217,11 +285,21 @@ impl MemoryStore {
         };
         let new_tags = tags.unwrap_or_else(|| e.tags.clone());
         let domain = graph::GraphDomain::from_legacy(&e);
-        let old_hash = graph_content_hash_for_entry(&e.title, &e.body, &domain,
-            e.learning_source_scope.as_ref(), e.source_ref.as_deref())?;
+        let old_hash = graph_content_hash_for_entry(
+            &e.title,
+            &e.body,
+            &domain,
+            e.learning_source_scope.as_ref(),
+            e.source_ref.as_deref(),
+        )?;
         let old_legacy_hash = content_hash(&e.title, &e.body, e.group_id.as_deref());
-        let new_hash = graph_content_hash_for_entry(&new_title, &new_body, &domain,
-            e.learning_source_scope.as_ref(), e.source_ref.as_deref())?;
+        let new_hash = graph_content_hash_for_entry(
+            &new_title,
+            &new_body,
+            &domain,
+            e.learning_source_scope.as_ref(),
+            e.source_ref.as_deref(),
+        )?;
         if new_hash != old_hash {
             // 与其它条目撞内容哈希时拒绝：覆盖会让对方失去去重索引，remember 语义随之漂移
             if let Some(other) = self.hash_lookup(&new_hash)? {
@@ -270,7 +348,10 @@ impl MemoryStore {
     pub(crate) fn get_entry(&self, id: &str) -> Result<Option<MemoryEntry>> {
         self.ensure_content_available()?;
         let entry: Option<MemoryEntry> = self.db.get(ENTRIES, id)?;
-        anyhow::ensure!(entry.as_ref().is_none_or(|entry| entry.id == id), "记忆存储键与条目身份不符");
+        anyhow::ensure!(
+            entry.as_ref().is_none_or(|entry| entry.id == id),
+            "记忆存储键与条目身份不符"
+        );
         Ok(entry)
     }
 
@@ -293,16 +374,27 @@ impl MemoryStore {
     }
 
     fn remove_legacy_hash(&self, id: &str, hash: &str) -> Result<()> {
-        if self.hash_lookup(hash)?.as_deref() == Some(id) { self.db.delete(HASH_INDEX, hash)?; }
+        if self.hash_lookup(hash)?.as_deref() == Some(id) {
+            self.db.delete(HASH_INDEX, hash)?;
+        }
         Ok(())
     }
-    fn check_legacy_hash_collision(&self, title: &str, body: &str, entry: &MemoryEntry) -> Result<()> {
+    fn check_legacy_hash_collision(
+        &self,
+        title: &str,
+        body: &str,
+        entry: &MemoryEntry,
+    ) -> Result<()> {
         if let Some(id) = self.hash_lookup(&content_hash(title, body, entry.group_id.as_deref()))? {
             if let Some(other) = self.get_entry(&id)? {
-                anyhow::ensure!(id == entry.id || graph::GraphDomain::from_legacy(&other) != graph::GraphDomain::from_legacy(entry)
-                    || other.learning_source_scope != entry.learning_source_scope
-                    || (entry.is_learning() && other.source_ref != entry.source_ref),
-                    "同一权限域已存在相同内容的记忆条目");
+                anyhow::ensure!(
+                    id == entry.id
+                        || graph::GraphDomain::from_legacy(&other)
+                            != graph::GraphDomain::from_legacy(entry)
+                        || other.learning_source_scope != entry.learning_source_scope
+                        || (entry.is_learning() && other.source_ref != entry.source_ref),
+                    "同一权限域已存在相同内容的记忆条目"
+                );
             }
         }
         Ok(())
@@ -400,8 +492,13 @@ impl MemoryStore {
             e.updated_at = now_iso();
             let prepared = self.prepare_history_locked(Some(&base), &e, "forgotten")?;
             self.unindex_entry(&base)?;
-            let hash = graph_content_hash_for_entry(&e.title, &e.body, &graph::GraphDomain::from_legacy(&e),
-                e.learning_source_scope.as_ref(), e.source_ref.as_deref())?;
+            let hash = graph_content_hash_for_entry(
+                &e.title,
+                &e.body,
+                &graph::GraphDomain::from_legacy(&e),
+                e.learning_source_scope.as_ref(),
+                e.source_ref.as_deref(),
+            )?;
             self.remove_legacy_hash(id, &hash)?;
             self.remove_legacy_hash(id, &content_hash(&e.title, &e.body, e.group_id.as_deref()))?;
             // 墓碑：保留条目的归属与统计字段（scope/session/agent/group/source_ref/
@@ -428,7 +525,9 @@ impl MemoryStore {
         let _guard = self.write_lock.lock();
         self.ensure_content_available()?;
         let mut rows: Vec<MemoryEntry> = self.db.list(TOMBSTONES)?;
-        for entry in &rows { self.history_locked(&entry.id)?; }
+        for entry in &rows {
+            self.history_locked(&entry.id)?;
+        }
         // updated_at 是秒级 ISO 串，同秒内遗忘的多条靠它分不出先后——用 id 作平局裁决，
         // 保证清单顺序确定（同一数据每次读出来一样），不会随底层 map 迭代序漂移。
         rows.sort_by(|a, b| {
@@ -462,12 +561,20 @@ impl MemoryStore {
         e.body = row.body.clone();
         e.tags = row.tags.clone();
         e.kind = row.kind;
-        e.version = max_version.max(base.version_label()).checked_add(1).context("记忆版本耗尽")?;
+        e.version = max_version
+            .max(base.version_label())
+            .checked_add(1)
+            .context("记忆版本耗尽")?;
         e.updated_at = now_iso();
         e.embedding = None;
         e.model_embeddings.clear();
-        let new_hash = graph_content_hash_for_entry(&e.title, &e.body, &graph::GraphDomain::from_legacy(&e),
-            e.learning_source_scope.as_ref(), e.source_ref.as_deref())?;
+        let new_hash = graph_content_hash_for_entry(
+            &e.title,
+            &e.body,
+            &graph::GraphDomain::from_legacy(&e),
+            e.learning_source_scope.as_ref(),
+            e.source_ref.as_deref(),
+        )?;
         if let Some(other) = self.hash_lookup(&new_hash)? {
             if other != e.id {
                 anyhow::bail!("已存在相同内容的记忆条目：{other}");
@@ -479,10 +586,18 @@ impl MemoryStore {
         self.unindex_entry(base)?;
         self.db.delete(
             HASH_INDEX,
-            &graph_content_hash_for_entry(&base.title, &base.body, &graph::GraphDomain::from_legacy(base),
-                base.learning_source_scope.as_ref(), base.source_ref.as_deref())?,
+            &graph_content_hash_for_entry(
+                &base.title,
+                &base.body,
+                &graph::GraphDomain::from_legacy(base),
+                base.learning_source_scope.as_ref(),
+                base.source_ref.as_deref(),
+            )?,
         )?;
-        self.remove_legacy_hash(&base.id, &content_hash(&base.title, &base.body, base.group_id.as_deref()))?;
+        self.remove_legacy_hash(
+            &base.id,
+            &content_hash(&base.title, &base.body, base.group_id.as_deref()),
+        )?;
         self.db
             .put(HASH_INDEX, &new_hash, &serde_json::json!(e.id))?;
         self.index_entry(&e)?;
@@ -549,7 +664,9 @@ impl MemoryStore {
         let _guard = self.write_lock.lock();
         self.ensure_content_available()?;
         let entries: Vec<MemoryEntry> = self.db.list(ENTRIES)?;
-        for entry in &entries { self.history_locked(&entry.id)?; }
+        for entry in &entries {
+            self.history_locked(&entry.id)?;
+        }
         self.db.clear_buckets(TERMS)?;
         for e in &entries {
             self.index_entry(e)?;
@@ -562,7 +679,9 @@ impl MemoryStore {
         let _guard = self.write_lock.lock();
         self.ensure_content_available()?;
         let entries: Vec<MemoryEntry> = self.db.list(ENTRIES)?;
-        for entry in &entries { self.history_locked(&entry.id)?; }
+        for entry in &entries {
+            self.history_locked(&entry.id)?;
+        }
         Ok(entries)
     }
 
@@ -573,19 +692,32 @@ impl MemoryStore {
         let mut e = self
             .get_entry_verified_locked(id)?
             .with_context(|| format!("记忆条目不存在: {id}"))?;
-        let old_hash = graph_content_hash_for_entry(&e.title, &e.body, &graph::GraphDomain::from_legacy(&e),
-            e.learning_source_scope.as_ref(), e.source_ref.as_deref())?;
+        let old_hash = graph_content_hash_for_entry(
+            &e.title,
+            &e.body,
+            &graph::GraphDomain::from_legacy(&e),
+            e.learning_source_scope.as_ref(),
+            e.source_ref.as_deref(),
+        )?;
         let old_legacy_hash = content_hash(&e.title, &e.body, e.group_id.as_deref());
         e.group_id = Some(new_group.to_string());
-        let new_domain = graph::GraphDomain::from_legacy(&e); new_domain.validate()?;
-        let new_hash = graph_content_hash_for_entry(&e.title, &e.body, &new_domain,
-            e.learning_source_scope.as_ref(), e.source_ref.as_deref())?;
+        let new_domain = graph::GraphDomain::from_legacy(&e);
+        new_domain.validate()?;
+        let new_hash = graph_content_hash_for_entry(
+            &e.title,
+            &e.body,
+            &new_domain,
+            e.learning_source_scope.as_ref(),
+            e.source_ref.as_deref(),
+        )?;
         if let Some(other) = self.hash_lookup(&new_hash)? {
             anyhow::ensure!(other == id, "目标组中已有同域同内容记忆，须先显式处理冲突");
         }
         self.check_legacy_hash_collision(&e.title, &e.body, &e)?;
         self.save_entry(&e)?;
-        if old_hash != new_hash { self.remove_legacy_hash(id, &old_hash)?; }
+        if old_hash != new_hash {
+            self.remove_legacy_hash(id, &old_hash)?;
+        }
         self.remove_legacy_hash(id, &old_legacy_hash)?;
         self.db.put(HASH_INDEX, &new_hash, &serde_json::json!(id))?;
         self.index_entry(&e)?;
@@ -598,7 +730,13 @@ impl MemoryStore {
         self.decay_filtered(half_life_days, floor, None, None)
     }
 
-    pub fn decay_filtered(&self, half_life_days: f64, floor: f64, group: Option<&str>, agent: Option<&str>) -> Result<usize> {
+    pub fn decay_filtered(
+        &self,
+        half_life_days: f64,
+        floor: f64,
+        group: Option<&str>,
+        agent: Option<&str>,
+    ) -> Result<usize> {
         // 整轮持写锁：衰减是「读全部条目 → 逐条改写」的维护操作，
         // 与 remember 的命中提升并发时会互相覆盖 importance
         let _guard = self.write_lock.lock();
@@ -607,7 +745,10 @@ impl MemoryStore {
         let mut changed = 0;
         for mut e in entries {
             if group.is_some_and(|g| e.group_id.as_deref().is_some_and(|id| id != g))
-                || agent.is_some_and(|a| e.agent_id.as_deref().is_some_and(|id| id != a)) { continue; }
+                || agent.is_some_and(|a| e.agent_id.as_deref().is_some_and(|id| id != a))
+            {
+                continue;
+            }
             if e.pinned {
                 continue;
             }
@@ -651,7 +792,11 @@ impl MemoryStore {
 
     /// 余弦相似度（任一为空返回 None）
     pub(crate) fn cosine(a: &[f32], b: &[f32]) -> Option<f64> {
-        if a.is_empty() || b.is_empty() || a.len() != b.len() || a.iter().chain(b).any(|value| !value.is_finite()) {
+        if a.is_empty()
+            || b.is_empty()
+            || a.len() != b.len()
+            || a.iter().chain(b).any(|value| !value.is_finite())
+        {
             return None;
         }
         let n = a.len().min(b.len());

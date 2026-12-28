@@ -39,36 +39,70 @@ impl Rig {
         let id = link.id.clone();
         cfg.nexus.links = vec![link];
         let core = Arc::new(crate::Core::with_config(cfg).unwrap());
-        let agent = |name: &str| serde_json::from_value::<AgentDefinition>(json!({
-            "identifier":name,"name":name,"domain":"test","description":"isolated",
-            "tier":"orchestrator","link":id,"linkMode":"backend","tools":["read"]
-        })).unwrap();
+        let agent = |name: &str| {
+            serde_json::from_value::<AgentDefinition>(json!({
+                "identifier":name,"name":name,"domain":"test","description":"isolated",
+                "tier":"orchestrator","link":id,"linkMode":"backend","tools":["read"]
+            }))
+            .unwrap()
+        };
         let target = if group {
-            let group = core.registry.create_group(None, "isolated", "test").unwrap();
+            let group = core
+                .registry
+                .create_group(None, "isolated", "test")
+                .unwrap();
             for name in ["main-cli", "member-cli"] {
-                core.registry.upsert_agent(&group.id, agent(name), Some(format!("identity-{name}"))).unwrap();
+                core.registry
+                    .upsert_agent(&group.id, agent(name), Some(format!("identity-{name}")))
+                    .unwrap();
             }
             core.registry.set_primary(&group.id, "main-cli").unwrap();
             group.id
         } else {
-            core.registry.upsert_single(agent("main-cli"), Some("identity-main-cli".into())).unwrap();
+            core.registry
+                .upsert_single(agent("main-cli"), Some("identity-main-cli".into()))
+                .unwrap();
             "single:main-cli".to_string()
         };
-        let session = core.create_session_for_target_in("isolated", &target, Some(project.to_string_lossy().into_owned())).unwrap().id;
-        Self {core, session, project, root}
+        let session = core
+            .create_session_for_target_in(
+                "isolated",
+                &target,
+                Some(project.to_string_lossy().into_owned()),
+            )
+            .unwrap()
+            .id;
+        Self {
+            core,
+            session,
+            project,
+            root,
+        }
     }
 
-    fn input(&self) -> String { std::fs::read_to_string(self.project.join("cli-input")).unwrap() }
-    fn events(&self, name: &str) -> Vec<serde_json::Value> {
-        self.core.store.list_events(&self.session).unwrap().into_iter().filter_map(|row| {
-            let event = row.get("payload")?;
-            (event["type"] == name).then(|| event["payload"].clone())
-        }).collect()
+    fn input(&self) -> String {
+        std::fs::read_to_string(self.project.join("cli-input")).unwrap()
     }
-    fn messages(&self) -> Vec<crate::types::ChatMessage> { self.core.store.list_messages(&self.session, 0).unwrap() }
+    fn events(&self, name: &str) -> Vec<serde_json::Value> {
+        self.core
+            .store
+            .list_events(&self.session)
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| {
+                let event = row.get("payload")?;
+                (event["type"] == name).then(|| event["payload"].clone())
+            })
+            .collect()
+    }
+    fn messages(&self) -> Vec<crate::types::ChatMessage> {
+        self.core.store.list_messages(&self.session, 0).unwrap()
+    }
 }
 impl Drop for Rig {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); }
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
 }
 
 #[tokio::test]
@@ -79,16 +113,26 @@ async fn backend_single_preserves_history_and_receipts_without_local_credentials
         assert_eq!(f.input().matches(question).count(), 1);
     }
     let input = f.input();
-    assert!(input.contains("identity-main-cli") && input.contains("one-用户输入") && input.contains("fixture-reply"));
+    assert!(
+        input.contains("identity-main-cli")
+            && input.contains("one-用户输入")
+            && input.contains("fixture-reply")
+    );
     assert!(!input.contains("private-credential"));
     assert!(!f.root.join("workspace/cli-input").exists());
     assert_eq!(f.messages().len(), 4);
     let events = f.events("run.finished");
     assert_eq!(events.len(), 2);
-    assert!(events.iter().all(|e| e["completionReason"] == "completed" && e["linkMode"] == "backend" && e["usageSource"] == "external"));
+    assert!(events.iter().all(|e| e["completionReason"] == "completed"
+        && e["linkMode"] == "backend"
+        && e["usageSource"] == "external"));
     let usage = f.core.store.usage_total_checked(&f.session).unwrap();
     assert_eq!((usage.0, usage.1), (0, 0));
-    assert!(!serde_json::to_string(&f.core.store.list_events(&f.session).unwrap()).unwrap().contains("private-credential"));
+    assert!(
+        !serde_json::to_string(&f.core.store.list_events(&f.session).unwrap())
+            .unwrap()
+            .contains("private-credential")
+    );
 }
 
 #[tokio::test]
@@ -96,12 +140,30 @@ async fn primary_skips_planner_and_directed_member_cannot_read_another_members_m
     let f = Rig::new(true, true);
     f.core.chat(&f.session, "old-goal").await.unwrap();
     assert!(f.input().contains("identity-main-cli"));
-    for (id, input) in [("other-member", "SECRET-PRIVATE"), ("member-cli", "my-previous-reply")] {
-        f.core.store.add_message(&f.session, MessageRole::Unit, Some(id), vec![Statement::report(input)]).unwrap();
+    for (id, input) in [
+        ("other-member", "SECRET-PRIVATE"),
+        ("member-cli", "my-previous-reply"),
+    ] {
+        f.core
+            .store
+            .add_message(
+                &f.session,
+                MessageRole::Unit,
+                Some(id),
+                vec![Statement::report(input)],
+            )
+            .unwrap();
     }
-    f.core.chat_with_agent(&f.session, "member-cli", "unit-question").await.unwrap();
+    f.core
+        .chat_with_agent(&f.session, "member-cli", "unit-question")
+        .await
+        .unwrap();
     let input = f.input();
-    assert!(input.contains("identity-member-cli") && input.contains("my-previous-reply") && input.contains("old-goal"));
+    assert!(
+        input.contains("identity-member-cli")
+            && input.contains("my-previous-reply")
+            && input.contains("old-goal")
+    );
     assert!(!input.contains("SECRET-PRIVATE"));
     assert_eq!(input.matches("unit-question").count(), 1);
     assert_eq!(f.messages().last().unwrap().role, MessageRole::Unit);
@@ -118,10 +180,15 @@ async fn directed_single_ignores_same_named_active_group_member() {
     member.link = None;
     member.link_mode = LinkMode::Delegate;
     member.prompt_file.clear();
-    registry.upsert_agent(&group.id, member, Some("other-group-identity".into())).unwrap();
+    registry
+        .upsert_agent(&group.id, member, Some("other-group-identity".into()))
+        .unwrap();
     registry.set_active_group(&group.id).unwrap();
 
-    f.core.chat_with_agent(&f.session, "main-cli", "direct-single").await.unwrap();
+    f.core
+        .chat_with_agent(&f.session, "main-cli", "direct-single")
+        .await
+        .unwrap();
     let input = f.input();
     assert!(input.contains("identity-main-cli") && !input.contains("other-group-identity"));
     assert_eq!(f.events("unit.finished")[0]["linkMode"], "backend");
@@ -132,17 +199,34 @@ async fn directed_single_ignores_same_named_active_group_member() {
 async fn directed_missing_member_and_unrelated_single_are_rejected_before_ingest() {
     let f = Rig::new(true, true);
     let registry = &f.core.registry;
-    let group = f.core.store.get_session(&f.session).unwrap().unwrap().group_id;
+    let group = f
+        .core
+        .store
+        .get_session(&f.session)
+        .unwrap()
+        .unwrap()
+        .group_id;
     let mut member = registry.session_agent(&group, "member-cli").unwrap();
     member.prompt_file.clear();
-    registry.upsert_single(member, Some("unrelated-single".into())).unwrap();
+    registry
+        .upsert_single(member, Some("unrelated-single".into()))
+        .unwrap();
     registry.remove_agent(&group, "member-cli").unwrap();
     let mut main = registry.session_agent(&group, "main-cli").unwrap();
     main.prompt_file.clear();
-    registry.upsert_single(main, Some("single-main".into())).unwrap();
-    let single = f.core.create_session_for_target_in("single", "single:main-cli", None).unwrap();
+    registry
+        .upsert_single(main, Some("single-main".into()))
+        .unwrap();
+    let single = f
+        .core
+        .create_session_for_target_in("single", "single:main-cli", None)
+        .unwrap();
     for session in [&f.session, &single.id] {
-        let error = f.core.chat_with_agent(session, "member-cli", "must-not-leak").await.unwrap_err();
+        let error = f
+            .core
+            .chat_with_agent(session, "member-cli", "must-not-leak")
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("原会话中未找到个体"), "{error}");
         // 收束时保留失败提示，但既不接纳用户输入，也不产生冒名的成员回复。
         let rows = f.core.store.list_messages(session, 0).unwrap();
@@ -199,15 +283,23 @@ async fn changing_an_active_link_cancels_the_old_round_and_rejects_late_replies(
             }
             f.core.apply_config(cfg).unwrap();
             assert!(old.nexus_leases.check(&id).is_err());
-            assert_eq!(f.core.orchestrator().nexus_leases.check(&id).is_err(), disable);
+            assert_eq!(
+                f.core.orchestrator().nexus_leases.check(&id).is_err(),
+                disable
+            );
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(40), async {
             tokio::join!(round, changed)
-        }).await.expect("配置热更新必须在 CLI 自行退出前取消旧轮次");
+        })
+        .await
+        .expect("配置热更新必须在 CLI 自行退出前取消旧轮次");
         let error = result.unwrap_err().to_string();
         assert!(error.contains("智能连结已停用或设置已变化"), "{error}");
         assert!(!f.project.join("cli-finished").exists());
-        assert!(f.messages().iter().all(|m| !matches!(m.role, MessageRole::Unit | MessageRole::Orchestrator)));
+        assert!(f
+            .messages()
+            .iter()
+            .all(|m| !matches!(m.role, MessageRole::Unit | MessageRole::Orchestrator)));
         assert!(f.events("orchestrator.token").is_empty());
         assert_eq!(f.events("run.finished").len(), 1);
     }
@@ -216,19 +308,40 @@ async fn changing_an_active_link_cancels_the_old_round_and_rejects_late_replies(
 #[tokio::test]
 async fn disabled_restricted_and_nonzero_exit_never_fall_back_to_the_model() {
     let f = Rig::new(false, false);
-    let error = f.core.chat(&f.session, "disabled").await.unwrap_err().to_string();
+    let error = f
+        .core
+        .chat(&f.session, "disabled")
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("停用"), "{error}");
     assert!(!f.project.join("cli-started").exists());
     let f = Rig::new(false, true);
     for scope in [ToolScope::Chat, ToolScope::Tools] {
-        let error = f.core.chat_scoped(&f.session, "restricted", scope).await.unwrap_err().to_string();
+        let error = f
+            .core
+            .chat_scoped(&f.session, "restricted", scope)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("作用域"), "{error}");
     }
     assert!(!f.project.join("cli-started").exists());
-    let error = f.core.chat(&f.session, "FIXTURE-FAIL").await.unwrap_err().to_string();
-    assert!(error.contains("CLI") && !error.contains("fixture-secret-error"), "{error}");
+    let error = f
+        .core
+        .chat(&f.session, "FIXTURE-FAIL")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("CLI") && !error.contains("fixture-secret-error"),
+        "{error}"
+    );
     assert!(f.project.join("cli-started").exists());
-    assert!(!f.messages().iter().any(|m| m.role == MessageRole::Orchestrator));
+    assert!(!f
+        .messages()
+        .iter()
+        .any(|m| m.role == MessageRole::Orchestrator));
     assert_eq!(f.events("run.finished").len(), 3);
 }
 
@@ -258,7 +371,11 @@ async fn backend_refuses_planning_images_and_unverifiable_context_before_launch(
     assert!(!f.project.join("cli-started").exists());
     let messages = f.messages();
     assert_eq!(messages.len(), 8);
-    for (pair, input) in messages.chunks_exact(2).zip(["plan-only", "image", "protected", "protected"]) {
+    for (pair, input) in
+        messages
+            .chunks_exact(2)
+            .zip(["plan-only", "image", "protected", "protected"])
+    {
         assert_eq!(pair[0].role, MessageRole::User);
         assert_eq!(pair[0].statements[0].text, input);
         assert_eq!(pair[1].role, MessageRole::System);
@@ -269,19 +386,33 @@ async fn backend_refuses_planning_images_and_unverifiable_context_before_launch(
 #[tokio::test]
 async fn backend_requires_the_original_workspace_and_registered_binding() {
     let f = Rig::new(true, true);
-    let group = f.core.store.get_session(&f.session).unwrap().unwrap().group_id;
+    let group = f
+        .core
+        .store
+        .get_session(&f.session)
+        .unwrap()
+        .unwrap()
+        .group_id;
     let orch = f.core.orchestrator();
     let mut def = f.core.registry.session_agent(&group, "member-cli").unwrap();
     let context = crate::core::sessions::parse_session_scope(&f.core.registry, &group);
-    crate::registry::round_scope_decl::ROUND_SCOPE.scope(context, async {
-        let check = |def: &AgentDefinition| orch.nexus_target(def, &f.session, ToolScope::Computer);
-        assert_eq!(check(&def).unwrap().1, f.project);
-        crate::workspace::scope(Some(f.root.clone()), async {
-            assert!(check(&def).err().unwrap().to_string().contains("工作目录"));
-        }).await;
-        def.link_mode = LinkMode::Delegate;
-        assert!(check(&def).err().unwrap().to_string().contains("用途已变化"));
-    }).await;
+    crate::registry::round_scope_decl::ROUND_SCOPE
+        .scope(context, async {
+            let check =
+                |def: &AgentDefinition| orch.nexus_target(def, &f.session, ToolScope::Computer);
+            assert_eq!(check(&def).unwrap().1, f.project);
+            crate::workspace::scope(Some(f.root.clone()), async {
+                assert!(check(&def).err().unwrap().to_string().contains("工作目录"));
+            })
+            .await;
+            def.link_mode = LinkMode::Delegate;
+            assert!(check(&def)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("用途已变化"));
+        })
+        .await;
     assert!(!f.project.join("cli-started").exists());
 }
 
@@ -292,11 +423,22 @@ async fn stopping_backend_reaps_cli_and_does_not_deliver_a_late_reply() {
     let session = f.session.clone();
     let handle = tokio::spawn(async move { core.chat(&session, "SLEEP-SPAWN-TEST").await });
     tokio::time::timeout(Duration::from_secs(15), async {
-        while !f.project.join("cli-started").exists() { tokio::time::sleep(Duration::from_millis(20)).await; }
-    }).await.unwrap();
+        while !f.project.join("cli-started").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(crate::round_trace::request_cancel(&f.session));
-    assert!(tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap().unwrap().is_err());
-    assert!(!f.messages().iter().any(|m| m.role == MessageRole::Orchestrator));
+    assert!(tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+    assert!(!f
+        .messages()
+        .iter()
+        .any(|m| m.role == MessageRole::Orchestrator));
     assert_eq!(f.events("run.finished")[0]["completionReason"], "cancelled");
 }
 
@@ -305,24 +447,44 @@ async fn graph_member_backend_and_legacy_delegation_have_different_inputs() {
     let f = Rig::new(true, true);
     let _round = crate::round_trace::RoundGuard::begin(&f.session);
     for mode in [LinkMode::Backend, LinkMode::Delegate] {
-        f.core.registry.update_agent("member-cli", &crate::registry::AgentPatch {
-            link_mode: Some(mode), ..Default::default()
-        }).unwrap();
+        f.core
+            .registry
+            .update_agent(
+                "member-cli",
+                &crate::registry::AgentPatch {
+                    link_mode: Some(mode),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         let plan: OrchestratorPlan = serde_json::from_value(json!({
             "routeLevel":"L1", "goal":"parent-goal", "boundary":{"inScope":[],"forbidden":["boundary-item"]},
             "nodes":[{"id":"N1","title":"node","objective":"node-objective","agentIdentifier":"member-cli",
                 "priority":"P1", "acceptance":["node-acceptance"]}]
         })).unwrap();
         let graph = TaskGraphModel::from_plan(&plan, &f.session);
-        let ctx = ExecCtx {orchestrator:f.core.orchestrator(), session_id:f.session.clone(), execution_id:new_id(),
-            plan, reports:Default::default(), completion_reasons:Default::default(), scope:ToolScope::Computer};
+        let ctx = ExecCtx {
+            orchestrator: f.core.orchestrator(),
+            session_id: f.session.clone(),
+            execution_id: new_id(),
+            plan,
+            reports: Default::default(),
+            completion_reasons: Default::default(),
+            scope: ToolScope::Computer,
+        };
         let result = ctx.run_node(graph.list().pop().unwrap()).await;
         assert_eq!(result.status, TaskStatus::Done, "{:?}", result.error);
         assert!(result.sync_report_id.is_some());
-        assert_eq!(ctx.reports.lock().await[&result.node_id].summary, "fixture-reply");
+        assert_eq!(
+            ctx.reports.lock().await[&result.node_id].summary,
+            "fixture-reply"
+        );
         let input = f.input();
         assert!(input.contains("node-objective") && input.contains("node-acceptance"));
-        assert_eq!(input.contains("identity-member-cli"), mode == LinkMode::Backend);
+        assert_eq!(
+            input.contains("identity-member-cli"),
+            mode == LinkMode::Backend
+        );
         assert_eq!(input.contains("boundary-item"), mode == LinkMode::Backend);
     }
 }

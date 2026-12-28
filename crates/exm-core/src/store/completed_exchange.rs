@@ -335,7 +335,9 @@ pub(crate) fn confirm_summary_publication(
 ) {
     let _ = ATTEMPT.try_with(|slot| {
         let mut guard = slot.lock();
-        let Some(attempt) = guard.as_mut() else { return; };
+        let Some(attempt) = guard.as_mut() else {
+            return;
+        };
         let start = &mut attempt.start;
         let scope = previous.scope();
         if start.root == scope.storage_root

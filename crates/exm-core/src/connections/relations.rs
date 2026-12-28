@@ -183,7 +183,10 @@ impl RelationDocument {
     }
 
     fn validate(&self) -> Result<()> {
-        ensure!(self.relations.len() <= MAX_RELATION_RECORDS, "关系记录超过存储上限");
+        ensure!(
+            self.relations.len() <= MAX_RELATION_RECORDS,
+            "关系记录超过存储上限"
+        );
         ensure!(
             self.schema_version == CONNECTION_RELATION_SCHEMA_VERSION,
             "不支持的连接关系 schemaVersion"
@@ -238,7 +241,8 @@ struct RelationServiceInner {
     document: Mutex<RelationDocument>,
 }
 
-static OPEN_RELATION_STORES: OnceLock<Mutex<HashMap<PathBuf, Weak<RelationServiceInner>>>> = OnceLock::new();
+static OPEN_RELATION_STORES: OnceLock<Mutex<HashMap<PathBuf, Weak<RelationServiceInner>>>> =
+    OnceLock::new();
 
 /// 同一进程的 open/clone 共享同一锁和已提交值；不支持跨进程多写者。
 #[derive(Clone)]
@@ -259,7 +263,10 @@ impl ConnectionRelationService {
         let db = FsDb::open(&canonical_root)?;
         let document = Self::read_document(&canonical_root)?;
         document.validate()?;
-        let inner = Arc::new(RelationServiceInner { db, document: Mutex::new(document) });
+        let inner = Arc::new(RelationServiceInner {
+            db,
+            document: Mutex::new(document),
+        });
         stores.insert(canonical_root, Arc::downgrade(&inner));
         Ok(Self { inner })
     }
@@ -282,9 +289,7 @@ impl ConnectionRelationService {
     }
 
     fn read_document(root: &Path) -> Result<RelationDocument> {
-        let path = root
-            .join(COLLECTION)
-            .join(format!("{DOCUMENT_ID}.json"));
+        let path = root.join(COLLECTION).join(format!("{DOCUMENT_ID}.json"));
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -294,7 +299,9 @@ impl ConnectionRelationService {
         }
         let file = match options.open(&path) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(RelationDocument::empty()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(RelationDocument::empty())
+            }
             Err(error) => return Err(error.into()),
         };
         anyhow::ensure!(file.metadata()?.is_file(), "关系文档不是普通文件");
@@ -316,7 +323,12 @@ impl ConnectionRelationService {
 
     /// 管理 CAS 的旧端点可见性检查，包含 tombstone；不可直接对查询者暴露。
     pub(crate) fn stored_relation(&self, relation_id: &str) -> Option<ConnectionRelation> {
-        self.inner.document.lock().relations.iter().find(|record| record.relation.id() == relation_id)
+        self.inner
+            .document
+            .lock()
+            .relations
+            .iter()
+            .find(|record| record.relation.id() == relation_id)
             .map(|record| record.relation.clone())
     }
 
@@ -366,7 +378,10 @@ impl ConnectionRelationService {
             next.relations.push(record);
         }
         next.validate()?;
-        ensure!(serde_json::to_vec_pretty(&next)?.len() <= MAX_RELATION_DOCUMENT_BYTES, "关系文档超过存储上限");
+        ensure!(
+            serde_json::to_vec_pretty(&next)?.len() <= MAX_RELATION_DOCUMENT_BYTES,
+            "关系文档超过存储上限"
+        );
         self.inner.db.put(COLLECTION, DOCUMENT_ID, &next)?;
         *document = next;
         Ok(relation)
@@ -407,7 +422,10 @@ impl ConnectionRelationService {
             removed: true,
         };
         next.validate()?;
-        ensure!(serde_json::to_vec_pretty(&next)?.len() <= MAX_RELATION_DOCUMENT_BYTES, "关系文档超过存储上限");
+        ensure!(
+            serde_json::to_vec_pretty(&next)?.len() <= MAX_RELATION_DOCUMENT_BYTES,
+            "关系文档超过存储上限"
+        );
         self.inner.db.put(COLLECTION, DOCUMENT_ID, &next)?;
         *document = next;
         Ok(revision)
@@ -749,13 +767,21 @@ mod tests {
         let first = ConnectionRelationService::open(&root.0).unwrap();
         let second = ConnectionRelationService::open(root.0.join(".")).unwrap();
         assert!(Arc::ptr_eq(&first.inner, &second.inner));
-        assert!(!root.0.join(COLLECTION).exists(), "opening a missing relation document must not create its collection");
+        assert!(
+            !root.0.join(COLLECTION).exists(),
+            "opening a missing relation document must not create its collection"
+        );
         let edge = relation(&software, &ai);
         first.upsert(&registry, edge.clone(), 0).unwrap();
-        let updated = edge.revised(1, ConnectionRelationKind::ProvidedBy, ai, software).unwrap();
+        let updated = edge
+            .revised(1, ConnectionRelationKind::ProvidedBy, ai, software)
+            .unwrap();
         second.upsert(&registry, updated.clone(), 1).unwrap();
         assert!(first.upsert(&registry, updated.clone(), 1).is_err());
-        assert_eq!(first.get(&registry, edge.id()).unwrap().unwrap().relation(), &updated);
+        assert_eq!(
+            first.get(&registry, edge.id()).unwrap().unwrap().relation(),
+            &updated
+        );
     }
 
     #[test]
@@ -763,9 +789,13 @@ mod tests {
         let root = TempRoot::new();
         std::fs::create_dir_all(root.0.join(COLLECTION)).unwrap();
         let file = std::fs::File::create(root.document_path()).unwrap();
-        file.set_len(MAX_RELATION_DOCUMENT_BYTES as u64 + 1).unwrap();
+        file.set_len(MAX_RELATION_DOCUMENT_BYTES as u64 + 1)
+            .unwrap();
         assert!(ConnectionRelationService::open(&root.0).is_err());
-        assert_eq!(std::fs::metadata(root.document_path()).unwrap().len(), MAX_RELATION_DOCUMENT_BYTES as u64 + 1);
+        assert_eq!(
+            std::fs::metadata(root.document_path()).unwrap().len(),
+            MAX_RELATION_DOCUMENT_BYTES as u64 + 1
+        );
     }
 
     #[test]

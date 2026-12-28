@@ -28,7 +28,11 @@ pub fn run_list(core: &Core) -> anyhow::Result<()> {
             mark,
             g.id.cyan(),
             g.name.bold(),
-            dim(if g.group_type == GroupType::Peer { "平级组 · 无固定主智能体".into() } else { format!("层级组 · 主智能体: {primary}") }),
+            dim(if g.group_type == GroupType::Peer {
+                "平级组 · 无固定主智能体".into()
+            } else {
+                format!("层级组 · 主智能体: {primary}")
+            }),
             builtin
         );
         if !g.description.is_empty() {
@@ -64,8 +68,14 @@ pub fn run_create(
     Ok(())
 }
 
-pub fn run_create_typed(core: &Core, name: &str, id: Option<String>, description: &str, kind: &str,
-    members_file: Option<&std::path::Path>) -> anyhow::Result<()> {
+pub fn run_create_typed(
+    core: &Core,
+    name: &str,
+    id: Option<String>,
+    description: &str,
+    kind: &str,
+    members_file: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
     if kind == "hierarchical" {
         anyhow::ensure!(members_file.is_none(), "层级组请沿用成员管理命令");
         return run_create(core, name, id, description);
@@ -73,19 +83,40 @@ pub fn run_create_typed(core: &Core, name: &str, id: Option<String>, description
     anyhow::ensure!(kind == "peer", "未知组类型");
     use std::io::Read;
     let mut raw = Vec::new();
-    std::fs::File::open(members_file.ok_or_else(|| anyhow::anyhow!("peer须提供--members JSON文件，至少两成员"))?)?
-        .take(2 * 1024 * 1024 + 1).read_to_end(&mut raw)?;
+    std::fs::File::open(
+        members_file.ok_or_else(|| anyhow::anyhow!("peer须提供--members JSON文件，至少两成员"))?,
+    )?
+    .take(2 * 1024 * 1024 + 1)
+    .read_to_end(&mut raw)?;
     anyhow::ensure!(raw.len() <= 2 * 1024 * 1024, "成员定义超过2MiB");
     let members = serde_json::from_slice(&raw)?;
-    let meta = core.registry().create_peer_group(id, name, description, members, &serde_json::Map::new())?;
-    println!("{}", serde_json::to_string_pretty(&meta)?); Ok(())
+    let meta = core.registry().create_peer_group(
+        id,
+        name,
+        description,
+        members,
+        &serde_json::Map::new(),
+    )?;
+    println!("{}", serde_json::to_string_pretty(&meta)?);
+    Ok(())
 }
-pub fn run_convert(core: &Core, id: &str, expected: &str, kind: &str, primary: Option<String>) -> anyhow::Result<()> {
-    fn parse(value: &str) -> anyhow::Result<GroupType> { match value {
-        "hierarchical" => Ok(GroupType::Hierarchical), "peer" => Ok(GroupType::Peer), _ => anyhow::bail!("未知组类型"),
-    } }
+pub fn run_convert(
+    core: &Core,
+    id: &str,
+    expected: &str,
+    kind: &str,
+    primary: Option<String>,
+) -> anyhow::Result<()> {
+    fn parse(value: &str) -> anyhow::Result<GroupType> {
+        match value {
+            "hierarchical" => Ok(GroupType::Hierarchical),
+            "peer" => Ok(GroupType::Peer),
+            _ => anyhow::bail!("未知组类型"),
+        }
+    }
     let meta = core.convert_group_type(id, parse(expected)?, parse(kind)?, primary)?;
-    println!("{}", serde_json::to_string_pretty(&meta)?); Ok(())
+    println!("{}", serde_json::to_string_pretty(&meta)?);
+    Ok(())
 }
 
 pub fn run_switch(core: &Core, id: &str) -> anyhow::Result<()> {
@@ -120,7 +151,13 @@ pub fn run_info(core: &Core, id: Option<String>) -> anyhow::Result<()> {
     println!(
         "  {} {}",
         dim("主智能体"),
-        meta.primary.clone().unwrap_or_else(|| if meta.group_type == GroupType::Peer { "无固定主智能体".into() } else { "未设置".into() })
+        meta.primary
+            .clone()
+            .unwrap_or_else(|| if meta.group_type == GroupType::Peer {
+                "无固定主智能体".into()
+            } else {
+                "未设置".into()
+            })
     );
     println!(
         "  {} {}",
@@ -128,7 +165,9 @@ pub fn run_info(core: &Core, id: Option<String>) -> anyhow::Result<()> {
         core.registry().group_agent_count(&meta.id)
     );
     for a in core.registry().agents_in_group(&meta.id) {
-        let role = if meta.group_type == GroupType::Peer { "平级成员".dimmed().to_string() } else if Some(a.identifier.as_str()) == meta.primary.as_deref() {
+        let role = if meta.group_type == GroupType::Peer {
+            "平级成员".dimmed().to_string()
+        } else if Some(a.identifier.as_str()) == meta.primary.as_deref() {
             "主智能体".on_blue().white().to_string()
         } else {
             "子个体".dimmed().to_string()

@@ -33,13 +33,29 @@ pub(crate) async fn download_asset(
     session_asset(&st, &headers, q, true)
 }
 
-fn session_asset(st: &AppState, headers: &axum::http::HeaderMap, q: AssetQuery, download: bool) -> axum::response::Response {
+fn session_asset(
+    st: &AppState,
+    headers: &axum::http::HeaderMap,
+    q: AssetQuery,
+    download: bool,
+) -> axum::response::Response {
     let auth = st.core.config().security.auth_key.clone();
-    let provided = headers.get("x-auth-key").and_then(|value| value.to_str().ok())
-        .or_else(|| headers.get(axum::http::header::AUTHORIZATION).and_then(|value| value.to_str().ok()).and_then(|value| value.strip_prefix("Bearer ")))
+    let provided = headers
+        .get("x-auth-key")
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| {
+            headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer "))
+        })
         .or(q.key.as_deref());
     if !auth.is_empty() && !provided.is_some_and(|key| crate::auth::constant_time_eq(key, &auth)) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"code":"media_auth_required","error":"需要访问密钥"}))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"code":"media_auth_required","error":"需要访问密钥"})),
+        )
+            .into_response();
     }
     let Some(session) = q.session_id.as_deref().filter(|id| !id.is_empty()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({"code":"original_session_required","error":"旧资产URL必须明确sessionId；不再读取全局工作区，请从原会话打开媒体"}))).into_response();
@@ -48,8 +64,10 @@ fn session_asset(st: &AppState, headers: &axum::http::HeaderMap, q: AssetQuery, 
         Ok(asset) => asset,
         Err(error) => {
             let status = match error.code.as_str() {
-                "not_found" => StatusCode::NOT_FOUND, "forbidden" => StatusCode::FORBIDDEN,
-                "conflict" => StatusCode::CONFLICT, "invalid_media" => StatusCode::BAD_REQUEST,
+                "not_found" => StatusCode::NOT_FOUND,
+                "forbidden" => StatusCode::FORBIDDEN,
+                "conflict" => StatusCode::CONFLICT,
+                "invalid_media" => StatusCode::BAD_REQUEST,
                 "missing_dependency" | "unsupported" => StatusCode::NOT_IMPLEMENTED,
                 _ => StatusCode::SERVICE_UNAVAILABLE,
             };
@@ -57,21 +75,65 @@ fn session_asset(st: &AppState, headers: &axum::http::HeaderMap, q: AssetQuery, 
         }
     };
     if !download && bytes.len() > 8 * 1024 * 1024 {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "内联资产超过8MiB；请显式下载原会话已登记文件").into_response();
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "内联资产超过8MiB；请显式下载原会话已登记文件",
+        )
+            .into_response();
     }
     let inline = !download && artifact.preview_capability == "inline_image";
-    let name: String = q.path.rsplit('/').next().unwrap_or("download").chars().take(100)
-        .map(|ch| if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') { ch } else { '_' }).collect();
-    let mut response = bytes.into_response(); let out = response.headers_mut();
+    let name: String = q
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or("download")
+        .chars()
+        .take(100)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut response = bytes.into_response();
+    let out = response.headers_mut();
     // Never execute SVG/HTML or trust an extension as an inline MIME claim.
-    out.insert("content-type", artifact.mime_type.parse().unwrap_or_else(|_| axum::http::HeaderValue::from_static("application/octet-stream")));
-    let disposition = if inline { "inline".to_owned() } else { format!("attachment; filename=\"{name}\"") };
-    if let Ok(value) = disposition.parse() { out.insert("content-disposition", value); }
-    out.insert("x-content-type-options", axum::http::HeaderValue::from_static("nosniff"));
-    out.insert("cache-control", axum::http::HeaderValue::from_static("private, no-store"));
-    out.insert("referrer-policy", axum::http::HeaderValue::from_static("no-referrer"));
-    out.insert("content-security-policy", axum::http::HeaderValue::from_static("sandbox; default-src 'none'"));
-    if let Ok(value) = artifact.sha256.parse() { out.insert("x-exm-media-sha256", value); }
+    out.insert(
+        "content-type",
+        artifact
+            .mime_type
+            .parse()
+            .unwrap_or_else(|_| axum::http::HeaderValue::from_static("application/octet-stream")),
+    );
+    let disposition = if inline {
+        "inline".to_owned()
+    } else {
+        format!("attachment; filename=\"{name}\"")
+    };
+    if let Ok(value) = disposition.parse() {
+        out.insert("content-disposition", value);
+    }
+    out.insert(
+        "x-content-type-options",
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    out.insert(
+        "cache-control",
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
+    out.insert(
+        "referrer-policy",
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    out.insert(
+        "content-security-policy",
+        axum::http::HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    if let Ok(value) = artifact.sha256.parse() {
+        out.insert("x-exm-media-sha256", value);
+    }
     response
 }
 

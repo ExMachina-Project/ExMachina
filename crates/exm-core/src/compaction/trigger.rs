@@ -79,20 +79,32 @@ impl BusinessPolicy<'_> {
         };
         let decision = decide(self.target.compaction_trigger, input, legacy)?;
         let (mode, threshold) = match decision.threshold {
-            RoutineThreshold::Inherited => ("inherit", serde_json::json!({
-                "triggerRatio":legacy.ratio,"countAbove":legacy.count_above,
-            })),
-            RoutineThreshold::Context { budget_tokens, at_tokens } => ("context", serde_json::json!({
-                "budgetTokens":budget_tokens, "atTokens":at_tokens,
-            })),
+            RoutineThreshold::Inherited => (
+                "inherit",
+                serde_json::json!({
+                    "triggerRatio":legacy.ratio,"countAbove":legacy.count_above,
+                }),
+            ),
+            RoutineThreshold::Context {
+                budget_tokens,
+                at_tokens,
+            } => (
+                "context",
+                serde_json::json!({
+                    "budgetTokens":budget_tokens, "atTokens":at_tokens,
+                }),
+            ),
             RoutineThreshold::Turns { every, .. } => ("turns", serde_json::json!({"every":every})),
         };
-        Ok(Assessment { decision, metadata: serde_json::json!({
-            "profile":self.target.profile, "model":self.target.model, "strategy":mode,
-            "strategySource":if mode == "inherit" { "global" } else { "model" },
-            "windowTokens":self.target.context_window, "budgetRatio":self.budget_ratio,
-            "threshold":threshold, "completedTurns":completed_turns,
-        }) })
+        Ok(Assessment {
+            decision,
+            metadata: serde_json::json!({
+                "profile":self.target.profile, "model":self.target.model, "strategy":mode,
+                "strategySource":if mode == "inherit" { "global" } else { "model" },
+                "windowTokens":self.target.context_window, "budgetRatio":self.budget_ratio,
+                "threshold":threshold, "completedTurns":completed_turns,
+            }),
+        })
     }
 }
 

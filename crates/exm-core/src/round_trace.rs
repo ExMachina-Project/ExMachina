@@ -52,47 +52,120 @@ pub(crate) struct TerminalExecutionBinding {
 }
 
 impl TerminalExecutionBinding {
-    pub(crate) fn capture(store: &crate::store::Store, session: &str, call_id: &str,
-        command: &str, root_session: &str, root_execution: &str) -> anyhow::Result<Self> {
+    pub(crate) fn capture(
+        store: &crate::store::Store,
+        session: &str,
+        call_id: &str,
+        command: &str,
+        root_session: &str,
+        root_execution: &str,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(cfg!(unix), "当前平台没有终端学习证据的耐久写入后端");
-        let source = store.get_session(session)?.ok_or_else(|| anyhow::anyhow!("终端来源会话不存在"))?;
-        let owner = store.get_session(root_session)?.ok_or_else(|| anyhow::anyhow!("终端根会话不存在"))?;
+        let source = store
+            .get_session(session)?
+            .ok_or_else(|| anyhow::anyhow!("终端来源会话不存在"))?;
+        let owner = store
+            .get_session(root_session)?
+            .ok_or_else(|| anyhow::anyhow!("终端根会话不存在"))?;
         let source_scope = crate::skill_selection::freeze_source(store, &source)?;
         let root_scope = crate::skill_selection::freeze_source(store, &owner)?;
-        let source_generation = source_scope.source_generation.as_deref().filter(|generation| Self::valid_generation(generation))
-            .ok_or_else(|| anyhow::anyhow!("原终端会话缺少宿主来源代际，不为旧来源补签"))?.to_owned();
-        let root_source_generation = root_scope.source_generation.as_deref().filter(|generation| Self::valid_generation(generation))
-            .ok_or_else(|| anyhow::anyhow!("原终端根会话缺少宿主来源代际，不为旧根补签"))?.to_owned();
-        let workspace = crate::workspace::pinned(source.workspace.as_deref()
-            .ok_or_else(|| anyhow::anyhow!("终端证据缺少原项目绑定"))?)?;
-        anyhow::ensure!(owner.workspace.as_deref().map(crate::workspace::pinned).transpose()?.as_ref() == Some(&workspace)
-            && !call_id.trim().is_empty() && call_id.len() <= 256 && !root_execution.trim().is_empty()
-            && root_execution.len() <= 256 && !command.trim().is_empty(), "终端根、项目或启动调用不匹配");
+        let source_generation = source_scope
+            .source_generation
+            .as_deref()
+            .filter(|generation| Self::valid_generation(generation))
+            .ok_or_else(|| anyhow::anyhow!("原终端会话缺少宿主来源代际，不为旧来源补签"))?
+            .to_owned();
+        let root_source_generation = root_scope
+            .source_generation
+            .as_deref()
+            .filter(|generation| Self::valid_generation(generation))
+            .ok_or_else(|| anyhow::anyhow!("原终端根会话缺少宿主来源代际，不为旧根补签"))?
+            .to_owned();
+        let workspace = crate::workspace::pinned(
+            source
+                .workspace
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("终端证据缺少原项目绑定"))?,
+        )?;
+        anyhow::ensure!(
+            owner
+                .workspace
+                .as_deref()
+                .map(crate::workspace::pinned)
+                .transpose()?
+                .as_ref()
+                == Some(&workspace)
+                && !call_id.trim().is_empty()
+                && call_id.len() <= 256
+                && !root_execution.trim().is_empty()
+                && root_execution.len() <= 256
+                && !command.trim().is_empty(),
+            "终端根、项目或启动调用不匹配"
+        );
         // 根执行来自现有宿主预算/节点/peer域；不能把任意字符串包装成证明。
         let current_root = execution_id(root_session).as_deref() == Some(root_execution)
-            || crate::execution_actions::CURRENT_NODE.try_with(|node| node.session_id == root_session
-                && node.execution_id == root_execution).unwrap_or(false)
-            || crate::peer::current().is_some_and(|peer| peer.root_session == root_session && peer.run_id == root_execution);
+            || crate::execution_actions::CURRENT_NODE
+                .try_with(|node| {
+                    node.session_id == root_session && node.execution_id == root_execution
+                })
+                .unwrap_or(false)
+            || crate::peer::current().is_some_and(|peer| {
+                peer.root_session == root_session && peer.run_id == root_execution
+            });
         anyhow::ensure!(current_root, "终端原根执行不可核验");
-        let node = crate::execution_actions::CURRENT_NODE.try_with(Clone::clone).ok();
-        let execution = node.as_ref().map(|node| node.execution_id.as_str()).unwrap_or(root_execution);
-        anyhow::ensure!(node.as_ref().is_none_or(|node| node.session_id == root_session), "终端节点不属于原预算根会话");
+        let node = crate::execution_actions::CURRENT_NODE
+            .try_with(Clone::clone)
+            .ok();
+        let execution = node
+            .as_ref()
+            .map(|node| node.execution_id.as_str())
+            .unwrap_or(root_execution);
+        anyhow::ensure!(
+            node.as_ref()
+                .is_none_or(|node| node.session_id == root_session),
+            "终端节点不属于原预算根会话"
+        );
         let actions = store.bounded_tool_actions(root_session)?;
-        let mut matching = actions.iter().filter(|action| action.call_id == call_id && action.evidence_session_id == session);
-        let action = matching.next().ok_or_else(|| anyhow::anyhow!("终端缺少原启动动作"))?;
-        anyhow::ensure!(matching.next().is_none() && action.tool == "terminal"
-            && action.state == crate::execution_actions::ActionState::Started
-            && action.execution_id == execution && action.node == node
-            && action.effect == crate::execution_actions::ActionEffect::MayWrite && action.finished_at.is_none()
-            && action.receipt_recorded_at.is_none() && action.result_ok.is_none()
-            && !source.created_at.is_empty() && !owner.created_at.is_empty(), "终端启动动作不唯一或已结束");
+        let mut matching = actions
+            .iter()
+            .filter(|action| action.call_id == call_id && action.evidence_session_id == session);
+        let action = matching
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("终端缺少原启动动作"))?;
+        anyhow::ensure!(
+            matching.next().is_none()
+                && action.tool == "terminal"
+                && action.state == crate::execution_actions::ActionState::Started
+                && action.execution_id == execution
+                && action.node == node
+                && action.effect == crate::execution_actions::ActionEffect::MayWrite
+                && action.finished_at.is_none()
+                && action.receipt_recorded_at.is_none()
+                && action.result_ok.is_none()
+                && !source.created_at.is_empty()
+                && !owner.created_at.is_empty(),
+            "终端启动动作不唯一或已结束"
+        );
         crate::skill_selection::check_source(store, &source_scope)?;
         crate::skill_selection::check_source(store, &root_scope)?;
-        Ok(Self { version: 1, store_root: std::fs::canonicalize(store.root())?, session_id: session.into(),
-            session_created_at: source.created_at, session_domain: source_scope.domain, source_generation, workspace, root_session_id: root_session.into(),
-            root_session_created_at: owner.created_at, root_session_domain: root_scope.domain, root_source_generation, root_execution_id: root_execution.into(),
-            execution_id: action.execution_id.clone(), action_id: action.id.clone(), call_id: call_id.into(),
-            command_tag: Self::command_tag(command) })
+        Ok(Self {
+            version: 1,
+            store_root: std::fs::canonicalize(store.root())?,
+            session_id: session.into(),
+            session_created_at: source.created_at,
+            session_domain: source_scope.domain,
+            source_generation,
+            workspace,
+            root_session_id: root_session.into(),
+            root_session_created_at: owner.created_at,
+            root_session_domain: root_scope.domain,
+            root_source_generation,
+            root_execution_id: root_execution.into(),
+            execution_id: action.execution_id.clone(),
+            action_id: action.id.clone(),
+            call_id: call_id.into(),
+            command_tag: Self::command_tag(command),
+        })
     }
 
     pub(crate) fn command_tag(command: &str) -> [u8; 32] {
@@ -109,7 +182,10 @@ tokio::task_local! {
     static TERMINAL_EXECUTION: Option<TerminalExecutionBinding>;
 }
 
-pub(crate) async fn with_terminal_execution<F: std::future::Future>(binding: Option<TerminalExecutionBinding>, future: F) -> F::Output {
+pub(crate) async fn with_terminal_execution<F: std::future::Future>(
+    binding: Option<TerminalExecutionBinding>,
+    future: F,
+) -> F::Output {
     TERMINAL_EXECUTION.scope(binding, future).await
 }
 
@@ -379,10 +455,14 @@ pub fn snapshot_tool_records(session_id: &str, limit: usize) -> Vec<ToolCallReco
 }
 
 /// 学习准入不能把被裁掉的工具记录当成完整来源，尤其不能遗漏同id的冲突失败回执。
-pub(crate) fn snapshot_tool_records_complete_bounded(session_id: &str, limit: usize)
-    -> anyhow::Result<Vec<ToolCallRecord>> {
+pub(crate) fn snapshot_tool_records_complete_bounded(
+    session_id: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<ToolCallRecord>> {
     let map = states().lock();
-    let Some(state) = map.get(session_id) else { return Ok(Vec::new()); };
+    let Some(state) = map.get(session_id) else {
+        return Ok(Vec::new());
+    };
     anyhow::ensure!(state.tools.len() <= limit, "本轮工具来源超过完整读取上限");
     Ok(state.tools.clone())
 }
@@ -478,21 +558,32 @@ pub(crate) struct ModelRequestFence {
 
 impl ModelRequestFence {
     pub(crate) fn capture(session: &str) -> Self {
-        let map = states().lock(); let state = map.get(session);
-        Self { session: session.into(), execution: state.and_then(|state| state.execution_id.clone()),
-            cancellation: state.map(|state| state.cancelled.subscribe()) }
+        let map = states().lock();
+        let state = map.get(session);
+        Self {
+            session: session.into(),
+            execution: state.and_then(|state| state.execution_id.clone()),
+            cancellation: state.map(|state| state.cancelled.subscribe()),
+        }
     }
 
     pub(crate) fn check(&self) -> anyhow::Result<()> {
-        let map = states().lock(); let state = map.get(&self.session);
-        anyhow::ensure!(self.cancellation.as_ref().is_none_or(|receiver| !*receiver.borrow())
-            && state.is_some() == self.cancellation.is_some()
-            && state.and_then(|state| state.execution_id.as_ref()) == self.execution.as_ref(),
-            "原模型请求轮次已停止、结束或替换；不交付迟到结果，不重放或改绑新轮次");
+        let map = states().lock();
+        let state = map.get(&self.session);
+        anyhow::ensure!(
+            self.cancellation
+                .as_ref()
+                .is_none_or(|receiver| !*receiver.borrow())
+                && state.is_some() == self.cancellation.is_some()
+                && state.and_then(|state| state.execution_id.as_ref()) == self.execution.as_ref(),
+            "原模型请求轮次已停止、结束或替换；不交付迟到结果，不重放或改绑新轮次"
+        );
         Ok(())
     }
 
-    pub(crate) fn cancellation(&self) -> Option<watch::Receiver<bool>> { self.cancellation.clone() }
+    pub(crate) fn cancellation(&self) -> Option<watch::Receiver<bool>> {
+        self.cancellation.clone()
+    }
 }
 
 pub(crate) async fn wait_for_cancel(cancellation: Option<watch::Receiver<bool>>) {
@@ -517,32 +608,51 @@ pub(crate) struct ModelReceiptScope(std::sync::Arc<ModelReceiptWorkers>);
 pub(crate) struct ModelReceiptWorker(std::sync::Arc<ModelReceiptWorkers>);
 
 impl ModelReceiptScope {
-    pub(crate) fn new() -> Self { Self(Default::default()) }
-    pub(crate) fn workers(&self) -> std::sync::Arc<ModelReceiptWorkers> { self.0.clone() }
-    pub(crate) fn close(&self) { self.0.state.lock().0 = true; }
+    pub(crate) fn new() -> Self {
+        Self(Default::default())
+    }
+    pub(crate) fn workers(&self) -> std::sync::Arc<ModelReceiptWorkers> {
+        self.0.clone()
+    }
+    pub(crate) fn close(&self) {
+        self.0.state.lock().0 = true;
+    }
     pub(crate) async fn settle(&self) -> anyhow::Result<()> {
         self.close();
         let settled = async {
             loop {
-                let changed = self.0.changed.notified(); tokio::pin!(changed);
+                let changed = self.0.changed.notified();
+                tokio::pin!(changed);
                 changed.as_mut().enable();
-                if self.0.state.lock().1 == 0 { return; }
+                if self.0.state.lock().1 == 0 {
+                    return;
+                }
                 changed.await;
             }
         };
-        tokio::time::timeout(std::time::Duration::from_secs(2), settled).await
-            .map_err(|_| anyhow::anyhow!("原模型worker尚未确认收尾；不重发、换候选或交付正文")
-                .context(crate::tools::ModelUsageCommitUnconfirmed))
+        tokio::time::timeout(std::time::Duration::from_secs(2), settled)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("原模型worker尚未确认收尾；不重发、换候选或交付正文")
+                    .context(crate::tools::ModelUsageCommitUnconfirmed)
+            })
     }
 }
 
-impl Drop for ModelReceiptScope { fn drop(&mut self) { self.close(); } }
+impl Drop for ModelReceiptScope {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
 
 impl ModelReceiptWorkers {
     pub(crate) fn enter(self: &std::sync::Arc<Self>) -> anyhow::Result<ModelReceiptWorker> {
         let mut state = self.state.lock();
         anyhow::ensure!(!state.0, "原模型宿主已收束，迟到worker不得领取发送");
-        state.1 = state.1.checked_add(1).ok_or_else(|| anyhow::anyhow!("模型worker计数溢出"))?;
+        state.1 = state
+            .1
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("模型worker计数溢出"))?;
         Ok(ModelReceiptWorker(self.clone()))
     }
 }
@@ -558,8 +668,10 @@ impl Drop for ModelReceiptWorker {
 
 /// 本层持有原JoinHandle时，取消后仍接回同时完成的记账失败。
 /// abort只是请求取消；有界等待未确认则保留费用未知类型，不继续候选链。
-pub(crate) async fn abort_model_worker<T>(worker: &mut tokio::task::JoinHandle<anyhow::Result<T>>,
-    fallback: anyhow::Error) -> anyhow::Error {
+pub(crate) async fn abort_model_worker<T>(
+    worker: &mut tokio::task::JoinHandle<anyhow::Result<T>>,
+    fallback: anyhow::Error,
+) -> anyhow::Error {
     worker.abort();
     match tokio::time::timeout(std::time::Duration::from_secs(2), worker).await {
         Ok(Ok(Err(error))) if error.is::<crate::tools::ModelUsageCommitUnconfirmed>() => error,
@@ -584,34 +696,53 @@ mod model_receipt_worker_tests {
 
     #[tokio::test]
     async fn 宿主收束先关新worker_仍等待原worker完成且Drop不能重开() {
-        let scope = ModelReceiptScope::new(); let workers = scope.workers();
-        let original = workers.enter().unwrap(); scope.close();
+        let scope = ModelReceiptScope::new();
+        let workers = scope.workers();
+        let original = workers.enter().unwrap();
+        scope.close();
         assert!(workers.enter().is_err());
-        let settled = scope.settle(); tokio::pin!(settled);
+        let settled = scope.settle();
+        tokio::pin!(settled);
         tokio::select! {
             biased;
             result = &mut settled => panic!("原worker尚未释放却已确认收尾: {result:?}"),
             _ = tokio::task::yield_now() => {},
         }
         drop(original);
-        tokio::time::timeout(std::time::Duration::from_secs(1), &mut settled).await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut settled)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(workers.enter().is_err());
-        let dropped = ModelReceiptScope::new(); let workers = dropped.workers(); drop(dropped);
-        assert!(workers.enter().is_err(), "取消整个宿主future也不允许迟到worker重新发送");
+        let dropped = ModelReceiptScope::new();
+        let workers = dropped.workers();
+        drop(dropped);
+        assert!(
+            workers.enter().is_err(),
+            "取消整个宿主future也不允许迟到worker重新发送"
+        );
     }
 
     #[tokio::test]
     async fn abort接回已完成的用量错误_不被普通取消原因覆盖() {
         let mut worker = tokio::spawn(async {
-            Err::<(), _>(anyhow::anyhow!("isolated unconfirmed receipt").context(crate::tools::ModelUsageCommitUnconfirmed))
+            Err::<(), _>(
+                anyhow::anyhow!("isolated unconfirmed receipt")
+                    .context(crate::tools::ModelUsageCommitUnconfirmed),
+            )
         });
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while !worker.is_finished() { tokio::task::yield_now().await; }
-        }).await.unwrap();
+            while !worker.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         let error = abort_model_worker(&mut worker, anyhow::anyhow!("ordinary cancellation")).await;
         assert!(error.is::<crate::tools::ModelUsageCommitUnconfirmed>());
         let mut pending = tokio::spawn(std::future::pending::<anyhow::Result<()>>());
-        let error = abort_model_worker(&mut pending, anyhow::anyhow!("ordinary cancellation")).await;
+        let error =
+            abort_model_worker(&mut pending, anyhow::anyhow!("ordinary cancellation")).await;
         assert!(!error.is::<crate::tools::ModelUsageCommitUnconfirmed>());
         assert!(error.to_string().contains("ordinary cancellation"));
     }
@@ -686,14 +817,23 @@ mod serde_contract_tests {
     #[test]
     fn 模型请求冻结原轮次_取消结束或新轮次均不恢复旧结果资格() {
         let session = format!("fence-{}", crate::types::new_id());
-        let before = ModelRequestFence::capture(&session); assert!(before.check().is_ok());
-        begin(&session); assert!(before.check().is_err());
-        let original = ModelRequestFence::capture(&session); assert!(original.check().is_ok());
-        assert!(request_cancel(&session)); assert!(original.check().is_err());
-        end(&session); begin(&session);
-        assert!(!is_cancelled(&session)); assert!(original.check().is_err());
-        let next = ModelRequestFence::capture(&session); assert!(next.check().is_ok());
-        end(&session); assert!(next.check().is_err()); assert!(original.check().is_err());
+        let before = ModelRequestFence::capture(&session);
+        assert!(before.check().is_ok());
+        begin(&session);
+        assert!(before.check().is_err());
+        let original = ModelRequestFence::capture(&session);
+        assert!(original.check().is_ok());
+        assert!(request_cancel(&session));
+        assert!(original.check().is_err());
+        end(&session);
+        begin(&session);
+        assert!(!is_cancelled(&session));
+        assert!(original.check().is_err());
+        let next = ModelRequestFence::capture(&session);
+        assert!(next.check().is_ok());
+        end(&session);
+        assert!(next.check().is_err());
+        assert!(original.check().is_err());
     }
 
     /// 序列化契约回归（P0 修复）：工具步骤键名 MUST 为 camelCase（callId），
