@@ -15,8 +15,8 @@ npm run test:ui
 
 All tests passing means you're ready to develop. | 全部测试通过即可开始开发。
 
-共享 Rust 依赖由 Cargo 按 Git 提交和 `Cargo.lock` 获取，不需要相邻 ExM-Core 目录。
-可选本地双仓联调及锁项更新纪律见 [共享 Rust 依赖](docs/开发规范.md#共享-rust-依赖)。
+模型协议和单次请求引擎在本仓内维护。可运行 `cargo test --locked -p exm-agent-core` 单独验证。
+依赖方向和工作区检查见 [共享 Rust 依赖](docs/开发规范.md#共享-rust-依赖)。
 
 Full Rust validation uses one process per test and serial scheduling via pinned nextest, with doc tests separately.
 全量 Rust 验收使用固定版本 nextest 逐用例进程隔离并串行调度，再独立运行 doc tests。
@@ -57,6 +57,7 @@ cargo run -p exm-cli --bin exm --locked -- openapi --out target/openapi.json
 ## Directory Structure | 目录结构
 
 ```
+crates/exm-agent-core/ # Model protocol and engine | 模型协议与请求引擎
 crates/exm-core/     # Core runtime (scheduler / contracts / memory / tools) | 核心运行时
 crates/exm-gateway/   # HTTP/WS gateway (REST API + WebUI hosting) | 网关
 crates/exm-cli/       # CLI (exm / exmachina dual entry) | 命令行工具

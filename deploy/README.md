@@ -94,10 +94,9 @@ curl http://localhost:4173/api/version   # gitHash 应为 <commit>
 
 ### 可选任务工作台镜像
 
-源码构建只需本仓库。`exm-agent-core` 由 Cargo 通过 HTTPS 获取根 `Cargo.toml` 指定的
-ExM-Core 固定提交，`Cargo.lock` 锁定同一来源；无需相邻目录或额外 `--build-context`。
-镜像只复制公共 Cargo 配置，不使用开发者的 `.cargo/local.toml`；网络或固定提交不可用时
-构建失败，不回落宿主源码、浮动分支或未知远程镜像，运行镜像不依赖共享库源码目录。
+源码构建只需本仓。`COPY crates ./crates` 同时包含模型协议、请求引擎和领域运行时。
+镜像只复制公共 Cargo 配置，不使用 `.cargo/local.toml` 或额外的 `--build-context`。
+缺少本仓模块、未同步锁文件或无法获取常规依赖时，构建会失败。
 部署未提交工作区时，镜像标签及 `GIT_HASH` 应包含工作区内容摘要，不能冒称纯提交版本。
 
 默认 `docker build .` 仍生成轻量运行镜像；需要在容器内执行 Node/npm
@@ -189,8 +188,8 @@ python3 -B scripts/workbench_document_acceptance.py \
   --without-dependencies-image "exmachina-workbench:$GIT_HASH"
 ```
 
-- `--project .` 只读核验公共清单中的完整 Git `rev` 与锁项一致，输出版本、地址和提交；不下载源码、不编译，也不冒称远端可达或构建成功。真正获取由 Docker 内的 `cargo build --locked` 完成，任何获取失败仍使门禁失败。
-- GitHub runner 与本地正式构建读取同一提交，不要求上传本机相邻目录，也不需要个人 SSH 凭据；不切换 runner、不把本机结果记为远端 CI 通过。可选 `--source /绝对路径/ExM-Core` 只供本地联调源码摘要诊断，不改变镜像输入或证明正式构建已使用这份源码。
+- `--project .` 核对工作区成员、路径来源、锁文件和本地核心源码，输出版本与摘要。此步骤不下载依赖或编译。
+- 本地和 CI 都使用当前源码树。`--source crates/exm-agent-core` 可以单独计算核心源码摘要，正式构建仍以镜像内的 `cargo build --locked` 为准。
 - 代码入口验证既有测试实际失败、Agent `read`/`patch`、真实构建/测试通过、生成产物及 Git 差异，核对 HEAD/index 不变。Node 与 Rust 独立报告；缺 Rust 镜像不能算作整项通过。
 - 服务入口分别验证数字 UID、具名用户和缺失用户；有效身份下覆盖前台、后台、审批回放的 UID/GID、HOME/cwd 和环境净化，实际读取 HTTP 内容、回收 stdout/stderr，并拒绝跨会话/项目 poll/kill。停止或到期后必须关闭三层进程树及监听端口。
 - 服务重建验收只复制该次合成项目和状态的有界快照，强制停止并移除原容器，再新建容器回读 `interrupted`/`unknown`、保留输出及核验提示，断言原命令没有重放；不使用生产状态或宿主挂载。

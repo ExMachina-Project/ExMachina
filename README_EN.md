@@ -56,10 +56,8 @@ npm install && npm run build:webui
 cargo run --locked -p exm-gateway --release  # http://127.0.0.1:4173
 ```
 
-Cargo fetches the shared Rust crate from a pinned commit in the public
-[ExM-Core repository](https://github.com/ExMachina-Project/ExM-Core). No sibling checkout or manual source copy is required;
-the first build needs Git and HTTPS access. Optional local development overrides are described in the
-[development guide](docs/开发规范.md#共享-rust-依赖).
+The model protocol and execution engine ship in this workspace. The first build downloads ordinary registry dependencies.
+No additional repository or Git credentials are required. See the [development guide](docs/开发规范.md#共享-rust-依赖).
 
 **Terminal workbench** (`exm` with no subcommand): a fullscreen ratatui TUI (message stream / input / status bar) with Chat, Approvals and plan pages — native coding on the terminal. `exm chat` keeps the classic readline panel.
 

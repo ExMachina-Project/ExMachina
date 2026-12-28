@@ -55,8 +55,8 @@ npm install && npm run build:webui
 cargo run --locked -p exm-gateway --release  # http://127.0.0.1:4173
 ```
 
-共享 Rust 库由 Cargo 从公开 [ExM-Core](https://github.com/ExMachina-Project/ExM-Core) 仓库获取固定提交，
-无需准备相邻目录或手动复制源码；首次构建需要 Git/HTTPS 网络访问。本地双仓联调见 [开发规范](docs/开发规范.md#共享-rust-依赖)。
+模型协议和执行引擎随本仓源码提供。首次构建需下载常规依赖，无需额外克隆项目或配置 Git 凭据。
+核心模块的职责与单独测试方法见 [开发规范](docs/开发规范.md#共享-rust-依赖)。
 
 终端对话与编成查看：
 

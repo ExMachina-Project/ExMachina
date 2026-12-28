@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""只读核验项目的共享库 Git 锁定关系，或为显式本地源码生成独立摘要；不联网或构建。"""
+"""只读核验工作区内的模型引擎与锁文件，或为指定的本地源码计算摘要。"""
 
 from __future__ import annotations
 
@@ -7,58 +7,73 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import re
+import stat
 import tomllib
-from urllib.parse import urlsplit
 
 
 MAX_FILES = 1024
 MAX_BYTES = 32 * 1024 * 1024
 
 
+ENGINE = 'exm-agent-core'
+ENGINE_PATH = 'crates/exm-agent-core'
+
+
+def is_link(path: Path) -> bool:
+    # Junctions can point outside the checkout on Windows, including in Python 3.11.
+    return path.is_symlink() or bool(getattr(path.lstat(), 'st_file_attributes', 0)
+                                     & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def read_manifest(path: Path) -> dict:
+    if not path.is_file() or is_link(path) or path.stat().st_size > MAX_BYTES:
+        raise ValueError(f'需要有界且非链接的清单或锁文件：{path.name}')
+    return tomllib.loads(path.read_text(encoding='utf-8'))
+
+
 def inspect_dependency(project: Path) -> dict:
     root = project.expanduser().resolve(strict=True)
-    paths = [root / 'Cargo.toml', root / 'Cargo.lock']
-    for path in paths:
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_BYTES:
-            raise ValueError('项目必须包含有界且非链接的 Cargo.toml / Cargo.lock')
-    manifest, lock = [tomllib.loads(path.read_text(encoding='utf-8')) for path in paths]
-    workspace = manifest.get('workspace', {})
-    dependencies = workspace.get('dependencies', {}) if isinstance(workspace, dict) else None
-    dependency = dependencies.get('exm-agent-core') if isinstance(dependencies, dict) else None
-    if not isinstance(dependency, dict) or 'path' in dependency or 'branch' in dependency or 'tag' in dependency:
-        raise ValueError('公共 exm-agent-core 依赖必须固定 Git 提交，不能依赖本机路径或浮动分支/tag')
-    remote, revision = dependency.get('git'), dependency.get('rev')
-    if not isinstance(remote, str) or not isinstance(revision, str) or not re.fullmatch('[0-9a-f]{40}', revision):
-        raise ValueError('共享库必须声明 HTTPS Git 地址及完整40位小写提交 SHA')
-    url = urlsplit(remote)
-    if (url.scheme != 'https' or not url.hostname or url.username is not None or url.password is not None
-            or url.query or url.fragment or not url.path.endswith('.git')
-            or any(ch.isspace() or ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in remote)):
-        raise ValueError('共享库 Git 地址必须为无内嵌凭据、查询或fragment的 HTTPS 仓库地址')
+    manifest = read_manifest(root / 'Cargo.toml')
+    lock = read_manifest(root / 'Cargo.lock')
+    workspace = manifest.get('workspace')
+    if not isinstance(workspace, dict) or ENGINE_PATH not in workspace.get('members', []):
+        raise ValueError(f'{ENGINE_PATH} 必须是本仓工作区成员')
+    deps = workspace.get('dependencies')
+    if not isinstance(deps, dict) or deps.get(ENGINE) != {'path': ENGINE_PATH}:
+        raise ValueError(f'{ENGINE} 只能使用本仓路径 {ENGINE_PATH}')
     patches = manifest.get('patch', {})
-    if not isinstance(patches, dict):
-        raise ValueError('共享库 patch 声明格式无效')
-    for packages in patches.values():
-        if isinstance(packages, dict) and 'exm-agent-core' in packages:
-            raise ValueError('公共清单不能覆盖共享库；本地联调请使用不提交的 Cargo 配置')
-    packages = lock.get('package', [])
+    if not isinstance(patches, dict) or any(ENGINE in group for group in patches.values() if isinstance(group, dict)):
+        raise ValueError('工作区清单不能覆盖本地模型引擎')
+
+    engine = root / ENGINE_PATH
+    core = root / 'crates/exm-core'
+    for path in (root / 'crates', engine, core):
+        if not path.is_dir() or is_link(path):
+            raise ValueError('核心源码目录缺失或使用了链接')
+    host = read_manifest(core / 'Cargo.toml').get('dependencies', {})
+    if not isinstance(host, dict) or host.get(ENGINE) != {'workspace': True}:
+        raise ValueError('exm-core 必须使用工作区声明的模型引擎')
+    if not (engine / 'src/lib.rs').is_file():
+        raise ValueError('本地模型引擎缺少 src/lib.rs')
+    source = inspect_source(engine)
+    packages = lock.get('package')
     if not isinstance(packages, list) or any(not isinstance(row, dict) for row in packages):
         raise ValueError('Cargo.lock 的 package 列表格式无效')
-    rows = [row for row in packages if row.get('name') == 'exm-agent-core']
-    expected = f'git+{remote}?rev={revision}#{revision}'
-    if (len(rows) != 1 or rows[0].get('source') != expected
-            or not isinstance(rows[0].get('version'), str) or not rows[0]['version']):
-        raise ValueError('Cargo.lock 必须恰好包含一个与清单 Git 地址和提交完全一致的共享库锁项')
-    return {'crate': 'exm-agent-core', 'version': rows[0]['version'], 'sourceKind': 'git', 'git': remote,
-            'revision': revision, 'lockSource': expected, 'downloaded': False, 'compiled': False}
+    rows = [row for row in packages if row.get('name') == ENGINE]
+    if (len(rows) != 1 or rows[0].get('version') != source['version']
+            or 'source' in rows[0] or 'checksum' in rows[0]):
+        raise ValueError('Cargo.lock 必须恰好包含一个与本仓引擎版本一致的本地锁项')
+    return {**source, 'source': ENGINE_PATH, 'sourceKind': 'workspace', 'downloaded': False, 'compiled': False}
 
 
 def inspect_source(source: Path) -> dict:
-    root = source.expanduser().resolve(strict=True)
+    directory = source.expanduser()
+    if is_link(directory):
+        raise ValueError('源码目录不能是符号链接')
+    root = directory.resolve(strict=True)
     manifest = root / 'Cargo.toml'
     src = root / 'src'
-    if manifest.is_symlink() or src.is_symlink() or not manifest.is_file() or not src.is_dir():
+    if not manifest.is_file() or not src.is_dir() or is_link(manifest) or is_link(src):
         raise ValueError('共享源码必须包含真实的 Cargo.toml 文件和 src 目录，不能用符号链接替代')
     paths = [manifest]
     # 先限制遍历条目再排序，不能先把无界目录树装入内存。
@@ -70,7 +85,7 @@ def inspect_source(source: Path) -> dict:
     files: list[Path] = []
     total = 0
     for path in paths:
-        if path.is_symlink():
+        if is_link(path):
             raise ValueError('共享源码包含符号链接，不能隐式复制链接目标')
         if path.is_dir():
             continue
@@ -82,9 +97,10 @@ def inspect_source(source: Path) -> dict:
             raise ValueError('共享源码超过文件数或大小上限，不复制 target/缓存或未知输入')
     if not any(path.suffix == '.rs' for path in files[1:]):
         raise ValueError('共享源码 src 目录缺少 Rust 源文件')
-    package = tomllib.loads(manifest.read_text(encoding='utf-8')).get('package', {})
-    if package.get('name') != 'exm-agent-core' or not isinstance(package.get('version'), str):
-        raise ValueError('共享源码不是声明了版本的 exm-agent-core crate')
+    package = read_manifest(manifest).get('package', {})
+    if (not isinstance(package, dict) or package.get('name') != ENGINE
+            or not isinstance(package.get('version'), str) or not package['version']):
+        raise ValueError('源码必须声明 exm-agent-core 包名与独立版本')
     digest = hashlib.sha256()
     read_bytes = 0
     for path in files:
@@ -105,8 +121,8 @@ def inspect_source(source: Path) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument('--project', type=Path, help='核验项目 Cargo.toml / Cargo.lock 的固定 Git 依赖；不下载源码')
-    mode.add_argument('--source', type=Path, help='可选本地联调源码摘要；不改变正式构建的 Git 依赖，不证明远端版本')
+    mode.add_argument('--project', type=Path, help='核验工作区路径、核心源码和 Cargo.lock')
+    mode.add_argument('--source', type=Path, help='单独计算本地引擎源码摘要，不改变构建输入')
     args = parser.parse_args()
     try:
         result = inspect_dependency(args.project) if args.project is not None else inspect_source(args.source)
