@@ -388,7 +388,7 @@ async fn fork复制附件保留原归属_新入站独立绑定且归档原消息
 }
 
 #[tokio::test]
-async fn 会话删除后重插同ID不能从残留入站历史恢复资产读取() {
+async fn 会话删除后重插同_id不能从残留入站历史恢复资产读取() {
     let f = app_with("sk-test").await;
     let messages = f
         .root

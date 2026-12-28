@@ -31,7 +31,13 @@ function setup(f: ConsoleFixture, supported = true) {
 async function choose(container: Locator, mode: string) {
   const select = container.locator(".model-compaction-editor .ant-select");
   await select.click();
-  await container.page().locator(".ant-select-dropdown:visible").getByText(mode, { exact: true }).click();
+  const listId = await select.getByRole("combobox").getAttribute("aria-controls");
+  assert.ok(listId, "The expanded selector identifies its own option list");
+  const dropdown = container.page().locator(".ant-select-dropdown").filter({
+    has: container.page().locator(`[id="${listId}"]`),
+  });
+  await dropdown.getByText(mode, { exact: true }).click();
+  await dropdown.waitFor({ state: "hidden" });
 }
 async function openWeb(f: ConsoleFixture) {
   await f.page.evaluate(() => { location.hash = "#/models"; });

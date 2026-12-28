@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::execution_actions::{
-    ActionEffect, ActionState, NodeActionBinding, ToolActionRecord, CURRENT_NODE,
+    ActionEffect, ActionGuard, ActionState, NodeActionBinding, ToolActionRecord, CURRENT_NODE,
 };
 use crate::learning_candidates::{
     revalidate_test_evidence, validate_candidate, verify_evidence, CandidateBook, CandidateDraft,

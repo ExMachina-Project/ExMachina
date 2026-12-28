@@ -142,6 +142,10 @@ fn context_for_request(
     })
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "The HTTP boundary preserves the Axum response returned by request validation"
+)]
 async fn command_directory(
     st: &AppState,
     params: &DirectoryParams,

@@ -373,7 +373,7 @@ async fn 同来源重开后metadata变化仍可查询_请求不取得材料读�
 }
 
 #[tokio::test]
-async fn 管理身份项目头与原项目冲突均不交付日志_同ID改绑B不能接管A() {
+async fn 管理身份项目头与原项目冲突均不交付日志_同_id改绑_b不能接管_a() {
     let f = Fixture::new(true, false);
     let a = f.temp.project("project-a");
     let b = f.temp.project("project-b");
@@ -445,7 +445,7 @@ async fn 新版原来源或证据来源创建身份组快照私域归档和根�
 }
 
 #[tokio::test]
-async fn 创建身份组快照分区A到B到A未查询_新版同值会话也不复活旧历史() {
+async fn 创建身份组快照分区_a到_b到_a未查询_新版同值会话也不复活旧历史() {
     for target in ["origin", "evidence"] {
         for field in ["created", "snapshot", "partition"] {
             let f = Fixture::new(true, false);
@@ -539,7 +539,7 @@ async fn 退役来源或缺失完整冻结证明不变空成功_不回写旧证�
 }
 
 #[tokio::test]
-async fn 合法A历史耐久重开_项目A到B到A之间未查询也拒绝恢复旧任务() {
+async fn 合法_a历史耐久重开_项目_a到_b到_a之间未查询也拒绝恢复旧任务() {
     let Fixture {
         temp,
         core,
@@ -610,7 +610,7 @@ async fn 原耐久账本不可核验返回服务错误而非空成功_坏文件�
 }
 
 #[tokio::test]
-async fn 冻结执行与项目身份不能只改成另一组格式有效的ID冒充原owner() {
+async fn 冻结执行与项目身份不能只改成另一组格式有效的_id冒充原owner() {
     for field in ["root", "parent", "project-id"] {
         let Fixture {
             temp,

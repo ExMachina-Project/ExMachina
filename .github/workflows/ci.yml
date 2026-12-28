@@ -164,7 +164,7 @@ jobs:
           python -B scripts/workbench_source.py --project .
       - name: Build disposable browser workbench
         run: >-
-          timeout --kill-after=30s 30m docker build --target workbench
+          timeout --kill-after=30s 50m docker build --target workbench
           --tag exmachina-workbench:acceptance .
       - name: Native browser container acceptance
         run: python scripts/workbench_browser_acceptance.py --image exmachina-workbench:acceptance --timeout-seconds 360

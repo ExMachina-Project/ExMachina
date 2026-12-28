@@ -37,12 +37,12 @@ impl GraphManagementAuthority for LocalScope {
     }
 }
 fn now() -> Result<u64> {
-    Ok(u64::try_from(
+    u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis(),
     )
-    .context("宿主时间无效")?)
+    .context("宿主时间无效")
 }
 fn json<T: serde::Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
@@ -332,8 +332,8 @@ pub fn export(core: &Core, target: &str, file: Option<PathBuf>) -> Result<()> {
             .context("导出不覆盖已有文件；请选择新的备份路径")?;
         file.write_all(&bytes)?;
         file.sync_all()?;
+        #[cfg(unix)]
         if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
-            #[cfg(unix)]
             std::fs::File::open(parent)?.sync_all()?;
         }
         json(&serde_json::json!({"file":path,"bytes":bytes.len()}))

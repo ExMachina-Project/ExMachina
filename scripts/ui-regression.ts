@@ -563,7 +563,10 @@ async function configureBrowsingScopes(f: Awaited<ReturnType<typeof fixture>>): 
     }],
   }));
   await f.page.evaluate(() => { sessionStorage.clear(); history.replaceState(null, "", "#/chat"); });
-  await f.page.reload({ waitUntil: "domcontentloaded" });
+  // Retire the old conversation before replacing it so its pending reads cannot
+  // escape Playwright interception while Chromium reloads the document.
+  await f.page.goto("about:blank", { waitUntil: "load" });
+  await f.page.goto(base, { waitUntil: "domcontentloaded" });
   await f.page.getByRole("button", { name: "打开所选对象会话", exact: true }).click();
   await f.page.locator(".chat-session-binding-name").getByText("Scope A", { exact: true }).waitFor();
 }

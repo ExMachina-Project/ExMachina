@@ -2737,7 +2737,7 @@ mod tests {
         .unwrap();
         assert!(
             matches!(parsed.command, Some(Commands::Memory { action:MemoryAction::Graph { action:MemoryGraphAction::RepairPlan {
-            target, project, request } } }) if target == "single:worker" && project == "/approved-project" && request == PathBuf::from("plan-input.json"))
+            target, project, request } } }) if target == "single:worker" && project == "/approved-project" && request == std::path::Path::new("plan-input.json"))
         );
     }
 

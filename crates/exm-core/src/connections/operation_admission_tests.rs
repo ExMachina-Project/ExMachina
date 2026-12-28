@@ -23,7 +23,7 @@ struct Authority {
 }
 impl Authority {
     fn new(fixture: &mut Fixture) -> Self {
-        let mut config = crate::config::ExmConfig::default(); config.data_dir = fixture.root.clone();
+        let mut config = crate::config::ExmConfig::load_readonly(&fixture.root); config.data_dir = fixture.root.clone();
         config.experiments.connection_fabric.enabled = true;
         let config = Arc::new(RwLock::new(Arc::new(config)));
         let mut adapters = ConnectionAdapterRegistry::default();

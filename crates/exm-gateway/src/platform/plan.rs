@@ -347,45 +347,6 @@ fn learning_candidate_json(candidate: &exm_core::learning_candidates::LearningCa
     projected
 }
 
-#[cfg(test)]
-mod learning_receipt_contract_tests {
-    use super::*;
-
-    #[test]
-    fn rest转正投影保留未知标记且不授予重放权_旧回执错误码同样保守() {
-        let mut receipt = exm_core::learning_candidates::Promotion {
-            ok: false,
-            commit_unconfirmed: true,
-            ref_id: String::new(),
-            version: None,
-            at: "fixture-time".into(),
-            error: Some("需要核验".into()),
-        };
-        for code in [
-            None,
-            Some("memory_commit_unconfirmed"),
-            Some("skill_commit_unconfirmed"),
-            Some("learning_commit_unconfirmed"),
-        ] {
-            if let Some(code) = code {
-                receipt.commit_unconfirmed = false;
-                receipt.error = Some(format!("{code}：需要核验"));
-            }
-            let projected = learning_promotion_json(&receipt);
-            assert_eq!(projected["commitUnconfirmed"], true);
-            assert_eq!(projected["replayAllowed"], false);
-            assert_eq!(projected["ok"], false);
-            assert!(projected["version"].is_null());
-            assert_eq!(projected["refId"], "");
-        }
-        receipt.error = Some("格式校验拒绝".into());
-        assert_eq!(
-            learning_promotion_json(&receipt)["commitUnconfirmed"],
-            false
-        );
-    }
-}
-
 /// 学习候选人工裁决（POST /api/learning/candidates/:id）：
 /// {action: "approve"|"reject", decidedBy, reason}。一次定局（不可重复裁决）。
 pub async fn learning_candidates_decide(
@@ -480,5 +441,44 @@ pub async fn skill_rollback(
         }))
         .into_response(),
         Err(e) => super::skills::skill_error_response(e, StatusCode::BAD_REQUEST),
+    }
+}
+
+#[cfg(test)]
+mod learning_receipt_contract_tests {
+    use super::*;
+
+    #[test]
+    fn rest转正投影保留未知标记且不授予重放权_旧回执错误码同样保守() {
+        let mut receipt = exm_core::learning_candidates::Promotion {
+            ok: false,
+            commit_unconfirmed: true,
+            ref_id: String::new(),
+            version: None,
+            at: "fixture-time".into(),
+            error: Some("需要核验".into()),
+        };
+        for code in [
+            None,
+            Some("memory_commit_unconfirmed"),
+            Some("skill_commit_unconfirmed"),
+            Some("learning_commit_unconfirmed"),
+        ] {
+            if let Some(code) = code {
+                receipt.commit_unconfirmed = false;
+                receipt.error = Some(format!("{code}：需要核验"));
+            }
+            let projected = learning_promotion_json(&receipt);
+            assert_eq!(projected["commitUnconfirmed"], true);
+            assert_eq!(projected["replayAllowed"], false);
+            assert_eq!(projected["ok"], false);
+            assert!(projected["version"].is_null());
+            assert_eq!(projected["refId"], "");
+        }
+        receipt.error = Some("格式校验拒绝".into());
+        assert_eq!(
+            learning_promotion_json(&receipt)["commitUnconfirmed"],
+            false
+        );
     }
 }

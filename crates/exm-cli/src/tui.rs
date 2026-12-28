@@ -1084,7 +1084,9 @@ mod platform_impl {
     }
 
     thread_local! {
+        #[allow(clippy::missing_const_for_thread_local, reason = "Rust 1.92 Windows GNU expands this const initializer through a non-const std TLS wrapper")]
         static READ_FD: std::cell::Cell<i32> = const { std::cell::Cell::new(-1) };
+        #[allow(clippy::missing_const_for_thread_local, reason = "Rust 1.92 Windows GNU expands this const initializer through a non-const std TLS wrapper")]
         static WRITE_FD: std::cell::Cell<i32> = const { std::cell::Cell::new(-1) };
     }
 }

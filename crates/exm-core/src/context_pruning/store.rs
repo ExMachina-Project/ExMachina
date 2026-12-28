@@ -1616,6 +1616,12 @@ impl ProjectionHistory<'_> {
 
 #[cfg(test)]
 impl ProjectionStore {
+    #[cfg(unix)]
+    pub(crate) fn with_pruning_lock_for_test<T>(&self, action: impl FnOnce() -> T) -> T {
+        let _guard = self.coordination.lock();
+        action()
+    }
+
     pub(super) fn with_command_lock_for_test<T>(&self, action: impl FnOnce() -> T) -> T {
         let _guard = self.coordination.lock();
         action()
