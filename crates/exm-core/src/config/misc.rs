@@ -491,7 +491,7 @@ impl Default for McpServeConfig {
 /// - exmachina：另一台机器/进程的 EXMACHINA 网关（REST 调用）
 /// - opencode / codex / claude：本机 CLI 智能体（命令行调用，其子代理即子个体）
 /// - custom：完全自定义命令（提示词作为最后一个参数追加）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkTarget {
     pub id: String,
@@ -501,12 +501,24 @@ pub struct LinkTarget {
     /// exmachina：网关基址（http://host:4173）；custom：完整命令行
     #[serde(default)]
     pub endpoint: String,
-    /// exmachina：对端 authKey
+    /// 远端网关 authKey 或本连结显式配置的 CLI 提供商密钥。管理 API 只返回存在性。
     #[serde(default)]
     pub api_key: String,
     /// CLI 覆盖：完整命令行（提示词追加为末参数）
     #[serde(default)]
     pub command: String,
+    /// CLI 的原生模型、配置档及推理强度。留空沿用命令行智能体自身的设置。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cli_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cli_profile: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cli_effort: String,
+    /// 仅用于启动连结体子进程，不写入 CLI 的用户配置或 ExMachina 模型档案。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cli_provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cli_base_url: String,
     #[serde(default = "link_enabled")]
     pub enabled: bool,
 }
@@ -520,6 +532,11 @@ impl Default for LinkTarget {
             endpoint: String::new(),
             api_key: String::new(),
             command: String::new(),
+            cli_model: String::new(),
+            cli_profile: String::new(),
+            cli_effort: String::new(),
+            cli_provider: String::new(),
+            cli_base_url: String::new(),
             enabled: true,
         }
     }
