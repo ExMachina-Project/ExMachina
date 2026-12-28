@@ -2341,6 +2341,8 @@ mod terminal_gate_tests {
             .unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].status, "done");
+        let profiles = gateway.effective_root().join(".exmachina/browser");
+        assert_eq!(std::fs::read_dir(profiles).unwrap().count(), 0);
         let _ = gateway.close_browser_session(&records[0].child_session_id);
     }
 

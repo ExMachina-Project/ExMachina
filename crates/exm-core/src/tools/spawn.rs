@@ -273,6 +273,12 @@ impl SpawnExecution {
                 ToolResult::err("子任务已被显式取消；未完成动作不得自动重放"),
             ),
         };
+        // Browser resource reclamation follows the executor outcome. Its short
+        // grace period doesn't consume the model/tool deadline.
+        #[cfg(windows)]
+        if result.ok {
+            self.browser.prepare_child_close(&child_session_id).await;
+        }
         if let Err(error) = self.finish(status, &result) {
             return (
                 "failed",
