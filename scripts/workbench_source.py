@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import stat
 import tomllib
@@ -21,8 +22,10 @@ ENGINE_PATH = 'crates/exm-agent-core'
 
 def is_link(path: Path) -> bool:
     # Junctions can point outside the checkout on Windows, including in Python 3.11.
-    return path.is_symlink() or bool(getattr(path.lstat(), 'st_file_attributes', 0)
-                                     & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or (
+        hasattr(info, 'st_file_attributes') and bool(info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    )
 
 
 def read_manifest(path: Path) -> dict:
@@ -36,8 +39,10 @@ def inspect_dependency(project: Path) -> dict:
     manifest = read_manifest(root / 'Cargo.toml')
     lock = read_manifest(root / 'Cargo.lock')
     workspace = manifest.get('workspace')
-    if not isinstance(workspace, dict) or ENGINE_PATH not in workspace.get('members', []):
-        raise ValueError(f'{ENGINE_PATH} 必须是本仓工作区成员')
+    members = workspace.get('members') if isinstance(workspace, dict) else None
+    if (not isinstance(members, list) or not all(isinstance(member, str) for member in members)
+            or members.count(ENGINE_PATH) != 1 or 'crates/exm-core' not in members):
+        raise ValueError(f'{ENGINE_PATH} 与 crates/exm-core 必须是本仓工作区成员')
     deps = workspace.get('dependencies')
     if not isinstance(deps, dict) or deps.get(ENGINE) != {'path': ENGINE_PATH}:
         raise ValueError(f'{ENGINE} 只能使用本仓路径 {ENGINE_PATH}')
@@ -75,13 +80,21 @@ def inspect_source(source: Path) -> dict:
     src = root / 'src'
     if not manifest.is_file() or not src.is_dir() or is_link(manifest) or is_link(src):
         raise ValueError('共享源码必须包含真实的 Cargo.toml 文件和 src 目录，不能用符号链接替代')
+    # 在进入下级目录前拦截目录链接和 Windows junction，按条目限制遍历与排序。
     paths = [manifest]
-    # 先限制遍历条目再排序，不能先把无界目录树装入内存。
-    for index, path in enumerate(src.rglob('*'), start=1):
-        if index > MAX_FILES:
-            raise ValueError('共享源码目录条目超过上限')
-        paths.append(path)
-    paths[1:] = sorted(paths[1:])
+    pending = [src]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if len(paths) > MAX_FILES:
+                    raise ValueError('共享源码目录条目超过上限')
+                path = Path(entry.path)
+                if is_link(path):
+                    raise ValueError('共享源码包含符号链接，不能隐式访问链接目标')
+                paths.append(path)
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(path)
+    paths[1:] = sorted(paths[1:], key=lambda path: path.relative_to(root).as_posix())
     files: list[Path] = []
     total = 0
     for path in paths:
@@ -104,9 +117,12 @@ def inspect_source(source: Path) -> dict:
     digest = hashlib.sha256()
     read_bytes = 0
     for path in files:
-        before = path.stat()
-        raw = path.read_bytes()
-        after = path.stat()
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode) or is_link(path):
+            raise ValueError('共享源码在读取前被替换')
+        with path.open('rb') as handle:
+            raw = handle.read(MAX_BYTES - read_bytes + 1)
+        after = path.lstat()
         if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
             raise ValueError('共享源码在读取期间发生变化，请固定输入后重试')
         read_bytes += len(raw)

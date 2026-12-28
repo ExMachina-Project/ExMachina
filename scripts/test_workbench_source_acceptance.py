@@ -47,6 +47,17 @@ class SharedSourceAcceptanceTests(unittest.TestCase):
         finally:
             link.unlink()
 
+    def test_directory_link_is_rejected_before_reading_its_contents(self):
+        link = self.root / 'src/redirect'
+        link.symlink_to(self.root, target_is_directory=True)
+        try:
+            with mock.patch.object(source.os, 'scandir', wraps=source.os.scandir) as scan:
+                with self.assertRaisesRegex(ValueError, '符号链接'):
+                    source.inspect_source(self.root)
+                scan.assert_called_once_with(self.root / 'src')
+        finally:
+            link.unlink()
+
     def test_wrong_crate_and_empty_source_are_rejected(self):
         (self.root / 'Cargo.toml').write_text('[package]\nname = "other"\nversion = "0.1.0"\n')
         with self.assertRaisesRegex(ValueError, 'exm-agent-core'):
@@ -90,6 +101,16 @@ class SharedSourceAcceptanceTests(unittest.TestCase):
         (root / 'crates/exm-agent-core/src/lib.rs').unlink()
         with self.assertRaisesRegex(ValueError, 'lib.rs'):
             source.inspect_dependency(root)
+
+    def test_workspace_needs_a_real_member_list_with_both_local_crates(self):
+        root, manifest, _ = self.local_project()
+        members = '["crates/exm-agent-core", "crates/exm-core"]'
+        for value in ['"crates/exm-agent-core"', '42', '["crates/exm-agent-core"]',
+                      '["crates/exm-agent-core", "crates/exm-core", 2]',
+                      '["crates/exm-agent-core", "crates/exm-core", "crates/exm-agent-core"]']:
+            (root / 'Cargo.toml').write_text(manifest.replace(members, value))
+            with self.subTest(members=value), self.assertRaisesRegex(ValueError, '工作区成员'):
+                source.inspect_dependency(root)
 
     def test_workspace_rejects_external_remote_missing_and_overridden_dependencies(self):
         root, manifest, _ = self.local_project()
