@@ -181,3 +181,90 @@ fn same_name_entities_with_conflicting_identities_cannot_be_merged() {
         .values()
         .all(|entity| entity.meta.status == GraphStatus::Active && entity.meta.revision == 1));
 }
+
+#[test]
+fn graph_backup_roundtrip_preserves_explicit_conflicts_times_and_record_versions() {
+    let dir = Temp::new();
+    let memory = MemoryStore::open(&dir.0).unwrap();
+    let mut draft = MemoryDraft::new(
+        MemoryKind::Fact,
+        "项目A数据库",
+        "项目A使用数据库B；数据库B部署在设备C。",
+    );
+    draft.scope = "global".into();
+    let entry = memory.remember(&draft).unwrap();
+    let mut source = source(&entry.id, domain());
+    source.entry = entry;
+    let mut first = fact("uses-b", "project-a", "database-b", &source);
+    first.valid_time = Some(GraphValidTime {
+        from_ms: Some(5),
+        until_ms: Some(20),
+    });
+    first.meta.status = GraphStatus::Disputed;
+    let second = fact("uses-c", "project-a", "device-c", &source);
+    let conflict = GraphRelation {
+        meta: meta("database-conflict", domain()),
+        kind: GraphRelationKind::Contradicts,
+        from: GraphNodeRef::Assertion("uses-b".into()),
+        to: GraphNodeRef::Assertion("uses-c".into()),
+        evidence: vec![evidence(&source, &source.entry.body)],
+    };
+    let graph = MemoryGraphStore::open(&dir.0).unwrap();
+    commit(
+        &graph,
+        0,
+        vec![
+            GraphRecord::Source(source.clone()),
+            GraphRecord::Entity(entity("project-a", "项目A", &source)),
+            GraphRecord::Entity(entity("database-b", "数据库B", &source)),
+            GraphRecord::Entity(entity("device-c", "设备C", &source)),
+            GraphRecord::Assertion(first),
+            GraphRecord::Assertion(second),
+            GraphRecord::Relation(conflict),
+        ],
+    )
+    .unwrap();
+    let backup =
+        GraphBackup::from_bytes(&memory.graph_export(&Owner, 20).unwrap().to_bytes().unwrap())
+            .unwrap();
+    let destination = dir.0.join("conflict-restored");
+    let mappings = backup
+        .domains()
+        .into_iter()
+        .map(|domain| GraphDomainMapping {
+            from: domain.clone(),
+            into: domain,
+        })
+        .collect::<Vec<_>>();
+    backup.restore_isolated(&destination, &mappings).unwrap();
+    let restored = MemoryStore::open(&destination).unwrap();
+    let exported = restored.graph_export(&Owner, 21).unwrap();
+    assert_eq!(
+        serde_json::to_value(&backup.records).unwrap(),
+        serde_json::to_value(&exported.records).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&backup.source_history).unwrap(),
+        serde_json::to_value(&exported.source_history).unwrap()
+    );
+    let graph = MemoryGraphStore::open(&destination).unwrap();
+    let state = graph.inner.state.lock();
+    assert_eq!(
+        state.snapshot.relations["database-conflict"].kind,
+        GraphRelationKind::Contradicts
+    );
+    assert_eq!(
+        state.snapshot.assertions["uses-b"].meta.status,
+        GraphStatus::Disputed
+    );
+    assert_eq!(state.snapshot.assertions["uses-b"].meta.revision, 1);
+    assert_eq!(
+        state.snapshot.assertions["uses-b"]
+            .valid_time
+            .as_ref()
+            .unwrap()
+            .until_ms,
+        Some(20)
+    );
+    assert_eq!(state.snapshot.assertions.len(), 2);
+}
