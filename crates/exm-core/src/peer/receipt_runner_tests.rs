@@ -25,6 +25,7 @@ struct Script {
     calls: AtomicUsize,
     summaries: AtomicUsize,
     observed: LocalMutex<Vec<(String, String, String, String)>>,
+    requests: LocalMutex<Vec<(String, ChatRequest)>>,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -45,6 +46,9 @@ impl LlmProvider for Script {
             self.summaries.fetch_add(1, Ordering::SeqCst);
         }
         let member = &run.instances[&context.instance_id];
+        self.requests
+            .lock()
+            .push((member.definition_id.clone(), request.clone()));
         self.observed.lock().push((
             run.id.clone(),
             context.instance_id.clone(),
@@ -105,6 +109,9 @@ struct Rig {
 }
 impl Rig {
     fn new(fault: Fault) -> Self {
+        Self::new_with_pruning(fault, true)
+    }
+    fn new_with_pruning(fault: Fault, pruning: bool) -> Self {
         let root =
             PathBuf::from("/tmp/opencode").join(format!("exm-peer-receipt-runner-{}", new_id()));
         std::fs::create_dir_all(root.join("project")).unwrap();
@@ -123,7 +130,7 @@ impl Rig {
         cfg.llm.base_url.clear();
         cfg.llm_profiles.clear();
         cfg.experiments = Default::default();
-        cfg.experiments.context_pruning = true;
+        cfg.experiments.context_pruning = pruning;
         cfg.max_session_tokens = 1_000_000;
         let core = crate::Core::with_config(cfg.clone()).unwrap();
         let mut routing = ModelRouting::default();
@@ -164,6 +171,7 @@ impl Rig {
             calls: AtomicUsize::new(0),
             summaries: AtomicUsize::new(0),
             observed: Default::default(),
+            requests: Default::default(),
             entered: Default::default(),
             release: Default::default(),
         });
@@ -485,5 +493,70 @@ async fn actual_peer_message_finalization_emits_unconfirmed_usage_not_a_normal_c
                 3
             }
         );
+    }
+}
+
+#[tokio::test]
+async fn actual_member_requests_keep_only_their_prompt_and_current_constraints_without_parent_broadcast(
+) {
+    for pruning in [false, true] {
+        let rig = Rig::new_with_pruning(Fault::None, pruning);
+        for definition in rig.core.registry.agents_in_group(&rig.session.group_id) {
+            let prompt = format!("PRIVATE_PROMPT_{}", definition.identifier);
+            std::fs::write(
+                rig.root
+                    .join("registry/groups")
+                    .join(&rig.session.group_id)
+                    .join(&definition.prompt_file),
+                prompt,
+            )
+            .unwrap();
+        }
+        rig.core
+            .store
+            .add_message(
+                &rig.session.id,
+                MessageRole::Unit,
+                Some("unrelated-parent-member"),
+                vec![Statement::report("PARENT_PRIVATE_HISTORY_CANARY")],
+            )
+            .unwrap();
+        rig.run().await.unwrap();
+        let state = rig.state();
+        let requests = rig.script.requests.lock();
+        assert_eq!(
+            requests.len(),
+            3,
+            "two actual member turns and one reporter, no hidden planner"
+        );
+        assert_eq!(rig.script.summaries.load(Ordering::SeqCst), 1);
+        for (agent, request) in requests.iter() {
+            let text = serde_json::to_string(&request.messages).unwrap();
+            assert!(!text.contains("PARENT_PRIVATE_HISTORY_CANARY"));
+            if request.model == "business" {
+                assert!(text.contains(&format!("PRIVATE_PROMPT_{agent}")));
+                let other = if agent == "fixture-a" {
+                    "fixture-b"
+                } else {
+                    "fixture-a"
+                };
+                assert!(!text.contains(&format!("PRIVATE_PROMPT_{other}")));
+                assert!(text.contains("Only inspect bounded information; never publish or deploy."));
+                assert!(text.contains("trustedUserConstraints"));
+                assert!(request.tools.iter().any(|tool| tool.name == "peer"));
+                assert!(request.tools.iter().all(|tool| !matches!(
+                    tool.name.as_str(),
+                    "spawn" | "agent_manage" | "sessions"
+                )));
+            } else {
+                assert_eq!(request.model, "summary");
+                assert!(!text.contains("PRIVATE_PROMPT_"));
+                assert!(request.tools.is_empty());
+            }
+        }
+        assert_eq!(state.model_calls, 3);
+        assert_eq!(state.known_tokens, 39);
+        assert_eq!(state.reserved_tokens, 0);
+        rig.assert_cleaned(&state);
     }
 }
