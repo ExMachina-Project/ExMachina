@@ -4,7 +4,7 @@ use crate::types::ToolScope;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 
-// 所有非 ignored 用例只构造参数、内存响应和故障 future，不探测路径、不运行进程。
+// 非 ignored 用例只用参数、内存响应、故障 future 和隔离目录，不启动容器。
 // FixtureVerification 只证明本测试的固定输入，不是 production registration evidence。
 struct FixtureVerification { current: AtomicBool }
 
@@ -82,7 +82,7 @@ fn plan() -> LaunchPlan {
         image: binding.config.image.clone(), image_id: Some(format!("sha256:{}", "c".repeat(64))),
         platform: "linux/amd64".into(), user: "1001:1001".into(), memory: 128 * 1024 * 1024, pids: 8,
         tmpfs: "rw,noexec,nosuid,nodev,size=8388608,mode=1777".into(),
-        canonical_source: "/project-fixture".into(), source: "/proc/fixture/fd/3".into(),
+        source: "/project-fixture".into(),
         read_only: false, command: bounded_command(&job.spec),
     }
 }
@@ -157,6 +157,47 @@ fn omitted_false_mount_readonly_still_requires_the_exact_effective_mount_mode() 
     let mut value = inspect_value(&plan, "created");
     value["HostConfig"]["Mounts"][0]["ReadOnly"] = Value::Null;
     assert!(parse_inspect(&serde_json::to_vec(&value).unwrap(), &plan, None).is_err());
+}
+
+#[test]
+fn mount_plan_uses_only_the_approved_canonical_source() {
+    let plan = plan();
+    let args = plan.create_args();
+    assert!(args.iter().any(|arg| arg.contains("src=/project-fixture,")));
+    assert!(!args.iter().any(|arg| arg.contains("/proc/")));
+    for section in ["HostConfig", "Mounts"] {
+        let mut value = inspect_value(&plan, "created");
+        if section == "HostConfig" {
+            value["HostConfig"]["Mounts"][0]["Source"] = json!("/proc/fixture/fd/3");
+        } else {
+            value["Mounts"][0]["Source"] = json!("/proc/fixture/fd/3");
+        }
+        assert!(parse_inspect(&serde_json::to_vec(&value).unwrap(), &plan, None).is_err());
+    }
+}
+
+#[tokio::test]
+async fn canonical_mount_source_keeps_held_identity_and_rejects_replaced_paths() {
+    let root = PathBuf::from("/tmp/opencode").join(format!("container-mount-source-{}", new_id()));
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let root = root.canonicalize().unwrap();
+    let project = project.canonicalize().unwrap();
+    let file = File::open(&project).unwrap();
+    let stamp = FileStamp::of(&file.metadata().unwrap());
+    let pin = WorkspacePin { path: project.clone(), project: project.clone(),
+        directory: PinnedDirectory::Held(file), stamp, read_only: false };
+    pin.check().await.unwrap();
+    assert_eq!(pin.mount_source(), project.to_str().unwrap());
+    assert!(pin.held_path().starts_with("/proc/"));
+    std::fs::rename(&project, root.join("held-original")).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    assert!(pin.check().await.is_err(), "持有旧目录不能为替换后的同名路径补签");
+    std::fs::remove_dir(&project).unwrap();
+    std::os::unix::fs::symlink(root.join("held-original"), &project).unwrap();
+    assert!(pin.check().await.is_err(), "符号链接不能代替批准的规范挂载来源");
+    drop(pin);
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 struct ScriptedRuntime {
@@ -240,7 +281,7 @@ fn config_requires_pinned_image_executable_identity_and_finite_bounds() {
             "zero-pids" => config.max_processes = 0,
             "zero-time" => config.max_timeout_ms = 0,
             "large-tmpfs" => config.tmpfs_mb = 65,
-            "large-control" => config.control_timeout_ms = 751,
+            "large-control" => config.control_timeout_ms = CLI_TIMEOUT_MAX_MS + 1,
             _ => config.daemon_socket = "tcp://127.0.0.1:2375".into(),
         }
         assert!(ContainerBackendLauncher::unverified_descriptor(&config).is_err(), "{fault}");
@@ -823,7 +864,7 @@ async fn approved_fixture(command: Vec<String>, artifacts: Vec<String>) -> Appro
     config.client_config_dir = client;
     config.host_nonce = format!("fixture-host-{}", new_id());
     config.platform = match std::env::consts::ARCH { "aarch64" => "linux/arm64", _ => "linux/amd64" }.into();
-    config.control_timeout_ms = 750;
+    config.control_timeout_ms = CLI_TIMEOUT_MAX_MS;
     config.max_timeout_ms = 60_000;
     let verification = Arc::new(FixtureVerification { current: AtomicBool::new(true) });
     let launcher = ContainerBackendLauncher::verified(config, verification).await.unwrap();

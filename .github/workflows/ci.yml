@@ -67,6 +67,10 @@ jobs:
           env "PATH=$PATH" "HOME=$HOME" cargo nextest run -p exm-core --locked
           --test-threads=1 --retries=0 --no-fail-fast --no-tests=fail
           -E 'test(=browser::tests::浏览器启动_执行身份与环境清理生效) | test(=网关浏览器_实际断连后拒绝迟到动作并要求观察) | test(=网关浏览器_联网文件边界不可信包装与计划审批)'
+      # sudo Cargo 可生成 root 持有的共享缓存，后续普通用户门禁仍需可写。
+      - name: Restore runner ownership after privileged fixtures
+        if: ${{ !cancelled() }}
+        run: sudo chown -hR "$(id -u):$(id -g)" target
       # 显式准备固定的无账号镜像，只在一次性CI宿主运行4项ignored容器夹具。
       # 该digest取自既有工作台CI使用的Debian基座，不签发生产后端验证lease。
       - name: Fixed container backend acceptance

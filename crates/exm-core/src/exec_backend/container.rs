@@ -10,7 +10,8 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 const CLI_OUTPUT_LIMIT: usize = 65_536;
-const CLI_TIMEOUT_MAX_MS: u64 = 750;
+// 冷启动 OCI runtime 的实际控制可能超过 750ms，仍限定单次最多 2s。
+const CLI_TIMEOUT_MAX_MS: u64 = 2_000;
 #[cfg(target_os = "linux")]
 const ARTIFACT_FILE_LIMIT: u64 = 8 * 1024 * 1024;
 #[cfg(target_os = "linux")]
@@ -68,7 +69,7 @@ impl ContainerRuntimeBinding {
 /// 宿主独立登记 lease 的桥接点。实现者必须核验完整 descriptor、当前宿主
 /// nonce/epoch、固定可执行文件摘要、daemon 本机身份和已批准镜像隔离证据。
 /// 镜像证据还必须覆盖固定 `/usr/bin/timeout` PID 1、seccomp/cgroup 强制语义，
-/// 以及批准工作区不含其他会话凭据、没有外部并发写入者的原宿主隔离边界。
+/// 以及批准工作区及父路径不含其他会话凭据、没有外部替换或并发写入者的宿主隔离边界。
 /// 这是无 I/O、有界的当前登记检查；外部隔离验收应在签发 lease 前完成。
 /// 适配器/容器/模型的自报 Ready、loopback 或 Docker 存在均不能替代该证明。
 pub trait ContainerBackendVerification: Send + Sync {
@@ -534,12 +535,16 @@ mod linux {
     }
 
     impl WorkspacePin {
-        fn source(&self) -> String {
+        fn held_path(&self) -> String {
             match &self.directory {
                 PinnedDirectory::Held(file) => proc_path(file),
                 #[cfg(test)]
                 PinnedDirectory::Fixture => "/proc/fixture/fd/3".into(),
             }
+        }
+
+        fn mount_source(&self) -> String {
+            self.path.to_string_lossy().into_owned()
         }
 
         async fn check(&self) -> Result<(), String> {
@@ -621,7 +626,7 @@ mod linux {
     }
 
     async fn scan_workspace(workspace: &WorkspacePin) -> Result<(), String> {
-        let mut pending = vec![workspace.source()];
+        let mut pending = vec![workspace.held_path()];
         let mut visited = 0usize;
         while let Some(path) = pending.pop() {
             let mut entries = tokio::fs::read_dir(path)
@@ -853,7 +858,6 @@ mod linux {
         memory: u64,
         pids: u32,
         tmpfs: String,
-        canonical_source: String,
         source: String,
         read_only: bool,
         command: Vec<String>,
@@ -1145,7 +1149,7 @@ mod linux {
             == 1
             && data.mounts.iter().all(|mount| match mount.kind.as_str() {
                 "bind" => {
-                    (mount.source == plan.source || mount.source == plan.canonical_source)
+                    mount.source == plan.source
                         && mount.destination == WORKSPACE_TARGET
                         && mount.rw != plan.read_only
                         && mount.propagation == "rprivate"
@@ -1155,7 +1159,7 @@ mod linux {
             })
             && data.mounts.len() <= 2;
         let configured_mount_ok = matches!(host.mounts.as_slice(), [mount] if mount.kind == "bind"
-            && (mount.source == plan.source || mount.source == plan.canonical_source)
+            && mount.source == plan.source
             && mount.target == WORKSPACE_TARGET && mount.read_only == plan.read_only
             && mount.bind_options.propagation == "rprivate" && mount.bind_options.non_recursive);
         if !lowercase_digest(&data.id)
@@ -2197,6 +2201,7 @@ mod linux {
             if parse_id(&start.stdout)? != id {
                 return Err("start 回执不是原完整容器 ID".into());
             }
+            record.workspace.check().await?;
             // CLI 的 start 文本只是已提交；真实退出码始终由后续完整 inspect 判断。
             guard.complete = true;
             Ok(())
@@ -2431,8 +2436,10 @@ mod linux {
                     "rw,noexec,nosuid,nodev,size={},mode=1777",
                     config.tmpfs_mb * 1024 * 1024
                 ),
-                canonical_source: workspace.path.to_string_lossy().into_owned(),
-                source: workspace.source(),
+                // Docker/runc 的 bind source 使用批准的规范路径。
+                // holder fd 继续用于本地字节读取和前后目录身份核验，
+                // 宿主 lease 同时保证没有外部路径替换或并发写入者。
+                source: workspace.mount_source(),
                 read_only: workspace.read_only,
                 command: bounded_command(&job.spec),
             };
