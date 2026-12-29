@@ -62,6 +62,7 @@ pub struct Store {
     /// 追加与来源回填/归档共用，避免重写覆盖并发用户输入。
     message_lock: std::sync::Arc<Mutex<()>>,
     flow_locks: channel_flow::FlowLocks,
+    chat_flows: crate::chat_flow::ChatFlowStore,
     service_owners:
         Mutex<std::collections::BTreeMap<ServiceOwner, std::sync::Weak<ServiceOwnerLease>>>,
 }
@@ -219,9 +220,11 @@ impl Store {
         let db = FsDb::open(root)?;
         let flow_locks = channel_flow::coordination(db.root())?;
         let history_locks = turn_history::history_locks(db.root())?;
+        let chat_flows = crate::chat_flow::ChatFlowStore::open(db.root())?;
         Ok(Store {
             db,
             flow_locks,
+            chat_flows,
             ledger_lock: history_locks.ledger.clone(),
             action_lock: Mutex::new(()),
             message_lock: history_locks.messages.clone(),
@@ -232,6 +235,10 @@ impl Store {
 
     pub fn root(&self) -> String {
         self.db.root().display().to_string()
+    }
+
+    pub fn chat_flows(&self) -> &crate::chat_flow::ChatFlowStore {
+        &self.chat_flows
     }
 
     pub(crate) fn require_active_media_source(&self, session: &str) -> Result<()> {

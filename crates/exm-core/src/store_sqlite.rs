@@ -116,6 +116,7 @@ pub struct SqliteStore {
     root: PathBuf,
     outbox_lock: Mutex<()>,
     flow_locks: crate::store::channel_flow::FlowLocks,
+    chat_flows: crate::chat_flow::ChatFlowStore,
 }
 
 #[cfg(test)]
@@ -189,12 +190,14 @@ impl SqliteStore {
         schema.commit()?;
 
         let flow_locks = crate::store::channel_flow::coordination(&root)?;
+        let chat_flows = crate::chat_flow::ChatFlowStore::open(&root)?;
         let store = SqliteStore {
             conn: Mutex::new(conn),
             fsdb: FsDb::open(&root)?,
             root: root.clone(),
             outbox_lock: Mutex::new(()),
             flow_locks,
+            chat_flows,
         };
 
         let n = store.migrate_from_fsdb()?;
@@ -206,6 +209,10 @@ impl SqliteStore {
 
     pub fn root(&self) -> String {
         self.root.display().to_string()
+    }
+
+    pub fn chat_flows(&self) -> &crate::chat_flow::ChatFlowStore {
+        &self.chat_flows
     }
 
     // ------------------------------------------------- 自动迁移(FSDB → SQLite)

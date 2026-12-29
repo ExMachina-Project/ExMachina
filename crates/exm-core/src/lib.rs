@@ -12,6 +12,7 @@ pub mod browser;
 pub mod budget;
 pub mod bus;
 pub mod capabilities;
+pub mod chat_flow;
 pub mod collaboration;
 pub mod command;
 mod command_extensions;
