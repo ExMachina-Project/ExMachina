@@ -2268,3 +2268,6 @@ fn 隔离副本拒绝链接集合且私有checkpoint不能被另一个范围覆�
         .unwrap_err()
         .is::<GraphAccessDenied>());
 }
+
+#[path = "lifecycle_recall_tests.rs"]
+mod lifecycle_recall_tests;
