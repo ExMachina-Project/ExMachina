@@ -388,6 +388,15 @@ async fn 任务队列_用户停止后队列保留不自动执行不误标恢复(
         "chat 应完成（停止=Ok 收束）: {handle_result:?}"
     );
 
+    let events = core.store.list_events(sid).unwrap();
+    assert!(events
+        .iter()
+        .all(|event| event["payload"]["type"] != "run.error"));
+    assert!(events
+        .iter()
+        .filter(|event| event["payload"]["type"] == "run.finished")
+        .any(|event| event["payload"]["payload"]["stopped"] == true));
+
     // 停止收束后队列保留 queued：不自动出队、不误标 pending_recovery
     let items = exm_core::task_queue::list(sid);
     assert_eq!(items.len(), 1, "{items:?}");

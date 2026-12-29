@@ -556,6 +556,10 @@ pub(crate) struct ModelRequestFence {
     cancellation: Option<watch::Receiver<bool>>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("原模型请求所属轮次已被用户停止")]
+pub(crate) struct ModelRequestCancelled;
+
 impl ModelRequestFence {
     pub(crate) fn capture(session: &str) -> Self {
         let map = states().lock();
@@ -567,15 +571,30 @@ impl ModelRequestFence {
         }
     }
 
+    pub(crate) fn is_current_cancelled(&self) -> bool {
+        let map = states().lock();
+        let state = map.get(&self.session);
+        self.cancellation
+            .as_ref()
+            .is_some_and(|receiver| *receiver.borrow())
+            && state.is_some()
+            && state.and_then(|state| state.execution_id.as_ref()) == self.execution.as_ref()
+    }
+
     pub(crate) fn check(&self) -> anyhow::Result<()> {
         let map = states().lock();
         let state = map.get(&self.session);
+        let current = state.is_some() == self.cancellation.is_some()
+            && state.and_then(|state| state.execution_id.as_ref()) == self.execution.as_ref();
+        let cancelled = self
+            .cancellation
+            .as_ref()
+            .is_some_and(|receiver| *receiver.borrow());
+        if current && cancelled {
+            return Err(ModelRequestCancelled.into());
+        }
         anyhow::ensure!(
-            self.cancellation
-                .as_ref()
-                .is_none_or(|receiver| !*receiver.borrow())
-                && state.is_some() == self.cancellation.is_some()
-                && state.and_then(|state| state.execution_id.as_ref()) == self.execution.as_ref(),
+            current && !cancelled,
             "原模型请求轮次已停止、结束或替换；不交付迟到结果，不重放或改绑新轮次"
         );
         Ok(())
@@ -824,11 +843,13 @@ mod serde_contract_tests {
         let original = ModelRequestFence::capture(&session);
         assert!(original.check().is_ok());
         assert!(request_cancel(&session));
-        assert!(original.check().is_err());
+        assert!(original.check().unwrap_err().is::<ModelRequestCancelled>());
+        assert!(original.is_current_cancelled());
         end(&session);
         begin(&session);
         assert!(!is_cancelled(&session));
-        assert!(original.check().is_err());
+        assert!(!original.is_current_cancelled());
+        assert!(!original.check().unwrap_err().is::<ModelRequestCancelled>());
         let next = ModelRequestFence::capture(&session);
         assert!(next.check().is_ok());
         end(&session);

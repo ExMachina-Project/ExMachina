@@ -663,7 +663,17 @@ impl Orchestrator {
         scope: ToolScope,
         input_id: &str,
     ) -> anyhow::Result<CompletionReason> {
-        Box::pin(self.run_round(session_id, goal, scope, input_id)).await
+        let fence = crate::round_trace::ModelRequestFence::capture(session_id);
+        match Box::pin(self.run_round(session_id, goal, scope, input_id)).await {
+            Err(error)
+                if error.is::<crate::round_trace::ModelRequestCancelled>()
+                    && !error.is::<crate::tools::ModelUsageCommitUnconfirmed>()
+                    && fence.is_current_cancelled() =>
+            {
+                self.finish_stopped_round(session_id, crate::round_trace::tool_count(session_id))
+            }
+            result => result,
+        }
     }
 
     /// 对话与已接纳的队列项共用同一收束边界。这里不递归消费队列。

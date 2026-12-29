@@ -442,7 +442,7 @@ impl Orchestrator {
                 tokio::select! {
                     biased;
                     response = crate::provider::chat_single_attempt_checked(provider.as_ref(), request, deadline, 1024 * 1024, validate) => response?,
-                    _ = crate::round_trace::wait_for_cancel(request_fence.cancellation()) => anyhow::bail!("原规划请求已停止"),
+                    _ = crate::round_trace::wait_for_cancel(request_fence.cancellation()) => return Err(crate::round_trace::ModelRequestCancelled.into()),
                 }
             };
             let model_reference = if profile.is_empty() {
@@ -537,7 +537,7 @@ impl Orchestrator {
             loop {
                 let delta = tokio::select! {
                     biased;
-                    _ = crate::round_trace::wait_for_cancel(request_fence.cancellation()) => anyhow::bail!("原规划流请求已停止"),
+                    _ = crate::round_trace::wait_for_cancel(request_fence.cancellation()) => return Err(crate::round_trace::ModelRequestCancelled.into()),
                     delta = tokio::time::timeout_at((tokio::time::Instant::now() + idle).min(deadline), rx.recv()) => delta,
                 };
                 match delta {
@@ -601,7 +601,7 @@ impl Orchestrator {
             let completion = tokio::select! {
                 biased;
                 completion = &mut handle => Ok(completion),
-                _ = crate::round_trace::wait_for_cancel(request_fence.cancellation()) => Err(anyhow::anyhow!("原规划流收束等待已停止")),
+                _ = crate::round_trace::wait_for_cancel(request_fence.cancellation()) => Err(crate::round_trace::ModelRequestCancelled.into()),
                 _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("原规划流收束等待已过截止")),
             };
             let completion = match completion {
@@ -618,7 +618,7 @@ impl Orchestrator {
                         let fallback = tokio::select! {
                             biased;
                             response = crate::provider::chat_single_attempt_checked(provider.as_ref(), req, deadline, 1024 * 1024, validate) => response?,
-                            _ = crate::round_trace::wait_for_cancel(request_fence.cancellation()) => anyhow::bail!("原规划兼容请求已停止"),
+                            _ = crate::round_trace::wait_for_cancel(request_fence.cancellation()) => return Err(crate::round_trace::ModelRequestCancelled.into()),
                         };
                         self.tools.record_model_response_usage(
                             session_id,
