@@ -379,12 +379,19 @@ impl PartialContextPruningLimits {
 #[derive(Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PartialInstructionMemoryLimits {
+    #[serde(default, deserialize_with = "provided_value")]
     max_entries: Option<usize>,
+    #[serde(default, deserialize_with = "provided_value")]
     max_entry_chars: Option<usize>,
+    #[serde(default, deserialize_with = "provided_value")]
     max_total_chars: Option<usize>,
+    #[serde(default, deserialize_with = "provided_value")]
     max_input_chars: Option<usize>,
+    #[serde(default, deserialize_with = "provided_value")]
     max_calls: Option<u32>,
+    #[serde(default, deserialize_with = "provided_value")]
     timeout_ms: Option<u64>,
+    #[serde(default, deserialize_with = "provided_value")]
     max_output_tokens: Option<u32>,
 }
 impl PartialInstructionMemoryLimits {
@@ -410,7 +417,9 @@ impl PartialInstructionMemoryLimits {
 pub(crate) struct PartialExperiments {
     context_pruning: Option<bool>,
     context_pruning_limits: Option<PartialContextPruningLimits>,
+    #[serde(default, deserialize_with = "provided_value")]
     instruction_memory: Option<bool>,
+    #[serde(default, deserialize_with = "provided_instruction_limits")]
     instruction_memory_limits: Option<PartialInstructionMemoryLimits>,
     #[serde(default, deserialize_with = "provided_connection_fabric_patch")]
     connection_fabric: Option<serde_json::Value>,
@@ -432,6 +441,26 @@ pub(crate) struct PartialExperiments {
     meta_agent: Option<bool>,
     #[serde(default)]
     auto_memory_digest: Option<bool>,
+}
+
+fn provided_value<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+fn provided_instruction_limits<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PartialInstructionMemoryLimits>, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    if !raw.get().starts_with('{') {
+        return Err(serde::de::Error::custom(
+            "instructionMemoryLimits 必须为对象",
+        ));
+    }
+    serde_json::from_str(raw.get())
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 // 结构化实验配置区分省略与显式null；null不是“保持当前值”。
@@ -970,8 +999,9 @@ async fn put_config_from_snapshot(
         },
         experiments: {
             let e = body.experiments.clone().unwrap_or_default();
-            exm_core::config::ExperimentsConfig {
-                connection_fabric: match e.connection_fabric {
+            let mut experiments = current.experiments.clone();
+            experiments.connection_fabric =
+                match e.connection_fabric {
                     Some(patch) => match current.experiments.connection_fabric.patched(&patch) {
                         Ok(config) => config,
                         Err(_) => return (
@@ -983,38 +1013,48 @@ async fn put_config_from_snapshot(
                             .into_response(),
                     },
                     None => current.experiments.connection_fabric.clone(),
-                },
-                dynamic_compaction: e
-                    .dynamic_compaction
-                    .unwrap_or(current.experiments.dynamic_compaction),
-                context_pruning: e.context_pruning.unwrap_or(current.experiments.context_pruning),
-                context_pruning_limits: e.context_pruning_limits.unwrap_or_default().merge(&current.experiments.context_pruning_limits),
-                instruction_memory: e.instruction_memory.unwrap_or(current.experiments.instruction_memory),
-                instruction_memory_limits: e.instruction_memory_limits.unwrap_or_default().merge(&current.experiments.instruction_memory_limits),
-                group_shared_context: e
-                    .group_shared_context
-                    .unwrap_or(current.experiments.group_shared_context),
-                llm_driven_memory: e
-                    .llm_driven_memory
-                    .unwrap_or(current.experiments.llm_driven_memory),
-                sliding_context_window: e
-                    .sliding_context_window
-                    .unwrap_or(current.experiments.sliding_context_window),
-                super_agent: e.super_agent.unwrap_or(current.experiments.super_agent),
-                auto_agent: e.auto_agent.unwrap_or(current.experiments.auto_agent),
-                meta_agent: e.meta_agent.unwrap_or(current.experiments.meta_agent),
-                auto_memory_digest: e
-                    .auto_memory_digest
-                    .unwrap_or(current.experiments.auto_memory_digest),
-                device_connectivity: match e.device_connectivity {
+                };
+            experiments.dynamic_compaction = e
+                .dynamic_compaction
+                .unwrap_or(current.experiments.dynamic_compaction);
+            experiments.context_pruning = e
+                .context_pruning
+                .unwrap_or(current.experiments.context_pruning);
+            experiments.context_pruning_limits = e
+                .context_pruning_limits
+                .unwrap_or_default()
+                .merge(&current.experiments.context_pruning_limits);
+            experiments.instruction_memory = e
+                .instruction_memory
+                .unwrap_or(current.experiments.instruction_memory);
+            experiments.instruction_memory_limits = e
+                .instruction_memory_limits
+                .unwrap_or_default()
+                .merge(&current.experiments.instruction_memory_limits);
+            experiments.group_shared_context = e
+                .group_shared_context
+                .unwrap_or(current.experiments.group_shared_context);
+            experiments.llm_driven_memory = e
+                .llm_driven_memory
+                .unwrap_or(current.experiments.llm_driven_memory);
+            experiments.sliding_context_window = e
+                .sliding_context_window
+                .unwrap_or(current.experiments.sliding_context_window);
+            experiments.super_agent = e.super_agent.unwrap_or(current.experiments.super_agent);
+            experiments.auto_agent = e.auto_agent.unwrap_or(current.experiments.auto_agent);
+            experiments.meta_agent = e.meta_agent.unwrap_or(current.experiments.meta_agent);
+            experiments.auto_memory_digest = e
+                .auto_memory_digest
+                .unwrap_or(current.experiments.auto_memory_digest);
+            experiments.device_connectivity = match e.device_connectivity {
                     Some(patch) => match current.experiments.device_connectivity.patched(&patch) {
                         Ok(config) => config,
                         Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({"code":"device_config_invalid",
                             "error":"deviceConnectivity 配置字段、类型或资源上限无效；原配置未修改"}))).into_response(),
                     },
                     None => current.experiments.device_connectivity.clone(),
-                },
-            }
+                };
+            experiments
         },
         // 五组补链（此前 put 不接收：设置页保存被静默丢弃）
         identity: {

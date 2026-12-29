@@ -29,7 +29,13 @@ impl Fixture {
         config.memory_enabled = false;
         config.use_mock = true;
         config.security.auth_key = "synthetic-compaction-key".into();
-        config.llm = LlmConfig::default();
+        config.llm = LlmConfig {
+            base_url: "http://fixture.invalid".into(),
+            api_key: "synthetic-main-key".into(),
+            api_keys: vec!["synthetic-pool-key".into()],
+            model: "team/chat".into(),
+            ..LlmConfig::default()
+        };
         config.active_profile = "active".into();
         config.llm_profiles = vec![LlmProfile {
             id: "active".into(),
@@ -533,4 +539,94 @@ fn context_policy_save_and_startup_reject_conflicts_before_writing_state() {
         assert!(!f.root.join("unopened-data").exists());
         assert!(!f.root.join("unopened-entities").exists());
     }
+}
+
+#[tokio::test]
+async fn instruction_policy_limits_reject_invalid_whole_patches_while_disabled() {
+    let f = Fixture::new();
+    let original = f.core.config();
+    let before = f.config_bytes();
+    let mut invalid = Vec::new();
+    for (key, minimum, maximum) in [
+        ("maxEntries", 1u64, 64u64),
+        ("maxEntryChars", 1, 1000),
+        ("maxTotalChars", 1, 8000),
+        ("maxInputChars", 256, 16384),
+        ("maxCalls", 1, 2),
+        ("timeoutMs", 1, 10000),
+        ("maxOutputTokens", 64, 2048),
+    ] {
+        for value in [
+            json!(minimum - 1),
+            json!(maximum + 1),
+            Value::Null,
+            json!("1"),
+        ] {
+            let mut limits = json!({});
+            limits[key] = value;
+            invalid.push(json!({"instructionMemoryLimits":limits}));
+        }
+    }
+    invalid.extend([
+        json!({"instructionMemoryLimits":null}),
+        json!({"instructionMemoryLimits":[]}),
+        json!({"instructionMemoryLimits":{"extra":1}}),
+        json!({"instructionMemoryLimits":{"maxEntryChars":2,"maxTotalChars":1}}),
+        json!({"instructionMemory":null}),
+        json!({"instructionMemory":"false"}),
+    ]);
+    for experiments in invalid {
+        let (status, body) = f
+            .request(
+                Method::PUT,
+                "/api/config",
+                json!({
+                    "experiments":experiments, "maxConcurrency":19,
+                    "llm":{"model":"rejected-model","apiKey":"rejected-synthetic-key"}
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{experiments} {body}");
+        assert!(Arc::ptr_eq(&original, &f.core.config()));
+        assert_eq!(f.config_bytes(), before);
+    }
+}
+
+#[tokio::test]
+async fn instruction_policy_partial_updates_keep_defaults_and_unrelated_settings() {
+    let f = Fixture::new();
+    let original = f.core.config();
+    let (status, body) = f
+        .request(
+            Method::PUT,
+            "/api/config",
+            json!({
+                "experiments":{"instructionMemoryLimits":{"maxCalls":1},"dynamicCompaction":true}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, current) = f.request(Method::GET, "/api/config", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut expected = original.experiments.instruction_memory_limits.clone();
+    expected.max_calls = 1;
+    assert_eq!(current["experiments"]["instructionMemory"], false);
+    assert_eq!(
+        current["experiments"]["instructionMemoryLimits"],
+        serde_json::to_value(&expected).unwrap()
+    );
+    assert_eq!(current["experiments"]["dynamicCompaction"], true);
+    assert_eq!(
+        f.core.config().llm_profiles[0].api_key,
+        original.llm_profiles[0].api_key
+    );
+    assert_eq!(f.core.config().active_profile, original.active_profile);
+    assert_eq!(f.core.config().llm.model, original.llm.model);
+    let reopened = ExmConfig::load_readonly(&f.root);
+    assert!(!reopened.experiments.instruction_memory);
+    assert!(reopened.experiments.dynamic_compaction);
+    assert_eq!(
+        serde_json::to_value(reopened.experiments.instruction_memory_limits).unwrap(),
+        serde_json::to_value(expected).unwrap()
+    );
 }

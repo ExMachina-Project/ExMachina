@@ -1,4 +1,4 @@
-//! 尚未运行的最终发送边界夹具。只用内存脚本provider，不是最终真实模型验收。
+//! 隔离请求夹具，只用脚本 provider。各项执行与验收范围见对应任务记录。
 use super::*;
 use crate::{
     command::{CommandActor, CommandActorKind, CommandEntry},
@@ -77,8 +77,8 @@ struct Rig {
 }
 impl Rig {
     fn new(enabled: bool, reply: Reply, summary_mode: AssignmentMode) -> Self {
-        let root = PathBuf::from("/tmp/opencode")
-            .join(format!("instruction-wire-{}", crate::types::new_id()));
+        let root =
+            std::env::temp_dir().join(format!("instruction-wire-{}", crate::types::new_id()));
         std::fs::create_dir_all(root.join("project")).unwrap();
         let mut cfg = ExmConfig::load_readonly(&root);
         cfg.use_mock = true;
@@ -222,6 +222,20 @@ impl Rig {
         }
     }
     fn input(&self, text: &str) {
+        // Match the production entry's default-off path without constructing
+        // an enabled experiment's durable source permit.
+        if !self.core.config().experiments.instruction_memory {
+            self.core
+                .store
+                .add_message(
+                    &self.session.id,
+                    MessageRole::User,
+                    None,
+                    vec![Statement::new(SpeechTag::要求, text)],
+                )
+                .unwrap();
+            return;
+        }
         authority::with_sync_authority(&self.core.store, &self.context(), text, || {
             self.core.store.add_message(
                 &self.session.id,
@@ -377,14 +391,54 @@ async fn invalid_or_unknown_maintenance_keeps_raw_input_and_never_reextracts_it(
 }
 
 #[tokio::test]
-async fn disabled_is_zero_maintenance_and_auto_summary_never_selects_an_unfixed_provider() {
+async fn disabled_is_zero_maintenance_and_does_not_create_instruction_state() {
     let disabled = Rig::new(false, Reply::Valid, AssignmentMode::Fixed);
     disabled.input("Never deploy.");
-    disabled
-        .send(&[ChatMessage::user("Continue.")])
-        .await
-        .unwrap();
-    assert_eq!(disabled.capture.requests.lock().len(), 1);
+    let messages = [
+        ChatMessage::system("Host policy remains intact."),
+        ChatMessage::user("Continue."),
+    ];
+    for _ in 0..3 {
+        disabled.send(&messages).await.unwrap();
+    }
+    let requests = disabled.capture.requests.lock();
+    assert_eq!(requests.len(), 3);
+    let expected = serde_json::to_value(&messages).unwrap();
+    for request in requests.iter() {
+        assert_eq!(request.model, "business-model");
+        assert_eq!(serde_json::to_value(&request.messages).unwrap(), expected);
+    }
+    assert_eq!(
+        disabled
+            .core
+            .store
+            .usage_total_checked(&disabled.session.id)
+            .unwrap(),
+        (12, 6, 3)
+    );
+    for collection in [
+        "instruction_memory_policy",
+        "instruction_memories",
+        "instruction_admissions",
+        "instruction_attempts",
+        "instruction_checkpoints",
+        "context_governance_roots",
+    ] {
+        assert!(!PathBuf::from(disabled.core.store.root())
+            .join(collection)
+            .exists());
+    }
+    assert!(!disabled
+        .core
+        .store
+        .list_events(&disabled.session.id)
+        .unwrap()
+        .iter()
+        .any(|event| event.to_string().contains("instructions.")));
+}
+
+#[tokio::test]
+async fn auto_summary_never_selects_an_unfixed_provider() {
     let automatic = Rig::new(true, Reply::Valid, AssignmentMode::Auto);
     automatic.input("Never deploy.");
     automatic

@@ -38,6 +38,8 @@ pub use security::*;
 mod tests;
 
 #[cfg(test)]
+mod context_policy_tests;
+#[cfg(test)]
 mod profile_revision_tests;
 
 fn default_true() -> bool {
@@ -235,7 +237,7 @@ struct ConfigFile {
     notify: Option<NotifyConfig>,
     #[serde(default)]
     nexus: Option<NexusConfig>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "misc::deserialize_stored_experiments")]
     experiments: Option<ExperimentsConfig>,
     compaction: Option<CompactionConfig>,
     #[serde(default)]
@@ -1037,11 +1039,10 @@ fn migrate_file(mut file: ConfigFile, path: &Path) -> ConfigFile {
     }
     // Retain invalid new configuration for an explicit startup error; never
     // serialize the loader's safe placeholders back over a user's input.
-    if file
-        .experiments
-        .as_ref()
-        .is_some_and(|experiments| experiments.connection_fabric.validate().is_err())
-    {
+    if file.experiments.as_ref().is_some_and(|experiments| {
+        experiments.validate_context_policy().is_err()
+            || experiments.connection_fabric.validate().is_err()
+    }) {
         return file;
     }
     let version = file.config_version.unwrap_or(0);

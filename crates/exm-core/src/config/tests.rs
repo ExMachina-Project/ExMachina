@@ -262,6 +262,7 @@ mod exec_identity_tests {
         assert_eq!(resolve_exec_identity("  ", "").unwrap(), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn 数字uid_直接生效() {
         let id = resolve_exec_identity("1000", "").unwrap().unwrap();
@@ -270,6 +271,7 @@ mod exec_identity_tests {
         assert_eq!(id.home, "/home/1000");
     }
 
+    #[cfg(unix)]
     #[test]
     fn 数字uid_home覆盖() {
         let id = resolve_exec_identity("1000", "/srv/exm-home")
@@ -278,17 +280,27 @@ mod exec_identity_tests {
         assert_eq!(id.home, "/srv/exm-home");
     }
 
+    #[cfg(unix)]
     #[test]
     fn 相对路径home_拒绝() {
         assert!(resolve_exec_identity("1000", "srv/exm").is_err());
         assert!(resolve_exec_identity("1000", "relative").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn 不存在用户名_显式失败() {
         let r = resolve_exec_identity("no-such-user-xyz-911", "");
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("不存在"));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn 非unix不声明uid执行身份支持() {
+        for (user, home) in [("1000", ""), ("exm", "/srv/exm-home")] {
+            assert_eq!(resolve_exec_identity(user, home).unwrap(), None);
+        }
     }
 
     #[cfg(unix)]

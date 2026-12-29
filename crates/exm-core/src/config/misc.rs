@@ -347,6 +347,10 @@ impl Default for DeviceConnectivityConfig {
 #[serde(rename_all = "camelCase")]
 #[derive(Default)]
 pub struct ExperimentsConfig {
+    // Kept only by the infallible file loader. Invalid input must never become
+    // a successful default configuration or be serialized over the original.
+    #[serde(skip)]
+    pub(crate) stored_input_invalid: bool,
     /// 统一连接层的新操作；与设备及其他实验完全独立。
     #[serde(default)]
     pub connection_fabric: super::ConnectionFabricConfig,
@@ -361,12 +365,12 @@ pub struct ExperimentsConfig {
     /// 片段投影实验；只改变模型视图，不删除原始历史。
     #[serde(default)]
     pub context_pruning: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_object")]
     pub context_pruning_limits: ContextPruningLimits,
     /// 会话临时指令账本，独立于长期记忆和上下文投影；默认不维护、不注入。
     #[serde(default)]
     pub instruction_memory: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_object")]
     pub instruction_memory_limits: InstructionMemoryLimits,
     /// 智能体组共享上下文：派发子个体时携带组主会话的滚动摘要与最近对话窗口，
     /// 子个体不再只有 objective 孤岛视角。会放大每轮派发的 token 开销。
@@ -406,6 +410,10 @@ pub struct ExperimentsConfig {
 impl ExperimentsConfig {
     pub fn validate_context_policy(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
+            !self.stored_input_invalid,
+            "实验配置含无效字段或类型，请修正原配置后重新加载，原文件未修改"
+        );
+        anyhow::ensure!(
             !self.context_pruning || (!self.dynamic_compaction && !self.sliding_context_window),
             "contextPruning 与 dynamicCompaction/slidingContextWindow 互斥；原配置未修改"
         );
@@ -416,6 +424,36 @@ impl ExperimentsConfig {
         self.device_connectivity = self.device_connectivity.bounded();
         self
     }
+}
+
+// RawValue retains duplicate keys and out-of-range numbers for strict parsing.
+// Only file loading retains a rejection marker. Direct/API parsing returns an error.
+pub(super) fn deserialize_stored_experiments<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ExperimentsConfig>, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    if raw.get() == "null" {
+        return Ok(None);
+    }
+    let parsed = raw
+        .get()
+        .starts_with('{')
+        .then(|| serde_json::from_str::<ExperimentsConfig>(raw.get()).ok())
+        .flatten();
+    Ok(Some(parsed.unwrap_or_else(|| ExperimentsConfig {
+        stored_input_invalid: true,
+        ..Default::default()
+    })))
+}
+
+fn deserialize_object<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    if !raw.get().starts_with('{') {
+        return Err(serde::de::Error::custom("维护限额必须为对象"));
+    }
+    serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

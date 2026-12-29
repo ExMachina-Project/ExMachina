@@ -3310,6 +3310,173 @@ mod tests {
     }
 
     #[test]
+    fn 能力声明_全部字段往返且目录读取不改变就绪状态() {
+        let registry = ExecutionBackendRegistry::builtin(false, false, false);
+        let before = registry.list();
+        for descriptor in &before {
+            let json = serde_json::to_value(descriptor).unwrap();
+            let capabilities = json["capabilities"].as_object().unwrap();
+            let fields: BTreeSet<&str> = capabilities.keys().map(String::as_str).collect();
+            assert_eq!(
+                fields,
+                BTreeSet::from([
+                    "platforms",
+                    "tools",
+                    "network",
+                    "networkEnforced",
+                    "mounts",
+                    "identity",
+                    "resources",
+                    "persistence",
+                    "cancellation",
+                    "browser",
+                    "isolated"
+                ])
+            );
+            let restored: ExecutionBackendDescriptor = serde_json::from_value(json).unwrap();
+            assert_eq!(&restored, descriptor);
+            if descriptor.id != "local-managed" {
+                assert!(!descriptor.readiness.is_ready());
+            }
+        }
+        assert_eq!(registry.list(), before);
+    }
+
+    #[test]
+    fn 选择_所有后端能力均参与拒绝并保留候选原因() {
+        let project = Temp::new();
+        let base = ExecutionBackendRegistry::builtin(false, true, false)
+            .get("container")
+            .unwrap()
+            .clone();
+        for (fault, expected) in [
+            ("platform", BackendRejectCode::PlatformUnsupported),
+            ("tools", BackendRejectCode::ToolUnsupported),
+            ("browser", BackendRejectCode::BrowserUnverified),
+            ("network", BackendRejectCode::NetworkUnsupported),
+            ("mounts", BackendRejectCode::MountsUnsupported),
+            ("writable", BackendRejectCode::MountsUnsupported),
+            ("identity", BackendRejectCode::IdentityUnsupported),
+            ("memory", BackendRejectCode::ResourceLimit),
+            ("processes", BackendRejectCode::ResourceLimit),
+            ("timeout", BackendRejectCode::ResourceLimit),
+            ("persistence", BackendRejectCode::PersistenceUnsupported),
+            ("cancellation", BackendRejectCode::CancellationUnsupported),
+            ("isolation", BackendRejectCode::IsolationRequired),
+        ] {
+            let mut descriptor = base.clone();
+            let mut req = request(context(&["terminal", "browser"], false, project.0.to_str()));
+            req.required_backend = Some(descriptor.id.clone());
+            match fault {
+                "platform" => descriptor.capabilities.platforms = tools(&["fixture-platform"]),
+                "tools" => {
+                    descriptor.capabilities.tools.remove("terminal");
+                }
+                "browser" => {
+                    req.required_tools.insert("browser".into());
+                    req.browser = true;
+                }
+                "network" => descriptor.capabilities.network_enforced = false,
+                "mounts" | "writable" => {
+                    req.mounts.push(MountRequest {
+                        host_path: project.0.to_str().unwrap().into(),
+                        read_only: fault == "mounts",
+                        purpose: "isolated fixture".into(),
+                    });
+                    descriptor.capabilities.mounts.supported = fault != "mounts";
+                    descriptor.capabilities.mounts.writable = false;
+                }
+                "identity" => {
+                    req.identity.uid = Some(1001);
+                    req.identity.gid = Some(1001);
+                    descriptor.capabilities.identity.uid_gid = false;
+                }
+                "memory" => req.resources.memory_mb = Some(4097),
+                "processes" => req.resources.processes = Some(513),
+                "timeout" => req.resources.timeout_ms = 3_600_001,
+                "persistence" => req.persistence = PersistenceCapability::NamedVolume,
+                "cancellation" => {
+                    req.cancellation = true;
+                    descriptor.capabilities.cancellation = false;
+                }
+                "isolation" => {
+                    req.isolation_required = true;
+                    descriptor.capabilities.isolated = false;
+                }
+                _ => unreachable!(),
+            }
+            let approved = BackendAuthorization::new(
+                req.execution.clone(),
+                req.project_id.clone(),
+                req.identity.clone(),
+            )
+            .unwrap();
+            let mut registry = ExecutionBackendRegistry::new();
+            registry.register(descriptor).unwrap();
+            let error = registry.select(&approved, &req).unwrap_err();
+            assert_eq!(
+                error.code,
+                BackendRejectCode::NoReadyBackend,
+                "{fault}: {error}"
+            );
+            assert_eq!(error.rejected.len(), 1, "{fault}: {error}");
+            assert_eq!(error.rejected[0].backend_id, "container");
+            assert_eq!(error.rejected[0].code, expected, "{fault}: {error}");
+            assert!(!error.rejected[0].detail.is_empty());
+        }
+    }
+
+    #[test]
+    fn 选择_缺依赖未验证或停用的指定后端不改用就绪宿主() {
+        let base = ExecutionBackendRegistry::builtin(false, true, false);
+        for readiness in [
+            BackendReadiness::MissingDependency {
+                dependency: "fixture-runtime".into(),
+            },
+            BackendReadiness::Unverified {
+                detail: "fixture evidence missing".into(),
+            },
+            BackendReadiness::Disabled {
+                detail: "fixture disabled".into(),
+            },
+        ] {
+            let mut descriptor = base.get("container").unwrap().clone();
+            descriptor.readiness = readiness;
+            let mut registry = ExecutionBackendRegistry::new();
+            registry
+                .register(base.get("local-managed").unwrap().clone())
+                .unwrap();
+            registry.register(descriptor).unwrap();
+            let mut req = request(context(&["terminal"], false, None));
+            req.network = NetworkRequirement::unrestricted();
+            let approved = authority(&req).with_network(NetworkRequirement::unrestricted());
+            assert_eq!(
+                registry.select(&approved, &req).unwrap().backend.id,
+                "local-managed"
+            );
+            req.required_backend = Some("container".into());
+            let error = registry.select(&approved, &req).unwrap_err();
+            assert_eq!(error.rejected.len(), 1);
+            assert_eq!(error.rejected[0].backend_id, "container");
+            assert_eq!(error.rejected[0].code, BackendRejectCode::BackendNotReady);
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn 选择_非linux拒绝自报已就绪的bubblewrap() {
+        let registry = ExecutionBackendRegistry::builtin(true, false, false);
+        let mut req = request(context(&["terminal"], false, None));
+        req.required_backend = Some("bubblewrap".into());
+        let error = select(&registry, &req).unwrap_err();
+        assert_eq!(error.rejected.len(), 1);
+        assert_eq!(
+            error.rejected[0].code,
+            BackendRejectCode::PlatformUnsupported
+        );
+    }
+
+    #[test]
     fn 选择_缺少已验证浏览器时拒绝就绪且不回落到宿主() {
         let registry = ExecutionBackendRegistry::builtin(false, true, false);
         let mut req = request(context(&["browser"], false, None));
@@ -3337,19 +3504,23 @@ mod tests {
     #[test]
     fn 选择_项目外挂载与docker_socket在选择前拒绝并记录原因() {
         let registry = ExecutionBackendRegistry::builtin(true, true, false);
-        let mut outside = request(context(&["terminal"], false, Some("/tmp/proj-exec")));
+        let project = Temp::new();
+        let external = Temp::new();
+        let project_path = project.0.to_str().unwrap();
+        let external_path = external.0.to_str().unwrap();
+        let mut outside = request(context(&["terminal"], false, Some(project_path)));
         outside.mounts = vec![MountRequest {
-            host_path: "/etc".into(),
+            host_path: external_path.into(),
             read_only: true,
             purpose: "越权读取".into(),
         }];
         let error = select(&registry, &outside).expect_err("项目外挂载必须拒绝");
         assert_eq!(error.code, BackendRejectCode::OutsideProjectMount);
-        assert!(error.detail.contains("/etc"), "{error}");
+        assert!(error.detail.contains(external_path), "{error}");
 
-        let mut socket = request(context(&["terminal"], false, Some("/var/run")));
+        let mut socket = request(context(&["terminal"], false, Some(project_path)));
         socket.mounts = vec![MountRequest {
-            host_path: "/var/run/docker.sock".into(),
+            host_path: project.0.join("docker.sock").to_str().unwrap().into(),
             read_only: true,
             purpose: "docker control".into(),
         }];
@@ -3357,9 +3528,9 @@ mod tests {
         assert_eq!(error.code, BackendRejectCode::DockerSocketMount);
         assert!(error.detail.contains("docker.sock"), "{error}");
 
-        let mut traversal = request(context(&["terminal"], false, Some("/tmp/proj-exec")));
+        let mut traversal = request(context(&["terminal"], false, Some(project_path)));
         traversal.mounts = vec![MountRequest {
-            host_path: "/tmp/proj-exec/../escape".into(),
+            host_path: project.0.join("..").join("escape").to_str().unwrap().into(),
             read_only: true,
             purpose: "..".into(),
         }];
@@ -3426,20 +3597,20 @@ mod tests {
             .expect("宿主候选必须被记录拒绝");
         assert_eq!(local.code, BackendRejectCode::IsolationRequired);
 
-        let with_bwrap = ExecutionBackendRegistry::builtin(true, false, false);
-        let selected = select(&with_bwrap, &req).expect("bwrap 就绪时应选中隔离后端");
-        assert_eq!(selected.backend.id, "bubblewrap");
+        let with_container = ExecutionBackendRegistry::builtin(false, true, false);
+        let selected = select(&with_container, &req).expect("就绪容器声明可供纯选择夹具使用");
+        assert_eq!(selected.backend.id, "container");
         assert!(selected.backend.capabilities.isolated);
     }
 
     #[test]
     fn 选择_偏好不能升级为宿主回退() {
-        let registry = ExecutionBackendRegistry::builtin(true, false, false);
+        let registry = ExecutionBackendRegistry::builtin(false, true, false);
         let mut req = request(context(&["terminal"], false, None));
         req.isolation_required = true;
         req.preferred = vec!["local-managed".into()];
         let selected = select(&registry, &req).expect("应回落到安全的隔离后端");
-        assert_eq!(selected.backend.id, "bubblewrap");
+        assert_eq!(selected.backend.id, "container");
         assert!(selected
             .rejected
             .iter()
@@ -3644,7 +3815,7 @@ mod tests {
 
     #[test]
     fn 选择阶段拒绝账本无法接纳的父执行和项目身份() {
-        let registry = ExecutionBackendRegistry::builtin(true, false, false);
+        let registry = ExecutionBackendRegistry::builtin(false, true, false);
         for fault in [
             "self-parent",
             "blank-parent",
@@ -3671,7 +3842,7 @@ mod tests {
             );
         }
         let mut req = request(context(&["terminal"], false, None));
-        req.required_backend = Some("bubblewrap".into());
+        req.required_backend = Some("container".into());
         req.execution.root_execution_id = "r".repeat(256);
         req.execution.budget.root_execution_id = req.execution.root_execution_id.clone();
         req.execution.execution_id = "e".repeat(256);
@@ -3694,7 +3865,13 @@ mod tests {
             error.rejected[0].code,
             BackendRejectCode::NetworkUnsupported
         );
-        req.required_backend = Some("bubblewrap".into());
+        let mut descriptor = registry.get("container").unwrap().clone();
+        descriptor.readiness = BackendReadiness::Ready;
+        descriptor.capabilities.resources.memory_mb = None;
+        descriptor.capabilities.resources.processes = None;
+        let mut registry = ExecutionBackendRegistry::new();
+        registry.register(descriptor).unwrap();
+        req.required_backend = Some("container".into());
         req.resources.memory_mb = Some(512);
         assert_eq!(
             select(&registry, &req).unwrap_err().rejected[0].code,
