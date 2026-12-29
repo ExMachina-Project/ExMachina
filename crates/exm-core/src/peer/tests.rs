@@ -1603,3 +1603,6 @@ fn mismatched_session_document_key_blocks_freeze_before_any_update() {
         .group_snapshot
         .is_none());
 }
+
+#[path = "state_recovery_tests.rs"]
+mod state_recovery_tests;

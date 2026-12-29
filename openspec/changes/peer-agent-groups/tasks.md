@@ -49,3 +49,5 @@
 - [ ] 6.2 回归旧层级组/单体/spawn/项目协作群聊与指令记忆/剔除关闭组合（2h）；受影响Rust/CLI/OpenAPI/UI及严格spec校验通过，未执行项单列，不动生产编成。
 
 2026-12-30 逐项对账 Linux CI 52600152056、提交 728b9169，接纳 2.1、2.3。peer::tests 的 barrier_claim_has_exactly_one_winner_across_store_handles、member_replay_is_idempotent_but_forged_actor_and_cross_root_are_rejected、malformed_dependency_cycle_and_model_done_are_not_valid_snapshots，以及 same_profile_keeps_private_history_and_root_model_budget_is_not_reset 均实际 PASS，相关 peer 源文件与该提交一致。临时根内两份 Store/PeerStore 句柄通过三方屏障竞争同一事项，仅一方成功，另一方为 PeerConflict；重复提议保持同一 revision 和事项数量。伪造档案/actor、根会话冒充证据会话、跨根读取和篡改项目均拒绝，自指/循环依赖及未经宿主验证的 Done 快照无效。同档案双实例使用独立证据会话、私有历史和调用计数，可信用户约束仍随实际请求发送。身份契约见 docs/平级组.md。本项不扩展为跨进程写事务、完整自主协作产物、转交/重启或真实模型验收。整轮 CI 的另外两项指令夹具失败仍保留。
+
+2026-12-30 新增 state_recovery_tests 的隔离状态与转交专项，等待 Linux 实跑。通过生产命令和工具回执建立 proposed/ready/claimed/running/review/done/blocked/cancelled/interrupted，在每个检查点启动独立测试进程重开 Store/PeerStore，逐项比对完整快照及工具证据，并核对读取不会恢复宿主租约。转交覆盖接收前双方不能执行、接收方拒绝、替换后的旧版本接受/拒绝、非所有者转交及 running 后禁止转交。仅访问临时文件且无模型调用，2.2、2.4 保持未接纳。
