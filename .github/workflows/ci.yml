@@ -67,6 +67,39 @@ jobs:
           env "PATH=$PATH" "HOME=$HOME" cargo nextest run -p exm-core --locked
           --test-threads=1 --retries=0 --no-fail-fast --no-tests=fail
           -E 'test(=browser::tests::浏览器启动_执行身份与环境清理生效) | test(=网关浏览器_实际断连后拒绝迟到动作并要求观察) | test(=网关浏览器_联网文件边界不可信包装与计划审批)'
+      # 显式准备固定的无账号镜像，只在一次性CI宿主运行4项ignored容器夹具。
+      # 该digest取自既有工作台CI使用的Debian基座，不签发生产后端验证lease。
+      - name: Fixed container backend acceptance
+        if: ${{ !cancelled() }}
+        env:
+          EXM_CONTAINER_FIXTURE_IMAGE: debian@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+          EXM_CONTAINER_FIXTURE_APPROVED: local-isolated-image-only
+          EXM_HOST_PRIVATE_SENTINEL: exm-ci-container-boundary-canary
+        run: |
+          test "$(uname -m)" = x86_64
+          runtime="$(readlink -f "$(command -v docker)")"
+          socket="$(readlink -f /var/run/docker.sock)"
+          test -x "$runtime"
+          test -S "$socket"
+          client="$RUNNER_TEMP/exm-backend-fixture-pull"
+          install -d -m 700 "$client" /tmp/opencode
+          env -i PATH=/usr/bin:/bin HOME="$client" "$runtime" \
+            --config "$client" --host "unix://$socket" \
+            pull --platform linux/amd64 "$EXM_CONTAINER_FIXTURE_IMAGE"
+          export EXM_CONTAINER_FIXTURE_RUNTIME="$runtime"
+          export EXM_CONTAINER_FIXTURE_RUNTIME_SHA256="$(sha256sum "$runtime" | cut -d ' ' -f 1)"
+          export EXM_CONTAINER_FIXTURE_SOCKET="$socket"
+          cargo nextest run -p exm-core --lib --locked --run-ignored only \
+            --test-threads=1 --retries=0 --no-fail-fast --no-tests=fail \
+            -E 'test(exec_backend::container::linux::tests::real_container_)'
+      - name: Preserve fixed container backend fixture evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: execution-backend-container-evidence
+          path: /tmp/opencode/container-fixture-*/
+          if-no-files-found: warn
+          retention-days: 3
       - name: Rust documentation tests
         run: cargo test --workspace --doc --locked
       - uses: actions/setup-python@v5

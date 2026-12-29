@@ -2433,8 +2433,8 @@ mod tool_loop_tests {
         let provider = Arc::new(crate::provider::MockLlmProvider);
         let (rt, fixture) = runtime_with_files(provider);
         let base = fixture.project().to_path_buf();
-        // 真实的「检查通过」命令：Makefile 的 check 目标确实执行并通过
-        std::fs::write(base.join("Makefile"), "check:\n\t@echo check-ok\n").unwrap();
+        // 运行固定测试子命令。普通 make check 不属于 TestResult 的可识别测试入口。
+        std::fs::write(base.join("Makefile"), "test:\n\t@echo test-ok\n").unwrap();
         let source = rt
             .tools
             .store
@@ -2454,7 +2454,7 @@ mod tool_loop_tests {
             ToolCall {
                 id: "model-call-check".into(),
                 name: "terminal".into(),
-                arguments: serde_json::json!({ "command": "make check" }),
+                arguments: serde_json::json!({ "command": "make test" }),
             },
             ToolCall {
                 id: "model-call-fail".into(),
@@ -2515,9 +2515,9 @@ mod tool_loop_tests {
         ) -> CandidateDraft<'a> {
             CandidateDraft {
                 target: "skill",
-                target_id: Some("make-check"),
-                title: "提交前跑 make check",
-                content: "改动后先执行 make check，通过再报告完成。",
+                target_id: Some("make-test"),
+                title: "提交前跑 make test",
+                content: "改动后先执行 make test，通过再报告完成。",
                 scope,
                 triggers,
                 source_session: session,

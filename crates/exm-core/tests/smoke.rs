@@ -3143,6 +3143,21 @@ async fn memory_inputs_of_run(core: &Core) -> Vec<DispatchInput> {
         .expect("任务执行失败");
     let orders = exec.orders.lock().unwrap().clone();
     assert!(!orders.is_empty(), "应有派发发生");
+    for order in &orders {
+        let mut seen = std::collections::BTreeSet::new();
+        for reference in order
+            .inputs
+            .iter()
+            .filter(|input| input.kind == "memory")
+            .flat_map(|input| input.ref_id.split(';'))
+        {
+            assert!(
+                !reference.is_empty() && seen.insert(reference),
+                "同一派发节点的记忆来源不得重复或为空，节点 {}，引用 {reference}",
+                order.task_node_id
+            );
+        }
+    }
     orders
         .into_iter()
         .flat_map(|o| o.inputs.into_iter())
@@ -3243,10 +3258,10 @@ async fn 记忆注入_标注来源与版本_且撤销后不再注入() {
         .filter(|r| r.starts_with(&mine))
         .map(String::as_str)
         .collect();
-    assert_eq!(
-        injected,
-        vec![format!("memory:{}#v{v2}", lesson.id).as_str()],
-        "更新后该条目只以 v{v2} 出现一次：{refs:?}"
+    let current = format!("memory:{}#v{v2}", lesson.id);
+    assert!(
+        !injected.is_empty() && injected.iter().all(|reference| *reference == current),
+        "每个命中该条目的派发节点都必须只读当前 v{v2}，单节点去重由截获助手核对：{refs:?}"
     );
 
     // ---- 撤销学习：回滚到 v1 → 注入内容是旧版 ----
