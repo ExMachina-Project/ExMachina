@@ -89,7 +89,7 @@
 
 ## 9. 跨能力验收、证据收口与分阶段交付（P0/P1）
 
-- [ ] 9.1 将命令目录、入口能力、事件、错误类别、queue/goal/spec/plan 状态和媒体/执行后端字段纳入 OpenAPI、协议与安全文档；验证 CLI/TUI、WebUI、聊天适配器和服务端 schema 可由同一夹具生成/校验。
+- [x] 9.1 将命令目录、入口能力、事件、错误类别、queue/goal/spec/plan 状态和媒体/执行后端字段纳入 OpenAPI、协议与安全文档；验证 CLI/TUI、WebUI、聊天适配器和服务端 schema 可由同一夹具生成/校验。
 - [ ] 9.2 建立跨入口 golden matrix：同一模型切换、`/queue`、`/steer`、`/stop`、`/plan`、`/spec`、`/goal`、审批和发布确认分别从 CLI/TUI、WebUI、loopback 聊天执行；验证请求、权限、状态、事件、审计和最终副作用一致。
 - [ ] 9.3 运行受影响的 Core/Gateway/CLI/WebUI 单测、e2e、类型检查、构建、OpenAPI 校验和故障屏障；验证普通消息不中断、队列不丢不重放、计划不绕审批、goal 有界、后端不越权、媒体不伪成功，资源不足则保留未验证证据而不勾选。
 - [ ] 9.4 在 `agent-practical-workbench` 的隔离工作台与真实模型验收任务（8.4/8.5）具备条件且获明确授权后，分批验证代码修复、网页/媒体和并行委派；验证生产默认模型、真实会话、通道、凭据和费用边界不被改变，未具备条件时记录 blocked/未验证。
@@ -132,3 +132,9 @@ CLI/TUI/guarded Chat 的 PNG、合成静音 WAV、结构 MP4、头尾 PDF 和 JS
 Windows popup 夹具共实际尝试五次，三次完整通过。首次在浏览器启动截止时间超时，连续复跑的第三次在第二个浏览器进程回收阶段超时，该轮仍判失败。未为得到通过而放宽生产超时、忽略回收失败或重试点击。原 CI 的 DOM 引用失效修复已有本机成功执行证据，Windows 启动和回收稳定性仍待进一步定位，不能据此接纳 9.3。
 
 最终静态编译日志为 continuation-instruction-workflows-clippy-r2.log，格式日志为 continuation-instruction-workflows-format-check-r2.log，文档与严格校验分别为 continuation-instruction-workflows-docs.log 和 continuation-instruction-workflows-openspec.log，均位于本轮仓库外临时证据目录 exm-spec-ci-BhW3GI。浏览器的单次复跑与连续三次尝试分别保存在 continuation-browser-popup-local-retry.log 和 continuation-browser-popup-three-repeats.log。当前新源码未提交或推送，远端 c710c337 的整轮 CI 失败状态不变。
+
+## 2026-12-30 命令与工作流机器契约验收
+
+接纳 9.1。提交 728b9169 补齐 Core 公共类型生成的六入口命令请求、目录、能力、事件、审计及十类错误示例，纳入 queue/goal/spec/plan 状态，并复用媒体与执行后端 schema。离线导出与 Python OpenAPI 3.1 校验通过 205 条路径、253 个操作、163 个示例。真实 Gateway openapi_contract 三项路由测试通过，36 项 HTTP 交换经同一文档校验，包含目录、能力、工作流、计划与队列。客户端通过全部四项同源示例回归，脚本与 WebUI 类型检查通过，新增嵌套 plan 契约的两端 390px 浏览器用例 2/2 通过。浏览器使用既有 UI_PREWARM=1 预热方式，早先三次冷启动/重载失败记录仍保留。
+
+校验脚本首次在 Windows 默认 GBK 解码失败，显式 UTF-8 后复验通过。此前路由回归仅在末尾的 Unix 耐久删除清理失败，改由 Fixture 回收自身临时根后完整三项通过，没有改变领域权限或重试写操作。没有新增通用 HTTP 命令执行或 goal 写端点，示例序列化不构成执行授权。跨入口实际执行 golden matrix、Unix 最新入口夹具及整轮门禁继续分别由 9.2、9.3 验收，本条不替代它们。证据保存在仓库外 exm-spec-ci-BhW3GI 的 continuation-contracts、continuation-export 与 continuation-workflow 系列日志。
