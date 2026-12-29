@@ -3165,6 +3165,7 @@ async fn 记忆注入_标注来源与版本_且撤销后不再注入() {
         .unwrap();
     let project =
         exm_core::memory::graph::project_key(session.workspace.as_deref().unwrap()).unwrap();
+    let namespace = core.memory_group_for_session(&session.id);
 
     // 首个被派发的节点是 S1「背景补齐」(context-agent)；检索词取自智能体名/标识 + 节点标题，
     // 所以记忆正文要含节点标题里的词才能稳定命中（词法倒排，不依赖 embedding）。
@@ -3176,6 +3177,7 @@ async fn 记忆注入_标注来源与版本_且撤销后不再注入() {
                 "背景补齐时先列出依赖与约束，再补外部资料。",
             )
             .importance(0.9)
+            .group(&namespace)
             .project(&project),
         )
         .unwrap();
@@ -3278,6 +3280,7 @@ async fn 记忆注入_标注来源与版本_且撤销后不再注入() {
                 "背景补齐对照组",
                 "背景补齐的对照记忆：不应受别的条目遗忘影响。",
             )
+            .group(&namespace)
             .project(&project),
         )
         .unwrap();

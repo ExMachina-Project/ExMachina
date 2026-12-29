@@ -620,6 +620,18 @@ impl crate::Core {
             })
         }
         .await;
+        if let Err(error) = &outcome {
+            if error.delivery_unconfirmed {
+                let _ = self.emit_publication_notice(
+                    &session.id,
+                    "media.delivery.response_unconfirmed",
+                    json!({"requestId":error.request_id,"deliveryUnconfirmed":true,
+                        "actionMayHaveCompleted":error.action_may_have_completed,
+                        "commitUnconfirmed":error.commit_unconfirmed,
+                        "retryAutomatically":false,"replayAllowed":false}),
+                );
+            }
+        }
         let details = match &outcome {
             Ok(record) => {
                 json!({"deliveryId":record.id,"requestId":record.request_id,"revision":record.revision,"fingerprint":record.fingerprint,"state":record.state})
@@ -639,7 +651,7 @@ impl crate::Core {
                 .is_err()
         {
             return Err(match outcome {
-                Err(error) if error.commit_unconfirmed => error,
+                Err(error) if error.commit_unconfirmed || error.delivery_unconfirmed => error,
                 Err(error) => MediaError::unknown(error.request_id.as_deref()),
                 Ok(record) => MediaError::unknown(Some(&record.request_id)),
             });

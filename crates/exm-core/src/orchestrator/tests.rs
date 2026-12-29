@@ -947,11 +947,66 @@ mod five_stage_smoke {
                 .create_session_for_target_in(
                     "csg",
                     &core.active_group(),
-                    Some(core.config().workspace_root.to_string_lossy().into_owned()),
+                    Some(
+                        core.config()
+                            .workspace_root
+                            .canonicalize()
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
                 )
                 .unwrap()
                 .id;
             (core, sid, scope)
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn 已绑定旧版记忆可从规划继续注入派发() {
+            let (core, sid, scope) = setup();
+            let session = core.store.get_session(&sid).unwrap().unwrap();
+            let project =
+                crate::memory::graph::project_key(session.workspace.as_deref().unwrap()).unwrap();
+            let namespace = core.memory_group_for_session(&sid);
+            // 兼容读取夹具。版本字段引入前的普通记录允许无历史，显式保留项目归属。
+            let id = "legacy-dispatch-lesson";
+            crate::fsdb::FsDb::open(&core.config().data_dir)
+                .unwrap()
+                .put(
+                    "memory/entries",
+                    id,
+                    &serde_json::json!({
+                        "id":id,"kind":"lesson","scope":"project","projectId":project,
+                        "groupId":namespace,"title":"任务执行与复核收束",
+                        "body":"同一原项目的执行节点应读取当前可见记忆",
+                        "importance":1.0,"confidence":0.9,"pinned":false,
+                        "createdAt":crate::types::now_iso(),"updatedAt":crate::types::now_iso()
+                    }),
+                )
+                .unwrap();
+            let worker = format!("worker-{scope}");
+            let orchestrator = core.orchestrator();
+            let context = orchestrator.tools.memory_context(&worker, &sid).unwrap();
+            let recalled = core
+                .memory
+                .graph_recall_with_model_checked(
+                    &context,
+                    "任务执行",
+                    3,
+                    None,
+                    1,
+                    crate::memory::graph::GraphQueryLimits::default(),
+                    &|_| Ok(true),
+                )
+                .unwrap();
+            assert_eq!(recalled.hits.len(), 1, "合法记忆应可供原执行成员读取");
+            let marks = [r#""kind": "memory""#, r#""kind":"memory""#];
+            let (present, hits) =
+                round_and_probe(&core, &scope, &sid, "执行当前任务", &marks).await;
+            assert!(
+                present.iter().any(|value| *value),
+                "派发缺少合法记忆输入：{hits:?}"
+            );
         }
 
         /// 技能闸与记忆闸，覆盖规划与派发两条路径的注入点：
@@ -980,6 +1035,7 @@ mod five_stage_smoke {
                     "教训正文",
                 )
                 .importance(1.0)
+                .group(&core.memory_group_for_session(&sid))
                 .project(
                     &crate::memory::graph::project_key(
                         core.store

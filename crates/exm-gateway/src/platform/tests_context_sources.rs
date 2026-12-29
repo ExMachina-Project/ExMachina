@@ -2290,14 +2290,20 @@ mod context_endpoint_tests {
                 // （突变核对时写死 1 的变异体正是靠这一点才被杀）。做法：写入 v1 后改一次成 v2，
                 // 候选正文 = 该条目的**当前版本**正文（去重按内容哈希，命中的是当前内容）。
                 let (c2, app2, _dirs2) = mem_app();
-                let existing = c2
-                    .memory_remember_global(exm_core::memory::MemoryDraft::new(
-                        exm_core::memory::MemoryKind::Lesson,
-                        "记忆转正去重",
-                        "初版正文：发布前先跑一遍回归",
-                    ))
-                    .unwrap();
                 let current_body = "修订正文：发布前先跑一遍回归并留档";
+                let same = submit_memory_candidate(&c2, "记忆转正去重", current_body);
+                // 模拟原候选已写入记忆、转正回执尚未确认的恢复场景。
+                // 去重须保留同一候选及完整冻结来源，不能接管普通全局记忆。
+                let mut original = exm_core::memory::MemoryDraft::new(
+                    exm_core::memory::MemoryKind::Lesson,
+                    "记忆转正去重",
+                    "初版正文：发布前先跑一遍回归",
+                );
+                original.scope = "global".into();
+                original.session_id = Some(same.source_session.clone());
+                original.source_ref = Some(format!("learning-candidate:{}", same.id));
+                original.learning_source_scope = same.source_binding.clone();
+                let existing = c2.memory_remember_global(original).unwrap();
                 let updated = c2
                     .memory_update(&existing.id, None, Some(current_body), None, None)
                     .unwrap()
@@ -2305,7 +2311,6 @@ mod context_endpoint_tests {
                 assert_eq!(updated.version, 2, "前提：已有条目应已是 v2");
                 let before = c2.memory_history(&existing.id).unwrap().len();
                 assert_eq!(before, 2, "前提：版本链应有 created + updated 两行");
-                let same = submit_memory_candidate(&c2, "记忆转正去重", current_body);
                 let (status, v) = approve(app2, &same.id).await;
                 assert_eq!(status, StatusCode::OK, "{v}");
                 assert_eq!(v["promotion"]["ok"], true, "{v}");

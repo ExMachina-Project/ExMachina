@@ -2541,7 +2541,7 @@ mod tool_loop_tests {
             "model-call-check".into(),
         )];
         let cand2 = book
-            .submit(None, &draft(session, "group", &triggers, &ev))
+            .submit(Some(&base), &draft(session, "group", &triggers, &ev))
             .expect("真实测试回执应核验通过");
         assert_eq!(cand2.evidence[0].verification, "verified");
         // 失败调用：无论按哪种证据引用都核验失败

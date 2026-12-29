@@ -140,13 +140,21 @@ async fn reads_require_configured_key_and_frozen_project_without_model_work() {
         .join(format!("{}.json", fixture.session.id))
         .exists());
     let no_key = Fixture::new("");
+    // 项目中间件将无法认证的项目资源隐藏为404，管理handler不会被调用。
     assert_eq!(
         no_key
             .request("GET", "", None, None, no_key.session.workspace.as_deref())
             .await
             .0,
-        StatusCode::FORBIDDEN
+        StatusCode::NOT_FOUND
     );
+    assert_eq!(no_key.core.store.usage_total(&no_key.session.id), (0, 0, 0));
+    assert!(!no_key
+        .core
+        .config()
+        .data_dir
+        .join("instruction_memories")
+        .exists());
 }
 
 #[tokio::test]

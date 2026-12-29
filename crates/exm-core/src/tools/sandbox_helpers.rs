@@ -135,8 +135,12 @@ impl ToolGateway {
     }
 
     pub(crate) fn shell_opts(&self, cmd: &str) -> ShellOpts {
+        self.shell_opts_in(&self.effective_root(), cmd)
+    }
+
+    pub(crate) fn shell_opts_in(&self, root: &Path, cmd: &str) -> ShellOpts {
         ProcessPolicy {
-            root: &self.effective_root(),
+            root,
             #[cfg(unix)]
             security: &self.security,
             sandbox: &self.sandbox,

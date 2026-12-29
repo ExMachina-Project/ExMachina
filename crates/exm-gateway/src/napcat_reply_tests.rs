@@ -141,7 +141,7 @@ impl Fixture {
             }))
             .route("/quoted.png", get(|| async {
                 use base64::Engine as _;
-                let png = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=").unwrap();
+                let png = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=").unwrap();
                 ([("content-type", "image/png")], png)
             }));
         let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -192,6 +192,20 @@ impl Fixture {
             serde_json::to_vec(&vec![channel.clone()]).unwrap(),
         )
         .unwrap();
+        let session = core
+            .create_session_for_target_in(
+                "quoted material fixture",
+                "single:quote-agent",
+                Some(root.canonicalize().unwrap().display().to_string()),
+            )
+            .unwrap();
+        let chat_key = if unavailable || !mention_member {
+            "20002"
+        } else {
+            "30001"
+        };
+        core.bind_flow_session(&channel.id, chat_key, &session.id)
+            .unwrap();
         let (reply_tx, replies) = mpsc::unbounded_channel();
         let lookups = Arc::new(Mutex::new(Vec::new()));
         let received = lookups.clone();
@@ -387,7 +401,11 @@ async fn reply_channel_commands_keep_their_direct_handling() {
             fixture.requests.try_recv().is_err(),
             "Channel commands must not start a model request"
         );
-        assert_eq!(fixture.lookups.lock().len(), 1);
+        assert_eq!(
+            fixture.lookups.lock().len(),
+            0,
+            "Direct commands must finish without reading quoted material"
+        );
     }
     assert!(!is_reply_command("【回复 管理者：/stop】\n请解释这条指令"));
     assert!(!is_reply_command("/status 后面跟着普通问题"));

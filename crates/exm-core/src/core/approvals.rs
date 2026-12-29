@@ -821,7 +821,10 @@ impl Core {
             .map(|c| c.trim().to_string())
             .unwrap_or_else(|| req.command.clone());
         let workspace = self.approved_command_root(&req)?;
-        let opts = self.orchestrator().tools.shell_opts(&eff_cmd);
+        let opts = self
+            .orchestrator()
+            .tools
+            .shell_opts_in(&workspace, &eff_cmd);
         let out = crate::tools::execute_shell_for_session(
             &workspace,
             &eff_cmd,

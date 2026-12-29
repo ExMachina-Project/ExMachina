@@ -1323,12 +1323,27 @@ async fn 网关浏览器_联网文件边界不可信包装与计划审批() {
     config.security.exec_user = "65534".into();
     config.security.exec_home = exec_home.display().to_string();
     let core = exm_core::Core::with_config(config).expect("创建浏览器审批验收 Core");
+    core.registry()
+        .create_group(Some("browser-policy".into()), "Browser policy fixture", "")
+        .unwrap();
+    core.registry()
+        .upsert_agent(
+            "browser-policy",
+            serde_json::from_value(serde_json::json!({
+                "identifier":"test-agent", "name":"Browser policy agent",
+                "tier":"unit", "domain":"test", "description":"Isolated browser acceptance",
+                "tools":["browser"]
+            }))
+            .unwrap(),
+            None,
+        )
+        .unwrap();
     let tools = core.orchestrator().tools.clone();
     let store = core.store.clone();
     let session_id = store
         .create_session_in(
             "browser policy acceptance",
-            "test",
+            "browser-policy",
             Some(workspace.canonicalize().unwrap().display().to_string()),
         )
         .unwrap()
