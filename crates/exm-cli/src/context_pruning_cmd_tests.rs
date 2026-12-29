@@ -227,7 +227,7 @@ async fn cli_and_panel_dispatch_share_manual_protection_and_reject_stale_revisio
     assert!(f.core.store.usage_recent(&f.session, 0).is_empty());
     assert!(!std::path::PathBuf::from(f.core.store.root())
         .join("usage")
-        .join(format!("{}.jsonl", &f.session))
+        .join(format!("{}.jsonl", f.session))
         .exists());
     assert_eq!(after["attempts"], json!([]));
     assert_eq!(state.session_id, f.session);
