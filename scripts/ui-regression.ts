@@ -34,6 +34,7 @@ import { contextPruningFixture, contextPruningOriginal, contextRecoveryFixture }
 import { instructionFixture } from "./fixtures/instructions";
 import { deviceFixture } from "./fixtures/devices";
 import { mediaFixture } from "./fixtures/media";
+import { workflowFixture } from "./fixtures/workflows";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const screenshotDir = await prepareArtifactDirectory(process.env.UI_SCREENSHOT_DIR, root);
@@ -3098,6 +3099,34 @@ try {
       assert.equal((await webState(f.page)).sessionId, null, "an empty remembered target must stay empty after reload");
       assert.equal(f.state.requests.some((request) => request.path === "/sessions" && request.method === "POST"), false);
       assert.equal(f.state.requests.some((request) => request.path === "/target" && request.method === "PUT"), false);
+    } finally { await f.close(); }
+  });
+
+  for (const desktop of [false, true]) await test(`${desktop ? "Desktop" : "WebUI"} workflow nested plan contract preserves original session and does not execute actions`, async () => {
+    const f = await fixture(desktop, { width: 390, height: 844 });
+    try {
+      let response = workflowFixture("a");
+      f.state.overrides.set("/sessions/a/workflow", (_, fulfill) => fulfill(response));
+      const refresh = () => f.page.evaluate(async (url) => {
+        const { useExm } = await import(url) as typeof import("../webui/src/store");
+        await useExm.getState().refreshWorkflow("a");
+        return useExm.getState().workflow;
+      }, storeUrl(f.page));
+      const baseline = f.state.requests.length;
+      assert.deepEqual(await refresh(), response);
+      if (!desktop) {
+        await f.page.locator(".plan-mode-hint").waitFor();
+        await f.page.locator(".wf-goal-paused").waitFor();
+        await f.page.locator(".wf-spec").waitFor();
+      }
+      response = { ...workflowFixture("a"), plan: { mode: "execute", items: [], count: 0 } };
+      assert.deepEqual(await refresh(), response);
+      if (!desktop) await f.page.locator(".plan-mode-hint").waitFor({ state: "hidden" });
+      const lastAccepted = response;
+      response = workflowFixture("other-session");
+      assert.deepEqual(await refresh(), lastAccepted, "foreign session response cannot replace the accepted snapshot");
+      assert.deepEqual(nonAuthenticationWrites(f.state.requests.slice(baseline)), [], "view reads never approve or execute the fixture plan");
+      await f.screenshot(`workflow-contract-${desktop ? "desktop" : "webui"}-390`);
     } finally { await f.close(); }
   });
 

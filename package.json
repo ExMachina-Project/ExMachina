@@ -40,6 +40,7 @@
     "test:media-contract": "tsx scripts/test_media_contract.ts",
     "test:super-agent": "node --import tsx --test scripts/super-agent.test.ts",
     "test:session-history": "node --import tsx --test scripts/session-history.test.ts",
+    "test:workflow-contract": "node --import tsx --test scripts/workflow-contract.test.ts",
     "test:desktop-navigation": "node --import tsx --test scripts/desktop-navigation.test.ts",
     "setup:hooks": "git config core.hooksPath .githooks",
     "test:ui": "npm run build:desktop-ui && tsx scripts/ui-regression.ts",

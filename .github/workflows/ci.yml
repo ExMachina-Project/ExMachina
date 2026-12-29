@@ -117,6 +117,7 @@ jobs:
           python -m pip install -r scripts/requirements-openapi.txt
           cargo run -p exm-cli --bin exm --locked -- openapi --out "$RUNNER_TEMP/openapi.json"
           python scripts/check-openapi.py "$RUNNER_TEMP/openapi.json" --exchanges "$RUNNER_TEMP/openapi-exchanges.json"
+          node --import tsx scripts/workflow-contract.test.ts --openapi "$RUNNER_TEMP/openapi.json"
       - name: Isolated connection reference protocol oracles
         if: ${{ !cancelled() }}
         run: python -B -m unittest discover -s scripts -p 'test_connection_reference_*.py'
@@ -165,6 +166,7 @@ jobs:
           npm run test:media-contract
           npm run test:super-agent
           npm run test:session-history
+          npm run test:workflow-contract
           npm run test:desktop-navigation
           npm run test:desktop-maintenance
       # 取词函数的参数类型放宽了动态 key，拼错的静态 key 编译期抓不到；

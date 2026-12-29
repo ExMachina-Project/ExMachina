@@ -55,8 +55,8 @@ def main():
     parser.add_argument("document", type=Path, help="JSON produced by exm openapi --out")
     parser.add_argument("--exchanges", type=Path, help="Optional isolated REST exchanges produced by openapi_contract tests")
     args = parser.parse_args()
-    document = json.loads(args.document.read_text())
-    exchanges = json.loads(args.exchanges.read_text()) if args.exchanges else []
+    document = json.loads(args.document.read_text(encoding="utf-8"))
+    exchanges = json.loads(args.exchanges.read_text(encoding="utf-8")) if args.exchanges else []
     if args.exchanges and not exchanges:
         raise ValueError("The supplied REST exchange fixture is empty")
     print(json.dumps(check(document, exchanges), ensure_ascii=False))

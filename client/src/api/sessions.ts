@@ -1,9 +1,10 @@
 //! api/sessions.ts —— 会话域：会话 CRUD、消息读写、undo/edit/fork、图谱、轮次快照、聊天发送、计划裁决（codebase-refactor 7.1 拆分）。纯搬移。
 
 import type { RequestJson } from "./core";
-import type { ChatMessage, ContextSourceSetResponse, ContextSourcesResponse, ContextSourceRefreshReport, EvidenceItem, PlanAppliedItem, PlanInfo, QueuedTask, Session, SessionSearchHit, SessionSnapshot, StoredEvent, TaskGraph, WorkflowRelation } from "./core";
+import type { ChatMessage, ContextSourceSetResponse, ContextSourcesResponse, ContextSourceRefreshReport, EvidenceItem, PlanAppliedItem, PlanInfo, QueuedTask, Session, SessionSearchHit, SessionSnapshot, StoredEvent, TaskGraph } from "./core";
 import type { Translate } from "../translate";
 import type { PeerStartOptions } from "./peer";
+import { readWorkflow } from "./workflows";
 
 /** Persisted tool records use ok:bool; the chat UI uses the three-state status. */
 export function hydrateToolStatuses(message: ChatMessage): ChatMessage {
@@ -161,7 +162,7 @@ export function createSessionsApi(transport: { req: RequestJson; serverBase: () 
   getPlan: (id: string) => req<PlanInfo>(`/sessions/${id}/plan`),
 
   /** 会话工作流关联视图（4.5/4.6）：goal/spec/plan 只读快照 */
-  getWorkflow: (id: string) => req<WorkflowRelation>(`/sessions/${id}/workflow`),
+  getWorkflow: (id: string) => readWorkflow(req, id),
 
   /** 上下文来源清单（capability-parity 6.3）：文件/记忆/检索/技能 + 状态/禁用位/缺失原因 */
   getContextSources: (id: string) => req<ContextSourcesResponse>(`/sessions/${id}/context`),

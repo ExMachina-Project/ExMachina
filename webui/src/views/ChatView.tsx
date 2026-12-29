@@ -994,7 +994,7 @@ export function ChatView(): React.ReactElement {
               })}
             </span>
           )}
-          {workflow?.planMode && (
+          {workflow?.plan.mode === "plan" && (
             <span className="plan-mode-hint" title={t("plan.modeHint")}>
               📋 {t("plan.modePlan")}
             </span>

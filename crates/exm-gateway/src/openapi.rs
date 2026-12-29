@@ -11,6 +11,7 @@
 
 use serde_json::{json, Value};
 
+mod commands;
 mod context_pruning;
 mod devices;
 mod instructions;
@@ -20,6 +21,7 @@ mod memory_graph_scope_repair;
 mod model_routing;
 mod nexus;
 mod peer;
+mod workflows;
 
 /// 单端点描述（清单条目）
 pub struct Endpoint {
@@ -488,6 +490,8 @@ pub fn endpoints() -> Vec<Endpoint> {
         Endpoint::new("post", "/api/git/op", "Git 操作"),
     ]
     .into_iter()
+    .map(commands::describe)
+    .map(workflows::describe)
     .map(llm::describe)
     .map(model_routing::describe)
     .map(nexus::describe)
@@ -520,6 +524,14 @@ fn error_response(description: &str) -> Value {
 /// 生成 OpenAPI 3.1 文档（JSON Value）
 pub fn generate() -> Value {
     let mut schemas = llm::schemas();
+    schemas
+        .as_object_mut()
+        .unwrap()
+        .extend(commands::schemas().as_object().unwrap().clone());
+    schemas
+        .as_object_mut()
+        .unwrap()
+        .extend(workflows::schemas().as_object().unwrap().clone());
     schemas
         .as_object_mut()
         .unwrap()
@@ -732,6 +744,7 @@ pub fn generate() -> Value {
         instructions::decorate_operation(ep.path, &mut op);
         devices::decorate_operation(ep.path, &mut op);
         media::decorate_operation(ep.path, ep.method, &mut op);
+        workflows::decorate_operation(ep.method, ep.path, &mut op);
         memory_graph_scope_repair::decorate_operation(ep.path, &mut op);
         entry[ep.method] = op;
     }

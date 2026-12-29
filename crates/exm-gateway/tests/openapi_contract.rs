@@ -15,6 +15,7 @@ use tower::ServiceExt;
 
 struct Fixture {
     app: Router,
+    core: Arc<Core>,
     root: PathBuf,
     exchanges: Mutex<Vec<Value>>,
 }
@@ -28,7 +29,8 @@ impl Fixture {
         config.security.auth_key = "contract-fixture".into();
         let core = Arc::new(Core::with_config(config).unwrap());
         Self {
-            app: exm_gateway::build_router(core),
+            app: exm_gateway::build_router(core.clone()),
+            core,
             root,
             exchanges: Mutex::new(Vec::new()),
         }
@@ -59,9 +61,19 @@ impl Fixture {
         let bytes = to_bytes(response.into_body(), 5_000_000).await.unwrap();
         let response: Value = serde_json::from_slice(&bytes).unwrap();
         let path = if uri == "/api/llm/profiles/primary" {
-            "/api/llm/profiles/{id}"
+            "/api/llm/profiles/{id}".to_owned()
         } else {
-            uri
+            let mut segments: Vec<_> = uri.split('/').collect();
+            if segments.get(2) == Some(&"sessions") && segments.len() > 3 {
+                segments[3] = "{id}";
+                if segments.get(4) == Some(&"queue")
+                    && segments.len() > 5
+                    && !["run", "stop"].contains(&segments[5])
+                {
+                    segments[5] = "{qid}";
+                }
+            }
+            segments.join("/")
         };
         self.exchanges.lock().unwrap().push(json!({
             "path": path, "method": operation, "status": status.as_u16(),
@@ -75,6 +87,19 @@ impl Fixture {
             .request(method, uri, body, Some(("x-auth-key", "contract-fixture")))
             .await;
         assert_eq!(status, StatusCode::OK, "{uri}: {response}");
+        response
+    }
+
+    async fn accepted(&self, uri: &str, body: Value) -> Value {
+        let (status, response) = self
+            .request(
+                Method::POST,
+                uri,
+                body,
+                Some(("x-auth-key", "contract-fixture")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{uri}: {response}");
         response
     }
 }
@@ -431,6 +456,32 @@ async fn published_model_examples_work_with_the_real_handlers_and_mask_keys() {
     exm_core::provider::set_reasoning_token_cap(old_cap);
     f.authorized(Method::DELETE, "/api/llm/profiles/primary", Value::Null)
         .await;
+    // The existing exchange artifact also validates real directory/capability
+    // responses against the Core-backed schemas in the exported document.
+    let directory = f
+        .authorized(Method::GET, "/api/commands", Value::Null)
+        .await;
+    let snapshot = f
+        .authorized(Method::GET, "/api/capabilities", Value::Null)
+        .await;
+    let typed_directory: exm_core::command::CommandDirectorySnapshot =
+        serde_json::from_value(directory).unwrap();
+    let typed_snapshot: exm_core::command::CapabilitySnapshot =
+        serde_json::from_value(snapshot.clone()).unwrap();
+    assert_eq!(typed_snapshot.entry, exm_core::command::CommandEntry::Http);
+    let executable: BTreeSet<_> = typed_directory
+        .entries
+        .iter()
+        .filter(|entry| entry.executable)
+        .map(|entry| entry.descriptor.name.clone())
+        .collect();
+    assert_eq!(
+        typed_snapshot.commands.into_iter().collect::<BTreeSet<_>>(),
+        executable
+    );
+    let _: exm_core::capabilities::TaskCapabilitySnapshot =
+        serde_json::from_value(snapshot["taskEnvironment"].clone()).unwrap();
+    verify_workflow_exchanges(&f).await;
     if let Ok(path) = std::env::var("EXM_OPENAPI_CONTRACT_EXCHANGES") {
         std::fs::write(
             path,
@@ -438,4 +489,118 @@ async fn published_model_examples_work_with_the_real_handlers_and_mask_keys() {
         )
         .unwrap();
     }
+}
+
+async fn verify_workflow_exchanges(f: &Fixture) {
+    let session = f.core.create_session("workflow contract fixture").unwrap();
+    let base = format!("/api/sessions/{}", session.id);
+    let empty = f
+        .authorized(Method::GET, &format!("{base}/workflow"), Value::Null)
+        .await;
+    assert!(empty["goal"].is_null() && empty["spec"].is_null());
+    f.core
+        .goal_update(
+            &session.id,
+            "start",
+            Some("Inspect local fixture"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    f.core
+        .goal_update(&session.id, "pause", None, None, None, None)
+        .unwrap();
+    f.core
+        .spec_update(
+            &session.id,
+            "Inspect local fixture",
+            vec!["temporary project".into()],
+            vec!["No external effects".into()],
+            vec!["Read original bytes".into()],
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+    f.core.set_plan_mode(&session.id, true);
+    exm_core::plan::push_item(
+        &session.id,
+        exm_core::plan::PlanItem {
+            id: "contract-plan".into(),
+            tool: "edit".into(),
+            target: "unused-fixture.txt".into(),
+            action: "edit".into(),
+            args: json!({"path":"unused-fixture.txt"}),
+            created_at: exm_core::types::now_iso(),
+        },
+    );
+    let view = f
+        .authorized(Method::GET, &format!("{base}/workflow"), Value::Null)
+        .await;
+    assert_eq!(view["goal"]["status"], "paused");
+    assert_eq!(view["spec"]["revision"], 1);
+    assert_eq!(view["plan"]["count"], 1);
+    assert!(view["goal"].get("autoContinue").is_none());
+    let plan = f
+        .authorized(Method::GET, &format!("{base}/plan"), Value::Null)
+        .await;
+    assert_eq!(plan["items"][0]["id"], "contract-plan");
+    let rejected = f
+        .authorized(
+            Method::POST,
+            &format!("{base}/plan"),
+            json!({"action":"reject"}),
+        )
+        .await;
+    assert_eq!(rejected["kept"], 1);
+    let switched = f
+        .authorized(
+            Method::POST,
+            &format!("{base}/plan"),
+            json!({"action":"setMode","plan":false}),
+        )
+        .await;
+    assert_eq!(switched["mode"], "execute");
+    assert_eq!(
+        f.core.plan_list(&session.id).len(),
+        1,
+        "rejected plan is retained without executing edit"
+    );
+    let queued = f
+        .accepted(
+            &format!("{base}/queue"),
+            json!({"task":"Never execute this queued contract fixture","source":"contract"}),
+        )
+        .await;
+    assert_eq!(queued["pending"], true);
+    let id = queued["queueId"].as_str().unwrap();
+    let edited = f
+        .authorized(
+            Method::PATCH,
+            &format!("{base}/queue/{id}"),
+            json!({"task":"Keep pending corrected fixture","revision":1}),
+        )
+        .await;
+    assert_eq!(edited["item"]["revision"], 2);
+    assert!(edited["item"].get("created_at").is_some());
+    f.authorized(
+        Method::POST,
+        &format!("{base}/queue/{id}/move"),
+        json!({"position":1}),
+    )
+    .await;
+    let snapshot = f
+        .authorized(Method::GET, &format!("{base}/queue"), Value::Null)
+        .await;
+    assert_eq!(snapshot["queued"], 1);
+    assert_eq!(snapshot["running"], 0);
+    assert!(snapshot["batch"].is_null());
+    f.authorized(Method::DELETE, &format!("{base}/queue/{id}"), Value::Null)
+        .await;
+    f.authorized(Method::DELETE, &format!("{base}/queue"), Value::Null)
+        .await;
+    assert!(exm_core::task_queue::list(&session.id).is_empty());
+    exm_core::plan::approve(&session.id);
+    // Session files are owned by Fixture's disposable root. Deletion through
+    // the durable execution ledger is a separate, Unix-only lifecycle test.
 }

@@ -107,13 +107,15 @@ export function PlanCard({ info, applied, pending, onApprove, onReject }: PlanCa
       }
     >
       {info.items.map((item, idx) => {
+        const args = item.args !== null && typeof item.args === "object" && !Array.isArray(item.args)
+          ? item.args as Record<string, unknown> : {};
         const res = byId.get(item.id);
         const tag = ACTION_TAG[item.action] ?? { color: "default", label: item.action.toUpperCase() };
         let lines = 1;
         if (item.tool === "edit" || item.tool === "patch") {
-          const s = typeof item.args.old_string === "string" ? item.args.old_string : "";
-          const n = typeof item.args.new_string === "string" ? item.args.new_string : "";
-          const p = typeof item.args.patch === "string" ? item.args.patch : "";
+          const s = typeof args.old_string === "string" ? args.old_string : "";
+          const n = typeof args.new_string === "string" ? args.new_string : "";
+          const p = typeof args.patch === "string" ? args.patch : "";
           lines = Math.max(s.split("\n").length, n.split("\n").length, p.split("\n").length);
         }
         return (
@@ -124,15 +126,15 @@ export function PlanCard({ info, applied, pending, onApprove, onReject }: PlanCa
               <span className="plan-target mono">{item.target}</span>
               {res && <span className={`plan-item-badge ${res.ok ? "ok" : "fail"}`}>{res.ok ? "✅" : "❌"}</span>}
             </div>
-            {item.tool === "edit" && <Foldable lines={lines}><EditPreview args={item.args} /></Foldable>}
-            {item.tool === "patch" && <Foldable lines={lines}><PatchPreview args={item.args} /></Foldable>}
+            {item.tool === "edit" && <Foldable lines={lines}><EditPreview args={args} /></Foldable>}
+            {item.tool === "patch" && <Foldable lines={lines}><PatchPreview args={args} /></Foldable>}
             {(item.tool === "terminal" || item.tool === "computer") && (
               <pre className="plan-cmd">{String(item.target)}</pre>
             )}
-            {item.tool === "filesystem" && typeof item.args.content === "string" && (
-              <Foldable lines={item.args.content.split("\n").length}>
+            {item.tool === "filesystem" && typeof args.content === "string" && (
+              <Foldable lines={args.content.split("\n").length}>
                 <pre className="plan-diff">
-                  {item.args.content.split("\n").map((l, i) => (
+                  {args.content.split("\n").map((l, i) => (
                     <div key={i} className="plan-add">{l || " "}</div>
                   ))}
                 </pre>

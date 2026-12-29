@@ -581,7 +581,7 @@ export interface PlanItem {
   tool: string;
   target: string;
   action: string;
-  args: Record<string, unknown>;
+  args: unknown;
   createdAt: string;
 }
 
@@ -638,8 +638,12 @@ export interface WorkflowGoalState {
   status: "active" | "paused" | "completed" | "blocked" | "cleared";
   acceptance: string[];
   verification: string[];
-  autoContinue: boolean;
+  autoContinue?: boolean;
   continueRoundsUsed: number;
+  tokenBudget?: number;
+  note?: string;
+  audit?: string[];
+  createdAt: string;
   updatedAt: string;
 }
 
@@ -654,13 +658,14 @@ export interface WorkflowSpecState {
   verification: string[];
   source: string;
   updatedAt: string;
+  redacted: boolean;
 }
 
 export interface WorkflowRelation {
-  goal?: WorkflowGoalState;
-  spec?: WorkflowSpecState;
-  planMode: boolean;
-  planItems: number;
+  sessionId: string;
+  goal: WorkflowGoalState | null;
+  spec: WorkflowSpecState | null;
+  plan: Omit<PlanInfo, "sessionId">;
   todoPresent: boolean;
 }
 
