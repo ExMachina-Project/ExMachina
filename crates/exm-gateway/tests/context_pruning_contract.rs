@@ -355,7 +355,7 @@ async fn projection_gets_preserve_sources_usage_and_state_and_controls_share_cas
     assert!(f.core.store.usage_recent(&f.session.id, 0).is_empty());
     assert!(!std::path::PathBuf::from(f.core.store.root())
         .join("usage")
-        .join(format!("{}.jsonl", &f.session.id))
+        .join(format!("{}.jsonl", f.session.id))
         .exists());
     assert_eq!(restored["attempts"], json!([]));
     assert!(!f
