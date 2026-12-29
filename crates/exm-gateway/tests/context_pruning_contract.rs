@@ -245,6 +245,22 @@ async fn projection_routes_require_configured_auth_and_the_original_project() {
             Some(&disabled.project),
         )
         .await;
+    // The project middleware conceals a bound resource when a project
+    // connection cannot be authenticated. Without that header its explicit
+    // missing-key guard is reached before the route handler.
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(value["error"].is_string());
+    assert!(!value.to_string().contains("PRIVATE_"));
+    let (status, value) = disabled
+        .request(
+            &disabled.session.id,
+            "",
+            Method::GET,
+            Value::Null,
+            Some("fixture-key"),
+            None,
+        )
+        .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(value["error"].is_string());
     assert!(!value.to_string().contains("PRIVATE_"));
