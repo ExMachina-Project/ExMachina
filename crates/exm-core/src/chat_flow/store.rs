@@ -1,5 +1,6 @@
 use super::{
-    model, ChatActor, ChatFlowRecord, ChatMessage, ChatOrigin, ChatParticipant, ChatPermissions,
+    coordination::ProcessGuard, model, source::ExternalSource, ChatActor, ChatFlowRecord,
+    ChatMessage, ChatOrigin, ChatParticipant, ChatPermissions,
 };
 use crate::fsdb::FsDb;
 use anyhow::{ensure, Result};
@@ -13,6 +14,7 @@ use std::{
 
 const RECORDS: &str = "chat_flows";
 const PENDING: &str = "chat_flow_pending";
+const SOURCES: &str = "chat_flow_sources";
 type Coordination = Arc<Mutex<BTreeSet<String>>>;
 type RootRegistry = Mutex<BTreeMap<PathBuf, Weak<Mutex<BTreeSet<String>>>>>;
 
@@ -92,6 +94,7 @@ impl ChatFlowStore {
         let record =
             ChatFlowRecord::new(id.into(), generation, origin, owner.clone(), title.into())?;
         let mut closed = self.coordination.lock();
+        let process = ProcessGuard::acquire(self.db.root())?;
         self.ready(&closed, id)?;
         if let Some(existing) = self.read(id)? {
             ensure!(
@@ -104,9 +107,21 @@ impl ChatFlowStore {
                         .is_some_and(|p| p.actor == owner && p.permissions.control),
                 "原聊天身份或创建请求不符"
             );
+            self.reserve_source(&mut closed, &process, &existing)?;
+            process.check()?;
             return Ok(existing);
         }
-        self.commit(&mut closed, &record, 0)?;
+        if matches!(record.origin, ChatOrigin::External { .. }) {
+            if let Some(source) = self.source_index(&record.origin, generation)? {
+                ensure!(
+                    source.chat_id == id && source.origin == record.origin,
+                    "原外部聊天已登记"
+                );
+                return Err(ChatFlowCommitUnconfirmed.into());
+            }
+        }
+        self.reserve_source(&mut closed, &process, &record)?;
+        self.commit(&mut closed, &process, &record, 0)?;
         Ok(record)
     }
 
@@ -115,6 +130,7 @@ impl ChatFlowStore {
         model::chat_id(id)?;
         actor.validate()?;
         let closed = self.coordination.lock();
+        let process = ProcessGuard::acquire(self.db.root())?;
         let record = self.read(id)?.filter(|record| {
             record
                 .participant(actor)
@@ -123,6 +139,54 @@ impl ChatFlowStore {
         if record.is_some() {
             self.ready(&closed, id)?;
         }
+        process.check()?;
+        Ok(record)
+    }
+
+    /// Resolves the exact transport identity. This read does not create a chat,
+    /// repair an index, or acknowledge any messages. The host verifies the anchor.
+    pub fn get_external(
+        &self,
+        origin: &ChatOrigin,
+        generation: u64,
+        actor: &ChatActor,
+    ) -> Result<Option<ChatFlowRecord>> {
+        actor.validate()?;
+        let key = ExternalSource::key(origin, generation)?;
+        if !origin.contains_actor(actor) {
+            return Ok(None);
+        }
+        let closed = self.coordination.lock();
+        let process = ProcessGuard::acquire(self.db.root())?;
+        let record = if let Some(source) = self.source_index(origin, generation)? {
+            if source.origin != *origin {
+                return Ok(None);
+            }
+            let Some(record) = self.read(&source.chat_id)? else {
+                return if source.creator == *actor {
+                    Err(ChatFlowCommitUnconfirmed.into())
+                } else {
+                    Ok(None)
+                };
+            };
+            ensure!(source.matches(&record), "聊天来源索引与原记录不符");
+            Some(record)
+        } else {
+            self.unindexed_source(origin, generation)?
+        };
+        let record = record.filter(|record| {
+            record.origin == *origin
+                && record
+                    .participant(actor)
+                    .is_some_and(|p| p.permissions.read)
+        });
+        if let Some(record) = &record {
+            self.ready(&closed, &record.id)?;
+            if closed.contains(&format!("source:{key}")) {
+                return Err(ChatFlowCommitUnconfirmed.into());
+            }
+        }
+        process.check()?;
         Ok(record)
     }
 
@@ -138,6 +202,7 @@ impl ChatFlowStore {
         model::key(source_message_id, 1024)?;
         model::text(text, super::MAX_CHAT_MESSAGE_BYTES)?;
         let mut closed = self.coordination.lock();
+        let process = ProcessGuard::acquire(self.db.root())?;
         let mut record = self.authorized(&closed, id, actor, |p| p.post)?;
         ensure!(record.generation == expected.generation, "原聊天代际已变化");
         if let Some(message) = record
@@ -146,6 +211,7 @@ impl ChatFlowStore {
             .find(|m| &m.actor == actor && m.source_message_id == source_message_id)
         {
             ensure!(message.text == text, "同一原消息不能改写正文或重新拆分");
+            process.check()?;
             return Ok(record);
         }
         self.compare(&record, expected)?;
@@ -157,7 +223,7 @@ impl ChatFlowStore {
             text: text.into(),
             created_at: crate::types::now_iso(),
         });
-        self.advance_and_commit(&mut closed, record, expected.revision)
+        self.advance_and_commit(&mut closed, &process, record, expected.revision)
     }
 
     pub fn mark_read(
@@ -168,6 +234,7 @@ impl ChatFlowStore {
         sequence: u64,
     ) -> Result<ChatFlowRecord> {
         let mut closed = self.coordination.lock();
+        let process = ProcessGuard::acquire(self.db.root())?;
         let mut record = self.authorized(&closed, id, actor, |p| p.read)?;
         ensure!(record.generation == expected.generation, "原聊天代际已变化");
         ensure!(
@@ -180,11 +247,12 @@ impl ChatFlowStore {
             .find(|p| &p.actor == actor)
             .unwrap();
         if sequence <= participant.read_upto {
+            process.check()?;
             return Ok(record);
         }
         participant.read_upto = sequence;
         self.compare(&record, expected)?;
-        self.advance_and_commit(&mut closed, record, expected.revision)
+        self.advance_and_commit(&mut closed, &process, record, expected.revision)
     }
 
     /// Changes participant permissions without changing their read position.
@@ -199,6 +267,7 @@ impl ChatFlowStore {
         target.validate()?;
         permissions.validate()?;
         let mut closed = self.coordination.lock();
+        let process = ProcessGuard::acquire(self.db.root())?;
         let mut record = self.authorized(&closed, id, actor, |p| p.control)?;
         self.compare(&record, expected)?;
         ensure!(
@@ -207,6 +276,7 @@ impl ChatFlowStore {
         );
         if let Some(participant) = record.participants.iter_mut().find(|p| p.actor == target) {
             if participant.permissions == permissions {
+                process.check()?;
                 return Ok(record);
             }
             participant.permissions = permissions;
@@ -217,7 +287,100 @@ impl ChatFlowStore {
                 read_upto: 0,
             });
         }
-        self.advance_and_commit(&mut closed, record, expected.revision)
+        self.advance_and_commit(&mut closed, &process, record, expected.revision)
+    }
+
+    fn source_index(&self, origin: &ChatOrigin, generation: u64) -> Result<Option<ExternalSource>> {
+        let key = ExternalSource::key(origin, generation)?;
+        let source: Option<ExternalSource> = self.db.get_bounded(SOURCES, &key, 8192)?;
+        if let Some(source) = &source {
+            source.validate()?;
+            ensure!(
+                ExternalSource::key(&source.origin, source.generation)? == key,
+                "聊天来源索引身份不符"
+            );
+        }
+        Ok(source)
+    }
+
+    /// Pre-index snapshots remain readable. Stream them individually under the
+    /// same lease before reserving a new identity, without loading the collection.
+    fn unindexed_source(
+        &self,
+        origin: &ChatOrigin,
+        generation: u64,
+    ) -> Result<Option<ChatFlowRecord>> {
+        let key = ExternalSource::key(origin, generation)?;
+        let directory = self.db.root().join(RECORDS);
+        match std::fs::symlink_metadata(&directory) {
+            Ok(metadata) => ensure!(metadata.is_dir(), "聊天集合不是常规目录"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let mut found = None;
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            ensure!(entry.file_type()?.is_file(), "聊天集合含非常规记录");
+            let id = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .ok_or_else(|| anyhow::anyhow!("聊天记录文件名无效"))?;
+            model::chat_id(id)?;
+            let record = self
+                .read(id)?
+                .ok_or_else(|| anyhow::anyhow!("聊天记录在核验期间消失"))?;
+            if matches!(record.origin, ChatOrigin::External { .. })
+                && ExternalSource::key(&record.origin, record.generation)? == key
+            {
+                ensure!(found.is_none(), "同一外部聊天存在多个旧记录，需显式核验");
+                found = Some(record);
+            }
+        }
+        Ok(found)
+    }
+
+    fn reserve_source(
+        &self,
+        closed: &mut BTreeSet<String>,
+        process: &ProcessGuard,
+        record: &ChatFlowRecord,
+    ) -> Result<()> {
+        let Some(source) = ExternalSource::from_record(record) else {
+            return Ok(());
+        };
+        let key = ExternalSource::key(&source.origin, source.generation)?;
+        let gate = format!("source:{key}");
+        if closed.contains(&gate) {
+            return Err(ChatFlowCommitUnconfirmed.into());
+        }
+        if let Some(existing) = self.source_index(&source.origin, source.generation)? {
+            ensure!(
+                existing == source,
+                "原外部聊天已登记，不能另建或更改入站锚点"
+            );
+            return Ok(());
+        }
+        if let Some(existing) = self.unindexed_source(&source.origin, source.generation)? {
+            ensure!(
+                source.matches(&existing),
+                "原外部聊天已有记录，不能另建或更改入站锚点"
+            );
+        }
+        ensure!(cfg!(unix), "当前平台没有经过接线的耐久聊天后端");
+        if self
+            .db
+            .put_durable_checked(SOURCES, &key, &source, &|| process.check())
+            .is_err()
+        {
+            closed.insert(gate);
+            closed.insert(record.id.clone());
+            return Err(ChatFlowCommitUnconfirmed.into());
+        }
+        Ok(())
     }
 
     fn authorized(
@@ -276,6 +439,7 @@ impl ChatFlowStore {
     fn advance_and_commit(
         &self,
         closed: &mut BTreeSet<String>,
+        process: &ProcessGuard,
         mut record: ChatFlowRecord,
         expected_revision: u64,
     ) -> Result<ChatFlowRecord> {
@@ -284,19 +448,21 @@ impl ChatFlowStore {
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("聊天版本已耗尽"))?;
         record.validate()?;
-        self.commit(closed, &record, expected_revision)?;
+        self.reserve_source(closed, process, &record)?;
+        self.commit(closed, process, &record, expected_revision)?;
         Ok(record)
     }
 
     fn commit(
         &self,
         closed: &mut BTreeSet<String>,
+        process: &ProcessGuard,
         record: &ChatFlowRecord,
         expected_revision: u64,
     ) -> Result<()> {
         #[cfg(not(unix))]
         {
-            let _ = (closed, record, expected_revision);
+            let _ = (closed, process, record, expected_revision);
             anyhow::bail!("当前平台没有经过接线的耐久聊天后端");
         }
         #[cfg(unix)]
@@ -309,15 +475,20 @@ impl ChatFlowStore {
             };
             let committed = self
                 .db
-                .put_durable(PENDING, &record.id, &pending)
+                .put_durable_checked(PENDING, &record.id, &pending, &|| process.check())
                 .and_then(|()| {
                     #[cfg(all(test, unix))]
                     if let Some(hook) = self.after_pending.lock().take() {
                         hook();
                     }
-                    self.db.put_durable(RECORDS, &record.id, record)
+                    self.db
+                        .put_durable_checked(RECORDS, &record.id, record, &|| process.check())
                 })
-                .and_then(|()| self.db.delete_durable(PENDING, &record.id));
+                .and_then(|()| {
+                    process.check()?;
+                    self.db.delete_durable(PENDING, &record.id)?;
+                    process.check()
+                });
             if committed.is_err() {
                 closed.insert(record.id.clone());
                 return Err(ChatFlowCommitUnconfirmed.into());

@@ -201,6 +201,73 @@ fn invalid_ids_timestamps_and_unbounded_text_do_not_form_records() {
     }
 }
 
+#[test]
+fn source_keys_preserve_full_identity_and_generation_without_using_the_anchor() {
+    use super::source::ExternalSource;
+    let mut keys = std::collections::BTreeSet::new();
+    for (gateway, account, chat, generation) in [
+        ("gateway-a", "account:a", "b:c", 1),
+        ("gateway-a", "account:a:b", "c", 1),
+        ("gateway-a", "account_a", "b:c", 1),
+        ("gateway-a", "account:a", "private:b:c", 1),
+        ("gateway-b", "account:a", "b:c", 1),
+        ("gateway-a", "account:a", "b:c", 2),
+    ] {
+        let mut origin = ChatOrigin::External {
+            gateway_id: gateway.into(),
+            channel_id: account.into(),
+            chat_key: chat.into(),
+            anchor_session: "original-anchor".into(),
+        };
+        let key = ExternalSource::key(&origin, generation).unwrap();
+        assert!(keys.insert(key.clone()));
+        if let ChatOrigin::External { anchor_session, .. } = &mut origin {
+            *anchor_session = "changed-anchor".into();
+        }
+        assert_eq!(ExternalSource::key(&origin, generation).unwrap(), key);
+        assert!(ExternalSource::key(&origin, 0).is_err());
+    }
+}
+
+#[cfg(not(unix))]
+#[test]
+fn unsupported_durability_never_reserves_an_external_source_or_writes_a_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ChatFlowStore::open(directory.path()).unwrap();
+    for origin in [
+        ChatOrigin::Local {
+            gateway_id: "gateway-a".into(),
+        },
+        ChatOrigin::External {
+            gateway_id: "gateway-a".into(),
+            channel_id: "account-a".into(),
+            chat_key: "group:123".into(),
+            anchor_session: "anchor".into(),
+        },
+    ] {
+        let error = store
+            .create(
+                &crate::types::new_id(),
+                1,
+                origin,
+                actor("gateway-a", "account-a", "owner"),
+                "synthetic",
+            )
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("当前平台没有经过接线的耐久聊天后端"));
+    }
+    for name in [
+        "chat_flows",
+        "chat_flow_pending",
+        "chat_flow_sources",
+        ".chat-flows.lock",
+    ] {
+        assert!(!directory.path().join(name).exists());
+    }
+}
+
 #[cfg(unix)]
 mod durable {
     use super::*;
@@ -252,6 +319,237 @@ mod durable {
                 &record.title,
             )
             .unwrap()
+    }
+
+    fn external_origin() -> ChatOrigin {
+        ChatOrigin::External {
+            gateway_id: "gateway-a".into(),
+            channel_id: "account-a".into(),
+            chat_key: "group:123:thread:7".into(),
+            anchor_session: "original-anchor".into(),
+        }
+    }
+
+    #[test]
+    fn external_source_is_unique_across_backends_and_does_not_replace_anchor() {
+        let directory = Directory::new();
+        let native = Backend::open(&directory, false);
+        let sqlite = Backend::open(&directory, true);
+        let owner = actor("gateway-a", "account-a", "sender");
+        let origin = external_origin();
+        let first = native
+            .chats()
+            .create(
+                &crate::types::new_id(),
+                1,
+                origin.clone(),
+                owner.clone(),
+                "name",
+            )
+            .unwrap();
+        assert!(sqlite
+            .chats()
+            .create(
+                &crate::types::new_id(),
+                1,
+                origin.clone(),
+                owner.clone(),
+                "name"
+            )
+            .is_err());
+        let mut changed_anchor = origin.clone();
+        if let ChatOrigin::External { anchor_session, .. } = &mut changed_anchor {
+            *anchor_session = "another-anchor".into();
+        }
+        assert!(sqlite
+            .chats()
+            .create(
+                &crate::types::new_id(),
+                1,
+                changed_anchor.clone(),
+                owner.clone(),
+                "name"
+            )
+            .is_err());
+        assert!(sqlite
+            .chats()
+            .get_external(&changed_anchor, 1, &owner)
+            .unwrap()
+            .is_none());
+        assert!(sqlite
+            .chats()
+            .get_external(&origin, 1, &actor("gateway-a", "account-a", "stranger"))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            sqlite.chats().get_external(&origin, 1, &owner).unwrap(),
+            Some(first.clone())
+        );
+        let next = sqlite
+            .chats()
+            .create(
+                &crate::types::new_id(),
+                2,
+                origin.clone(),
+                owner.clone(),
+                "name",
+            )
+            .unwrap();
+        assert_ne!(next.id, first.id);
+        drop(native);
+        drop(sqlite);
+        let reopened = Backend::open(&directory, false);
+        assert_eq!(
+            reopened.chats().get_external(&origin, 1, &owner).unwrap(),
+            Some(first)
+        );
+        assert_eq!(
+            reopened.chats().get_external(&origin, 2, &owner).unwrap(),
+            Some(next)
+        );
+        assert!(!directory.0.join("channel_flows").exists());
+        assert!(!directory.0.join("sessions").exists());
+    }
+
+    #[test]
+    fn concurrent_first_registration_reserves_one_external_source() {
+        let directory = Directory::new();
+        let native = Backend::open(&directory, false);
+        let sqlite = Backend::open(&directory, true);
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let results = std::thread::scope(|scope| {
+            let handles = [&native, &sqlite]
+                .into_iter()
+                .map(|backend| {
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        backend.chats().create(
+                            &crate::types::new_id(),
+                            1,
+                            external_origin(),
+                            actor("gateway-a", "account-a", "sender"),
+                            "name",
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
+            barrier.wait();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        let winner = results.into_iter().find_map(Result::ok).unwrap();
+        assert_eq!(
+            native
+                .chats()
+                .get_external(&external_origin(), 1, &winner.participants[0].actor)
+                .unwrap(),
+            Some(winner)
+        );
+    }
+
+    #[test]
+    fn reserved_source_without_snapshot_stays_unconfirmed_across_reopen() {
+        let directory = Directory::new();
+        let backend = Backend::open(&directory, false);
+        let owner = actor("gateway-a", "account-a", "sender");
+        let origin = external_origin();
+        let record = backend
+            .chats()
+            .create(
+                &crate::types::new_id(),
+                1,
+                origin.clone(),
+                owner.clone(),
+                "name",
+            )
+            .unwrap();
+        // Simulate a process dying after a durable reservation and before its snapshot.
+        std::fs::remove_file(
+            directory
+                .0
+                .join("chat_flows")
+                .join(format!("{}.json", record.id)),
+        )
+        .unwrap();
+        drop(backend);
+        let reopened = Backend::open(&directory, true);
+        assert!(reopened
+            .chats()
+            .get_external(&origin, 1, &owner)
+            .unwrap_err()
+            .is::<ChatFlowCommitUnconfirmed>());
+        assert!(reopened
+            .chats()
+            .get_external(&origin, 1, &actor("gateway-a", "account-a", "stranger"))
+            .unwrap()
+            .is_none());
+        assert!(reopened
+            .chats()
+            .create(&record.id, 1, origin.clone(), owner.clone(), "name")
+            .unwrap_err()
+            .is::<ChatFlowCommitUnconfirmed>());
+        assert!(reopened
+            .chats()
+            .create(&crate::types::new_id(), 1, origin, owner, "name")
+            .is_err());
+        assert!(!directory
+            .0
+            .join("chat_flows")
+            .join(format!("{}.json", record.id))
+            .exists());
+    }
+
+    #[test]
+    fn pre_index_snapshots_are_read_without_repair_and_cannot_be_duplicated() {
+        let directory = Directory::new();
+        let backend = Backend::open(&directory, false);
+        let owner = actor("gateway-a", "account-a", "sender");
+        let origin = external_origin();
+        let record = backend
+            .chats()
+            .create(
+                &crate::types::new_id(),
+                1,
+                origin.clone(),
+                owner.clone(),
+                "name",
+            )
+            .unwrap();
+        let key = super::super::source::ExternalSource::key(&origin, 1).unwrap();
+        let index = directory
+            .0
+            .join("chat_flow_sources")
+            .join(format!("{key}.json"));
+        std::fs::remove_file(&index).unwrap();
+        assert_eq!(
+            backend.chats().get_external(&origin, 1, &owner).unwrap(),
+            Some(record.clone())
+        );
+        assert!(!index.exists(), "a lookup must not repair the index");
+        assert!(backend
+            .chats()
+            .create(
+                &crate::types::new_id(),
+                1,
+                origin.clone(),
+                owner.clone(),
+                "name"
+            )
+            .is_err());
+        assert!(!index.exists());
+        let updated = backend
+            .chats()
+            .append(&record.id, (&record).into(), &owner, "one", "synthetic")
+            .unwrap();
+        assert!(index.exists());
+        assert_eq!(
+            backend.chats().get_external(&origin, 1, &owner).unwrap(),
+            Some(updated)
+        );
     }
 
     #[test]
@@ -600,5 +898,45 @@ mod durable {
         let retained: Value = serde_json::from_slice(&std::fs::read(snapshot).unwrap()).unwrap();
         assert_eq!(retained["messages"], json!([]));
         assert_eq!(retained["revision"], 1);
+    }
+
+    #[test]
+    fn lock_replacement_before_snapshot_publication_keeps_original_and_pending() {
+        let directory = Directory::new();
+        let backend = Backend::open(&directory, false);
+        let record = create(backend.chats());
+        let owner = record.participants[0].actor.clone();
+        let root = directory.0.clone();
+        backend.chats().after_pending_for_test(move || {
+            std::fs::rename(root.join(".chat-flows.lock"), root.join("saved-lock")).unwrap();
+            std::fs::write(root.join(".chat-flows.lock"), b"replacement").unwrap();
+        });
+        assert!(backend
+            .chats()
+            .append(&record.id, (&record).into(), &owner, "inbound", "uncertain")
+            .unwrap_err()
+            .is::<ChatFlowCommitUnconfirmed>());
+        let snapshot: ChatFlowRecord = serde_json::from_slice(
+            &std::fs::read(
+                directory
+                    .0
+                    .join("chat_flows")
+                    .join(format!("{}.json", record.id)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(snapshot, record);
+        drop(backend);
+        let reopened = Backend::open(&directory, true);
+        assert!(reopened
+            .chats()
+            .get(&record.id, &owner)
+            .unwrap_err()
+            .is::<ChatFlowCommitUnconfirmed>());
+        assert!(reopened
+            .chats()
+            .append(&record.id, (&record).into(), &owner, "inbound", "uncertain")
+            .is_err());
     }
 }
