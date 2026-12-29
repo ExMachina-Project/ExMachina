@@ -48,3 +48,7 @@ pub(crate) async fn run(core: &Core, session: &str, action: PruneAction) -> anyh
     println!("{}", core.context_pruning_command(&context, &input).await?);
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "context_pruning_cmd_tests.rs"]
+mod tests;

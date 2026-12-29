@@ -40,6 +40,8 @@ pub(super) fn schemas() -> Value {
         )
     });
     json!({
+        "PruneManagementError":object(&[("error",json!({"anyOf":[{"type":"string"},schema("CommandError")]})),
+            ("code",string.clone()),("retryAutomatically",boolean.clone()),("committed",boolean.clone())],&["error"]),
         "PruneAction":{"oneOf":[actions[0],actions[1],object(&[("action",json!({"const":"summarize"})),("summary",json!({"type":"string","minLength":1,"maxLength":8192}))],&["action","summary"])]},
         "PruneDecision":object(&[("sourceVersion",hash.clone()),("reason",json!({"type":"string","minLength":1,"maxLength":1024})),("action",schema("PruneAction"))],&["sourceVersion","reason","action"]),
         "PruneFragmentState":object(&[("decision",nullable(schema("PruneDecision"))),("pinned",boolean.clone()),("restored",boolean.clone())],&["decision","pinned","restored"]),
@@ -70,7 +72,7 @@ pub(super) fn decorate_operation(path: &str, operation: &mut Value) {
     if !path.contains("/context-pruning") {
         return;
     }
-    operation["description"] = json!("已配置且匹配的管理密钥及原会话冻结项目必需。GET仅查询已有状态，零治理/模型调用；展开原文须显式请求。控制绑定expectedRevision，不接受actor/session/path重定向，不自动重放。恢复/固定在超窗时仍保留意图并明确阻止下一请求。实验关闭后只供审计与人工控制，不应用投影。当前耐久实现仅同一写进程内协调；不允许并发CLI/服务端写。缺失旧原文不能恢复。");
+    operation["description"] = json!("已配置且匹配的管理密钥及原会话冻结项目必需。GET仅查询已有状态，零治理/模型调用；展开原文须显式请求。控制绑定expectedRevision，不接受actor/session/path重定向，不自动重放。恢复/固定在超窗时仍保留意图并明确阻止下一请求。实验关闭后仅可查询原文和审计，不接纳控制或应用投影。当前耐久实现仅同一写进程内协调；不允许并发CLI/服务端写。缺失旧原文不能恢复。");
     if operation
         .get("parameters")
         .and_then(Value::as_array)
@@ -84,13 +86,21 @@ pub(super) fn decorate_operation(path: &str, operation: &mut Value) {
     operation["x-required-feature"] = json!("context-pruning-v1");
     operation["x-configured-auth-required"] = json!(true);
     for (status, description) in [
-        ("400", "无效片段、分支来源或控制参数"),
+        (
+            "400",
+            "无效片段、分支来源或控制参数，提取器字段/类型错误归一为JSON错误",
+        ),
+        ("404", "原会话不存在或不属于此项目连接"),
         ("403", "管理密钥未配置/不匹配，或原会话/项目权限不符"),
         ("409", "投影版本或原批次状态已变化，先显式重读"),
         ("413", "控制体超过16KiB"),
         ("503", "存储或审计提交回执未知；可能已提交，禁止自动重放"),
     ] {
-        operation["responses"][status] = error_response(description);
+        let mut response = error_response(description);
+        response["content"]["application/json"]["schema"] = schema("PruneManagementError");
+        operation["responses"][status] = response;
     }
+    operation["responses"]["413"] = json!({"description":"控制体超过16KiB",
+        "content":{"text/plain":{"schema":{"type":"string"}}}});
     operation["responses"]["200"]["content"] = json!({"application/json":{"schema":schema(if path.contains("/fragments/") {"PruneOriginal"} else {"PruneSnapshot"})}});
 }

@@ -136,7 +136,7 @@
 - [ ] 11.1 新增片段清单/详情、投影历史与 pin/restore/undo batch API（2h）；鉴权、项目、CAS、GET零治理模型调用测试通过，收录 OpenAPI。
 - [ ] 11.2 将 `/context prune` 接到统一 CLI/TUI/通道服务（1.5h）；命令不覆盖已有 context 文件来源功能，固定/恢复跨入口版本一致，更新帮助和使用示例。
 - [x] 11.3 增加 WebUI/桌面投影面板与状态事件（2h）；DOM断言原文/摘要标签、治理理由、前后量级、固定和恢复失败保留，390px可用。〔验收：完整r41两端原文/局部摘要标签、完整来源JSON、精确治理理由/40000→20500字符、未知token继续占用、CAS7成功固定/CAS8固定409与恢复503保旧快照/人工保护/显式重读锁、状态事件和重读不POST、390px键盘及布局截图均通过；另含两端health等待/失权ABA组合。字符估算不是费用，合成回执不是Rust实际治理证据。〕
-- [ ] 11.4 接入重启、undo/fork 和旧摘要来源适配（2h）；缺失原文显示不可恢复，分支无未来状态，关闭实验停止应用投影但保留原历史/审计；更新迁移/回退说明。
+- [x] 11.4 接入重启、undo/fork 和旧摘要来源适配（2h）；缺失原文显示不可恢复，分支无未来状态，关闭实验停止应用投影但保留原历史/审计；更新迁移/回退说明。
 - [ ] 11.5 覆盖恢复后超预算和迟到自动建议（1h）；人工恢复记录不丢、不被静默重新排除，下一请求只在预算合法时发出。
 
 ## 12. 跨策略集成验收（原实验片段治理 §5）
@@ -146,3 +146,5 @@
 - [ ] 12.3 运行受影响 Core/Gateway/CLI、前端与 OpenSpec 严格校验（2h）；默认关闭旧回归不退化，日志/截图仓库外保存，不启用生产实验或部署。
 
 2026-12-30 核对 CI 运行 52589992488、提交 c9a8f694 的四项 context_pruning::protection::tests::instructions 回归，Linux 均实际通过，接纳 9.2。关闭、待提取和已提取三种合成账本保持完整禁令，Unix 指令块注入与发送凭证验证通过。模式变化拒绝旧凭证，原来源 hash 变化或材料冒充可信指令时保护全部片段。对应源文件与该提交一致。跨能力边界见 docs/上下文片段投影.md。此处的合成账本夹具不证明生产耐久接纳、真实模型提取或 12.2 联合故障矩阵，整轮 CI 仍失败。
+
+2026-12-30 核对 CI 运行 52589992488、提交 c9a8f694 的片段恢复专项，接纳 11.4。context_pruning 的 fork_uses_only_checkpoint_state_and_missing_originals_are_not_fabricated、checkpoint_keys_are_session_bound_and_do_not_alias_old_safe_keys、legacy_summary_requires_the_exact_covered_prefix_and_invalidates_old_requests、disabled_view_and_lost_wire_body_do_not_erase_history_or_claim_recovery，以及联合恢复的 undo_rewrite_and_reopen_restore_one_generation_in_both_domains、missing_or_swapped_sources_reject_before_truncation_or_branch_publication、cold_process_checks_a_fork_and_a_pending_restore_without_replaying 和 reopened_runtime_disables_projection_on_the_actual_request_and_preserves_audit 均实际通过，相关源码与该提交一致。覆盖冷重开、原时点分支、缺失/替换来源写前拒绝、旧摘要精确前缀适配和开关 true/false/true 后的实际请求捕获，原消息、审计和未知预留继续保留。迁移与回退说明见 docs/上下文片段投影.md。使用隔离 FsDb 与脚本提供商，SQLite 仅有独立存储夹具，不扩展为 Core 跨后端同等恢复或真实模型验收。整轮 CI 仍失败。

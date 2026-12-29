@@ -55,6 +55,7 @@ jobs:
       - name: Test in isolated serial hosts
         env:
           EXM_OPENAPI_CONTRACT_EXCHANGES: ${{ runner.temp }}/openapi-exchanges.json
+          EXM_CONTEXT_PRUNING_CONTRACT_EXCHANGES: ${{ runner.temp }}/context-pruning-exchanges.json
         # 串行包含 CLI、网关交付、队列及跨新进程恢复；不提高生产容量或清除关闩。
         run: >-
           cargo nextest run --workspace --locked --test-threads=1 --retries=0 --no-fail-fast --no-tests=fail
@@ -117,6 +118,7 @@ jobs:
           python -m pip install -r scripts/requirements-openapi.txt
           cargo run -p exm-cli --bin exm --locked -- openapi --out "$RUNNER_TEMP/openapi.json"
           python scripts/check-openapi.py "$RUNNER_TEMP/openapi.json" --exchanges "$RUNNER_TEMP/openapi-exchanges.json"
+          python scripts/check-openapi.py "$RUNNER_TEMP/openapi.json" --exchanges "$RUNNER_TEMP/context-pruning-exchanges.json"
           node --import tsx scripts/workflow-contract.test.ts --openapi "$RUNNER_TEMP/openapi.json"
       - name: Isolated connection reference protocol oracles
         if: ${{ !cancelled() }}
