@@ -8,6 +8,10 @@ use crate::types::ToolScope;
 enum PruneReply {
     Exclude,
     Malformed,
+    Keep,
+    MissingUsage,
+    Timeout,
+    ForeignProposal,
 }
 struct PruningScript {
     requests: Mutex<Vec<ChatRequest>>,
@@ -20,6 +24,9 @@ impl LlmProvider for PruningScript {
     }
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
         self.requests.lock().push(request.clone());
+        if request.model == "summary-model" && matches!(self.reply, PruneReply::Timeout) {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
         let content = if request.model == "summary-model" {
             let candidates: serde_json::Value =
                 serde_json::from_str(&request.messages.last().unwrap().content)?;
@@ -32,8 +39,14 @@ impl LlmProvider for PruningScript {
             anyhow::ensure!(source["protection"] == json!([]));
             anyhow::ensure!(source["supersededBy"].is_string());
             match self.reply {
-                PruneReply::Exclude => json!([{"fragmentId":source["fragmentId"],
+                PruneReply::Exclude | PruneReply::MissingUsage | PruneReply::Timeout => json!([{"fragmentId":source["fragmentId"],
                     "sourceVersion":source["sourceVersion"],"reason":"identical retained replacement",
+                    "action":{"action":"exclude"}}]).to_string(),
+                PruneReply::Keep => json!([{"fragmentId":source["fragmentId"],
+                    "sourceVersion":source["sourceVersion"],"reason":"retain the source",
+                    "action":{"action":"keep"}}]).to_string(),
+                PruneReply::ForeignProposal => json!([{"fragmentId":"invented-source",
+                    "sourceVersion":source["sourceVersion"],"reason":"unapproved source",
                     "action":{"action":"exclude"}}]).to_string(),
                 PruneReply::Malformed => "{broken-proposal".into(),
             }
@@ -41,10 +54,12 @@ impl LlmProvider for PruningScript {
             anyhow::ensure!(request.model == "business-model");
             "Bounded fixture response with no external effects.".into()
         };
+        let unknown =
+            request.model == "summary-model" && matches!(self.reply, PruneReply::MissingUsage);
         Ok(ChatResponse {
             content,
-            prompt_tokens: 4,
-            completion_tokens: 2,
+            prompt_tokens: if unknown { 0 } else { 4 },
+            completion_tokens: if unknown { 0 } else { 2 },
             ..Default::default()
         })
     }
@@ -283,5 +298,157 @@ async fn ordinary_history_without_candidates_or_without_fixed_summary_never_call
             .iter()
             .any(|event| event["kind"] == "context.prune.deferred"
                 && event["payload"]["reason"] == expected));
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "requires Unix durable governance publication")]
+async fn ordinary_failed_and_no_progress_governance_preserves_sources_and_never_retries_the_same_candidates(
+) {
+    for reply in [
+        PruneReply::Keep,
+        PruneReply::MissingUsage,
+        PruneReply::Timeout,
+        PruneReply::ForeignProposal,
+    ] {
+        let mut rig = Rig::new(false, Reply::Valid, AssignmentMode::Fixed);
+        let mut config = (*rig.core.config()).clone();
+        config.experiments.context_pruning = true;
+        config.compaction.trigger_ratio = 0.0;
+        config.experiments.context_pruning_limits.max_calls = 1;
+        config.experiments.context_pruning_limits.max_output_tokens = 64;
+        if matches!(reply, PruneReply::Timeout) {
+            config.experiments.context_pruning_limits.timeout_ms = 500;
+        }
+        rig.core.apply_config(config).unwrap();
+        disable_optional_sources(&rig.core, &rig.session.id);
+        let constraint = "Never publish. PRIVATE_FAILED_GOVERNANCE_REQUIREMENT";
+        rig.input(constraint);
+        let duplicate = "bounded retained duplicate ".repeat(40);
+        for index in 0..45 {
+            rig.core
+                .store
+                .add_message(
+                    &rig.session.id,
+                    MessageRole::Orchestrator,
+                    None,
+                    vec![Statement::report(if index == 0 || index == 44 {
+                        duplicate.clone()
+                    } else {
+                        format!("unique retained observation {index}")
+                    })],
+                )
+                .unwrap();
+        }
+        let originals = rig
+            .core
+            .store
+            .context_source_messages(&rig.session.id)
+            .unwrap();
+        let script = Arc::new(PruningScript {
+            requests: Mutex::new(Vec::new()),
+            reply,
+        });
+        rig.orchestrator = scripted_host(&rig.core, script.clone());
+        for round in 0..2 {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                rig.orchestrator.handle_user_message_scoped(
+                    &rig.session.id,
+                    &format!("Inspect the retained fixture in bounded round {round}."),
+                    ToolScope::Chat,
+                    None,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+        let requests = script.requests.lock();
+        let governance: Vec<_> = requests
+            .iter()
+            .filter(|request| request.model == "summary-model")
+            .collect();
+        assert_eq!(
+            governance.len(),
+            1,
+            "unchanged failed/keep candidates cannot be retried"
+        );
+        assert_eq!(governance[0].max_tokens, Some(64));
+        assert!(governance[0].tools.is_empty());
+        assert!(governance[0]
+            .messages
+            .iter()
+            .all(|message| !message.content.contains(constraint)));
+        let business: Vec<_> = requests
+            .iter()
+            .filter(|request| request.model == "business-model")
+            .collect();
+        assert_eq!(business.len(), 2);
+        assert_eq!(
+            requests.len(),
+            3,
+            "no selector, fallback, or full-history summary"
+        );
+        for request in business {
+            assert_eq!(
+                request
+                    .messages
+                    .iter()
+                    .filter(|message| message.content == duplicate)
+                    .count(),
+                2
+            );
+            assert!(request
+                .messages
+                .iter()
+                .any(|message| message.content.contains(constraint)));
+            assert!(
+                crate::runtime::context::request_chars(&request.messages, &request.tools).unwrap()
+                    <= rig.orchestrator.pruning_budget(&rig.chain).unwrap()
+            );
+        }
+        drop(requests);
+        let state = ProjectionStore::open(&rig.core.store)
+            .unwrap()
+            .read(&rig.session.id)
+            .unwrap();
+        assert!(state.history.is_empty());
+        assert_eq!(state.attempts.len(), 1);
+        let unknown = matches!(reply, PruneReply::MissingUsage | PruneReply::Timeout);
+        assert_eq!(
+            state.attempts[0].actual_tokens,
+            if unknown { None } else { Some(6) }
+        );
+        assert_eq!(
+            rig.core.store.usage_total_checked(&rig.session.id).unwrap(),
+            if unknown { (8, 4, 2) } else { (12, 6, 3) }
+        );
+        let after = rig
+            .core
+            .store
+            .context_source_messages(&rig.session.id)
+            .unwrap();
+        assert_eq!(
+            digest(&&after[..originals.len()]).unwrap(),
+            digest(&originals).unwrap()
+        );
+        let events = rig.core.store.list_events(&rig.session.id).unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| event["kind"] == "context.compact"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["kind"] == "context.prune.checked")
+                .count(),
+            1
+        );
+        assert!(events
+            .iter()
+            .filter(|event| event["kind"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("context.prune.")))
+            .all(|event| !event["payload"].to_string().contains(constraint)));
     }
 }
