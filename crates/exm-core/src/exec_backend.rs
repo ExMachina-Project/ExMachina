@@ -5239,6 +5239,10 @@ mod tests {
         inner: Arc<FakeLauncher>,
         phase: u8,
     }
+    // 留出正常准入时间，再以非让出式等待跨越真实截止。Windows 的定时器
+    // 粒度可能超过原来的 15ms，不能让夹具在进入目标回调前就耗尽预算。
+    const LATE_RECEIPT_TIMEOUT_MS: u64 = 1_000;
+    const LATE_RECEIPT_DELAY: Duration = Duration::from_millis(1_100);
     #[async_trait::async_trait]
     impl BackendLauncher for LateLauncher {
         fn backend_id(&self) -> &str {
@@ -5248,13 +5252,13 @@ mod tests {
             // Deliberately non-yielding: an async timeout alone cannot reject
             // a future that returns Ready only after its wall-clock deadline.
             if self.phase == 0 {
-                std::thread::sleep(Duration::from_millis(30));
+                std::thread::sleep(LATE_RECEIPT_DELAY);
             }
             self.inner.start(job, id).await
         }
         async fn poll(&self, _: &BackendJobHandle) -> BackendJobPoll {
             if self.phase == 1 {
-                std::thread::sleep(Duration::from_millis(30));
+                std::thread::sleep(LATE_RECEIPT_DELAY);
             }
             BackendJobPoll::Exited {
                 code: 0,
@@ -5267,7 +5271,7 @@ mod tests {
         }
         async fn reap(&self, _: &BackendJobHandle) -> Result<JobOutcome, String> {
             if self.phase == 2 {
-                std::thread::sleep(Duration::from_millis(30));
+                std::thread::sleep(LATE_RECEIPT_DELAY);
             }
             Ok(JobOutcome {
                 code: Some(0),
@@ -5286,7 +5290,7 @@ mod tests {
                 phase,
             }));
             let started = supervisor
-                .start(job_spec(JobOperation::Write, 15))
+                .start(job_spec(JobOperation::Write, LATE_RECEIPT_TIMEOUT_MS))
                 .await
                 .unwrap();
             let result = match phase {

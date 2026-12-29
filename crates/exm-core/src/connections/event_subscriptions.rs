@@ -286,11 +286,11 @@ pub(crate) trait ConnectionEventAuthority: Send + Sync {
     /// current 只借用已持有的外层 guard/当前撤权状态，不得获取任何外层锁、重入
     /// event、跨 await 或缓存。模块在取得 event 锁、最终 rename 前及交付前调用它，
     /// 因而不能以早先 Ok、请求正文或解码快照伪造最终访问事实。没有默认实现。
-    fn with_access(
+    fn with_access<'callback>(
         &self,
         rule: &SoftwareEventRule,
         phase: EventAccessPhase,
-        accessed: &mut EventAccessCallback<'_>,
+        accessed: &'callback mut EventAccessCallback<'callback>,
     ) -> Result<()>;
     fn with_current(
         &self,

@@ -186,6 +186,8 @@ exm --output-format json backend jobs <original-session> --project <original-pro
 
 ## 确定性验收
 
+2026-12-29 的 Windows 回归已通过能力声明序列化及全部选择矩阵，包含缺能力、未验证依赖、错误平台和授权边界拒绝。完整内存生命周期组实际为 35 通过、1 失败，失败发生在启动准入阶段，尚未到达目标回调，旧夹具只给出了 15ms 的准入时间。夹具已改为预留正常准入时间后，再以非让出式等待跨越真实截止，修正结果尚待复验。生产截止、授权和隔离判断均保持原样。Linux 耐久账本、远端故障和实际容器验收仍待 PR #61 的 CI 证据，以下历史未运行说明不能覆盖这些最新实测结果。
+
 ```sh
 cargo nextest run -p exm-core --locked --lib -E 'test(exec_backend::)' --test-threads=1 --retries=0 --no-tests=fail
 cargo nextest run -p exm-core --locked --test execution_backend_remote --test-threads=1 --retries=0 --no-tests=fail
