@@ -20,6 +20,7 @@ pub struct GraphDomain {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(
+    from = "GraphLocationWire",
     tag = "kind",
     rename_all = "snake_case",
     rename_all_fields = "camelCase",
@@ -38,6 +39,46 @@ pub enum GraphLocation {
     LegacyUnresolved {
         original_scope: String,
     },
+}
+
+// Empty struct wire variants also reject unknown fields for fieldless tagged states.
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum GraphLocationWire {
+    Global {},
+    Project {
+        project_id: String,
+    },
+    Session {
+        session_id: String,
+        project_id: Option<String>,
+    },
+    LegacyUnresolved {
+        original_scope: String,
+    },
+}
+impl From<GraphLocationWire> for GraphLocation {
+    fn from(value: GraphLocationWire) -> Self {
+        match value {
+            GraphLocationWire::Global {} => Self::Global,
+            GraphLocationWire::Project { project_id } => Self::Project { project_id },
+            GraphLocationWire::Session {
+                session_id,
+                project_id,
+            } => Self::Session {
+                session_id,
+                project_id,
+            },
+            GraphLocationWire::LegacyUnresolved { original_scope } => {
+                Self::LegacyUnresolved { original_scope }
+            }
+        }
+    }
 }
 
 impl GraphDomain {
@@ -197,6 +238,7 @@ impl GraphMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
+    from = "GraphExtractionStateWire",
     tag = "state",
     rename_all = "snake_case",
     rename_all_fields = "camelCase",
@@ -223,6 +265,78 @@ pub enum GraphExtractionState {
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "state",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum GraphExtractionStateWire {
+    Pending {},
+    Running {
+        source_version: u64,
+        attempt_id: String,
+        model: String,
+        started_at_ms: u64,
+    },
+    Complete {
+        source_version: u64,
+        model: String,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+    },
+    Failed {
+        source_version: u64,
+        code: String,
+        model: Option<String>,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+    },
+}
+impl From<GraphExtractionStateWire> for GraphExtractionState {
+    fn from(value: GraphExtractionStateWire) -> Self {
+        match value {
+            GraphExtractionStateWire::Pending {} => Self::Pending,
+            GraphExtractionStateWire::Running {
+                source_version,
+                attempt_id,
+                model,
+                started_at_ms,
+            } => Self::Running {
+                source_version,
+                attempt_id,
+                model,
+                started_at_ms,
+            },
+            GraphExtractionStateWire::Complete {
+                source_version,
+                model,
+                input_tokens,
+                output_tokens,
+            } => Self::Complete {
+                source_version,
+                model,
+                input_tokens,
+                output_tokens,
+            },
+            GraphExtractionStateWire::Failed {
+                source_version,
+                code,
+                model,
+                input_tokens,
+                output_tokens,
+            } => Self::Failed {
+                source_version,
+                code,
+                model,
+                input_tokens,
+                output_tokens,
+            },
+        }
+    }
 }
 
 /// entry 保留旧 ID/正文/版本/固定等契约；图中的 revision 是独立 CAS 版本。

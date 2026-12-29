@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(
+    from = "MediaManagementWire",
     tag = "op",
     rename_all = "snake_case",
     rename_all_fields = "camelCase",
@@ -34,6 +35,60 @@ pub enum MediaManagement {
     Verify {
         id: String,
     },
+}
+
+// Empty struct variants keep fieldless commands strict on untrusted JSON.
+#[derive(Deserialize)]
+#[serde(
+    tag = "op",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum MediaManagementWire {
+    List {},
+    Preview {
+        path: String,
+    },
+    Propose {
+        request: MediaDeliveryInput,
+    },
+    Decide {
+        id: String,
+        revision: u64,
+        fingerprint: String,
+        decision: MediaDecision,
+    },
+    Dispatch {
+        id: String,
+        revision: u64,
+    },
+    Verify {
+        id: String,
+    },
+}
+
+impl From<MediaManagementWire> for MediaManagement {
+    fn from(value: MediaManagementWire) -> Self {
+        match value {
+            MediaManagementWire::List {} => Self::List,
+            MediaManagementWire::Preview { path } => Self::Preview { path },
+            MediaManagementWire::Propose { request } => Self::Propose { request },
+            MediaManagementWire::Decide {
+                id,
+                revision,
+                fingerprint,
+                decision,
+            } => Self::Decide {
+                id,
+                revision,
+                fingerprint,
+                decision,
+            },
+            MediaManagementWire::Dispatch { id, revision } => Self::Dispatch { id, revision },
+            MediaManagementWire::Verify { id } => Self::Verify { id },
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -655,5 +710,22 @@ impl crate::Core {
             Ok(value) => Ok(serde_json::to_string_pretty(&value)?),
             Err(error) => Err(anyhow::anyhow!(serde_json::to_string(&error)?)),
         }
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    #[test]
+    fn fieldless_media_command_rejects_unknown_identity_fields() {
+        let list = json!({"op":"list"});
+        let decoded: MediaManagement = serde_json::from_value(list.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), list);
+        for extra in ["actor", "session", "project", "unexpected"] {
+            let mut untrusted = list.clone();
+            untrusted[extra] = json!("forged");
+            assert!(serde_json::from_value::<MediaManagement>(untrusted).is_err());
+        }
+        assert!(serde_json::from_value::<MediaManagement>(json!({"op":"unknown"})).is_err());
     }
 }
