@@ -26,6 +26,8 @@ mod group_request_tests;
 mod loop_request_tests;
 #[path = "projection_request_tests.rs"]
 mod projection_request_tests;
+#[path = "pruning_lifecycle_request_tests.rs"]
+mod pruning_lifecycle_request_tests;
 #[path = "recovery_loop_request_tests.rs"]
 mod recovery_loop_request_tests;
 

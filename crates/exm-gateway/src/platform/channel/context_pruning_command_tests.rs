@@ -182,7 +182,8 @@ async fn real_chat_projection_controls_share_cli_tui_revision_and_stop_after_rev
                         assert!(output.contains("conflict"), "{output}");
                     }
                 }
-                _ => panic!("stale or unauthorized control must return a refusal"),
+                GateDecision::Ignore if actor == "fixture-member" => {},
+                _ => panic!("stale control must return a refusal and unauthorized control must not deliver data"),
             }
             assert_eq!(local_view(&core, &cli).await, after["data"]);
         }
