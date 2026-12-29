@@ -413,7 +413,22 @@ async fn ordinary_failed_and_no_progress_governance_preserves_sources_and_never_
             .unwrap()
             .read(&rig.session.id)
             .unwrap();
-        assert!(state.history.is_empty());
+        if matches!(reply, PruneReply::Keep) {
+            assert_eq!(state.history.len(), 1);
+            assert_eq!(state.history[0].before_chars, state.history[0].after_chars);
+            assert_eq!(state.history[0].changes.len(), 1);
+            assert!(matches!(
+                state.history[0].changes[0]
+                    .after
+                    .decision
+                    .as_ref()
+                    .unwrap()
+                    .action,
+                crate::context_pruning::ProjectionAction::Keep
+            ));
+        } else {
+            assert!(state.history.is_empty());
+        }
         assert_eq!(state.attempts.len(), 1);
         let unknown = matches!(reply, PruneReply::MissingUsage | PruneReply::Timeout);
         assert_eq!(
