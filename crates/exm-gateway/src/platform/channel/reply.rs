@@ -356,6 +356,7 @@ mod media_confirmation_tests {
         config.nexus.links.clear();
         config.nexus.devices.clear();
         config.memory_enabled = false;
+        crate::test_support::seed_registry(&config.agents_dir);
         let core = Arc::new(exm_core::Core::with_config(config).unwrap());
         for platform in [
             "telegram", "discord", "slack", "matrix", "napcat", "snowluma", "qqbot", "unknown",
@@ -872,6 +873,7 @@ mod inbound_download_tests {
         cfg.memory_md_path = root.join("workspace/MEMORY.md");
         cfg.nexus.links.clear();
         cfg.nexus.devices.clear();
+        crate::test_support::seed_registry(&cfg.agents_dir);
         let core = std::sync::Arc::new(exm_core::Core::with_config(cfg).unwrap());
         let channel: Channel = serde_json::from_value(json!({"id":"download-fixture","type":"webhook","createdAt":exm_core::types::now_iso()})).unwrap();
         save_channels(&core, std::slice::from_ref(&channel)).unwrap();

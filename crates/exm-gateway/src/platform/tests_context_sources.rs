@@ -23,6 +23,7 @@ mod context_endpoint_tests {
         let mut cfg = exm_core::config::ExmConfig::load(&dir);
         cfg.use_mock = true;
         cfg.memory_enabled = false;
+        crate::test_support::seed_registry(&cfg.agents_dir);
         exm_core::Core::with_config(cfg).expect("创建 Core 失败")
     }
 
@@ -34,6 +35,7 @@ mod context_endpoint_tests {
         let mut cfg = exm_core::config::ExmConfig::load(&dir);
         cfg.use_mock = true;
         cfg.memory_enabled = false;
+        crate::test_support::seed_registry(&cfg.agents_dir);
         let core = exm_core::Core::with_config(cfg).expect("创建 Core 失败");
         (core, crate::platform::TestDirs(vec![dir]))
     }
@@ -556,6 +558,7 @@ mod context_endpoint_tests {
         std::fs::create_dir_all(ws.join(".exmachina")).unwrap();
         std::fs::write(ws.join("AGENTS.md"), "规则").unwrap();
         std::fs::write(ws.join(".exmachina").join("context.md"), "补充规则").unwrap();
+        crate::test_support::seed_registry(&cfg.agents_dir);
         let c = std::sync::Arc::new(exm_core::Core::with_config(cfg).expect("创建 Core 失败"));
         let s = c
             .store
@@ -1792,6 +1795,7 @@ mod context_endpoint_tests {
                 let mut cfg = exm_core::config::ExmConfig::load(&dir);
                 cfg.use_mock = true;
                 cfg.memory_enabled = true;
+                crate::test_support::seed_registry(&cfg.agents_dir);
                 let c =
                     std::sync::Arc::new(exm_core::Core::with_config(cfg).expect("创建 Core 失败"));
                 let app = crate::build_router(c.clone());
@@ -1975,7 +1979,7 @@ mod context_endpoint_tests {
                 assert_eq!(v["version"], 5);
                 assert_eq!(v["title"], "部署步骤");
 
-                // 治理事件留痕：updated / rolled_back / forgotten / restored 四类都在治理流。
+                // 来源登记及版本治理事件共用原版本事实源，顺序与生效版本均可核对。
                 // governance_events 是「最新在前」，所以按时间正序读要 reverse。
                 let mut events = governance_of(&c, &e1.id);
                 events.reverse();
@@ -1983,15 +1987,23 @@ mod context_endpoint_tests {
                 assert_eq!(
                     kinds,
                     vec![
+                        "memory.graph.source",
+                        "memory.graph.source",
                         "memory.updated",
+                        "memory.graph.source",
                         "memory.rolled_back",
                         "memory.forgotten",
+                        "memory.graph.source",
                         "memory.restored"
                     ],
                     "治理操作走同一版本事实源并留痕"
                 );
                 let versions: Vec<u64> = events.iter().map(|(_, v)| *v).collect();
-                assert_eq!(versions, vec![2, 3, 3, 5], "事件里带的是实际生效的版本号");
+                assert_eq!(
+                    versions,
+                    vec![1, 2, 2, 3, 3, 3, 5, 5],
+                    "事件里带的是实际生效的版本号"
+                );
             }
 
             #[tokio::test]

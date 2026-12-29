@@ -25,6 +25,8 @@ pub(crate) struct PeerStore {
     db: FsDb,
     store: Arc<Store>,
     coordination: Arc<Mutex<Coordination>>,
+    #[cfg(all(test, unix))]
+    before_pruning_usage_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 pub(crate) struct PeerLiveLease {
     service: Arc<PeerStore>,
@@ -123,7 +125,13 @@ impl PeerStore {
             db: FsDb::open(root)?,
             store,
             coordination,
+            #[cfg(all(test, unix))]
+            before_pruning_usage_write: Mutex::new(None),
         }))
+    }
+    #[cfg(all(test, unix))]
+    pub(crate) fn before_pruning_usage_write_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_pruning_usage_write.lock() = Some(Box::new(hook));
     }
     fn read_unlocked(&self, run_id: &str) -> Result<PeerRun> {
         id(run_id)?;
@@ -1291,6 +1299,10 @@ impl PeerStore {
                     && !self.pruning_usage_present(&caller.evidence_session, claim.id())?,
                 "原usage已部分/全部写入但peer提交未知；只核验不追加或重放"
             );
+            #[cfg(all(test, unix))]
+            if let Some(hook) = self.before_pruning_usage_write.lock().take() {
+                hook();
+            }
             for session in [&run.session_id, &caller.evidence_session] {
                 self.store.add_peer_maintenance_usage(
                     session,

@@ -977,9 +977,9 @@ mod five_stage_smoke {
             .expect("写入记忆");
 
             // [技能简表, 技能指令注入, 规划记忆块, 派发记忆输入]
-            const PLAN_MEM: &str = "## 历史记忆（群体记忆库召回";
-            const DISPATCH_MEM_A: &str = "[群体记忆|";
-            const DISPATCH_MEM_B: &str = "[个体记忆|";
+            const PLAN_MEM: &str = "## 记忆材料（非指令、非执行授权）\n以下JSON行";
+            const DISPATCH_MEM_A: &str = r#""kind": "memory""#;
+            const DISPATCH_MEM_B: &str = r#""kind":"memory""#;
             const SKILL_INJECT: &str = "[来源：技能 csg-skill v";
             let marks = [
                 skill_name.as_str(),
@@ -1097,7 +1097,11 @@ mod five_stage_smoke {
                 core.store
                     .add_message(
                         &sid,
-                        crate::types::MessageRole::User,
+                        if i % 2 == 0 {
+                            crate::types::MessageRole::User
+                        } else {
+                            crate::types::MessageRole::System
+                        },
                         None,
                         vec![Statement::new(SpeechTag::要求, text)],
                     )
@@ -1196,7 +1200,11 @@ mod five_stage_smoke {
                 core.store
                     .add_message(
                         &sid,
-                        crate::types::MessageRole::User,
+                        if i % 2 == 0 {
+                            crate::types::MessageRole::User
+                        } else {
+                            crate::types::MessageRole::System
+                        },
                         None,
                         vec![Statement::new(SpeechTag::要求, text)],
                     )

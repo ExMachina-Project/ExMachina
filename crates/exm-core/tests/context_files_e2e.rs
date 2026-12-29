@@ -465,7 +465,7 @@ fn 来源禁用_定向对话_内容不注入() {
                 &scope,
                 &agents_mark,
                 &sub_mark,
-                Some("machina"),
+                Some("context-agent"),
                 Spawn::No,
             )
         };

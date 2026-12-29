@@ -25,10 +25,12 @@ fn serial_guard() -> MutexGuard<'static, ()> {
 /// drop，刚建好的编成副本当场被删，所有调用方装载到 0 个个体。
 fn test_config() -> ExmConfig {
     let root = std::env::current_dir().unwrap().join("..").join("..");
-    let mut cfg = ExmConfig::load(&root);
     // 编成隔离副本：复制 entities/（跳过运行时残留 groups/active_*），测试互不污染仓库工作区
     // 编成根临时目录:entities/ + skills/ 兄弟布局(skills_dir = 编成根父目录下的 skills/)
     let base = std::env::temp_dir().join(format!("exm-fleet-{}", uuid::Uuid::new_v4()));
+    let workspace = base.join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut cfg = ExmConfig::load(&workspace);
     let agents_copy = base.join("entities");
     copy_agents_tree(&root.join("entities"), &agents_copy);
     if root.join("skills").is_dir() {
@@ -72,8 +74,10 @@ fn finish_test_config(mut cfg: ExmConfig) -> ExmConfig {
 /// 持有返回的 `TestDirs` 到测试结束，离开作用域即清理。新增测试一律用它。
 fn test_config_guarded() -> (ExmConfig, TestDirs) {
     let root = std::env::current_dir().unwrap().join("..").join("..");
-    let mut cfg = ExmConfig::load(&root);
     let base = std::env::temp_dir().join(format!("exm-fleet-{}", uuid::Uuid::new_v4()));
+    let workspace = base.join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut cfg = ExmConfig::load(&workspace);
     let agents_copy = base.join("entities");
     copy_agents_tree(&root.join("entities"), &agents_copy);
     if root.join("skills").is_dir() {
@@ -188,10 +192,6 @@ fn 自由建组_自定义集群热切换() {
     let _serial = serial_guard();
     let cfg = test_config();
     let core = Core::with_config(cfg).expect("创建 Core 失败");
-
-    // 建组演练不依赖默认组编成：残留先清理，保证可重跑
-    let root = std::env::current_dir().unwrap().join("..").join("..");
-    let _ = std::fs::remove_dir_all(root.join("entities").join("groups").join("smoke-style"));
 
     let g = core
         .create_group(
@@ -588,15 +588,6 @@ async fn 执行审批_等待批准_结果回灌与拒绝短路() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_agent_target_switch_and_l0_direct() {
     let cfg = test_config();
-    // 残留清理（只清演练个体与目标状态；不得动 entities/agents 全目录——默认智能体种子在此）
-    let agents_root = std::env::current_dir()
-        .unwrap()
-        .join("..")
-        .join("..")
-        .join("entities");
-    let _ = std::fs::remove_file(agents_root.join("active_single"));
-    let _ = std::fs::remove_file(agents_root.join("agents").join("lone-writer.json")); // 旧布局残留
-    let _ = std::fs::remove_dir_all(agents_root.join("agents").join("lone-writer"));
     let core = Core::with_config(cfg).expect("创建 Core 失败");
     assert!(!core.registry().single_mode(), "默认为组模式");
     let group_agents = core.registry().list().len();
@@ -637,8 +628,7 @@ async fn single_agent_target_switch_and_l0_direct() {
     // 单体模式对话：模拟通道按单体契约走 L0 直答（无派发节点）
     let session = core.create_session("单体冒烟").expect("建会话失败");
     assert!(session.group_id.starts_with("single:"), "会话归属单体范围");
-    let orch = core.orchestrator();
-    orch.handle_user_message(&session.id, "用一句话介绍你自己")
+    core.chat(&session.id, "用一句话介绍你自己")
         .await
         .expect("单体对话失败");
     // L0 直答不产生任务图；消息归属单体（本机）
@@ -703,8 +693,7 @@ async fn 单体直接循环_工具回灌与过程留痕() {
 
     // 触发直接工具循环:Mock 第一步产出文本协议工具调用,回灌后第二步收敛
     let session = core.create_session("单体工具循环").expect("建会话失败");
-    let orch = core.orchestrator();
-    orch.handle_user_message(&session.id, "触发工具循环")
+    core.chat(&session.id, "触发工具循环")
         .await
         .expect("直接循环失败");
 
@@ -819,8 +808,7 @@ async fn 端到端_对话到收束全链路() {
         seen
     });
 
-    let orch = core.orchestrator();
-    orch.handle_user_message(&session.id, "评估 EXMACHINA 项目的架构风险")
+    core.chat(&session.id, "评估 EXMACHINA 项目的架构风险")
         .await
         .expect("任务执行失败");
 
@@ -1202,7 +1190,7 @@ async fn 上下文压缩与collect_多轮会话语义() {
             .unwrap();
     }
 
-    // 触发一轮对话：plan 应完成压缩（rolling_summary 生成，summary_upto=24）并成功收束
+    // 触发一轮对话，摘要覆盖六组完整问答，保留剩余六组与当前输入。
     core.chat(&s.id, "用一句话介绍你自己")
         .await
         .expect("对话失败");
@@ -1210,8 +1198,8 @@ async fn 上下文压缩与collect_多轮会话语义() {
     assert!(sess.rolling_summary.is_some(), "应生成滚动摘要");
     assert_eq!(
         sess.summary_upto,
-        Some(13),
-        "摘要应覆盖 13 条旧消息（25 总量 - 12 保留窗口）"
+        Some(12),
+        "摘要仅覆盖六组完整问答，保留窗口前的未配对问题不得被截断"
     );
 
     // collect：上一轮收束后再连发两条（未跑），第三条触发时应合并三条为一轮目标
@@ -3154,6 +3142,8 @@ async fn 记忆注入_标注来源与版本_且撤销后不再注入() {
     cfg.memory_enabled = true;
     let core = Core::with_config(cfg).expect("创建 Core 失败");
     let session = core.create_session("播种").unwrap();
+    let project =
+        exm_core::memory::graph::project_key(session.workspace.as_deref().unwrap()).unwrap();
 
     // 首个被派发的节点是 S1「背景补齐」(context-agent)；检索词取自智能体名/标识 + 节点标题，
     // 所以记忆正文要含节点标题里的词才能稳定命中（词法倒排，不依赖 embedding）。
@@ -3164,7 +3154,8 @@ async fn 记忆注入_标注来源与版本_且撤销后不再注入() {
                 "背景补齐先列依赖",
                 "背景补齐时先列出依赖与约束，再补外部资料。",
             )
-            .importance(0.9),
+            .importance(0.9)
+            .project(&project),
         )
         .unwrap();
     let v1 = lesson.version_label();
@@ -3190,9 +3181,15 @@ async fn 记忆注入_标注来源与版本_且撤销后不再注入() {
         .iter()
         .find(|i| i.ref_id.contains(&want))
         .unwrap_or_else(|| panic!("ref_id 含 {want} 的 input 应存在"));
+    let sources: Vec<serde_json::Value> = hit
+        .summary
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
     assert!(
-        hit.summary
-            .contains(&format!("[来源：记忆 {} v{v1}]", lesson.id)),
+        sources.iter().any(|source| source["kind"] == "source"
+            && source["id"] == lesson.id
+            && source["version"] == v1),
         "注入文本标注来源与版本：{}",
         hit.summary
     );
@@ -3254,11 +3251,14 @@ async fn 记忆注入_标注来源与版本_且撤销后不再注入() {
     // 对照组：同时写入一条不会被遗忘的记忆——遗忘后它仍应注入，证明召回路径是活的，
     // 「目标条目消失」是遗忘生效，而不是这一轮恰好没有召回。
     let control = core
-        .memory_remember(MemoryDraft::new(
-            MemoryKind::Fact,
-            "背景补齐对照组",
-            "背景补齐的对照记忆：不应受别的条目遗忘影响。",
-        ))
+        .memory_remember(
+            MemoryDraft::new(
+                MemoryKind::Fact,
+                "背景补齐对照组",
+                "背景补齐的对照记忆：不应受别的条目遗忘影响。",
+            )
+            .project(&project),
+        )
         .unwrap();
     let inputs = memory_inputs_of_run(&core).await;
     let refs = refs_of(&inputs);

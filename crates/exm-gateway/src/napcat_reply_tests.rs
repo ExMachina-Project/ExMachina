@@ -163,6 +163,7 @@ impl Fixture {
             "model": "quote-model", "models": [{"model": "quote-model", "vision": true}]
         }))
         .unwrap()];
+        crate::test_support::seed_registry(&cfg.agents_dir);
         let core = Arc::new(Core::with_config(cfg).unwrap());
         core.registry()
             .upsert_single(

@@ -2002,7 +2002,7 @@ mod tests {
         let d3 = CandidateDraft {
             triggers: &triggers,
             evidence: &ev,
-            ..draft(&fx, "发布前跑 cargo test", "agent:a", &triggers, &[])
+            ..draft(&fx, "发布前跑 cargo test", "group", &triggers, &[])
         };
         let err = book.submit(Some(&fx.workspace), &d3).unwrap_err();
         assert!(

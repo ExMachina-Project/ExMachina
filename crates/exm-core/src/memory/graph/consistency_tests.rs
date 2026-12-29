@@ -308,7 +308,7 @@ fn g1_原生_memory_store关联读写也委托同一权威图_不能绕过关系
                     status: GraphStatus::Forgotten,
                 },
             },
-            11,
+            target.recorded_at_ms + 1,
         )
         .unwrap();
     assert!(memory.links_of(&a.entry.id).unwrap().is_empty());

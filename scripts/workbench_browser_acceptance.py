@@ -167,7 +167,9 @@ def build_archive() -> bytes:
     return payload.getvalue()
 
 
-def create_command(image: str, name: str, uid: int, gid: int) -> list[str]:
+def create_command(image: str, name: str, uid: int, gid: int, *,
+                   executable_workspace: bool = False) -> list[str]:
+    workspace_exec = ",exec" if executable_workspace else ""
     return [
         "docker",
         "create",
@@ -185,7 +187,7 @@ def create_command(image: str, name: str, uid: int, gid: int) -> list[str]:
         f"--user={uid}:{gid}",
         f"--tmpfs=/app/.exmachina:rw,nosuid,nodev,size=512m,uid={uid},gid={gid},mode=0700",
         f"--tmpfs=/app/entities:rw,nosuid,nodev,size=128m,uid={uid},gid={gid},mode=0770",
-        f"--tmpfs=/workspace:rw,nosuid,nodev,size=512m,uid={uid},gid={gid},mode=0770",
+        f"--tmpfs=/workspace:rw{workspace_exec},nosuid,nodev,size=512m,uid={uid},gid={gid},mode=0770",
         f"--tmpfs=/home/exm:rw,nosuid,nodev,size=256m,uid={uid},gid={gid},mode=0700",
         f"--tmpfs=/tmp:rw,nosuid,nodev,size=512m,uid={uid},gid={gid},mode=1777",
         f"--name={name}",

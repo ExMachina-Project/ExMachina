@@ -36,7 +36,17 @@ impl Rig {
         cfg.llm.base_url.clear();
         let core = crate::Core::with_config(cfg).unwrap();
         let session = core
-            .create_session("isolated media control fixture")
+            .create_session_for_target_in(
+                "isolated media control fixture",
+                &core.active_group(),
+                Some(
+                    root.join("project")
+                        .canonicalize()
+                        .unwrap()
+                        .display()
+                        .to_string(),
+                ),
+            )
             .unwrap();
         let mut context = core
             .local_media_context(&session.id, CommandEntry::Cli)

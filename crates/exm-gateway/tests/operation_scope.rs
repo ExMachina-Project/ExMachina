@@ -281,9 +281,11 @@ async fn single_memory_scope_follows_private_and_shared_visibility_without_switc
         .as_str()
         .unwrap()
         .to_string();
-    let mut expected = vec![alpha_shared];
+    let mut expected = Vec::new();
     for (name, group, agent, visible) in [
-        ("alpha solo", Some("alpha"), Some("solo"), true),
+        ("alpha solo", Some("alpha"), Some("solo"), false),
+        ("single solo", Some("single:solo"), Some("solo"), true),
+        ("single other", Some("single:solo"), Some("other"), false),
         ("alpha other", Some("alpha"), Some("other"), false),
         ("beta solo", Some("beta"), Some("solo"), false),
         ("global shared", None, None, true),
@@ -300,6 +302,11 @@ async fn single_memory_scope_follows_private_and_shared_visibility_without_switc
         }
     }
     let entries = f.get("/api/memory?target=single%3Asolo").await;
+    assert!(entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|entry| entry["id"] != alpha_shared));
     let mut actual: Vec<String> = entries
         .as_array()
         .unwrap()
@@ -323,7 +330,7 @@ async fn single_memory_scope_follows_private_and_shared_visibility_without_switc
         .await;
     assert_eq!(status, StatusCode::OK, "{entry}");
     assert_eq!(entry["agentId"], "solo");
-    assert_eq!(entry["groupId"], "alpha");
+    assert_eq!(entry["groupId"], "single:solo");
     assert_eq!(
         f.get("/api/memory/md?target=beta").await["content"],
         "File Beta"

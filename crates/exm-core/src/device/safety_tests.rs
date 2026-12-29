@@ -211,7 +211,10 @@ fn inflight_action_keeps_directory_owner_until_lease_drop_even_after_service_dro
     drop(lease);
     let (reopened, _, _) = rig(DeviceCapability::AudioOutput);
     reopened.bind_audit_store(store.clone());
-    assert!(reopened.owner_lease.lock().is_some());
+    assert!(
+        reopened.owner_lease.lock().is_none(),
+        "既有账本缺失时不得签发新写宿主"
+    );
     assert!(reopened.is_closed());
     assert!(store.pending_devices().unwrap().contains(&ctx.request_id));
     drop(reopened);

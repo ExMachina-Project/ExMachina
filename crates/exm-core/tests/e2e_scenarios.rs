@@ -5,6 +5,9 @@
 //! ③ spawn 派生检索子任务（真执行器路径）
 //! ④ 严格审批下 git commit（审批单 → 批准 → 代执行）
 
+#[path = "common/registry_fixture.rs"]
+mod registry_fixture;
+
 use exm_core::types::{SpeechTag, Statement};
 
 fn core() -> exm_core::Core {
@@ -13,6 +16,7 @@ fn core() -> exm_core::Core {
     let mut cfg = exm_core::config::ExmConfig::load(&dir);
     cfg.use_mock = true;
     cfg.memory_enabled = false;
+    registry_fixture::seed_registry(&cfg.agents_dir);
     exm_core::Core::with_config(cfg).expect("创建 Core 失败")
 }
 
@@ -20,7 +24,9 @@ fn core() -> exm_core::Core {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 场景1_计划模式改代码全流程() {
     let core = core();
-    let s = core.create_session("计划改码").unwrap();
+    let s = core
+        .create_channel_session("计划改码", &core.active_group())
+        .unwrap();
     core.set_plan_mode(&s.id, true);
     let orch = core.orchestrator().clone();
     // 规划期：两次写（建文件 + 改文件）均拦截为条目；一次读放行

@@ -146,7 +146,8 @@ def main() -> int:
         checked(['docker', 'build', '--pull=false', '--network=none', '--tag', fixture_image, '-'],
                 input_bytes=build_context(base_image), timeout=120)
         created = True
-        checked(create_command(fixture_image, name, uid, gid), timeout=30)
+        checked(create_command(fixture_image, name, uid, gid,
+                               executable_workspace=args.language == 'rust'), timeout=30)
         verify_container(json.loads(checked(['docker', 'inspect', name], timeout=15))[0], uid, gid, GATEWAY_TMPFS)
         checked(['docker', 'start', name], timeout=30)
         checked(['docker', 'exec', '-i', '--user', f'{uid}:{gid}', name, 'tar', 'xzf', '-', '-C', '/'],

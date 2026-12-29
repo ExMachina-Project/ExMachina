@@ -9,7 +9,11 @@ mod identity_gate_tests {
     fn test_core() -> exm_core::Core {
         let dir = std::env::temp_dir().join(format!("exm-gate-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("agents")).unwrap();
-        exm_core::Core::create(&dir).expect("创建 Core 失败")
+        let mut config = exm_core::config::ExmConfig::load(&dir);
+        config.use_mock = true;
+        config.memory_enabled = false;
+        crate::test_support::seed_registry(&config.agents_dir);
+        exm_core::Core::with_config(config).expect("创建 Core 失败")
     }
 
     fn chan(gate: Option<bool>) -> Channel {
@@ -694,7 +698,11 @@ mod ambient_context_tests {
     fn test_core() -> exm_core::Core {
         let dir = std::env::temp_dir().join(format!("exm-ambient-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("agents")).unwrap();
-        exm_core::Core::create(&dir).expect("创建 Core 失败")
+        let mut config = exm_core::config::ExmConfig::load(&dir);
+        config.use_mock = true;
+        config.memory_enabled = false;
+        crate::test_support::seed_registry(&config.agents_dir);
+        exm_core::Core::with_config(config).expect("创建 Core 失败")
     }
 
     fn chan(gate: Option<bool>) -> Channel {

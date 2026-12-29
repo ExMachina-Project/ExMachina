@@ -12,6 +12,7 @@ mod plan_endpoint_tests {
         let mut cfg = exm_core::config::ExmConfig::load(&dir);
         cfg.use_mock = true;
         cfg.memory_enabled = false;
+        crate::test_support::seed_registry(&cfg.agents_dir);
         exm_core::Core::with_config(cfg).expect("创建 Core 失败")
     }
 
@@ -34,7 +35,9 @@ mod plan_endpoint_tests {
     #[tokio::test]
     async fn 计划端点_三动作全链路() {
         let c1 = core();
-        let s = c1.create_session("计划e2e").unwrap();
+        let s = c1
+            .create_channel_session("计划e2e", &c1.active_group())
+            .unwrap();
         let app = app(c1);
         // 1) setMode 开启
         let resp = app
@@ -276,6 +279,7 @@ mod plan_endpoint_tests {
         let mut cfg = exm_core::config::ExmConfig::load(&dir);
         cfg.use_mock = true;
         cfg.memory_enabled = false;
+        crate::test_support::seed_registry(&cfg.agents_dir);
         let c2 = exm_core::Core::with_config(cfg).expect("创建 Core 失败");
         let app2 = build_router_for(c2);
         let resp = app2

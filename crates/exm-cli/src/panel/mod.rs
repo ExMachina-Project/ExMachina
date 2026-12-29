@@ -648,7 +648,7 @@ impl Panel {
                 actor: exm_core::command::CommandActor {
                     id: "local-console".into(),
                     kind: exm_core::command::CommandActorKind::User,
-                    roles: vec!["owner".into()],
+                    roles: vec!["owner".into(), "admin".into()],
                 },
                 authenticated: true,
                 session: Some(state.session_id.clone()),
@@ -706,7 +706,7 @@ impl Panel {
                     actor: exm_core::command::CommandActor {
                         id: "local-console".into(),
                         kind: exm_core::command::CommandActorKind::User,
-                        roles: vec!["owner".into()],
+                        roles: vec!["owner".into(), "admin".into()],
                     },
                     authenticated: true,
                     session: Some(state.session_id.clone()),

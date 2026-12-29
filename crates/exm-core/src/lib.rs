@@ -2410,3 +2410,7 @@ async fn register_new_agent(
 
 // 原 lib.rs 内联测试整体迁出（纯搬移）→ core/tests.rs（Core 领域拆分第一批前置）；
 // 拆分后经 core/mod.rs 挂载（tests 在 core/ 内部声明），此处不再重复挂载
+
+#[cfg(test)]
+#[path = "../tests/common/registry_fixture.rs"]
+pub(crate) mod test_support;

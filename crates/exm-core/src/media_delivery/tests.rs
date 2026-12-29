@@ -32,7 +32,7 @@ impl MediaDispatchOwner for Owner {
         _: bool,
     ) -> Result<Box<dyn MediaResourceLease>, MediaError> {
         if self.delay_phase.load(Ordering::SeqCst) == 1 {
-            std::thread::sleep(Duration::from_millis(30));
+            std::thread::sleep(Duration::from_millis(1100));
         }
         Ok(Box::new(Lease {
             authorized: self.authorized.clone(),
@@ -67,7 +67,7 @@ impl MediaResourceLease for Lease {
         _: &MediaConnectorReceipt,
     ) -> Result<(), MediaError> {
         if self.delay_phase.load(Ordering::SeqCst) == 2 {
-            std::thread::sleep(Duration::from_millis(30));
+            std::thread::sleep(Duration::from_millis(1100));
         }
         // Independent test owner only; never a production platform assertion.
         if self.authorized.load(Ordering::SeqCst) && self.completion.load(Ordering::SeqCst) {
@@ -85,7 +85,7 @@ impl MediaResourceLease for Lease {
         receipt: &MediaConnectorReceipt,
     ) -> Result<(), MediaError> {
         if self.delay_phase.load(Ordering::SeqCst) == 3 {
-            std::thread::sleep(Duration::from_millis(30));
+            std::thread::sleep(Duration::from_millis(1100));
         }
         let document = serde_json::to_value(self.store.media_delivery_state().unwrap()).unwrap();
         assert_eq!(
@@ -185,7 +185,7 @@ impl MediaConnector for Connector {
                 forged.request_fingerprint = "0".repeat(64);
                 return Ok(forged);
             }
-            4 => std::thread::sleep(Duration::from_millis(30)),
+            4 => std::thread::sleep(Duration::from_millis(1100)),
             _ => {}
         }
         let hook = self.before_return.lock().take();
@@ -204,7 +204,7 @@ impl MediaConnector for Connector {
             self.release.notified().await;
         }
         if self.mode.load(Ordering::SeqCst) == 5 {
-            std::thread::sleep(Duration::from_millis(30));
+            std::thread::sleep(Duration::from_millis(1100));
         }
         let mut receipt = Self::receipt(record);
         if self.mode.load(Ordering::SeqCst) == 6 {
@@ -911,7 +911,7 @@ async fn 媒体原截止覆盖资源预留_非让出发送_完成证明和结算
                 &rig.session,
                 &approved.id,
                 approved.revision,
-                tokio::time::Instant::now() + Duration::from_millis(15),
+                tokio::time::Instant::now() + Duration::from_millis(1000),
             )
             .await
             .unwrap_err();
@@ -959,7 +959,7 @@ async fn 非让出式迟到核验或另一远端回执不能覆盖原耐久证�
                 .verify_until(
                     &rig.session,
                     &approved.id,
-                    tokio::time::Instant::now() + Duration::from_millis(15)
+                    tokio::time::Instant::now() + Duration::from_millis(1000)
                 )
                 .await
                 .unwrap_err()

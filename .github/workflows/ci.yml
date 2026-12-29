@@ -21,7 +21,7 @@ jobs:
           node-version: 22
       # computer-use 栈(enigo/xcap)链接需要 libxdo;缺库时 cargo test 链接期即失败
       - name: System libs
-        run: sudo apt-get update && sudo apt-get install -y libxdo-dev
+        run: sudo apt-get update && sudo apt-get install -y libxdo-dev bubblewrap ffmpeg
       # Rust 的原生浏览器验收不能沿用另一个 job 的 Playwright 安装，更不能缺依赖后跳过。
       - name: Native browser acceptance dependencies
         run: |
@@ -56,7 +56,17 @@ jobs:
         env:
           EXM_OPENAPI_CONTRACT_EXCHANGES: ${{ runner.temp }}/openapi-exchanges.json
         # 串行包含 CLI、网关交付、队列及跨新进程恢复；不提高生产容量或清除关闩。
-        run: cargo nextest run --workspace --locked --test-threads=1 --retries=0 --no-fail-fast --no-tests=fail
+        run: >-
+          cargo nextest run --workspace --locked --test-threads=1 --retries=0 --no-fail-fast --no-tests=fail
+          -E 'not (test(=browser::tests::浏览器启动_执行身份与环境清理生效) | test(=网关浏览器_实际断连后拒绝迟到动作并要求观察) | test(=网关浏览器_联网文件边界不可信包装与计划审批))'
+      # Only identity-switch/process-group fixtures need a privileged test host.
+      - name: Privileged browser identity fixtures
+        if: ${{ !cancelled() }}
+        run: >-
+          sudo --preserve-env=PATH,HOME,CARGO_HOME,RUSTUP_HOME,TMPDIR
+          env "PATH=$PATH" "HOME=$HOME" cargo nextest run -p exm-core --locked
+          --test-threads=1 --retries=0 --no-fail-fast --no-tests=fail
+          -E 'test(=browser::tests::浏览器启动_执行身份与环境清理生效) | test(=网关浏览器_实际断连后拒绝迟到动作并要求观察) | test(=网关浏览器_联网文件边界不可信包装与计划审批)'
       - name: Rust documentation tests
         run: cargo test --workspace --doc --locked
       - uses: actions/setup-python@v5

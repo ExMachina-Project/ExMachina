@@ -112,8 +112,8 @@ impl Fixture {
                 &serde_json::to_vec(&proposal).unwrap(),
                 GraphExtractionUsage {
                     model: "fixture/summary".into(),
-                    input_tokens: None,
-                    output_tokens: None,
+                    input_tokens: Some(20),
+                    output_tokens: Some(10),
                 },
                 &SourceOwner,
                 10,

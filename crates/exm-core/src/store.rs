@@ -3163,11 +3163,12 @@ mod store_tests {
         store
             .outbox_push(&child.id, "file", "output/a.svg", "子个体产物")
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        crate::round_trace::begin(&main.id);
         store
             .outbox_push(&main.id, "image", "shot.png", "主会话截图")
             .unwrap();
 
+        crate::round_trace::end(&main.id);
         // 只消费自己的展示队列；来源登记不因排空或缺少run.finished事件消失。
         let old = store.outbox_drain(&main.id).unwrap();
         assert_eq!(old.len(), 1, "主会话自己的产物应被旧口径取走");
@@ -3175,10 +3176,12 @@ mod store_tests {
             old[0].get("path").and_then(|v| v.as_str()),
             Some("shot.png")
         );
-        // 重新登记后再走新口径
+        // 另一轮次产生同路径产物时保留独立来源；精确归档副本仍去重。
+        crate::round_trace::begin(&main.id);
         store
             .outbox_push(&main.id, "image", "shot.png", "主会话截图")
             .unwrap();
+        crate::round_trace::end(&main.id);
         let items = store.outbox_drain_with_children(&main.id).unwrap();
         assert_eq!(items.len(), 1, "不能只凭parent关系汇入子产物");
         assert_eq!(
@@ -3194,9 +3197,12 @@ mod store_tests {
         assert_eq!(
             original.len(),
             1,
-            "重复排空登记只保留同一来源，不因归档副本重复计数"
+            "不同执行的同路径来源分别留存，不因排空归档重复计数"
         );
         assert_eq!(original[0]["sourceSession"], main.id);
+        assert_ne!(original[0]["executionId"], original[1]["executionId"]);
+        let reopened = Store::open(store.root()).unwrap();
+        assert_eq!(reopened.media_artifact_sources(&main.id).unwrap(), original);
         assert_eq!(
             store.media_artifact_sources(&child.id).unwrap()[0]["path"],
             "output/a.svg"

@@ -924,3 +924,7 @@ mod dynamic_tool_registration_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+#[cfg(test)]
+#[path = "../../exm-core/tests/common/registry_fixture.rs"]
+pub(crate) mod test_support;

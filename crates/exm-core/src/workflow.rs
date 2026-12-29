@@ -1473,7 +1473,9 @@ mod tests {
     fn core() -> Arc<Core> {
         let root = std::env::temp_dir().join(format!("exm-workflow-{}", crate::types::new_id()));
         std::fs::create_dir_all(&root).unwrap();
-        Arc::new(Core::with_config(ExmConfig::load(&root)).unwrap())
+        let config = ExmConfig::load(&root);
+        crate::test_support::seed_registry(&config.agents_dir);
+        Arc::new(Core::with_config(config).unwrap())
     }
 
     #[test]
@@ -3715,10 +3717,18 @@ mod tests {
                 let checks = std::sync::atomic::AtomicUsize::new(0);
                 let decided = core
                     .learning_decide_checked(&cand.id, true, "owner", None, &|_| {
-                        anyhow::ensure!(
-                            checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2,
-                            "原输入控制权在长期载体等锁后失效"
-                        );
+                        // 仅在批准已耐久落账后计数，定位到长期载体写入前的再次核权。
+                        let db = crate::fsdb::FsDb::open(core.store.root())?;
+                        let records = db.read_lines_complete_bounded::<crate::learning_candidates::LearningCandidate>(
+                            "learning_candidates", "all",
+                            crate::learning_candidates::MAX_LEDGER_BYTES,
+                        )?;
+                        if records.iter().any(|record| record.id == cand.id && record.status == "approved") {
+                            anyhow::ensure!(
+                                checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2,
+                                "原输入控制权在长期载体等锁后失效"
+                            );
+                        }
                         Ok(())
                     })
                     .unwrap();

@@ -261,6 +261,8 @@ pub(crate) async fn execute(
             );
         };
         context.project = Some(workspace.clone());
+        context.actor.roles.push("admin".into());
+        request.actor = context.actor.clone();
         request.project = Some(workspace);
         if name.starts_with("instructions.") {
             return core.execute_instruction_command(request, &context).await;

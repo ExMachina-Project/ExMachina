@@ -11,6 +11,7 @@ mod channel_approval_tests {
         let mut cfg = exm_core::config::ExmConfig::load(&dir);
         cfg.use_mock = true;
         cfg.memory_enabled = false;
+        crate::test_support::seed_registry(&cfg.agents_dir);
         exm_core::Core::with_config(cfg).expect("创建 Core 失败")
     }
 
@@ -417,6 +418,7 @@ mod reply_speaker_tests {
         let mut cfg = exm_core::config::ExmConfig::load(&dir);
         cfg.use_mock = true;
         cfg.memory_enabled = false;
+        crate::test_support::seed_registry(&cfg.agents_dir);
         exm_core::Core::with_config(cfg).expect("创建 Core 失败")
     }
 

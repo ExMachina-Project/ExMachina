@@ -602,7 +602,11 @@ mod tests {
         let instance = "11111111-1111-4111-8111-111111111111";
         let mut registrations = RegistrationRegistry::new(instance).unwrap();
         let source = SourceRef::new(
-            SourceKind::Software,
+            if kind == ConnectionKind::Device {
+                SourceKind::Device
+            } else {
+                SourceKind::Software
+            },
             "reference-documents",
             SourceScope::new(instance, "fixture", account, Some("project-a".into())).unwrap(),
             None,

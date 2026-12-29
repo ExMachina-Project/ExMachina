@@ -70,7 +70,18 @@ impl Rig {
     fn session(&self, title: &str) -> String {
         self.gateway
             .store
-            .create_session(title, "agent")
+            .create_session_in(
+                title,
+                "agent",
+                Some(
+                    self.root
+                        .path()
+                        .canonicalize()
+                        .unwrap()
+                        .display()
+                        .to_string(),
+                ),
+            )
             .unwrap()
             .id
     }

@@ -24,6 +24,7 @@ mod channel_workflow_tests {
         cfg.use_mock = true;
         cfg.memory_enabled = false;
         cfg.security.approval_wait_secs = 0;
+        crate::test_support::seed_registry(&cfg.agents_dir);
         exm_core::Core::with_config(cfg).expect("创建 Core 夌败")
     }
 
@@ -36,6 +37,7 @@ mod channel_workflow_tests {
         cfg.use_mock = true;
         cfg.memory_enabled = false;
         cfg.security.approval_wait_secs = 0;
+        crate::test_support::seed_registry(&cfg.agents_dir);
         (
             exm_core::Core::with_config(cfg).expect("创建 Core 失败"),
             crate::platform::TestDirs(vec![dir]),

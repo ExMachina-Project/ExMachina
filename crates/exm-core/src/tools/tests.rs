@@ -242,6 +242,7 @@ mod image_gen_tool_tests {
     struct TestRig {
         gw: ToolGateway,
         store: Arc<Store>,
+        session: String,
     }
 
     fn rig() -> TestRig {
@@ -278,6 +279,14 @@ mod image_gen_tool_tests {
         );
         registry.set_primary("t", "orch-1").unwrap();
         registry.set_active_group("t").unwrap();
+        let session = store
+            .create_session_in(
+                "Synthetic media source",
+                "t",
+                Some(dir.canonicalize().unwrap().display().to_string()),
+            )
+            .unwrap()
+            .id;
         let (events, _rx) = tokio::sync::broadcast::channel(64);
         let gw = ToolGateway::new(
             &dir,
@@ -286,18 +295,19 @@ mod image_gen_tool_tests {
             events,
             SecurityConfig::default(),
         );
-        TestRig { gw, store }
+        TestRig { gw, store, session }
     }
 
-    async fn gen(gw: &ToolGateway, prompt: &str, size: &str) -> ToolResult {
-        gw.execute(
-            "t",
-            "s-img",
-            &[ToolName::ImageGen],
-            ToolName::ImageGen,
-            &serde_json::json!({ "prompt": prompt, "size": size }),
-        )
-        .await
+    async fn gen(rig: &TestRig, prompt: &str, size: &str) -> ToolResult {
+        rig.gw
+            .execute(
+                "t",
+                &rig.session,
+                &[ToolName::ImageGen],
+                ToolName::ImageGen,
+                &serde_json::json!({ "prompt": prompt, "size": size }),
+            )
+            .await
     }
 
     /// 三态之成功：PNG 字节 → 魔数嗅探过 → outbox 登记 image 条目（kind/文件/尺寸/字节回显）
@@ -311,11 +321,11 @@ mod image_gen_tool_tests {
                 ])
             })
         }));
-        let r = gen(&rig.gw, "a red cat", "1024x1024").await;
+        let r = gen(&rig, "a red cat", "1024x1024").await;
         assert!(r.ok, "成功态：{}", r.error.unwrap_or_default());
         assert!(r.output.contains("png"), "回显格式：{}", r.output);
         assert!(r.output.contains("1024"), "回显尺寸：{}", r.output);
-        let outbox = rig.store.outbox_drain("s-img").unwrap();
+        let outbox = rig.store.outbox_drain(&rig.session).unwrap();
         assert_eq!(outbox.len(), 1, "登记一条产物");
         assert_eq!(outbox[0]["kind"], "image");
         assert!(
@@ -333,7 +343,7 @@ mod image_gen_tool_tests {
         rig.gw.set_image_gen(Arc::new(|_p, _s| {
             Box::pin(async { Err(anyhow::anyhow!("上游生图端点 429: 额度耗尽")) })
         }));
-        let r = gen(&rig.gw, "x", "1024x1024").await;
+        let r = gen(&rig, "x", "1024x1024").await;
         assert!(!r.ok);
         assert!(r.error.unwrap().contains("429"), "上游错误透传");
     }
@@ -345,11 +355,11 @@ mod image_gen_tool_tests {
         rig.gw.set_image_gen(Arc::new(|_p, _s| {
             Box::pin(async { Ok(b"<html>error page</html>".to_vec()) })
         }));
-        let r = gen(&rig.gw, "x", "1024x1024").await;
+        let r = gen(&rig, "x", "1024x1024").await;
         assert!(!r.ok, "非图片字节应拒绝");
         let err = r.error.unwrap_or_default();
         assert!(err.contains("不是有效图片"), "拒绝话术：{err}");
-        let outbox = rig.store.outbox_drain("s-img").unwrap();
+        let outbox = rig.store.outbox_drain(&rig.session).unwrap();
         assert!(outbox.is_empty(), "拒绝不登记产物");
     }
 
@@ -357,14 +367,14 @@ mod image_gen_tool_tests {
     #[tokio::test]
     async fn 生图工具_未装配与入参护栏() {
         let rig = rig();
-        let r = gen(&rig.gw, "x", "1024x1024").await;
+        let r = gen(&rig, "x", "1024x1024").await;
         assert!(!r.ok && r.error.unwrap().contains("未装配"));
         rig.gw.set_image_gen(Arc::new(|_p, _s| {
             Box::pin(async { Ok(vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) })
         }));
-        let r = gen(&rig.gw, "  ", "1024x1024").await;
+        let r = gen(&rig, "  ", "1024x1024").await;
         assert!(!r.ok && r.error.unwrap().contains("prompt"));
-        let r = gen(&rig.gw, "x", "800x600").await;
+        let r = gen(&rig, "x", "800x600").await;
         assert!(!r.ok && r.error.unwrap().contains("size"));
     }
 }
@@ -378,6 +388,7 @@ mod chart_tool_tests {
     struct TestRig {
         gw: ToolGateway,
         store: Arc<Store>,
+        session: String,
     }
 
     fn rig() -> TestRig {
@@ -414,6 +425,14 @@ mod chart_tool_tests {
         );
         registry.set_primary("t", "orch-1").unwrap();
         registry.set_active_group("t").unwrap();
+        let session = store
+            .create_session_in(
+                "Synthetic media source",
+                "t",
+                Some(dir.canonicalize().unwrap().display().to_string()),
+            )
+            .unwrap()
+            .id;
         let (events, _rx) = tokio::sync::broadcast::channel(64);
         let gw = ToolGateway::new(
             &dir,
@@ -422,18 +441,19 @@ mod chart_tool_tests {
             events,
             SecurityConfig::default(),
         );
-        TestRig { gw, store }
+        TestRig { gw, store, session }
     }
 
-    async fn render(gw: &ToolGateway, mermaid: &str) -> ToolResult {
-        gw.execute(
-            "t",
-            "s-chart",
-            &[ToolName::RenderChart],
-            ToolName::RenderChart,
-            &serde_json::json!({ "mermaid": mermaid }),
-        )
-        .await
+    async fn render(rig: &TestRig, mermaid: &str) -> ToolResult {
+        rig.gw
+            .execute(
+                "t",
+                &rig.session,
+                &[ToolName::RenderChart],
+                ToolName::RenderChart,
+                &serde_json::json!({ "mermaid": mermaid }),
+            )
+            .await
     }
 
     /// 最小 Kroki 兼容服务器：POST /mermaid/svg 回固定 SVG；?fail=1 回 400 错误体
@@ -471,10 +491,10 @@ mod chart_tool_tests {
     async fn 图表工具_成功登记() {
         let rig = rig();
         rig.gw.set_chart_endpoint(&spawn_kroki(false).await);
-        let r = render(&rig.gw, "flowchart TD\n  A --> B").await;
+        let r = render(&rig, "flowchart TD\n  A --> B").await;
         assert!(r.ok, "成功态：{}", r.error.unwrap_or_default());
         assert!(r.output.contains("SVG"), "回显 SVG：{}", r.output);
-        let outbox = rig.store.outbox_drain("s-chart").unwrap();
+        let outbox = rig.store.outbox_drain(&rig.session).unwrap();
         assert_eq!(outbox.len(), 1, "登记一条产物");
         assert_eq!(outbox[0]["kind"], "file");
         assert!(
@@ -489,12 +509,12 @@ mod chart_tool_tests {
     async fn 图表工具_语法错误带回摘要() {
         let rig = rig();
         rig.gw.set_chart_endpoint(&spawn_kroki(true).await);
-        let r = render(&rig.gw, "not valid mermaid").await;
+        let r = render(&rig, "not valid mermaid").await;
         assert!(!r.ok);
         let err = r.error.unwrap_or_default();
         assert!(err.contains("400"), "状态码带回：{err}");
         assert!(err.contains("Syntax Error"), "服务端摘要带回：{err}");
-        let outbox = rig.store.outbox_drain("s-chart").unwrap();
+        let outbox = rig.store.outbox_drain(&rig.session).unwrap();
         assert!(outbox.is_empty(), "失败不登记产物");
     }
 
@@ -516,7 +536,7 @@ mod chart_tool_tests {
             specs.iter().all(|s| s.name != "render_chart"),
             "空 endpoint 不下发"
         );
-        let r = render(&rig.gw, "flowchart TD\n A-->B").await;
+        let r = render(&rig, "flowchart TD\n A-->B").await;
         assert!(!r.ok && r.error.unwrap().contains("未启用"));
     }
 
@@ -526,7 +546,7 @@ mod chart_tool_tests {
         let rig = rig();
         rig.gw.set_chart_endpoint("http://127.0.0.1:1"); // 不可达也行——超长在请求前拒绝
         let long = format!("flowchart TD\n  {}", "A-->B".repeat(6000));
-        let r = render(&rig.gw, &long).await;
+        let r = render(&rig, &long).await;
         assert!(!r.ok);
         assert!(r.error.unwrap().contains("过长"), "超长拒绝并引导精简");
     }
@@ -701,12 +721,21 @@ mod memory_tool_tests {
     #[tokio::test]
     async fn 文件投递_send_file_登记与护栏() {
         let rig = rig();
+        let session = rig
+            .gw
+            .store
+            .create_session_in(
+                "Synthetic file delivery",
+                "t",
+                Some(rig.dir.canonicalize().unwrap().display().to_string()),
+            )
+            .unwrap();
         std::fs::write(rig.dir.join("report.md"), "# 报告\n内容").unwrap();
         let r = rig
             .gw
             .execute(
                 "t",
-                "s-send",
+                &session.id,
                 &[ToolName::Filesystem],
                 ToolName::Filesystem,
                 &serde_json::json!({ "op": "send_file", "path": "report.md", "caption": "周报" }),
@@ -715,7 +744,7 @@ mod memory_tool_tests {
         assert!(r.ok, "send_file 应成功: {:?}", r.error);
         assert!(r.output.contains("已登记投递"));
         // outbox 有登记（kind=file + 相对路径 + caption）
-        let items = rig.gw.store.outbox_drain("s-send").unwrap();
+        let items = rig.gw.store.outbox_drain(&session.id).unwrap();
         assert_eq!(items.len(), 1, "应登记一条");
         assert_eq!(items[0]["kind"], "file");
         assert_eq!(items[0]["path"], "report.md", "登记必须为工作区相对路径");
@@ -726,14 +755,14 @@ mod memory_tool_tests {
             .gw
             .execute(
                 "t",
-                "s-send",
+                &session.id,
                 &[ToolName::Filesystem],
                 ToolName::Filesystem,
                 &serde_json::json!({ "op": "send_file", "path": "chart.png" }),
             )
             .await;
         assert!(rp.ok, "send_file png 应成功: {:?}", rp.error);
-        let items_p = rig.gw.store.outbox_drain("s-send").unwrap();
+        let items_p = rig.gw.store.outbox_drain(&session.id).unwrap();
         assert_eq!(items_p[0]["kind"], "image", "png 应登记为 image");
         // svg 保持 file（QQ 无法内嵌渲染 web 图片格式）
         std::fs::write(rig.dir.join("figure.svg"), "<svg/>").unwrap();
@@ -741,21 +770,21 @@ mod memory_tool_tests {
             .gw
             .execute(
                 "t",
-                "s-send",
+                &session.id,
                 &[ToolName::Filesystem],
                 ToolName::Filesystem,
                 &serde_json::json!({ "op": "send_file", "path": "figure.svg" }),
             )
             .await;
         assert!(rs.ok, "send_file svg 应成功: {:?}", rs.error);
-        let items_s = rig.gw.store.outbox_drain("s-send").unwrap();
+        let items_s = rig.gw.store.outbox_drain(&session.id).unwrap();
         assert_eq!(items_s[0]["kind"], "file", "svg 应保持 file");
         // 目录 → 拒绝
         let r2 = rig
             .gw
             .execute(
                 "t",
-                "s-send",
+                &session.id,
                 &[ToolName::Filesystem],
                 ToolName::Filesystem,
                 &serde_json::json!({ "op": "send_file", "path": "." }),
@@ -767,7 +796,7 @@ mod memory_tool_tests {
             .gw
             .execute(
                 "t",
-                "s-send",
+                &session.id,
                 &[ToolName::Filesystem],
                 ToolName::Filesystem,
                 &serde_json::json!({ "op": "send_file", "path": "no-such.bin" }),
@@ -1220,7 +1249,7 @@ mod memory_tool_tests {
             &serde_json::json!({ "query": "他组约定" }),
         );
         assert!(
-            back.output.contains("无命中"),
+            back.ok && !back.output.contains("他组约定"),
             "other 组条目不得泄漏进 default 视图：{}",
             back.output
         );
@@ -1456,19 +1485,17 @@ mod memory_tool_tests {
             "只属于 unit-1",
         );
         draft.agent_id = Some("unit-1".into());
+        draft.group_id = Some("t".into());
+        draft.scope = "global".into();
         r.gw.memory.as_ref().unwrap().remember(&draft).unwrap();
-        r.gw.memory
-            .as_ref()
-            .unwrap()
-            .remember(
-                &crate::memory::MemoryDraft::new(
-                    crate::memory::MemoryKind::Fact,
-                    "群体事实",
-                    "无归属共享",
-                )
-                .group("t"),
-            )
-            .unwrap();
+        let mut shared = crate::memory::MemoryDraft::new(
+            crate::memory::MemoryKind::Fact,
+            "群体事实",
+            "无归属共享",
+        )
+        .group("t");
+        shared.scope = "global".into();
+        r.gw.memory.as_ref().unwrap().remember(&shared).unwrap();
 
         // 个体空查询列示：见群体，不见他人（主智能体 orch-1）尚未写私有 → 只验不泄漏
         let out = r.gw.tool_memory_link(
@@ -1490,6 +1517,8 @@ mod memory_tool_tests {
             "只属于 orch-1",
         );
         o.agent_id = Some("orch-1".into());
+        o.group_id = Some("t".into());
+        o.scope = "global".into();
         r.gw.memory.as_ref().unwrap().remember(&o).unwrap();
         let out2 = r.gw.tool_memory_link(
             "unit-1",
@@ -1501,15 +1530,18 @@ mod memory_tool_tests {
             "个体空查询列示不得泄漏主智能体私有记忆：{}",
             out2.output
         );
-        // 主智能体全层视角：双方私有都可见
+        // 主智能体按自身成员身份列示，仅见自己的私有记忆和群体共享记忆。
         let out3 = r.gw.tool_memory_link(
             "orch-1",
             "test-session",
             &serde_json::json!({ "op": "list", "query": "" }),
         );
         assert!(
-            out3.output.contains("orch私有") && out3.output.contains("unit私有"),
-            "主智能体全层列示：{}",
+            out3.ok
+                && out3.output.contains("orch私有")
+                && out3.output.contains("群体事实")
+                && !out3.output.contains("unit私有"),
+            "主智能体私有与共享列示：{}",
             out3.output
         );
 
@@ -4654,6 +4686,7 @@ mod speech_tool_tests {
     struct SpeechRig {
         gw: ToolGateway,
         dir: std::path::PathBuf,
+        session: String,
     }
 
     fn rig(synth: Option<&[u8]>) -> SpeechRig {
@@ -4690,6 +4723,14 @@ mod speech_tool_tests {
         );
         registry.set_primary("t", "orch-1").unwrap();
         registry.set_active_group("t").unwrap();
+        let session = store
+            .create_session_in(
+                "Synthetic media source",
+                "t",
+                Some(dir.canonicalize().unwrap().display().to_string()),
+            )
+            .unwrap()
+            .id;
         let (events, _rx) = tokio::sync::broadcast::channel(64);
         let gw = ToolGateway::new(
             &dir,
@@ -4705,18 +4746,19 @@ mod speech_tool_tests {
                 Box::pin(async move { Ok(b) })
             }));
         }
-        SpeechRig { gw, dir }
+        SpeechRig { gw, dir, session }
     }
 
-    async fn exec(gw: &ToolGateway, args: serde_json::Value) -> ToolResult {
-        gw.execute(
-            "t",
-            "s-speech",
-            &[ToolName::Speech],
-            ToolName::Speech,
-            &args,
-        )
-        .await
+    async fn exec(rig: &SpeechRig, args: serde_json::Value) -> ToolResult {
+        rig.gw
+            .execute(
+                "t",
+                &rig.session,
+                &[ToolName::Speech],
+                ToolName::Speech,
+                &args,
+            )
+            .await
     }
 
     /// 合成成功：mp3 落盘 + outbox 登记 kind=voice（此前全仓库无 voice 生产者）
@@ -4725,7 +4767,7 @@ mod speech_tool_tests {
         let mp3: &[u8] = &[0x49, 0x44, 0x33, 1, 2, 3, 4]; // 假 ID3 头
         let rig = rig(Some(mp3));
         let r = exec(
-            &rig.gw,
+            &rig,
             serde_json::json!({ "text": "你好，这是语音回复测试" }),
         )
         .await;
@@ -4742,7 +4784,7 @@ mod speech_tool_tests {
         assert_eq!(written, mp3, "音频字节一致");
         // outbox 登记：voice 类型 + 带预览 caption
         let store = Store::open(rig.dir.join("data")).unwrap();
-        let drained = store.outbox_drain("s-speech").unwrap();
+        let drained = store.outbox_drain(&rig.session).unwrap();
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0]["kind"], "voice");
         let caption = drained[0]["caption"].as_str().unwrap();
@@ -4754,7 +4796,7 @@ mod speech_tool_tests {
     #[tokio::test]
     async fn 未装配_明确报错() {
         let rig = rig(None);
-        let r = exec(&rig.gw, serde_json::json!({ "text": "念一下" })).await;
+        let r = exec(&rig, serde_json::json!({ "text": "念一下" })).await;
         assert!(!r.ok);
         let e = r.error.unwrap_or_default();
         assert!(e.contains("未装配"), "{e}");
@@ -4767,7 +4809,7 @@ mod speech_tool_tests {
         let mp3: &[u8] = &[1, 2, 3];
         let rig = rig(Some(mp3));
         let long = "很".repeat(601);
-        let r = exec(&rig.gw, serde_json::json!({ "text": long })).await;
+        let r = exec(&rig, serde_json::json!({ "text": long })).await;
         assert!(!r.ok);
         let e = r.error.unwrap_or_default();
         assert!(e.contains("过长"), "{e}");

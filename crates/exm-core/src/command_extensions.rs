@@ -1116,10 +1116,10 @@ mod tests {
                 .executable
         );
         assert!(
-            !fixture
+            fixture
                 .lookup(&ctx, "skill.private", ToolScope::Chat)
-                .unwrap()
-                .executable
+                .is_none(),
+            "其他个体的技能名称不得进入目录"
         );
         assert!(!fixture.root.join("entities/skills").exists());
         assert_eq!(
@@ -1128,7 +1128,7 @@ mod tests {
                     .invoke(&ctx, "skill.private", 1, json!({}), ToolScope::Chat)
                     .await
             ),
-            CommandErrorCategory::Forbidden
+            CommandErrorCategory::Unsupported
         );
         let result = fixture
             .invoke(

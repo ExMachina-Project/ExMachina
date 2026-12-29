@@ -902,7 +902,13 @@ async fn partial_usage_commit_closes_original_attempt_without_refund_or_relabeli
     let blocked = PathBuf::from(rig.core.store.root())
         .join("usage")
         .join(format!("{}.jsonl", rig.context.session_id));
-    std::fs::create_dir_all(&blocked).unwrap();
+    // Inject after both preflight reads, so the root usage append really succeeds first.
+    let blocked_at_write = blocked.clone();
+    rig.context
+        .service
+        .before_pruning_usage_write_for_test(move || {
+            std::fs::create_dir_all(blocked_at_write).unwrap();
+        });
     rig.capture.release.notify_one();
     let error = call.await.err().unwrap();
     assert!(error.is::<crate::tools::ModelUsageCommitUnconfirmed>());

@@ -2435,7 +2435,16 @@ mod tool_loop_tests {
         let base = fixture.project().to_path_buf();
         // 真实的「检查通过」命令：Makefile 的 check 目标确实执行并通过
         std::fs::write(base.join("Makefile"), "check:\n\t@echo check-ok\n").unwrap();
-        let session = "trace-receipt";
+        let source = rt
+            .tools
+            .store
+            .create_session_in(
+                "同轮学习回执夹具",
+                "exmachina",
+                Some(base.canonicalize().unwrap().display().to_string()),
+            )
+            .unwrap();
+        let session = source.id.as_str();
         crate::round_trace::begin(session);
         let allow = vec![
             crate::types::ToolName::Terminal,

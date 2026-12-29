@@ -10,6 +10,7 @@ mod channel_boundary_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut cfg = exm_core::config::ExmConfig::load(&dir);
         cfg.use_mock = true;
+        crate::test_support::seed_registry(&cfg.agents_dir);
         exm_core::Core::with_config(cfg).expect("创建 Core 失败")
     }
 

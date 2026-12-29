@@ -60,7 +60,7 @@ pub(crate) async fn run(
         actor: CommandActor {
             id: "local-console".into(),
             kind: CommandActorKind::User,
-            roles: vec!["owner".into()],
+            roles: vec!["owner".into(), "admin".into()],
         },
         authenticated: true,
         session: Some(session.into()),

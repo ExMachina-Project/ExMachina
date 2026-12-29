@@ -1023,6 +1023,18 @@ fn all_entries() -> Vec<CommandEntry> {
     vec![CommandEntry::Cli, CommandEntry::Tui]
 }
 
+fn builtin_entries(name: &str) -> Vec<CommandEntry> {
+    let mut entries = all_entries();
+    // These families have guarded transport adapters in Core and the gateway.
+    if name.starts_with("instructions.")
+        || name.starts_with("context.prune.")
+        || name.starts_with("peer.")
+    {
+        entries.extend([CommandEntry::Chat, CommandEntry::WebUi, CommandEntry::Http]);
+    }
+    entries
+}
+
 fn object_schema(properties: &[(&str, &str)], required: &[&str]) -> Value {
     let properties = properties
         .iter()
@@ -1064,7 +1076,7 @@ fn builtin_descriptor(
         scope,
         permissions: permissions.to_vec(),
         side_effect,
-        entries: all_entries(),
+        entries: builtin_entries(name),
         output_formats: vec![CommandOutputFormat::Human, CommandOutputFormat::Json],
         error_categories: vec![
             CommandErrorCategory::Forbidden,
@@ -2169,6 +2181,44 @@ mod tests {
             before,
             "directory queries must not mutate registry state"
         );
+    }
+
+    #[test]
+    fn guarded_management_families_declare_their_existing_transports_only() {
+        let registry = CommandRegistry::with_builtins().unwrap();
+        for name in [
+            "instructions.list",
+            "instructions.control",
+            "context.prune.list",
+            "context.prune.control",
+            "peer.list",
+            "peer.control",
+        ] {
+            let descriptor = registry.resolve(name).unwrap();
+            for entry in [
+                CommandEntry::Cli,
+                CommandEntry::Tui,
+                CommandEntry::Chat,
+                CommandEntry::WebUi,
+                CommandEntry::Http,
+            ] {
+                assert!(descriptor.entries.contains(&entry), "{name} {entry:?}");
+            }
+            assert!(!descriptor.entries.contains(&CommandEntry::Plugin));
+            assert!(descriptor.permissions.contains(&CommandPermission::Admin));
+        }
+        assert_eq!(
+            registry.resolve("config.update").unwrap().entries,
+            [CommandEntry::Cli, CommandEntry::Tui]
+        );
+        assert!(!permissions_allowed(
+            &[CommandPermission::Admin],
+            &CommandActor {
+                id: "ordinary-owner".into(),
+                kind: CommandActorKind::User,
+                roles: vec!["owner".into()]
+            }
+        ));
     }
 
     #[test]

@@ -1088,7 +1088,8 @@ mod tests {
             "声明式工具应热装载下发：{:?}",
             specs.iter().map(|s| s.name.clone()).collect::<Vec<_>>()
         );
-        // 重启保持：重开 Core 仍在
+        // 释放工具路由持有的原宿主，再核验重新打开后的安装状态。
+        drop(orch);
         drop(core);
         let cfg3 = crate::config::ExmConfig::load(&d);
         let core2 = crate::Core::with_config(cfg3).unwrap();

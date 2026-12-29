@@ -481,6 +481,7 @@ mod plan_tests {
         let dir = std::env::temp_dir().join(format!("exm-plan-{}", crate::types::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut cfg = ExmConfig::load(&dir);
+        crate::test_support::seed_registry(&cfg.agents_dir);
         cfg.use_mock = true;
         cfg.memory_enabled = false;
         Core::with_config(cfg).expect("创建 Core 失败")
@@ -532,7 +533,9 @@ mod plan_tests {
     #[tokio::test]
     async fn 计划审批_拒绝保留清单() {
         let core = plan_core();
-        let s = core.create_session("计划拒绝").unwrap();
+        let s = core
+            .create_channel_session("计划拒绝", &core.registry.active_scope())
+            .unwrap();
         core.set_plan_mode(&s.id, true);
         let orch = core.orchestrator.read().clone();
         let _ = orch
@@ -559,7 +562,9 @@ mod plan_tests {
     #[tokio::test]
     async fn 计划审批_空清单与读取放行() {
         let core = plan_core();
-        let s = core.create_session("边界").unwrap();
+        let s = core
+            .create_channel_session("边界", &core.registry.active_scope())
+            .unwrap();
         core.set_plan_mode(&s.id, true);
         assert!(core.plan_approve(&s.id).await.is_err(), "空清单应拒绝");
         let orch = core.orchestrator.read().clone();
@@ -622,7 +627,9 @@ mod plan_tests {
     #[tokio::test]
     async fn 审批等待另一决定时原输入失效_不返回旧单据或执行新决定() {
         let core = plan_core();
-        let session = core.create_session("approval fence").unwrap();
+        let session = core
+            .create_channel_session("approval fence", &core.registry.active_scope())
+            .unwrap();
         let request = crate::types::ApprovalRequest {
             id: crate::types::new_id(),
             session_id: session.id.clone(),
@@ -689,7 +696,9 @@ mod plan_tests {
     #[tokio::test]
     async fn 队列批次等会话锁后复核原输入_失效不消费队首() {
         let core = plan_core();
-        let session = core.create_session("frozen queue lock").unwrap();
+        let session = core
+            .create_channel_session("frozen queue lock", &core.registry.active_scope())
+            .unwrap();
         crate::task_queue::enqueue(&session.id, "must remain queued", "queued", "").unwrap();
         let lock = core.run_lock(&session.id);
         let held = lock.lock().await;
@@ -729,7 +738,9 @@ mod plan_tests {
     #[tokio::test]
     async fn 队列后台任务显式继承原作用域和模型调用者_下一项前再次复核() {
         let core = plan_core();
-        let session = core.create_session("frozen queue scope").unwrap();
+        let session = core
+            .create_channel_session("frozen queue scope", &core.registry.active_scope())
+            .unwrap();
         for text in ["只需简短回复收到", "不得在原绑定失效后继续"] {
             crate::task_queue::enqueue(&session.id, text, "queued", "").unwrap();
         }

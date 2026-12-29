@@ -75,6 +75,21 @@ class CodeAcceptanceTests(unittest.TestCase):
         self.assertTrue(any(item.startswith('--memory=') for item in argv))
         self.assertTrue(any(item.startswith('--pids-limit=') for item in argv))
 
+    def test_native_binaries_execute_only_in_the_isolated_workspace(self):
+        for enabled in (False, True):
+            with self.subTest(executable_workspace=enabled):
+                argv = acceptance.create_command('image:test', 'fixture', 911, 911,
+                                                 executable_workspace=enabled)
+                mounts = [item for item in argv if item.startswith('--tmpfs=')]
+                executable = [item for item in mounts if 'exec' in item.split(':', 1)[1].split(',')]
+                self.assertEqual(len(executable), int(enabled))
+                if enabled:
+                    self.assertTrue(executable[0].startswith('--tmpfs=/workspace:'))
+                    self.assertIn('nosuid', executable[0])
+                    self.assertIn('nodev', executable[0])
+                self.assertIn('--read-only', argv)
+                self.assertIn('--network=none', argv)
+
     def test_unknown_fixture_language_is_rejected(self):
         with self.assertRaises(ValueError):
             fixture.project_files('unknown')

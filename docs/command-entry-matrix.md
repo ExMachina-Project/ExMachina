@@ -19,18 +19,22 @@ Generated from `CommandRegistry::with_builtins()` and the active Clap command tr
 | `cli.config` | `exm config …` | `global` | read | `none` | cli | 目录允许 |
 | `cli.context` | `exm context …` | `global` | read | `none` | cli | 目录允许 |
 | `cli.cron` | `exm cron …` | `global` | read | `none` | cli | 目录允许 |
+| `cli.devices` | `exm devices …` | `global` | read | `none` | cli | 目录允许 |
 | `cli.doctor` | `exm doctor …` | `global` | read | `none` | cli | 目录允许 |
 | `cli.gateway` | `exm gateway …` | `global` | read | `none` | cli | 目录允许 |
 | `cli.goal` | `exm goal …` | `global` | read | `none` | cli | 目录允许 |
 | `cli.group` | `exm group …` | `global` | read | `none` | cli | 目录允许 |
 | `cli.help` | `exm help …` | `global` | read | `none` | cli | 目录允许 |
 | `cli.install` | `exm install …` | `global` | read | `none` | cli | 目录允许 |
+| `cli.instructions` | `exm instructions …` | `global` | read | `none` | cli | 目录允许 |
 | `cli.knowledge` | `exm knowledge …` | `global` | read | `none` | cli | 目录允许 |
 | `cli.learn` | `exm learn …` | `global` | read | `none` | cli | 目录允许 |
 | `cli.mcp` | `exm mcp …` | `global` | read | `none` | cli | 目录允许 |
+| `cli.media` | `exm media …` | `global` | read | `none` | cli | 目录允许 |
 | `cli.memory` | `exm memory …` | `global` | read | `none` | cli | 目录允许 |
 | `cli.model` | `exm model …` | `global` | read | `none` | cli | 目录允许 |
 | `cli.openapi` | `exm openapi …` | `global` | read | `none` | cli | 目录允许 |
+| `cli.peer` | `exm peer …` | `global` | read | `none` | cli | 目录允许 |
 | `cli.persona` | `exm persona …` | `global` | read | `none` | cli | 目录允许 |
 | `cli.plan` | `exm plan …` | `global` | read | `none` | cli | 目录允许 |
 | `cli.plugin` | `exm plugin …` | `global` | read | `none` | cli | 目录允许 |
@@ -51,6 +55,9 @@ Generated from `CommandRegistry::with_builtins()` and the active Clap command tr
 | `context.disable` | `context disable <key>` | `session` | write | `sessionstate` | cli, tui | 目录拒绝（缺少所需作用域） |
 | `context.enable` | `context enable <key>` | `session` | write | `sessionstate` | cli, tui | 目录拒绝（缺少所需作用域） |
 | `context.list` | `context list` | `session` | read | `none` | cli, tui | 目录拒绝（缺少所需作用域） |
+| `context.prune.control` | `context prune control <JSON>` | `session` | admin, control | `sessionstate` | cli, tui, chat, webui, http | 目录拒绝（缺少所需作用域） |
+| `context.prune.list` | `context prune list` | `session` | admin, read | `none` | cli, tui, chat, webui, http | 目录拒绝（缺少所需作用域） |
+| `context.prune.show` | `context prune show <fragmentId>` | `session` | admin, read | `none` | cli, tui, chat, webui, http | 目录拒绝（缺少所需作用域） |
 | `context.refresh` | `context refresh <key>` | `session` | read | `none` | cli, tui | 目录拒绝（缺少所需作用域） |
 | `cron.list` | `cron list` | `project` | read | `none` | cli, tui | 目录允许 |
 | `goal.block` | `goal block <note>` | `session` | write | `sessionstate` | cli, tui | 目录拒绝（缺少所需作用域） |
@@ -63,9 +70,16 @@ Generated from `CommandRegistry::with_builtins()` and the active Clap command tr
 | `goal.status` | `goal status` | `session` | read | `none` | cli, tui | 目录拒绝（缺少所需作用域） |
 | `group.list` | `group list` | `global` | read | `none` | cli, tui | 目录允许 |
 | `help` | `help [command]` | `global` | read | `none` | cli, tui | 目录允许 |
+| `instructions.control` | `instructions control <JSON>` | `session` | admin, control | `sessionstate` | cli, tui, chat, webui, http | 目录拒绝（缺少所需作用域） |
+| `instructions.history` | `instructions history` | `session` | admin, read | `none` | cli, tui, chat, webui, http | 目录拒绝（缺少所需作用域） |
+| `instructions.list` | `instructions list` | `session` | admin, read | `none` | cli, tui, chat, webui, http | 目录拒绝（缺少所需作用域） |
 | `memory.list` | `memory list` | `project` | read | `none` | cli, tui | 目录允许 |
 | `model.list` | `model list` | `global` | read | `none` | cli, tui | 目录允许 |
 | `model.use` | `model use <profileId>` | `project` | configure | `projectstate` | cli, tui | 目录允许 |
+| `peer.control` | `peer control <runId> <JSON>` | `session` | admin, control | `executioncontrol` | cli, tui, chat, webui, http | 目录拒绝（缺少所需作用域） |
+| `peer.list` | `peer list` | `session` | admin, read | `none` | cli, tui, chat, webui, http | 目录拒绝（缺少所需作用域） |
+| `peer.recover` | `peer recover <runId> <revision>` | `session` | admin, control | `sessionstate` | cli, tui, chat, webui, http | 目录拒绝（缺少所需作用域） |
+| `peer.show` | `peer show <runId>` | `session` | admin, read | `none` | cli, tui, chat, webui, http | 目录拒绝（缺少所需作用域） |
 | `persona.get` | `persona get <identifier>` | `global` | read | `none` | cli, tui | 目录允许 |
 | `plan.approve` | `plan approve <revision>` | `session` | approve | `approval` | cli, tui | 目录拒绝（缺少所需作用域） |
 | `plan.reject` | `plan reject <revision>` | `session` | approve | `approval` | cli, tui | 目录拒绝（缺少所需作用域） |
@@ -85,3 +99,4 @@ Generated from `CommandRegistry::with_builtins()` and the active Clap command tr
 | `status` | `status` | `global` | read | `none` | cli, tui | 目录允许 |
 | `steer` | `steer <instruction>` | `session` | write | `sessionstate` | cli, tui | 目录拒绝（缺少所需作用域） |
 | `stop` | `stop` | `session` | control | `executioncontrol` | cli, tui | 目录拒绝（缺少所需作用域） |
+
