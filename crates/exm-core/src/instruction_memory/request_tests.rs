@@ -18,6 +18,15 @@ use parking_lot::Mutex;
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
 
+#[path = "delegation_request_tests.rs"]
+mod delegation_request_tests;
+#[path = "group_request_tests.rs"]
+mod group_request_tests;
+#[path = "loop_request_tests.rs"]
+mod loop_request_tests;
+#[path = "recovery_loop_request_tests.rs"]
+mod recovery_loop_request_tests;
+
 #[derive(Clone, Copy)]
 enum Reply {
     Valid,
@@ -30,6 +39,7 @@ enum Reply {
 struct Capture {
     requests: Mutex<Vec<ChatRequest>>,
     reply: Reply,
+    business_loop: Mutex<Option<Arc<loop_request_tests::BusinessLoop>>>,
 }
 #[async_trait::async_trait]
 impl LlmProvider for Capture {
@@ -38,7 +48,20 @@ impl LlmProvider for Capture {
     }
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
         let maintenance = request.model == "summary-model";
-        self.requests.lock().push(request.clone());
+        let business_index = {
+            let mut requests = self.requests.lock();
+            requests.push(request.clone());
+            requests
+                .iter()
+                .filter(|request| request.model == "business-model")
+                .count()
+        };
+        let script = self.business_loop.lock().clone();
+        if !maintenance {
+            if let Some(script) = script {
+                return script.respond(business_index).await;
+            }
+        }
         if maintenance && matches!(self.reply, Reply::Delayed) {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
@@ -161,6 +184,7 @@ impl Rig {
         let capture = Arc::new(Capture {
             requests: Mutex::new(Vec::new()),
             reply,
+            business_loop: Mutex::new(None),
         });
         let provider: Arc<dyn LlmProvider> = capture.clone();
         let mut pool = ModelPool::new();
@@ -298,7 +322,9 @@ impl Rig {
 }
 impl Drop for Rig {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        if !self.root.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
     }
 }
 
