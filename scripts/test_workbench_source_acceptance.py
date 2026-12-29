@@ -227,5 +227,19 @@ class SharedSourceAcceptanceTests(unittest.TestCase):
         self.assertNotIn('ENV RUSTUP_HOME=/usr/local/rustup', dockerfile)
 
 
+    def test_debian_sources_default_to_official_and_mirror_is_an_explicit_build_argument(self):
+        root = Path(__file__).resolve().parents[1]
+        dockerfile = (root / 'Dockerfile').read_text(encoding='utf-8')
+        for stage in ['rust-builder', 'runtime']:
+            block = dockerfile.split(' AS ' + stage, 1)[1].split('FROM ', 1)[0]
+            self.assertIn('ARG DEBIAN_MIRROR=deb.debian.org', block)
+            self.assertIn('s|deb.debian.org|' + chr(36) + '{DEBIAN_MIRROR}|g', block)
+            self.assertNotIn('mirrors.ustc.edu.cn', block)
+            self.assertNotIn('--allow-unauthenticated', block)
+            self.assertIn('apt-get update && apt-get install', block)
+        guide = (root / 'docs/安装指南.md').read_text(encoding='utf-8')
+        self.assertIn('--build-arg DEBIAN_MIRROR=mirrors.ustc.edu.cn', guide)
+
+
 if __name__ == '__main__':
     unittest.main()
