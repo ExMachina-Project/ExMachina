@@ -222,6 +222,9 @@ pub(super) async fn stage_session_archive(e: &Env, c: &mut Checker) -> anyhow::R
 
 /// 来源标注与按流归档（session-management）
 pub(super) async fn stage_archive_by_flow(e: &Env, c: &mut Checker) -> anyhow::Result<()> {
+    let mut config = (*e.core.config()).clone();
+    let previous_key = std::mem::replace(&mut config.security.auth_key, "e2e-secret".into());
+    e.core.apply_config(config)?;
     let base = &e.base;
     let client = &e.client;
     let project = e.project_root()?;
@@ -321,6 +324,9 @@ pub(super) async fn stage_archive_by_flow(e: &Env, c: &mut Checker) -> anyhow::R
             .await?;
     }
 
+    let mut config = (*e.core.config()).clone();
+    config.security.auth_key = previous_key;
+    e.core.apply_config(config)?;
     Ok(())
 }
 

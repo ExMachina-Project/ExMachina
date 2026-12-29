@@ -69,12 +69,16 @@ pub(super) async fn control(
     context: &CommandTransportContext,
     command: serde_json::Value,
 ) -> serde_json::Value {
+    // Exercise the same authenticated local administrator identity as CLI/TUI.
+    let context = core
+        .local_instruction_context(context.session.as_deref().unwrap(), context.entry)
+        .unwrap();
     let state = service::snapshot(&core.store, context.session.as_deref().unwrap())
         .unwrap()
         .0;
     let result = core
         .instruction_command(
-            context,
+            &context,
             &format!(
                 "control {}",
                 json!({

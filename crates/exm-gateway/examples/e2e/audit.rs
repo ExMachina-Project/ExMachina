@@ -151,6 +151,9 @@ pub(super) async fn stage_audit_usage(e: &Env, c: &mut Checker) -> anyhow::Resul
 
 /// 资产只读取原会话已登记来源，未登记路径不暴露文件是否存在。
 pub(super) async fn stage_asset_semantics(e: &Env, c: &mut Checker) -> anyhow::Result<()> {
+    let mut config = (*e.core.config()).clone();
+    let previous_key = std::mem::replace(&mut config.security.auth_key, "e2e-secret".into());
+    e.core.apply_config(config)?;
     let base = &e.base;
     let client = &e.client;
 
@@ -205,5 +208,8 @@ pub(super) async fn stage_asset_semantics(e: &Env, c: &mut Checker) -> anyhow::R
     );
     e.core.delete_session(&session.id)?;
 
+    let mut config = (*e.core.config()).clone();
+    config.security.auth_key = previous_key;
+    e.core.apply_config(config)?;
     Ok(())
 }
