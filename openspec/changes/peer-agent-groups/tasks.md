@@ -54,3 +54,6 @@
 
 
 2026-12-30 证据驱动验收新增六种非完成收束及失败宿主回执矩阵。临时文件实际读取并通过 ActionGuard 留存证据，已有成功回执遇到 in_progress、blocked、awaiting_decision、cancelled、timed_out 或 failed 均保持 blocked、拒绝用户接纳且原回执不变。失败回执不能凭成功文案提交为 review 或 done。脚本不调用模型，Unix CI 通过前 2.5 继续未接纳。
+
+
+2026-12-30 peer 类型跨入口新增真实 Router 契约。创建需已认证管理密钥，无 primary 的 peer 经清单、当前目标和 registry bundle v2 往返，旧客户端省略 groupType 的重命名保持类型、描述、成员及私有提示词，错误显式转换和旧版 peer 包拒绝且无部分登记。Windows 实跑鉴权与不支持发布分支 1/1，通过测试编译，Unix 成功发布/往返用例 1 项 ignored，1.2 继续未接纳，等待新 CI。
