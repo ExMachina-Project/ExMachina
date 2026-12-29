@@ -13,9 +13,9 @@
 
 ## 2. 任务板与实例身份
 
-- [ ] 2.1 建立根任务、roster快照和实例/证据会话模型（2h）；同档案两实例身份独立，伪造actor/跨根/跨项目引用拒绝，记录身份契约。
+- [x] 2.1 建立根任务、roster快照和实例/证据会话模型（2h）；同档案两实例身份独立，伪造actor/跨根/跨项目引用拒绝，记录身份契约。
 - [ ] 2.2 持久化 proposed/ready/claimed/running/review/done/blocked/cancelled/interrupted 状态（2h）；重开存储能回读任务和证据，非法状态转换不生效。
-- [ ] 2.3 实现任务提议、依赖校验和原子claim（2h）；屏障测试双成员同时认领仅一成功，重复请求幂等，自指/循环依赖明确拒绝。
+- [x] 2.3 实现任务提议、依赖校验和原子claim（2h）；屏障测试双成员同时认领仅一成功，重复请求幂等，自指/循环依赖明确拒绝。
 - [ ] 2.4 实现建议转交/接受/拒绝与版本交接（1.5h）；接收方未接受不执行，迟到接受/旧版本/非所有者请求不能抢走运行项。
 - [ ] 2.5 接入证据驱动验收和分歧/阻塞（2h）；假成功文本、预算收束和失败测试不变done，多来源冲突可定位；同步任务状态说明。
 
@@ -47,3 +47,5 @@
 
 - [ ] 6.1 运行两到三成员自主分工、交接、读写冲突、故障和重启矩阵（2h）；独立oracle检查真实产物/操作计数/证据，而不是成员自述“协作成功”。
 - [ ] 6.2 回归旧层级组/单体/spawn/项目协作群聊与指令记忆/剔除关闭组合（2h）；受影响Rust/CLI/OpenAPI/UI及严格spec校验通过，未执行项单列，不动生产编成。
+
+2026-12-30 逐项对账 Linux CI 52600152056、提交 728b9169，接纳 2.1、2.3。peer::tests 的 barrier_claim_has_exactly_one_winner_across_store_handles、member_replay_is_idempotent_but_forged_actor_and_cross_root_are_rejected、malformed_dependency_cycle_and_model_done_are_not_valid_snapshots，以及 same_profile_keeps_private_history_and_root_model_budget_is_not_reset 均实际 PASS，相关 peer 源文件与该提交一致。临时根内两份 Store/PeerStore 句柄通过三方屏障竞争同一事项，仅一方成功，另一方为 PeerConflict；重复提议保持同一 revision 和事项数量。伪造档案/actor、根会话冒充证据会话、跨根读取和篡改项目均拒绝，自指/循环依赖及未经宿主验证的 Done 快照无效。同档案双实例使用独立证据会话、私有历史和调用计数，可信用户约束仍随实际请求发送。身份契约见 docs/平级组.md。本项不扩展为跨进程写事务、完整自主协作产物、转交/重启或真实模型验收。整轮 CI 的另外两项指令夹具失败仍保留。
