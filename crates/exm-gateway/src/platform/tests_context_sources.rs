@@ -1072,6 +1072,7 @@ mod context_endpoint_tests {
     #[tokio::test]
     async fn 学习候选_无真实证据拒绝在core层() {
         let c = core();
+        let source = c.create_session("unverified learning source").unwrap();
         // 模型自述（无证据引用）——Core 层红线拒
         let triggers = vec!["发布".to_string()];
         let draft = CandidateDraft {
@@ -1081,7 +1082,7 @@ mod context_endpoint_tests {
             content: "我成功了，直接发布就行",
             scope: "global",
             triggers: &triggers,
-            source_session: "seed",
+            source_session: &source.id,
             source_goal: "g",
             evidence: &[],
         };
@@ -2112,7 +2113,10 @@ mod context_endpoint_tests {
                 body: &str,
             ) -> exm_core::learning_candidates::LearningCandidate {
                 use exm_core::learning_candidates::{CandidateDraft, CandidateEvidenceKind};
-                let ws = std::env::temp_dir().join(format!("exm-lrn-mem-{}", uuid::Uuid::new_v4()));
+                let ws = c
+                    .config()
+                    .workspace_root
+                    .join(format!("learning-source-{}", uuid::Uuid::new_v4()));
                 std::fs::create_dir_all(&ws).unwrap();
                 std::fs::write(ws.join("ARTIFACT.md"), "artifact").unwrap();
                 let session = c
@@ -2153,7 +2157,6 @@ mod context_endpoint_tests {
                 };
                 let cand = c.learning_submit(&draft).expect("真实证据的记忆候选应过审");
                 exm_core::round_trace::end(&session.id);
-                let _ = std::fs::remove_dir_all(&ws);
                 cand
             }
 

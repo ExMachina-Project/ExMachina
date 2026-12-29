@@ -2254,7 +2254,9 @@ impl Store {
 
     pub(crate) fn append_publication_event(&self, env: &Envelope, kind: &str) -> Result<()> {
         let service = match kind {
-            "media.delivery.changed" => ServiceOwner::MediaDelivery,
+            "media.delivery.changed" | "media.delivery.response_unconfirmed" => {
+                ServiceOwner::MediaDelivery
+            }
             "execution.backend.changed" => ServiceOwner::ExecutionBackend,
             _ => anyhow::bail!("不是受管发布准备事件"),
         };
@@ -3203,7 +3205,7 @@ mod store_tests {
         let original = store.media_artifact_sources(&main.id).unwrap();
         assert_eq!(
             original.len(),
-            1,
+            2,
             "不同执行的同路径来源分别留存，不因排空归档重复计数"
         );
         assert_eq!(original[0]["sourceSession"], main.id);

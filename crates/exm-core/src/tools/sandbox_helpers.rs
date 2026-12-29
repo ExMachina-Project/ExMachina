@@ -288,9 +288,6 @@ impl ProcessPolicy<'_> {
                     "--ro-bind".into(),
                     "/".into(),
                     "/".into(),
-                    "--bind".into(),
-                    root_s.clone(),
-                    root_s.clone(),
                     "--dev".into(),
                     "/dev".into(),
                     "--proc".into(),
@@ -318,6 +315,15 @@ impl ProcessPolicy<'_> {
                     args.push("--tmpfs".into());
                     args.push("/tmp".into());
                 }
+                // 临时目录挂载必须先于项目绑定，否则 /tmp 下的项目会被遮蔽。
+                // 显式 chdir 使不可达的原项目直接失败，不能落到 namespace 根目录。
+                args.extend([
+                    "--bind".into(),
+                    root_s.clone(),
+                    root_s.clone(),
+                    "--chdir".into(),
+                    root_s,
+                ]);
                 if !self.sandbox.allow_network {
                     args.push("--unshare-net".into());
                 }
@@ -441,5 +447,54 @@ mod image_header_tests {
         assert!(!ToolGateway::image_header_matches("png", b"GIF89a"));
         assert!(!ToolGateway::image_header_matches("svg", b"<svg/>"));
         assert!(!ToolGateway::image_header_matches("webp", b"RIFF"));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod process_policy_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bubblewrap_keeps_temporary_project_files_and_working_directory() {
+        if !bwrap_available() {
+            eprintln!("[skip] bubblewrap unavailable");
+            return;
+        }
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::write(root.join("project-marker"), "synthetic-project").unwrap();
+        let security = SecurityConfig::default();
+        let sandbox = SandboxConfig {
+            mode: "workspace".into(),
+            use_bwrap: true,
+            ..Default::default()
+        };
+        let policy = ProcessPolicy {
+            root: &root,
+            security: &security,
+            sandbox: &sandbox,
+            create_env_dirs: true,
+        };
+        let command = "pwd; cat project-marker; printf updated > project-output";
+        let opts = policy.shell_opts(command);
+        assert_eq!(opts.program, "bwrap", "must exercise namespace execution");
+        let mut child = super::super::sandbox::build_shell_command(&root, command, &opts).unwrap();
+        let output = tokio::time::timeout(std::time::Duration::from_secs(10), child.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{}\nsynthetic-project", root.display())
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("project-output")).unwrap(),
+            "updated"
+        );
     }
 }

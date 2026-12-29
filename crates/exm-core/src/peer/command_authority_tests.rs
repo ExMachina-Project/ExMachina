@@ -14,6 +14,7 @@ struct Rig {
     service: Arc<PeerStore>,
     run: PeerRun,
     lease: Option<super::super::store::PeerLiveLease>,
+    _rounds: Vec<crate::round_trace::RoundGuard>,
 }
 impl Rig {
     fn new() -> Self {
@@ -53,8 +54,10 @@ impl Rig {
             flow: Some("same-flow".into()),
             capabilities: vec![],
         };
+        let mut rounds = vec![crate::round_trace::RoundGuard::begin(&session.id)];
         let members = (0..2).map(|index| {
             let evidence = store.create_child_session(&session.id, "member evidence").unwrap();
+            rounds.push(crate::round_trace::RoundGuard::begin(&evidence.id));
             let definition: AgentDefinition = serde_json::from_value(json!({"identifier":"fixture","name":"fixture","domain":"review","tier":"unit","description":"fixture","tools":["read"]})).unwrap();
             PeerInstance { id: format!("instance-{index}"), definition_id: "fixture".into(), execution_id: new_id(), evidence_session: evidence.id,
                 definition, prompt: "PRIVATE-MEMBER-PROMPT".into(), tool_names: vec!["read".into()], status: PeerInstanceStatus::Idle,
@@ -98,6 +101,7 @@ impl Rig {
             service,
             run,
             lease: Some(lease),
+            _rounds: rounds,
         }
     }
     fn read(&self) -> PeerRun {

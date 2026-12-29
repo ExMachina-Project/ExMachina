@@ -301,6 +301,17 @@ async fn 原生浏览器_select_check_key_scroll使用原生状态和校验() {
         .await
         .unwrap();
     assert!(scrolled["scrollTop"].as_f64().unwrap_or(0.0) > 0.0);
+    let horizontal = browser
+        .scroll_element(Some(scroll_box["ref"].as_str().unwrap()), 120, 0)
+        .await
+        .unwrap();
+    assert!(horizontal["scrollLeft"].as_f64().unwrap() > 0.0);
+    let reversed = browser
+        .scroll_element(Some(scroll_box["ref"].as_str().unwrap()), -60, -60)
+        .await
+        .unwrap();
+    assert!(reversed["scrollLeft"].as_f64().unwrap() < horizontal["scrollLeft"].as_f64().unwrap());
+    assert!(reversed["scrollTop"].as_f64().unwrap() < scrolled["scrollTop"].as_f64().unwrap());
 
     let validated_name = browser
         .locate_element(Some("textbox"), Some("Validated name"), None, None, None)
@@ -1265,10 +1276,15 @@ async fn 网关浏览器_联网文件边界不可信包装与计划审批() {
     );
     let executable = find_browser("").expect("4.14 验收需要 Chromium");
     let fixture = BrowserFixture::spawn().await.unwrap();
-    let dir = std::env::temp_dir().join(format!(
-        "opencode/exm-browser-policy-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let temporary = tempfile::Builder::new()
+        .prefix("exm-browser-policy-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let dir = temporary.path().to_path_buf();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let exec_home = dir.join("exec-home");
     let workspace = exec_home.join("project");
     std::fs::create_dir_all(&workspace).unwrap();

@@ -7,11 +7,16 @@ mod plan_endpoint_tests {
     use tower::ServiceExt; // oneshot
 
     fn core() -> exm_core::Core {
+        core_with_auth("")
+    }
+
+    fn core_with_auth(key: &str) -> exm_core::Core {
         let dir = std::env::temp_dir().join(format!("exm-plan-e2e-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut cfg = exm_core::config::ExmConfig::load(&dir);
         cfg.use_mock = true;
         cfg.memory_enabled = false;
+        cfg.security.auth_key = key.into();
         crate::test_support::seed_registry(&cfg.agents_dir);
         exm_core::Core::with_config(cfg).expect("创建 Core 失败")
     }
@@ -34,10 +39,11 @@ mod plan_endpoint_tests {
     /// 三动作 e2e：setMode →（拦截产生清单）→ GET 清单 → approve 落地
     #[tokio::test]
     async fn 计划端点_三动作全链路() {
-        let c1 = core();
+        let c1 = core_with_auth("plan-fixture-key");
         let s = c1
             .create_channel_session("计划e2e", &c1.active_group())
             .unwrap();
+        let workspace = s.workspace.clone().unwrap();
         let app = app(c1);
         // 1) setMode 开启
         let resp = app
@@ -46,6 +52,8 @@ mod plan_endpoint_tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/api/sessions/{}/plan", s.id))
+                    .header("x-auth-key", "plan-fixture-key")
+                    .header("x-exm-workspace", &workspace)
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::json!({ "action": "setMode", "plan": true }).to_string(),
@@ -77,6 +85,8 @@ mod plan_endpoint_tests {
                 Request::builder()
                     .method("GET")
                     .uri(format!("/api/sessions/{}/plan", s.id))
+                    .header("x-auth-key", "plan-fixture-key")
+                    .header("x-exm-workspace", &workspace)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -93,6 +103,8 @@ mod plan_endpoint_tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/api/sessions/{}/plan", s.id))
+                    .header("x-auth-key", "plan-fixture-key")
+                    .header("x-exm-workspace", &workspace)
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::json!({ "action": "approve" }).to_string(),
@@ -105,14 +117,18 @@ mod plan_endpoint_tests {
         let v = body_json(resp).await;
         assert_eq!(v["okCount"], 1, "回放应成功：{v}");
         // 5) 未知动作报 400
-        let c2 = core();
-        let s2 = c2.create_session("计划e2e2").unwrap();
+        let c2 = core_with_auth("plan-fixture-key");
+        let s2 = c2
+            .create_channel_session("计划e2e2", &c2.active_group())
+            .unwrap();
         let app2 = crate::build_router(std::sync::Arc::new(c2));
         let resp = app2
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri(format!("/api/sessions/{}/plan", s2.id))
+                    .header("x-auth-key", "plan-fixture-key")
+                    .header("x-exm-workspace", s2.workspace.as_deref().unwrap())
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::json!({ "action": "bogus" }).to_string(),

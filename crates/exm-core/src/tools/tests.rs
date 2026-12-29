@@ -1,6 +1,15 @@
 //! tools/tests.rs —— 原 tools.rs 内联测试随拆分整体迁出（纯搬移）
 
 use super::*;
+
+fn synthetic_png() -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    bytes.into_inner()
+}
+
 mod knowledge_tool_tests {
     use super::*;
     use crate::store::Store;
@@ -310,17 +319,12 @@ mod image_gen_tool_tests {
             .await
     }
 
-    /// 三态之成功：PNG 字节 → 魔数嗅探过 → outbox 登记 image 条目（kind/文件/尺寸/字节回显）
+    /// 完整合成 PNG 经解码校验后登记，回显请求尺寸与实际产物来源。
     #[tokio::test]
     async fn 生图工具_成功登记() {
         let rig = rig();
-        rig.gw.set_image_gen(Arc::new(|_p, _s| {
-            Box::pin(async {
-                Ok(vec![
-                    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4,
-                ])
-            })
-        }));
+        rig.gw
+            .set_image_gen(Arc::new(|_p, _s| Box::pin(async { Ok(synthetic_png()) })));
         let r = gen(&rig, "a red cat", "1024x1024").await;
         assert!(r.ok, "成功态：{}", r.error.unwrap_or_default());
         assert!(r.output.contains("png"), "回显格式：{}", r.output);
@@ -742,7 +746,7 @@ mod memory_tool_tests {
             )
             .await;
         assert!(r.ok, "send_file 应成功: {:?}", r.error);
-        assert!(r.output.contains("已登记投递"));
+        assert!(r.output.contains("已登记原会话产物"));
         // outbox 有登记（kind=file + 相对路径 + caption）
         let items = rig.gw.store.outbox_drain(&session.id).unwrap();
         assert_eq!(items.len(), 1, "应登记一条");
@@ -750,7 +754,7 @@ mod memory_tool_tests {
         assert_eq!(items[0]["path"], "report.md", "登记必须为工作区相对路径");
         assert_eq!(items[0]["caption"], "周报");
         // 图片扩展名 → kind=image（IM 平台原生内嵌展示走直发）
-        std::fs::write(rig.dir.join("chart.png"), "fake-png").unwrap();
+        std::fs::write(rig.dir.join("chart.png"), synthetic_png()).unwrap();
         let rp = rig
             .gw
             .execute(
@@ -765,7 +769,7 @@ mod memory_tool_tests {
         let items_p = rig.gw.store.outbox_drain(&session.id).unwrap();
         assert_eq!(items_p[0]["kind"], "image", "png 应登记为 image");
         // svg 保持 file（QQ 无法内嵌渲染 web 图片格式）
-        std::fs::write(rig.dir.join("figure.svg"), "<svg/>").unwrap();
+        std::fs::write(rig.dir.join("figure.svg"), "<svg></svg>").unwrap();
         let rs = rig
             .gw
             .execute(
@@ -4764,7 +4768,7 @@ mod speech_tool_tests {
     /// 合成成功：mp3 落盘 + outbox 登记 kind=voice（此前全仓库无 voice 生产者）
     #[tokio::test]
     async fn 语音合成_落盘并登记发件箱() {
-        let mp3: &[u8] = &[0x49, 0x44, 0x33, 1, 2, 3, 4]; // 假 ID3 头
+        let mp3: &[u8] = include_bytes!("../../tests/fixtures/silence.mp3");
         let rig = rig(Some(mp3));
         let r = exec(
             &rig,

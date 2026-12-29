@@ -455,7 +455,7 @@ impl ChannelRun {
 
     /// 执行本轮；仅使用冻结作用域，正常返回或任务中止均不写全局侧栏。
     pub(crate) async fn run(self, text: &str) {
-        self.run_guarded(text, || Ok(())).await;
+        Box::pin(self.run_guarded(text, || Ok(()))).await;
     }
 
     /// 自动来源在取得会话运行锁后重新判定开关，避免排队期间关闭后仍落库 / 推理。
@@ -491,13 +491,13 @@ impl ChannelRun {
         // ok:<单号> / no:<单号> 直达裁决，不进模型轮次。
         // 适配器已在 begin 前调用 quick_directive_reply 直发回帖；这里保留同一入口
         // 兜底（非适配器调用方 / 旧路径），行为与直发一致。
-        if let Some(reply) = quick_directive_reply_checked(
+        if let Some(reply) = Box::pin(quick_directive_reply_checked(
             &self.core,
             Some(&self.session_id),
             self.external_id.as_deref(),
             text,
             &check_current,
-        )
+        ))
         .await
         {
             self.core.emit_run_error(&self.session_id, &reply);
@@ -597,13 +597,13 @@ impl ChannelRun {
             }
         }
         let _ = limits;
-        let execute = self.core.chat_scoped_origin_guarded(
+        let execute = Box::pin(self.core.chat_scoped_origin_guarded(
             &self.session_id,
             text,
             scope,
             self.origin.as_deref(),
             &check_current,
-        );
+        ));
         let result = if let Some(context) = &input_context {
             exm_core::instruction_memory::with_input_authority(
                 &self.core.store,
@@ -681,8 +681,14 @@ pub(crate) async fn quick_directive_inbound(
         );
         Ok(())
     };
-    let result =
-        quick_directive_reply_checked(core, Some(&session.id), external_id, text, &current).await;
+    let result = Box::pin(quick_directive_reply_checked(
+        core,
+        Some(&session.id),
+        external_id,
+        text,
+        &current,
+    ))
+    .await;
     if current().is_err() {
         return Some(
             "【报告】原裁决输入绑定已失效；已开始动作的真实回执保留在原会话，不跟随新流。".into(),
@@ -753,7 +759,7 @@ async fn quick_directive_reply_checked(
                 Ok(())
             };
             return Some(
-                match core.plan_approve_guarded(session_id, &plan_current).await {
+                match Box::pin(core.plan_approve_guarded(session_id, &plan_current)).await {
                     Ok(rs) => {
                         let ok_n = rs.iter().filter(|(_, r)| r.ok).count();
                         let fail_n = rs.len() - ok_n;
@@ -833,18 +839,17 @@ async fn quick_directive_reply_checked(
         Ok(())
     };
     Some(
-        match core
-            .approval_decide_scoped_guarded(
-                &id,
-                if approve {
-                    exm_core::types::ApprovalScope::Once { approve: true }
-                } else {
-                    exm_core::types::ApprovalScope::Once { approve: false }
-                },
-                session_id,
-                &approval_current,
-            )
-            .await
+        match Box::pin(core.approval_decide_scoped_guarded(
+            &id,
+            if approve {
+                exm_core::types::ApprovalScope::Once { approve: true }
+            } else {
+                exm_core::types::ApprovalScope::Once { approve: false }
+            },
+            session_id,
+            &approval_current,
+        ))
+        .await
         {
             Ok(r) => {
                 let head = match r.status.as_str() {

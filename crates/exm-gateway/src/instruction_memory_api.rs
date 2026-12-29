@@ -53,7 +53,7 @@ pub(crate) fn context(
         actor: CommandActor {
             id: "http-authenticated-owner".into(),
             kind: CommandActorKind::User,
-            roles: vec!["owner".into()],
+            roles: vec!["owner".into(), "admin".into()],
         },
         authenticated: true,
         session: Some(session.into()),

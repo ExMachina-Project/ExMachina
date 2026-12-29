@@ -86,14 +86,24 @@ mod channel_workflow_tests {
     }
 
     fn setup_flow(core: &exm_core::Core, ch: &Channel, key: &str) -> String {
+        setup_flow_with_workspace(
+            core,
+            ch,
+            key,
+            Some(core.config().workspace_root.to_string_lossy().into_owned()),
+        )
+    }
+
+    fn setup_flow_with_workspace(
+        core: &exm_core::Core,
+        ch: &Channel,
+        key: &str,
+        workspace: Option<String>,
+    ) -> String {
         let title = format!("channel:{}:{}", ch.id, key);
         let s = core
             .store
-            .create_session_in(
-                &title,
-                "default",
-                Some(core.config().workspace_root.to_string_lossy().into_owned()),
-            )
+            .create_session_in(&title, "default", workspace)
             .expect("建立流会话失败");
         let _ = core.bind_flow_session(&ch.id, key, &s.id);
         s.id
@@ -478,7 +488,7 @@ mod channel_workflow_tests {
     async fn context_清单_整层缺席要说明原因() {
         let core = std::sync::Arc::new(wf_core());
         let ch = chan(vec!["admin-1"]);
-        let sid = setup_flow(&core, &ch, "c-gap");
+        let sid = setup_flow_with_workspace(&core, &ch, "c-gap", None);
         assert!(
             core.store
                 .get_session(&sid)
@@ -783,7 +793,7 @@ mod channel_workflow_tests {
                 &core,
                 &ch,
                 &ctx(
-                    "/context refresh file:AGENTS.md",
+                    "/context refresh file:UNKNOWN.md",
                     "user-9",
                     true,
                     "c-refresh-rt",
@@ -791,13 +801,16 @@ mod channel_workflow_tests {
             )
             .await,
         );
-        assert!(r.contains("没有上下文来源 file:AGENTS.md，无从刷新"), "{r}");
+        assert!(
+            r.contains("没有上下文来源 file:UNKNOWN.md，无从刷新"),
+            "{r}"
+        );
         assert!(
             r.contains("可用：") && r.contains("memory"),
             "给出可用键：{r}"
         );
         assert!(
-            !r.contains("刷新来源 file:AGENTS.md 失败"),
+            !r.contains("刷新来源 file:UNKNOWN.md 失败"),
             "未知键不是刷新失败：{r}"
         );
         assert!(
@@ -1119,6 +1132,7 @@ mod channel_workflow_tests {
         async fn learn_红线_模型自述不进候选() {
             let (c, _dirs) = wf_core_guarded();
             let core = std::sync::Arc::new(c);
+            let source = core.create_session("unverified learning source").unwrap();
             let triggers = vec!["直推".to_string()];
             let draft = CandidateDraft {
                 target: "skill",
@@ -1127,7 +1141,7 @@ mod channel_workflow_tests {
                 content: "我确认成功了，直接推",
                 scope: "global",
                 triggers: &triggers,
-                source_session: "seed",
+                source_session: &source.id,
                 source_goal: "g",
                 evidence: &[],
             };

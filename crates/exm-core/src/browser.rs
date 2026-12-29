@@ -4387,8 +4387,25 @@ impl BrowserSession {
                 serde_json::json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": delta_x, "deltaY": delta_y, "buttons": 0, "pointerType": "mouse" }),
             )
             .await?;
-            tokio::time::sleep(Duration::from_millis(20)).await;
             let mut after = self.current_reference_info(&reference).await?;
+            // Wheel delivery is asynchronous. Observe the real element before
+            // issuing a fallback so a delayed first input is not duplicated.
+            for _ in 0..20 {
+                let moved = |key, before, delta| {
+                    delta == 0
+                        || after
+                            .pointer(key)
+                            .and_then(serde_json::Value::as_f64)
+                            .is_some_and(|position| (position - before) * delta as f64 > 0.0)
+                };
+                if moved("/state/scrollLeft", before_x, delta_x)
+                    && moved("/state/scrollTop", before_y, delta_y)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                after = self.current_reference_info(&reference).await?;
+            }
             let mut after_x = after
                 .pointer("/state/scrollLeft")
                 .and_then(serde_json::Value::as_f64)
@@ -4405,8 +4422,8 @@ impl BrowserSession {
                     serde_json::json!({
                         "x": x,
                         "y": y,
-                        "xDistance": delta_x,
-                        "yDistance": delta_y,
+                        "xDistance": if after_x == before_x { -delta_x } else { 0 },
+                        "yDistance": if after_y == before_y { -delta_y } else { 0 },
                         "speed": 800,
                         "gestureSourceType": "default"
                     }),
@@ -4424,8 +4441,8 @@ impl BrowserSession {
                     .unwrap_or(0.0);
             }
             anyhow::ensure!(
-                (delta_x == 0 || (after_x - before_x).abs() > 0.0)
-                    && (delta_y == 0 || (after_y - before_y).abs() > 0.0),
+                (delta_x == 0 || (after_x - before_x) * delta_x as f64 > 0.0)
+                    && (delta_y == 0 || (after_y - before_y) * delta_y as f64 > 0.0),
                 "滚动未改变目标元素位置，可能已到达边界（before=({before_x},{before_y}), after=({after_x},{after_y}), requested=({delta_x},{delta_y}), point=({x},{y}), size=({scroll_width},{scroll_height}), client=({client_width},{client_height})）"
             );
             return Ok(serde_json::json!({ "scrollLeft": after_x, "scrollTop": after_y }));
@@ -4488,8 +4505,8 @@ impl BrowserSession {
                 serde_json::json!({
                     "x": x,
                     "y": y,
-                    "xDistance": delta_x,
-                    "yDistance": delta_y,
+                    "xDistance": if moved_x { 0 } else { -delta_x },
+                    "yDistance": if moved_y { 0 } else { -delta_y },
                     "speed": 800,
                     "gestureSourceType": "default"
                 }),
@@ -5639,7 +5656,12 @@ PY
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn 浏览器启动_执行身份与环境清理生效() {
-        let dir = fixture_dir("execution-policy");
+        let temporary = tempfile::Builder::new()
+            .prefix("exm-browser-execution-policy-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let dir = temporary.path().to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let home = dir.join("exec-home");
         let workspace = home.join("project");
         std::fs::create_dir_all(&workspace).unwrap();

@@ -2152,7 +2152,10 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
                     } else {
                         command_cmd::render_directory_text(&directory)
                     };
-                    println!("{rendered}");
+                    print!("{rendered}");
+                    if !rendered.ends_with('\n') {
+                        println!();
+                    }
                 }
                 ExtensionCommandAction::Run {
                     name,

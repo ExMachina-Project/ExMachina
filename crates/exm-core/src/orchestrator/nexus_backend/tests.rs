@@ -432,11 +432,18 @@ async fn stopping_backend_reaps_cli_and_does_not_deliver_a_late_reply() {
     .await
     .unwrap();
     assert!(crate::round_trace::request_cancel(&f.session));
-    assert!(tokio::time::timeout(Duration::from_secs(5), handle)
+    tokio::time::timeout(Duration::from_secs(5), handle)
         .await
         .unwrap()
         .unwrap()
-        .is_err());
+        .expect("显式停止须正常完成取消收束");
+    let messages = f.messages();
+    let stopped = messages.last().unwrap();
+    assert_eq!(stopped.role, MessageRole::System);
+    assert!(stopped
+        .statements
+        .iter()
+        .any(|item| item.text.contains("本轮已被用户停止")));
     assert!(!f
         .messages()
         .iter()

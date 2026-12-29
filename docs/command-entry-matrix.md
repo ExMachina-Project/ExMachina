@@ -99,4 +99,3 @@ Generated from `CommandRegistry::with_builtins()` and the active Clap command tr
 | `status` | `status` | `global` | read | `none` | cli, tui | 目录允许 |
 | `steer` | `steer <instruction>` | `session` | write | `sessionstate` | cli, tui | 目录拒绝（缺少所需作用域） |
 | `stop` | `stop` | `session` | control | `executioncontrol` | cli, tui | 目录拒绝（缺少所需作用域） |
-

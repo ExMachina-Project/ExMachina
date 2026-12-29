@@ -149,8 +149,9 @@ mod channel_boundary_tests {
             .await
             .expect("建立执行上下文");
         let sid = run.session_id.clone();
+        core.stamp_session_origin(&sid, "plan-owner", "user");
         // 无清单时提示，不报错
-        run.run("plan:yes").await;
+        run.with_external_id("plan-owner").run("plan:yes").await;
         // 造清单（等价拦截）并拒绝
         core.set_plan_mode(&sid, true);
         exm_core::plan::push_item(
@@ -163,14 +164,14 @@ mod channel_boundary_tests {
         let (run2, _rx2) = ChannelRun::begin(&core, &c, "plan-chat")
             .await
             .expect("建立执行上下文");
-        run2.run("plan:no").await;
+        run2.with_external_id("plan-owner").run("plan:no").await;
         assert!(exm_core::plan::is_plan_mode(&sid), "拒绝后仍在 plan 模式");
         assert_eq!(exm_core::plan::list_items(&sid).len(), 1, "清单保留");
         // 再批准：回放落地
         let (run3, _rx3) = ChannelRun::begin(&core, &c, "plan-chat")
             .await
             .expect("建立执行上下文");
-        run3.run("plan:yes").await;
+        run3.with_external_id("plan-owner").run("plan:yes").await;
         assert!(!exm_core::plan::is_plan_mode(&sid), "批准后切 execute");
         assert!(
             core.config().workspace_root.join("ch.txt").exists(),

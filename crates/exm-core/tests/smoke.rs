@@ -1694,6 +1694,7 @@ async fn 记忆压缩_超限归档两模式() {
     let core = Core::with_config(cfg.clone()).expect("创建 Core 失败");
 
     let long_md = "记忆条目内容测试。".repeat(60); // ~480 字
+    std::fs::create_dir_all(core.config().memory_md_path.parent().unwrap()).unwrap();
     std::fs::write(&core.config().memory_md_path, &long_md).unwrap();
 
     let (before, after) = core.compact_memory_md().await.expect("压缩失败");
@@ -1716,6 +1717,7 @@ async fn 记忆压缩_超限归档两模式() {
     cfg2.memory_enabled = true;
     let core2 = Core::with_config(cfg2).expect("创建 Core 失败");
     let long2 = "深层归档验证。".repeat(60);
+    std::fs::create_dir_all(core2.config().memory_md_path.parent().unwrap()).unwrap();
     std::fs::write(&core2.config().memory_md_path, &long2).unwrap();
     core2.compact_memory_md().await.expect("压缩失败");
     let hits = core2
@@ -2528,10 +2530,17 @@ async fn 沙箱_环境净化与联网闸门_浏览器() {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
+    let browser_session = core
+        .create_session_for_target_in(
+            "Synthetic browser source",
+            &core.active_group(),
+            Some(core.config().workspace_root.to_string_lossy().into_owned()),
+        )
+        .unwrap();
     let open = tools
         .execute(
             "machina",
-            "ses",
+            &browser_session.id,
             &[ToolName::Browser],
             ToolName::Browser,
             &serde_json::json!({ "op": "open", "url": format!("http://{addr}/page") }),
@@ -2552,7 +2561,7 @@ async fn 沙箱_环境净化与联网闸门_浏览器() {
     let shot = tools
         .execute(
             "machina",
-            "ses",
+            &browser_session.id,
             &[ToolName::Browser],
             ToolName::Browser,
             &serde_json::json!({ "op": "screenshot", "name": "smoke-page" }),
@@ -3122,7 +3131,13 @@ async fn memory_inputs_of_run(core: &Core) -> Vec<DispatchInput> {
         orders: std::sync::Mutex::new(Vec::new()),
     });
     core.set_remote(exec.clone()).expect("注入截获执行器失败");
-    let s = core.create_session("记忆注入带版本").unwrap();
+    let s = core
+        .create_session_for_target_in(
+            "记忆注入带版本",
+            &core.active_group(),
+            Some(core.config().workspace_root.to_string_lossy().into_owned()),
+        )
+        .unwrap();
     core.chat(&s.id, "评估当前项目的架构风险并给出建议")
         .await
         .expect("任务执行失败");
@@ -3141,7 +3156,13 @@ async fn 记忆注入_标注来源与版本_且撤销后不再注入() {
     let (mut cfg, _dirs) = test_config_guarded();
     cfg.memory_enabled = true;
     let core = Core::with_config(cfg).expect("创建 Core 失败");
-    let session = core.create_session("播种").unwrap();
+    let session = core
+        .create_session_for_target_in(
+            "播种",
+            &core.active_group(),
+            Some(core.config().workspace_root.to_string_lossy().into_owned()),
+        )
+        .unwrap();
     let project =
         exm_core::memory::graph::project_key(session.workspace.as_deref().unwrap()).unwrap();
 

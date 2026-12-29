@@ -212,8 +212,8 @@ fn inflight_action_keeps_directory_owner_until_lease_drop_even_after_service_dro
     let (reopened, _, _) = rig(DeviceCapability::AudioOutput);
     reopened.bind_audit_store(store.clone());
     assert!(
-        reopened.owner_lease.lock().is_none(),
-        "既有账本缺失时不得签发新写宿主"
+        reopened.owner_lease.lock().is_some(),
+        "在途租约释放后应取得宿主，但未知预留仍使服务关闭"
     );
     assert!(reopened.is_closed());
     assert!(store.pending_devices().unwrap().contains(&ctx.request_id));
@@ -377,7 +377,10 @@ fn missing_pending_on_explicit_reopen_closes_without_recreating_empty_evidence()
     std::fs::remove_file(root.join("device_admission/active.json")).unwrap();
     let (reopened, _, _) = rig(DeviceCapability::AudioOutput);
     reopened.bind_audit_store(store.clone());
-    assert!(reopened.owner_lease.lock().is_some());
+    assert!(
+        reopened.owner_lease.lock().is_none(),
+        "既有账本缺失时不得签发新写宿主"
+    );
     assert!(reopened.is_closed());
     assert!(store.pending_devices().is_err());
     assert!(

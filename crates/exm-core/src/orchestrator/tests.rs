@@ -943,7 +943,14 @@ mod five_stage_smoke {
         fn setup() -> (std::sync::Arc<crate::Core>, String, String) {
             let scope = scope();
             let core = std::sync::Arc::new(core_with_memory(&scope));
-            let sid = core.create_session("csg").unwrap().id;
+            let sid = core
+                .create_session_for_target_in(
+                    "csg",
+                    &core.active_group(),
+                    Some(core.config().workspace_root.to_string_lossy().into_owned()),
+                )
+                .unwrap()
+                .id;
             (core, sid, scope)
         }
 
@@ -969,10 +976,22 @@ mod five_stage_smoke {
             core.memory_remember(
                 crate::memory::MemoryDraft::new(
                     crate::memory::MemoryKind::Lesson,
-                    format!("{text}：一条教训"),
+                    format!("{text}：任务执行与复核收束教训"),
                     "教训正文",
                 )
-                .importance(1.0),
+                .importance(1.0)
+                .project(
+                    &crate::memory::graph::project_key(
+                        core.store
+                            .get_session(&sid)
+                            .unwrap()
+                            .unwrap()
+                            .workspace
+                            .as_deref()
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                ),
             )
             .expect("写入记忆");
 

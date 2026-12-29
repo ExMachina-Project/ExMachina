@@ -533,14 +533,27 @@ fn adaptation_text(system: &str) -> String {
 }
 
 fn goal_of(user: &str) -> String {
-    user.split("【要求】")
+    let current = user
+        .rsplit_once("用户任务输入：")
+        .map_or(user, |(_, current)| current);
+    current
+        .split("【要求】")
         .next()
-        .unwrap_or(user)
-        .replace("用户任务输入：", "")
+        .unwrap_or(current)
         .trim()
         .chars()
         .take(200)
         .collect::<String>()
+}
+
+#[cfg(test)]
+#[test]
+fn mock_goal_uses_current_input_without_echoing_historical_sources() {
+    assert_eq!(
+        goal_of("## 会话摘要\n历史摘要\n## 最近对话\n历史任务\n用户任务输入：当前任务【要求】规则"),
+        "当前任务"
+    );
+    assert_eq!(goal_of("直接输入"), "直接输入");
 }
 
 /// 从规划提示的「可调度子个体」清单解析 identifier（组感知：自定义组也能出合法计划）。

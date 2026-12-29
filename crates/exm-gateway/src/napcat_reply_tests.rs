@@ -187,6 +187,11 @@ impl Fixture {
             "capability": "chat", "createdAt": ""
         }))
         .unwrap();
+        std::fs::write(
+            core.config().data_dir.join("channels.json"),
+            serde_json::to_vec(&vec![channel.clone()]).unwrap(),
+        )
+        .unwrap();
         let (reply_tx, replies) = mpsc::unbounded_channel();
         let lookups = Arc::new(Mutex::new(Vec::new()));
         let received = lookups.clone();

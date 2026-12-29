@@ -183,7 +183,7 @@ mod channel_approval_tests {
             .contains("channel-approve"));
         // 回帖包含裁决结果
         let msg = next_reply(&mut rx).await;
-        assert!(msg.contains("已批准"), "回帖应含裁决结果: {msg}");
+        assert!(msg.contains("已执行"), "回帖应含实际执行结果: {msg}");
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
 
@@ -212,7 +212,11 @@ mod channel_approval_tests {
         let decided = core.approval_get(&ap.id).unwrap().unwrap();
         assert_eq!(decided.status, "pending", "无关成员裁决不应生效");
         let msg = next_reply(&mut rx).await;
-        assert!(msg.contains("无权"), "应提示无权: {msg}");
+        assert!(
+            msg.contains("不存在或已处理"),
+            "不得向无权成员泄露审批存在性: {msg}"
+        );
+        assert!(!msg.contains("not-yours"), "不得泄露审批正文: {msg}");
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
 
