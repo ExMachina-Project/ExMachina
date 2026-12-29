@@ -2,7 +2,7 @@
 
 > P1：先于上下文剔除集成，但可独立开启。各项按 0.5–2h 小批推进；超出则拆分，不以写完代码代替验收。复用 parity 的命令/steer/goal 与工作台执行身份/预算；不改生产配置、真实会话或长期记忆。所有测试和文档随所属批次落地。
 
-当前验收进展（2026-12-29）已接纳 1.1。Windows 下配置测试 33/33、关闭实验零维护请求测试 1/1 和 Gateway 配置集成测试 13/13 通过，覆盖旧配置、全部七项限额、schema 默认值、非法文件保留与写前拒绝。指令记忆 TS 契约、脚本类型、i18n、文档和严格 OpenSpec 校验通过。其余 Rust 领域、耐久恢复和跨入口验收仍待草稿 PR #61 的 Linux CI 结果，当前未取得通过证据。旧的 Git 依赖阻塞已解除，后续结果以实际运行记录为准。
+当前验收进展（2026-12-29）已接纳 1.1。Windows 下配置测试 33/33、关闭实验零维护请求测试 1/1 和 Gateway 配置集成测试 13/13 通过，覆盖旧配置、全部七项限额、schema 默认值、非法文件保留与写前拒绝。指令记忆 TS 契约、脚本类型、i18n、文档和严格 OpenSpec 校验通过。本轮进一步接纳的 Rust 领域、耐久恢复与管理路径见下文逐项映射，尚未接纳的请求路径和综合门禁继续保持待验收。旧的 Git 依赖阻塞已解除，后续结果以实际运行记录为准。
 
 历史验收边界（2026-12-13）只接纳4.3独立前端面板条件。完整浏览器 `ui-integrated-r37.log` 为302/302、
 0失败/0未运行，WebUI/桌面来源、失败草稿、固定/撤销及390px回归与12项维护范围故障组合均实际运行；
@@ -14,16 +14,16 @@
 ## 1. 实验开关与指令账本
 
 - [x] 1.1 增加默认关闭的 instructionMemory 开关、限额与 schema/设置说明（1h）；配置往返测试证明旧配置兼容、越界限额被拒且关闭无维护任务。
-- [ ] 1.2 建立版本化指令记录、来源/任务引用、状态和原子更新服务（2h）；单测覆盖幂等、expectedRevision 冲突、固定项保护和非法来源，协议文档列出生命周期。
-- [ ] 1.3 接入持久检查点与会话存储适配（2h）；FsDb/SQLite 会话测试均经重开验证状态一致，失败提交不前移输入游标。
-- [ ] 1.4 校验可信用户 origin、会话控制权限与 actor 归属（2h）；否定测试覆盖网页/工具/引用/旁听/Agent 消息、低权限成员改令和模型伪造 actor，安全文档解释来源边界。
+- [x] 1.2 建立版本化指令记录、来源/任务引用、状态和原子更新服务（2h）；单测覆盖幂等、expectedRevision 冲突、固定项保护和非法来源，协议文档列出生命周期。
+- [x] 1.3 接入持久检查点与会话存储适配（2h）；FsDb/SQLite 会话测试均经重开验证状态一致，失败提交不前移输入游标。
+- [x] 1.4 校验可信用户 origin、会话控制权限与 actor 归属（2h）；否定测试覆盖网页/工具/引用/旁听/Agent 消息、低权限成员改令和模型伪造 actor，安全文档解释来源边界。
 
 ## 2. 增量提取与生命周期维护
 
-- [ ] 2.1 将持久接纳的普通输入与 steering 接到待处理指令流（2h）；屏障测试证明原消息先落库、压缩前受保护、迟到提取不能吞掉新更正。
+- [x] 2.1 将持久接纳的普通输入与 steering 接到待处理指令流（2h）；屏障测试证明原消息先落库、压缩前受保护、迟到提取不能吞掉新更正。
 - [ ] 2.2 使用 Summary 路由增加有界结构化提取/校验（2h）；脚本 provider 覆盖否定词/数量/验收、无来源输出、空/损坏响应和固定模型不被替换，记录实际调用用量。
-- [ ] 2.3 实现明确 supersede、撤销、待澄清和人工固定保护（1.5h）；同权限明确改令成功，“你看着办”不解除发布禁令，并发人工修订不被旧模型结果覆盖。
-- [ ] 2.4 关联任务验收/用户明确结束与 task/session 生命周期（2h）；测试只归档已完成 A，不影响 B/会话禁令，run.finished、失败、暂停及预算收束都不清空；同步使用说明。
+- [x] 2.3 实现明确 supersede、撤销、待澄清和人工固定保护（1.5h）；同权限明确改令成功，“你看着办”不解除发布禁令，并发人工修订不被旧模型结果覆盖。
+- [x] 2.4 关联任务验收/用户明确结束与 task/session 生命周期（2h）；测试只归档已完成 A，不影响 B/会话禁令，run.finished、失败、暂停及预算收束都不清空；同步使用说明。
 - [ ] 2.5 加入时限/调用/token/文本/条数上限和失败降级（1.5h）；超时/预算/持久失败保留原输入和旧集合，不重跑已处理批次，不将丢约束当成功。
 
 ## 3. 请求注入与预算保护
@@ -35,13 +35,28 @@
 
 ## 4. 管理入口与会话恢复
 
-- [ ] 4.1 新增指令查询、历史、修订/固定/撤销/恢复服务接口（2h）；路由测试覆盖鉴权、项目/会话、并发版本和 GET 零模型调用，收录 OpenAPI。
+- [x] 4.1 新增指令查询、历史、修订/固定/撤销/恢复服务接口（2h）；路由测试覆盖鉴权、项目/会话、并发版本和 GET 零模型调用，收录 OpenAPI。
 - [ ] 4.2 通过通用命令目录接 CLI/TUI 与聊天通道 `/instructions`（2h）；同输入跨入口得到同版本/范围，低权限写被拒，帮助文档示例可在本地夹具运行。
 - [x] 4.3 增加 WebUI/桌面共享会话指令面板（2h）；浏览器断言来源定位、编辑失败保草稿、固定/撤销和390px操作，文案区别指令记忆/长期记忆图。〔验收：完整r37两端instruction sources/failed draft/frozen CAS/no replay 390px通过，来源仅展开读取、503保原草稿/错误和显式重读锁、重读不重放、固定/撤销真实DOM及原CAS请求；共享文案明确“临时任务约束，不是长期记忆图、项目规则或执行授权”，另含两端失权/health等待ABA故障组合；非真实Rust域或模型验收。〕
-- [ ] 4.4 接入 undo/fork/delete 与关闭/重开（2h）；重开和分支测试证明只还原时点状态、删除停止注入，归档不冒充验收完成；同步恢复说明。
-- [ ] 4.5 增加开关重新启用核对和脱敏运行可见性（1.5h）；测试关闭期间改令不复活旧禁令，事件记录提取失败/更新原因且不泄露源私密正文。
+- [x] 4.4 接入 undo/fork/delete 与关闭/重开（2h）；重开和分支测试证明只还原时点状态、删除停止注入，归档不冒充验收完成；同步恢复说明。
+- [x] 4.5 增加开关重新启用核对和脱敏运行可见性（1.5h）；测试关闭期间改令不复活旧禁令，事件记录提取失败/更新原因且不泄露源私密正文。
 
 ## 5. 跨组件验收
 
 - [ ] 5.1 完成大历史→传统压缩→多工具→steer→重启的端到端夹具（2h）；以实际请求与任务状态断言指令保持/归档，不依赖模型自述，记录关闭零额外调用与开启用量。
 - [ ] 5.2 运行受影响 Core/Gateway/CLI、脚本类型/i18n、WebUI/桌面回归与严格 spec 校验（2h）；指令记忆与剔除/图谱都关闭的旧行为仍通过，未执行项如实列出，不自动部署。
+
+## 2026-12-29 Unix 领域与恢复验收
+
+已逐项核对草稿 PR #61 的 CI 运行 52537404323、提交 3bad9d46，instruction_memory:: 全组通过。以下接纳以实际断言和持久记录为依据，浏览器合成回执不代替 Rust 领域结果。
+
+| 任务 | 通过证据 |
+| --- | --- |
+| 1.2、1.4 | source_actor_cas_and_same_directory_concurrent_updates_have_one_winner、user_role_origin_and_display_names_do_not_supply_control_authority、quoted_web_and_tool_data_remain_pending_and_do_not_become_instructions 及命令当前权限组。覆盖来源、CAS、幂等、固定保护、伪造主体和等待后撤权。 |
+| 1.3 | admission_is_before_original_and_commit_failure_does_not_advance_cursor、sqlite_reopen_uses_same_admission_ledger_and_manual_cas_source_rules、sqlite_reopens_exact_checkpoint_ids_and_rejects_corrupt_rows、undo_rewrite_and_reopen_restore_one_generation_in_both_domains。JSON/FsDb 和 SQLite 均实际重开，提交失败不推进游标。 |
+| 2.1、2.3 | late_results_cannot_overwrite_manual_control_or_new_steering、explicit_changes_are_scoped_and_pinned_or_ambiguous_inputs_do_not_cancel_rules 及 final_wire_preserves_constraints_once_after_tool_history_steering_and_store_reopen。可信原文先接纳，迟到提取不能覆盖人工决定，新 steering 进入真实请求。 |
+| 2.4 | task_end_only_archives_matching_task_and_session_restrictions_remain、restoring_active_checkpoint_is_a_new_revision_not_covered_by_previous_task_acceptance 及 closing_reopening_archiving_and_deleting_do_not_grant_acceptance。仅原任务的明确验收收束该任务，不以归档或运行事件清空会话禁令。 |
+| 4.1 | Gateway 两项真实路由测试 reads_require_configured_key_and_frozen_project_without_model_work、user_controls_are_versioned_and_reject_private_children_and_body_forgery。鉴权、冻结项目、CAS、私域隔离和 GET 零维护调用通过，契约已收录 OpenAPI。 |
+| 4.4、4.5 | recovery_tests 全组、reenable_requires_head_and_explicit_pending_input_selection、child_inherits_subset_not_private_pending_input_and_deleted_parent_stops_injection。包含冷进程、undo/fork、删除、关闭重开、缺来源、迟到发布与未知用量屏障。 |
+
+脚本 provider 的请求级 5 项也均通过，已确认关闭零维护、固定 Summary 路由、损坏/未知提取保留原文、工具历史与 steering 后单份保护和重开投影开关。当前这些证据还没有覆盖所有组派发/收束、同步/后台派生、保护集合超窗、真实传统压缩和全部维护时限边界，因此 2.2、2.5、3.1–3.4、4.2、5.1 继续保持待验收。5.2 等待剩余入口及完整门禁。该轮 CI 整体因其他两项夹具失败，不能据此宣称全部 spec 完成。所有调用为隔离脚本或 mock，没有调用真实模型、开启生产实验或部署。

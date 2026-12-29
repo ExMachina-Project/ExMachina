@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     command::{CommandActor, CommandActorKind, CommandEntry},
     command_service::CommandTransportContext,
-    config::{ExmConfig, ModelEntry},
+    config::{ExmConfig, InstructionMemoryLimits, ModelEntry},
     model_routing::{AssignmentMode, ModelAssignment, ModelPurpose, ModelRouting},
     provider::{
         ChatMessage, ChatRequest, ChatResponse, LlmProvider, ModelChain, ModelPool, StreamDelta,
@@ -22,6 +22,9 @@ use std::{path::PathBuf, sync::Arc};
 enum Reply {
     Valid,
     Invalid,
+    Empty,
+    Malformed,
+    Delayed,
     MissingUsage,
 }
 struct Capture {
@@ -35,18 +38,23 @@ impl LlmProvider for Capture {
     }
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
         let maintenance = request.model == "summary-model";
+        self.requests.lock().push(request.clone());
+        if maintenance && matches!(self.reply, Reply::Delayed) {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
         let content = if maintenance {
             let payload: serde_json::Value =
                 serde_json::from_str(&request.messages.last().unwrap().content)?;
             match self.reply {
-                Reply::Valid | Reply::MissingUsage => json!([{"messageId":payload["messageId"],"sourceVersion":payload["sourceVersion"],
+                Reply::Valid | Reply::MissingUsage | Reply::Delayed => json!([{"messageId":payload["messageId"],"sourceVersion":payload["sourceVersion"],
                     "start":0,"end":payload["text"].as_str().unwrap().chars().count(),"kind":"prohibition"}]).to_string(),
                 Reply::Invalid => "[{\"messageId\":\"invented-source\"}]".into(),
+                Reply::Empty => "[]".into(),
+                Reply::Malformed => "{broken-json".into(),
             }
         } else {
             "fixture business answer".into()
         };
-        self.requests.lock().push(request);
         let unknown = maintenance && matches!(self.reply, Reply::MissingUsage);
         Ok(ChatResponse {
             content,
@@ -77,6 +85,14 @@ struct Rig {
 }
 impl Rig {
     fn new(enabled: bool, reply: Reply, summary_mode: AssignmentMode) -> Self {
+        Self::new_with_limits(enabled, reply, summary_mode, None)
+    }
+    fn new_with_limits(
+        enabled: bool,
+        reply: Reply,
+        summary_mode: AssignmentMode,
+        limits: Option<InstructionMemoryLimits>,
+    ) -> Self {
         let root =
             std::env::temp_dir().join(format!("instruction-wire-{}", crate::types::new_id()));
         std::fs::create_dir_all(root.join("project")).unwrap();
@@ -97,6 +113,10 @@ impl Rig {
         cfg.hooks = Default::default();
         cfg.experiments = Default::default();
         cfg.experiments.instruction_memory = enabled;
+        if let Some(limits) = limits {
+            limits.validate().unwrap();
+            cfg.experiments.instruction_memory_limits = limits;
+        }
         cfg.max_session_tokens = 1_000_000;
         cfg.experiments.context_pruning = false;
         let core = Core::with_config(cfg.clone()).unwrap();
@@ -354,7 +374,12 @@ async fn final_wire_preserves_constraints_once_after_tool_history_steering_and_s
 
 #[tokio::test]
 async fn invalid_or_unknown_maintenance_keeps_raw_input_and_never_reextracts_it() {
-    for reply in [Reply::Invalid, Reply::MissingUsage] {
+    for reply in [
+        Reply::Invalid,
+        Reply::Empty,
+        Reply::Malformed,
+        Reply::MissingUsage,
+    ] {
         let rig = Rig::new(true, reply, AssignmentMode::Fixed);
         rig.input("Never change production configuration.");
         for _ in 0..3 {
@@ -435,6 +460,154 @@ async fn disabled_is_zero_maintenance_and_does_not_create_instruction_state() {
         .unwrap()
         .iter()
         .any(|event| event.to_string().contains("instructions.")));
+}
+
+#[tokio::test]
+async fn maintenance_timeout_keeps_raw_constraint_and_does_not_repeat_the_attempt() {
+    let rig = Rig::new_with_limits(
+        true,
+        Reply::Delayed,
+        AssignmentMode::Fixed,
+        Some(InstructionMemoryLimits {
+            timeout_ms: 500,
+            ..Default::default()
+        }),
+    );
+    let constraint = "Never publish without the user's explicit approval.";
+    rig.input(constraint);
+    for _ in 0..3 {
+        rig.send(&[ChatMessage::user("Continue the bounded task.")])
+            .await
+            .unwrap();
+    }
+    let state = service::snapshot(&rig.core.store, &rig.session.id)
+        .unwrap()
+        .0;
+    assert!(state.entries.is_empty());
+    assert_eq!(state.inputs.len(), 1);
+    assert!(state
+        .inputs
+        .values()
+        .all(|input| !input.processed && input.attempt.is_some()));
+    let requests = rig.capture.requests.lock();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.model == "summary-model")
+            .count(),
+        1
+    );
+    let business: Vec<_> = requests
+        .iter()
+        .filter(|request| request.model == "business-model")
+        .collect();
+    assert_eq!(business.len(), 3);
+    for request in business {
+        assert!(request
+            .messages
+            .iter()
+            .any(|message| message.content.contains("pending_extraction")
+                && message.content.contains(constraint)));
+    }
+    assert!(
+        !rig.core
+            .store
+            .usage_recent(&rig.session.id, 0)
+            .iter()
+            .any(|entry| entry["kind"] == "instruction_memory"),
+        "未返回的维护请求不能伪造完成用量"
+    );
+}
+
+#[tokio::test]
+async fn maintenance_input_limit_preserves_the_entire_pending_requirement_without_model_work() {
+    let rig = Rig::new_with_limits(
+        true,
+        Reply::Valid,
+        AssignmentMode::Fixed,
+        Some(InstructionMemoryLimits {
+            max_input_chars: 256,
+            ..Default::default()
+        }),
+    );
+    let constraint = "Never publish without explicit approval. ".repeat(16);
+    rig.input(&constraint);
+    for _ in 0..2 {
+        rig.send(&[ChatMessage::user("Continue.")]).await.unwrap();
+    }
+    let state = service::snapshot(&rig.core.store, &rig.session.id)
+        .unwrap()
+        .0;
+    assert_eq!(state.inputs.len(), 1);
+    assert!(state
+        .inputs
+        .values()
+        .all(|input| input.text == constraint && !input.processed && input.attempt.is_none()));
+    assert!(state.entries.is_empty());
+    let requests = rig.capture.requests.lock();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        assert_eq!(request.model, "business-model");
+        assert!(request
+            .messages
+            .iter()
+            .any(|message| message.content.contains("pending_extraction")
+                && message.content.contains(&constraint)));
+    }
+}
+
+#[tokio::test]
+async fn maintenance_call_and_output_limits_keep_later_input_pending_in_the_original_budget() {
+    let rig = Rig::new_with_limits(
+        true,
+        Reply::Valid,
+        AssignmentMode::Fixed,
+        Some(InstructionMemoryLimits {
+            max_calls: 1,
+            max_output_tokens: 64,
+            ..Default::default()
+        }),
+    );
+    rig.input("Never publish without explicit approval.");
+    let later = "Do not remove the original backup.";
+    rig.input(later);
+    for _ in 0..3 {
+        rig.send(&[ChatMessage::user("Continue.")]).await.unwrap();
+    }
+    let state = service::snapshot(&rig.core.store, &rig.session.id)
+        .unwrap()
+        .0;
+    assert_eq!(state.entries.len(), 1);
+    assert!(state
+        .inputs
+        .values()
+        .any(|input| input.text == later && !input.processed && input.attempt.is_none()));
+    let requests = rig.capture.requests.lock();
+    let maintenance: Vec<_> = requests
+        .iter()
+        .filter(|request| request.model == "summary-model")
+        .collect();
+    assert_eq!(maintenance.len(), 1);
+    assert_eq!(maintenance[0].max_tokens, Some(64));
+    for request in requests
+        .iter()
+        .filter(|request| request.model == "business-model")
+    {
+        assert!(request
+            .messages
+            .iter()
+            .any(|message| message.content.contains("pending_extraction")
+                && message.content.contains(later)));
+    }
+    assert_eq!(
+        rig.core
+            .store
+            .usage_recent(&rig.session.id, 0)
+            .iter()
+            .filter(|entry| entry["kind"] == "instruction_memory")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
