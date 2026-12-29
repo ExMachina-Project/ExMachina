@@ -253,8 +253,12 @@ impl Rig {
     }
 
     async fn run(&self, route: Route) -> anyhow::Result<()> {
+        let _round = crate::round_trace::RoundGuard::begin(&self.script.session);
+        self.run_in_round(route).await
+    }
+
+    async fn run_in_round(&self, route: Route) -> anyhow::Result<()> {
         let session = &self.script.session;
-        let _round = crate::round_trace::RoundGuard::begin(session);
         let o = &self.orchestrator;
         let input = "CURRENT-INPUT";
         if matches!(route, Route::Directed) {
@@ -529,6 +533,105 @@ async fn unknown_summary_usage_wins_over_same_poll_stop_and_blocks_business_call
     );
     assert_eq!(rig.script.summaries.lock().len(), 1);
     assert!(rig.script.business.lock().is_empty());
+}
+
+#[tokio::test]
+async fn known_summary_failure_is_retried_on_new_input_without_losing_old_history() {
+    for route in [Route::Single, Route::Directed, Route::Planning] {
+        let rig = Rig::with_model(
+            Reply::KnownFailure,
+            52,
+            false,
+            Some(ModelEntry {
+                model: "fixed".into(),
+                context_window: 100_000,
+                ..Default::default()
+            }),
+            360,
+        );
+        for attempt in 1..=2 {
+            rig.run(route).await.unwrap();
+            assert_eq!(rig.script.summaries.lock().len(), attempt);
+            let business = rig.script.business.lock();
+            assert_eq!(business.len(), attempt);
+            let sent = business.last().unwrap();
+            assert_eq!(sent.matches("OLD-SUMMARY").count(), 1);
+            for index in 0..52 {
+                assert_eq!(
+                    sent.matches(&format!("[fixture-{index:02}]")).count(),
+                    usize::from(index >= 4),
+                );
+            }
+        }
+        let state = rig
+            .orchestrator
+            .store
+            .get_session(&rig.script.session)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.rolling_summary.as_deref(), Some("OLD-SUMMARY"));
+        assert_eq!(state.summary_upto, Some(4));
+        assert!(!rig
+            .orchestrator
+            .store
+            .list_events(&rig.script.session)
+            .unwrap()
+            .iter()
+            .any(|event| event["type"] == "context.compact"));
+    }
+}
+
+#[tokio::test]
+async fn unconfirmed_summary_usage_finalizes_as_failed_even_when_the_round_was_stopped() {
+    for route in [Route::Single, Route::Directed, Route::Planning] {
+        let rig = Rig::new(Reply::UnknownAndStop, 52);
+        let session = &rig.script.session;
+        let _round = crate::round_trace::RoundGuard::begin(session);
+        let result = rig
+            .run_in_round(route)
+            .await
+            .map(|()| crate::types::CompletionReason::Completed);
+        assert!(crate::round_trace::is_cancelled(session));
+        let error = rig
+            .orchestrator
+            .finalize_round(session, result, ToolScope::Chat)
+            .await
+            .unwrap_err();
+        assert!(error.is::<crate::tools::ModelUsageCommitUnconfirmed>());
+        assert_eq!(rig.script.summaries.lock().len(), 1);
+        assert!(rig.script.business.lock().is_empty());
+        let events = rig.orchestrator.store.list_events(session).unwrap();
+        let failures = events
+            .iter()
+            .filter(|event| {
+                event["type"] == "event"
+                    && event["sessionId"] == *session
+                    && event["payload"]["type"] == "run.error"
+            })
+            .map(|event| &event["payload"]["payload"])
+            .collect::<Vec<_>>();
+        assert_eq!(failures.len(), 1);
+        let failure = failures[0];
+        assert_eq!(failure["completionReason"], "failed");
+        assert_eq!(failure["code"], "model_usage_commit_unconfirmed");
+        assert_eq!(failure["usageCommitUnconfirmed"], true);
+        assert_eq!(failure["actionMayHaveCompleted"], true);
+        assert_eq!(failure["replayAllowed"], false);
+        assert!(!events
+            .iter()
+            .any(|event| event["type"] == "context.compact"));
+        let snapshots = rig.orchestrator.store.list_turn_snapshots(session).unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].status, "failed");
+        let state = rig
+            .orchestrator
+            .store
+            .get_session(session)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.rolling_summary.as_deref(), Some("OLD-SUMMARY"));
+        assert_eq!(state.summary_upto, Some(4));
+    }
 }
 
 #[tokio::test]

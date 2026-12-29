@@ -48,6 +48,7 @@ function fixture(t) {
   git("init", "-q");
   git("config", "user.name", "Documentation policy fixture");
   git("config", "user.email", "fixture@example.invalid");
+  git("config", "commit.gpgsign", "false");
   const add = (name) => {
     const file = path.join(directory, name);
     fs.mkdirSync(path.dirname(file), { recursive: true });

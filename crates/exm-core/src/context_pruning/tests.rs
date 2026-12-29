@@ -131,12 +131,43 @@ fn more_than_five_hundred_messages_keep_source_identity_order_and_long_originals
     assert_eq!(projected.messages.len(), 620);
     assert!(projected.messages[0].content.len() > 400);
     assert!(projected.messages[0].content.starts_with("requirement-0:"));
+    for (message, source) in projected.messages.iter().zip(&rows) {
+        assert_eq!(message.content, source.statements[0].text);
+    }
     assert!(full
         .validate_proposals(
             &ProjectionState::empty(&rig.session.id),
             &[proposal(&full.fragments[0], ProjectionAction::Exclude)]
         )
         .is_err());
+    let mut repeated_rows = rows[..2].to_vec();
+    repeated_rows[1].statements = repeated_rows[0].statements.clone();
+    let repeated = Catalog::history(&rig.session.id, &repeated_rows, None).unwrap();
+    let repeated_page = Catalog::history(&rig.session.id, &repeated_rows[1..], None).unwrap();
+    assert_ne!(
+        repeated.fragments[0].info.fragment_id,
+        repeated.fragments[1].info.fragment_id
+    );
+    assert_eq!(
+        repeated.fragments[1].info.fragment_id,
+        repeated_page.fragments[0].info.fragment_id
+    );
+    assert_eq!(
+        repeated.fragments[1].info.source_version,
+        repeated_page.fragments[0].info.source_version
+    );
+    repeated_rows[1].statements[0]
+        .text
+        .push_str(" updated source");
+    let changed = Catalog::history(&rig.session.id, &repeated_rows[1..], None).unwrap();
+    assert_eq!(
+        changed.fragments[0].info.fragment_id,
+        repeated.fragments[1].info.fragment_id
+    );
+    assert_ne!(
+        changed.fragments[0].info.source_version,
+        repeated.fragments[1].info.source_version
+    );
     let mut fork_rows = rows;
     for row in &mut fork_rows {
         row.session_id = "fork-target".into();
@@ -246,6 +277,46 @@ fn tool_batch(id: &str, tool: &str, body: &str) -> Vec<Wire> {
     result.name = Some(tool.into());
     vec![assistant, result]
 }
+
+#[test]
+fn tool_receipt_fragments_keep_identity_across_pages_and_appends() {
+    let body = "complete local observation\n".repeat(1000);
+    let mut messages: Vec<_> = (0..510)
+        .map(|index| Wire::assistant(format!("retained observation {index}")))
+        .collect();
+    messages.extend(tool_batch("receipt-first", "read", &body));
+    messages.extend(tool_batch("receipt-second", "read", &body));
+    let full = Catalog::wire("source-session", "source-execution", &messages).unwrap();
+    let page = Catalog::wire("source-session", "source-execution", &messages[510..]).unwrap();
+    let last_page = Catalog::wire("source-session", "source-execution", &messages[512..]).unwrap();
+    messages.extend(tool_batch("receipt-third", "read", &body));
+    let appended = Catalog::wire("source-session", "source-execution", &messages).unwrap();
+    assert_ne!(
+        full.fragments[510].info.fragment_id,
+        full.fragments[511].info.fragment_id
+    );
+    for (original, paged) in full.fragments[510..].iter().zip(&page.fragments) {
+        assert!(original.info.tool_envelope);
+        assert_eq!(original.info.fragment_id, paged.info.fragment_id);
+        assert_eq!(original.info.source_version, paged.info.source_version);
+    }
+    assert_eq!(
+        full.fragments[511].info.fragment_id,
+        last_page.fragments[0].info.fragment_id
+    );
+    for (original, extended) in full.fragments.iter().zip(&appended.fragments) {
+        assert_eq!(original.info.fragment_id, extended.info.fragment_id);
+        assert_eq!(original.info.source_version, extended.info.source_version);
+    }
+    let projected = appended
+        .project(&ProjectionState::empty("source-session"))
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&projected.messages).unwrap(),
+        serde_json::to_value(&messages).unwrap()
+    );
+}
+
 #[test]
 fn malformed_tool_batches_and_duplicate_call_ids_are_never_sent() {
     let batch = tool_batch("call-a", "read", "full observation");

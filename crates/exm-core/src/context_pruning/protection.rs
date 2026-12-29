@@ -246,3 +246,6 @@ fn collect_references(value: &serde_json::Value, references: &mut BTreeMap<Strin
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests;

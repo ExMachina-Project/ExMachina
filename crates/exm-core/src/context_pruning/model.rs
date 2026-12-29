@@ -204,6 +204,8 @@ fn evidence(text: &str) -> bool {
         "失败",
         "冲突",
         "产物",
+        "退出码",
+        "错误",
         "acceptance",
         "evidence",
         "receipt",
@@ -211,9 +213,19 @@ fn evidence(text: &str) -> bool {
         "approval",
         "artifact",
         "taskid",
+        "task_id",
         "jobid",
+        "job_id",
+        "callid",
+        "call_id",
+        "exitcode",
+        "exit_code",
+        "exit code",
+        "error",
+        "failure",
         "failed",
         "unknown",
+        "unconfirmed",
     ]
     .iter()
     .any(|word| text.contains(word))

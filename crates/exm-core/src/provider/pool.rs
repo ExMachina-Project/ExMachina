@@ -66,15 +66,13 @@ impl ModelPool {
                     .is_some_and(|(current, _)| std::sync::Arc::ptr_eq(provider, current)),
                 "业务模型候选与当前运行池不一致"
             );
+            if let Some(models) = self.models.get(profile) {
+                crate::config::validate_compaction_models(models).map_err(anyhow::Error::msg)?;
+            }
             self.model_entry(profile, model)
         };
         let window = entry.map_or(0, |row| row.context_window);
         let compaction_trigger = entry.and_then(|row| row.compaction_trigger);
-        if let Some(trigger) = compaction_trigger {
-            trigger
-                .validate_for_window(window)
-                .map_err(anyhow::Error::msg)?;
-        }
         Ok(CompactionCandidate {
             profile: profile.clone(),
             model: model.clone(),

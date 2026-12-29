@@ -177,3 +177,56 @@ fn reject_foreign_provider_and_invalid_window_without_inheriting_defaults() {
     next.set_models("p", vec![entry("team/chat", 0, Context { ratio: 0.7 })]);
     assert!(next.compaction_candidate(&current).is_err());
 }
+
+#[test]
+fn runtime_catalog_rejects_ambiguous_model_identity_before_using_either_policy() {
+    let mut pool = ModelPool::new();
+    pool.insert("p", Arc::new(MockLlmProvider), "team/chat");
+    let selected = pool.resolve_full("p/team/chat").unwrap();
+    let first = entry("team/chat", 4096, Turns { every: 3 });
+    let second = entry("team/chat", 65536, Context { ratio: 0.7 });
+    let padded = ModelEntry {
+        model: " team/chat ".into(),
+        compaction_trigger: None,
+        ..first.clone()
+    };
+    for models in [
+        vec![first.clone(), second.clone()],
+        vec![second, first.clone()],
+        vec![first.clone(), first.clone()],
+        vec![first.clone(), padded.clone()],
+        vec![padded, first.clone()],
+    ] {
+        pool.set_models("p", models);
+        let error = pool.compaction_candidate(&selected).unwrap_err();
+        assert!(error.to_string().contains("重复模型身份"), "{error:#}");
+    }
+
+    pool.set_models("p", vec![first]);
+    let target = pool.compaction_candidate(&selected).unwrap();
+    assert_eq!(target.context_window, Some(4096));
+    assert_eq!(target.compaction_trigger, Some(Turns { every: 3 }));
+}
+
+#[test]
+fn runtime_catalog_validation_stays_with_the_selected_profile() {
+    let mut pool = ModelPool::new();
+    pool.insert("p", Arc::new(MockLlmProvider), "team/chat");
+    pool.insert("other", Arc::new(MockLlmProvider), "team/chat");
+    let selected = pool.resolve_full("p/team/chat").unwrap();
+    let valid = entry("team/chat", 4096, Turns { every: 3 });
+    let invalid = entry("team/invalid", 0, Context { ratio: 0.7 });
+    pool.set_models("p", vec![valid.clone()]);
+    pool.set_models("other", vec![invalid.clone()]);
+    assert!(pool.compaction_candidate(&selected).is_ok());
+
+    pool.set_models("p", vec![valid.clone(), invalid]);
+    assert!(pool.compaction_candidate(&selected).is_err());
+    pool.set_models("p", vec![valid]);
+    assert_eq!(
+        pool.compaction_candidate(&selected)
+            .unwrap()
+            .compaction_trigger,
+        Some(Turns { every: 3 })
+    );
+}

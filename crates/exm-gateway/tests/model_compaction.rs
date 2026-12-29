@@ -374,3 +374,163 @@ async fn compaction_api_delete_and_recreate_the_same_id_cannot_adopt_an_old_draf
     assert_eq!(body["code"], "llm_profile_revision_conflict");
     assert_eq!(f.config_bytes(), before);
 }
+
+#[tokio::test]
+async fn context_policy_defaults_and_existing_experiment_combinations_remain_available() {
+    let f = Fixture::new();
+    let (status, initial) = f.request(Method::GET, "/api/config", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(initial["experiments"]["contextPruning"], false);
+    let limits = initial["experiments"]["contextPruningLimits"].clone();
+    for (dynamic, sliding, pruning) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+        (false, false, false),
+    ] {
+        let (status, saved) = f
+            .request(
+                Method::PUT,
+                "/api/config",
+                json!({
+                    "experiments":{
+                        "dynamicCompaction":dynamic, "slidingContextWindow":sliding,
+                        "contextPruning":pruning
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let (status, current) = f.request(Method::GET, "/api/config", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(current["experiments"]["dynamicCompaction"], dynamic);
+        assert_eq!(current["experiments"]["slidingContextWindow"], sliding);
+        assert_eq!(current["experiments"]["contextPruning"], pruning);
+        assert_eq!(current["experiments"]["contextPruningLimits"], limits);
+    }
+}
+
+#[tokio::test]
+async fn context_policy_conflicts_reject_the_whole_patch_before_keys_or_profiles_change() {
+    for (initial, rejected) in [
+        (
+            json!({}),
+            json!({"contextPruning":true,"dynamicCompaction":true}),
+        ),
+        (
+            json!({}),
+            json!({"contextPruning":true,"slidingContextWindow":true}),
+        ),
+        (
+            json!({}),
+            json!({"contextPruning":true,"dynamicCompaction":true,"slidingContextWindow":true}),
+        ),
+        (
+            json!({"dynamicCompaction":true}),
+            json!({"contextPruning":true}),
+        ),
+        (
+            json!({"slidingContextWindow":true}),
+            json!({"contextPruning":true}),
+        ),
+        (
+            json!({"contextPruning":true}),
+            json!({"dynamicCompaction":true}),
+        ),
+        (
+            json!({"contextPruning":true}),
+            json!({"slidingContextWindow":true}),
+        ),
+    ] {
+        let f = Fixture::new();
+        let (status, saved) = f
+            .request(Method::PUT, "/api/config", json!({"experiments":initial}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let original = f.core.config();
+        let before = f.config_bytes();
+        let (status, body) = f
+            .request(
+                Method::PUT,
+                "/api/config",
+                json!({
+                    "experiments":rejected, "maxConcurrency":19,
+                    "llm":{"apiKey":"rejected-synthetic-key","model":"rejected/model"}
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "context_policy_invalid");
+        assert!(Arc::ptr_eq(&original, &f.core.config()));
+        assert_eq!(f.config_bytes(), before);
+    }
+}
+
+#[tokio::test]
+async fn context_policy_limits_are_validated_while_disabled_and_partial_updates_preserve_defaults()
+{
+    let f = Fixture::new();
+    let original = f.core.config();
+    let before = f.config_bytes();
+    for limits in [
+        json!({"maxCandidates":0}),
+        json!({"maxCandidates":33}),
+        json!({"maxCalls":0}),
+        json!({"maxCalls":3}),
+        json!({"timeoutMs":0}),
+        json!({"timeoutMs":15001}),
+        json!({"maxInputChars":255}),
+        json!({"maxInputChars":32769}),
+        json!({"maxOutputTokens":63}),
+        json!({"maxOutputTokens":2049}),
+        json!({"cooldownMs":999}),
+        json!({"cooldownMs":300001}),
+    ] {
+        let (status, body) = f
+            .request(
+                Method::PUT,
+                "/api/config",
+                json!({"experiments":{"contextPruningLimits":limits}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "context_policy_invalid");
+        assert!(Arc::ptr_eq(&original, &f.core.config()));
+        assert_eq!(f.config_bytes(), before);
+    }
+    let (status, saved) = f
+        .request(
+            Method::PUT,
+            "/api/config",
+            json!({"experiments":{"contextPruningLimits":{"maxCalls":1}}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let mut expected = original.experiments.context_pruning_limits.clone();
+    expected.max_calls = 1;
+    assert_eq!(
+        serde_json::to_value(&f.core.config().experiments.context_pruning_limits).unwrap(),
+        serde_json::to_value(expected).unwrap(),
+    );
+    assert!(!f.core.config().experiments.context_pruning);
+}
+
+#[test]
+fn context_policy_save_and_startup_reject_conflicts_before_writing_state() {
+    let f = Fixture::new();
+    let before = f.config_bytes();
+    for (dynamic, sliding) in [(true, false), (false, true), (true, true)] {
+        let mut invalid = (*f.core.config()).clone();
+        invalid.experiments.context_pruning = true;
+        invalid.experiments.dynamic_compaction = dynamic;
+        invalid.experiments.sliding_context_window = sliding;
+        invalid.data_dir = f.root.join("unopened-data");
+        invalid.agents_dir = f.root.join("unopened-entities");
+        assert!(invalid.save().is_err());
+        assert_eq!(f.config_bytes(), before);
+        assert!(Core::with_config(invalid).is_err());
+        assert!(!f.root.join("unopened-data").exists());
+        assert!(!f.root.join("unopened-entities").exists());
+    }
+}
