@@ -78,7 +78,7 @@ fn assert_closed(store: &Store, source: &Session) {
 }
 
 #[test]
-fn 新Session耐久接纳产生稳定64hex_不要求账本消息动作锁或执行身份() {
+fn 新_session耐久接纳产生稳定64hex_不要求账本消息动作锁或执行身份() {
     let f = Fixture::new();
     let store = f.open();
     let original = session("source-original");
@@ -115,7 +115,7 @@ fn 新Session耐久接纳产生稳定64hex_不要求账本消息动作锁或执�
 }
 
 #[test]
-fn 同域所有元数据写保持nonce修订根UUID及冻结摘要_重开也不换代() {
+fn 同域所有元数据写保持nonce修订根_uuid及冻结摘要_重开也不换代() {
     let f = Fixture::new();
     let (store, original, generation) = admitted(&f);
     let proofs = f.proofs();
@@ -161,7 +161,7 @@ fn 同域所有元数据写保持nonce修订根UUID及冻结摘要_重开也不�
 }
 
 #[test]
-fn 分区A到B到A之间没有冻结读取_同值不复活原nonce() {
+fn 分区_a到_b到_a之间没有冻结读取_同值不复活原nonce() {
     let f = Fixture::new();
     let (store, original, generation) = admitted(&f);
     let old = f.registry();
@@ -268,7 +268,7 @@ fn 完整来源轴变更精确新快照可读_旧快照拒绝_恢复同值仍是
 }
 
 #[test]
-fn 不同Session身份各有代际_全局修订增长不使未变的其他来源换代() {
+fn 不同_session身份各有代际_全局修订增长不使未变的其他来源换代() {
     let f = Fixture::new();
     let (store, original, generation) = admitted(&f);
     let root = f.registry().root;
@@ -294,7 +294,7 @@ fn 不同Session身份各有代际_全局修订增长不使未变的其他来源
 }
 
 #[test]
-fn 旧Session同域metadata和同值显式insert不签发_只读失败无文档副作用() {
+fn 旧_session同域metadata和同值显式insert不签发_只读失败无文档副作用() {
     let f = Fixture::new();
     let store = f.open();
     let original = session("legacy-source");
@@ -390,7 +390,7 @@ fn 有效registry内未登记旧来源不补签_也不污染其他合法来源�
 }
 
 #[test]
-fn 写前无效键身份或超限参数无标记Session或来源目录副作用() {
+fn 写前无效键身份或超限参数无标记_session或来源目录副作用() {
     let f = Fixture::new();
     let store = f.open();
     let original = session("source-original");
@@ -448,7 +448,7 @@ fn 写前无效键身份或超限参数无标记Session或来源目录副作用(
 }
 
 #[test]
-fn 代际后Session后和finish失败均保留pending_新Store别名和冷读取不清闩() {
+fn 代际后_session后和finish失败均保留pending_新_store别名和冷读取不清闩() {
     for existing in [false, true] {
         for stage in [
             Checkpoint::AfterGeneration,
@@ -523,7 +523,7 @@ fn 代际后Session后和finish失败均保留pending_新Store别名和冷读取
 }
 
 #[test]
-fn 待核验即使人工恢复旧UUID及nonce文件也不能经Drop或别名复活() {
+fn 待核验即使人工恢复旧_uuid及nonce文件也不能经_drop或别名复活() {
     let f = Fixture::new();
     let (store, original, _) = admitted(&f);
     let old = f.proofs();
@@ -606,7 +606,7 @@ fn 损坏缺失pending或回退证据不自动签发_恢复合法原文件仍保
 }
 
 #[test]
-fn 完整有效旧registry和marker回退也不复活_同值A再现不意味着旧generation有效() {
+fn 完整有效旧registry和marker回退也不复活_同值_a再现不意味着旧generation有效() {
     let f = Fixture::new();
     let (store, original, first) = admitted(&f);
     let old = f.proofs();
@@ -628,7 +628,7 @@ fn 完整有效旧registry和marker回退也不复活_同值A再现不意味着�
 }
 
 #[test]
-fn 已登记Session丢失或绕过统一写入口改绑必须拒绝_不能insert自动修复() {
+fn 已登记_session丢失或绕过统一写入口改绑必须拒绝_不能insert自动修复() {
     for missing in [true, false] {
         let f = Fixture::new();
         let (store, original, _) = admitted(&f);
@@ -678,7 +678,7 @@ fn seed(store: &Store, registry: &Registry, source: &Session) {
 }
 
 #[test]
-fn 已满来源数和修订溢出在写前拒绝_不删除证据不换根UUID且metadata仍可写() {
+fn 已满来源数和修订溢出在写前拒绝_不删除证据不换根_uuid且metadata仍可写() {
     for full in [true, false] {
         let f = Fixture::new();
         let store = f.open();
@@ -739,7 +739,7 @@ fn 已满来源数和修订溢出在写前拒绝_不删除证据不换根UUID且
 }
 
 #[test]
-fn 路径别名共享独立锁与代际_源目录及Session目录改向或替换不能误跟随() {
+fn 路径别名共享独立锁与代际_源目录及_session目录改向或替换不能误跟随() {
     for name in [COLLECTION, "sessions"] {
         let f = Fixture::new();
         let (store, original, generation) = admitted(&f);
@@ -802,7 +802,7 @@ fn 空来源目录不当作首次使用_已存在但证据不完整的根不能�
 }
 
 #[test]
-fn 写入完成前外部改动被FsDb最后同步复核拒绝_保留pending而非发布ready() {
+fn 写入完成前外部改动被_fs_db最后同步复核拒绝_保留pending而非发布ready() {
     let f = Fixture::new();
     let (store, original, _) = admitted(&f);
     let next = changed(&original, "memory_partition");
@@ -825,7 +825,7 @@ fn 写入完成前外部改动被FsDb最后同步复核拒绝_保留pending而�
 }
 
 #[test]
-fn 冻结来源不依赖新增LearningSourceScope字段_完整嵌套组快照参与摘要() {
+fn 冻结来源不依赖新增_learning_source_scope字段_完整嵌套组快照参与摘要() {
     let f = Fixture::new();
     let (store, original, generation) = admitted(&f);
     let mut next = original.clone();

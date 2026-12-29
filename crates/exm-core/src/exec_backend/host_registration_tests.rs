@@ -251,7 +251,7 @@ fn request(temp: &Temp, backend: &str) -> (BackendAuthorization, BackendSelectio
 }
 
 #[test]
-fn 默认无独立owner_自报Ready声明不使Core隔离后端可选择() {
+fn 默认无独立owner_自报_ready声明不使_core隔离后端可选择() {
     let temp = Temp::new();
     let core = open_core(&temp);
     let (_, launcher, _) = facts(&core, "container");
@@ -286,7 +286,7 @@ fn 完整独立事实接纳只影响当前目录_不写账本或启动后端() {
 }
 
 #[test]
-fn verifier拒绝时不写活动登记_恢复wireReady不能补签() {
+fn verifier拒绝时不写活动登记_恢复wire_ready不能补签() {
     let temp = Temp::new();
     let core = open_core(&temp);
     let (descriptor, launcher, verifier) = facts(&core, "container");
@@ -365,7 +365,7 @@ fn 活动登记拒绝覆盖_失败尝试不撤销原lease() {
 }
 
 #[test]
-fn lease释放后缓存目录不能再选择_同ID重新登记不复活原准备或监督器() {
+fn lease释放后缓存目录不能再选择_同_id重新登记不复活原准备或监督器() {
     let temp = Temp::new();
     let core = open_core(&temp);
     let (descriptor, launcher, verifier) = facts(&core, "container");
@@ -417,7 +417,7 @@ fn lease释放后缓存目录不能再选择_同ID重新登记不复活原准备
 }
 
 #[test]
-fn 相同wireReady的手工registry准备不能取得Core登记证明() {
+fn 相同wire_ready的手工registry准备不能取得_core登记证明() {
     let temp = Temp::new();
     let core = open_core(&temp);
     let (descriptor, launcher, verifier) = facts(&core, "container");
@@ -437,7 +437,7 @@ fn 相同wireReady的手工registry准备不能取得Core登记证明() {
 }
 
 #[tokio::test]
-async fn 当前Core准备不能移到无宿主监督器绕过来源预算和调用身份() {
+async fn 当前_core准备不能移到无宿主监督器绕过来源预算和调用身份() {
     let temp = Temp::new();
     let core = open_core(&temp);
     let (descriptor, launcher, verifier) = facts(&core, "container");
@@ -456,7 +456,7 @@ async fn 当前Core准备不能移到无宿主监督器绕过来源预算和调�
 }
 
 #[tokio::test]
-async fn 当前Core准备不能直接交公开远端适配器跳过原监督器_不创建发送记录() {
+async fn 当前_core准备不能直接交公开远端适配器跳过原监督器_不创建发送记录() {
     // 同crate构造无网络client，仅核真实start写前门禁；不连接loopback或任何远端。
     let temp = Temp::new();
     let core = open_core(&temp);
@@ -495,7 +495,7 @@ async fn 当前Core准备不能直接交公开远端适配器跳过原监督器_
 }
 
 #[test]
-fn 配置A到B到A没有中间读回_旧登记仍永久失效() {
+fn 配置_a到_b到_a没有中间读回_旧登记仍永久失效() {
     let temp = Temp::new();
     let core = open_core(&temp);
     let (descriptor, launcher, verifier) = facts(&core, "container");
@@ -513,7 +513,7 @@ fn 配置A到B到A没有中间读回_旧登记仍永久失效() {
 }
 
 #[test]
-fn 配置保存失败即使未安装新Arc_原后端验证也已退役() {
+fn 配置保存失败即使未安装新_arc_原后端验证也已退役() {
     let temp = Temp::new();
     let core = open_core(&temp);
     let (descriptor, launcher, verifier) = facts(&core, "container");
@@ -560,7 +560,7 @@ fn 独立owner失效被观察后恢复相同事实_不在线解除旧登记闩()
 }
 
 #[test]
-fn verifier回调后复核配置代际_不使用回调前快照发布Ready() {
+fn verifier回调后复核配置代际_不使用回调前快照发布_ready() {
     let temp = Temp::new();
     let core = open_core(&temp);
     let (descriptor, launcher, verifier) = facts(&core, "container");
@@ -642,7 +642,7 @@ async fn 显式lease释放通知原等待者_不等调用方poll才撤销() {
 }
 
 #[tokio::test]
-async fn 原Core退出主动撤销_外持lease或registry不延长宿主执行权() {
+async fn 原_core退出主动撤销_外持lease或registry不延长宿主执行权() {
     let temp = Temp::new();
     let core = open_core(&temp);
     let (descriptor, launcher, verifier) = facts(&core, "container");
@@ -659,7 +659,7 @@ async fn 原Core退出主动撤销_外持lease或registry不延长宿主执行�
 }
 
 #[test]
-fn 登记字节期限平台和适配器参数边界_不能由Ready绕过() {
+fn 登记字节期限平台和适配器参数边界_不能由_ready绕过() {
     let temp = Temp::new();
     let core = open_core(&temp);
     let (descriptor, launcher, verifier) = facts(&core, "container");
@@ -716,7 +716,7 @@ fn 登记字节期限平台和适配器参数边界_不能由Ready绕过() {
 }
 
 #[test]
-fn 登记32个不同ID满额不淘汰旧记录_释放lease也不为新ID腾证据槽() {
+fn 登记32个不同_id满额不淘汰旧记录_释放lease也不为新_id腾证据槽() {
     let temp = Temp::new();
     let core = open_core(&temp);
     let mut leases = Vec::new();
@@ -744,7 +744,7 @@ fn 登记32个不同ID满额不淘汰旧记录_释放lease也不为新ID腾证�
 }
 
 #[test]
-fn 原宿主1024次登记换代后拒1025_不通过重用同ID清水位() {
+fn 原宿主1024次登记换代后拒1025_不通过重用同_id清水位() {
     let temp = Temp::new();
     let core = open_core(&temp);
     let (descriptor, launcher, verifier) = facts(&core, "container");
@@ -774,7 +774,7 @@ fn 原宿主1024次登记换代后拒1025_不通过重用同ID清水位() {
 }
 
 #[test]
-fn 所有候选核验后再查所选登记_后续verifier撤销首选不能返回旧Ready() {
+fn 所有候选核验后再查所选登记_后续verifier撤销首选不能返回旧_ready() {
     let temp = Temp::new();
     let core = open_core(&temp);
     let (first, launcher, verifier) = facts(&core, "fixture-first");
@@ -814,7 +814,7 @@ async fn 工具宿主重建开始即通知原owner撤销_不等待下一次目�
 }
 
 #[tokio::test]
-async fn Core原工具入口启动后释放验证lease_无主动poll仍由原owner有界回收且保留未知() {
+async fn core原工具入口启动后释放验证lease_无主动poll仍由原owner有界回收且保留未知() {
     let temp = Temp::new();
     let core = open_core(&temp);
     let definition = serde_json::from_value(serde_json::json!({"identifier":"fixture-backend","name":"fixture backend",

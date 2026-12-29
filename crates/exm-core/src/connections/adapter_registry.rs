@@ -8,7 +8,7 @@ use super::capability::{
     CapabilityRole, CapabilitySnapshot, CapabilityVersion,
 };
 #[cfg(all(test, unix))]
-use super::capability::{CapabilityEffect, CapabilityGuarantee, HostCapabilityEvidence};
+use super::capability::{CapabilityEffect, HostCapabilityEvidence};
 use super::identity::{ConnectionKind, RegistrationBinding};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -441,20 +441,6 @@ impl ConnectionAdapterRegistry {
         self.host_snapshot(binding, expected_revision, capability_id, now_ms)?
             .record_effect_verification(effects, evidence, now_ms)
     }
-    #[cfg(all(test, unix))]
-    pub(crate) fn record_guarantee(
-        &mut self,
-        binding: &RegistrationBinding,
-        expected_revision: u64,
-        capability_id: &str,
-        guarantee: CapabilityGuarantee,
-        evidence: HostCapabilityEvidence,
-        now_ms: u64,
-    ) -> Result<()> {
-        self.host_snapshot(binding, expected_revision, capability_id, now_ms)?
-            .record_guarantee(guarantee, evidence, now_ms)
-    }
-
     #[cfg(all(test, unix))]
     fn host_snapshot(
         &mut self,

@@ -160,7 +160,7 @@ fn learning完整私有状态夹具completion摘要损坏或摘要字段不符�
 }
 
 #[test]
-fn 前台只有原执行完成的原callId可验证而非另一个成功调用() {
+fn 前台只有原执行完成的原call_id可验证而非另一个成功调用() {
     let fixture = TerminalFixture::with_background(false); fixture.save(fixture.document());
     assert!(fixture.verified(&fixture.store, "launch-call"));
     fixture.store.add_message_full(&fixture.session, crate::types::MessageRole::Orchestrator, None, vec![], None,
@@ -171,7 +171,7 @@ fn 前台只有原执行完成的原callId可验证而非另一个成功调用()
 }
 
 #[test]
-fn 跨项目会话callId与根执行错绑定拒绝而不挑选同名成功() {
+fn 跨项目会话call_id与根执行错绑定拒绝而不挑选同名成功() {
     let fixture = TerminalFixture::new();
     for field in ["storeRoot", "sessionId", "sessionCreatedAt", "sessionDomain", "sourceGeneration", "workspace", "rootSessionId", "rootSessionCreatedAt",
         "rootSessionDomain", "rootSourceGeneration", "rootExecutionId", "executionId", "callId", "actionId"] {
@@ -201,7 +201,7 @@ fn 原启动绑定不能挪到另一个job或改写启动时间() {
 }
 
 #[test]
-fn 来源A到B再回A不复活原测试证明_代际只经宿主freeze取得() {
+fn 来源_a到_b再回_a不复活原测试证明_代际只经宿主freeze取得() {
     let fixture = TerminalFixture::new(); fixture.save(fixture.document());
     assert!(fixture.verified(&fixture.store, "launch-call"));
     let original = fixture.store.get_session(&fixture.session).unwrap().unwrap();
@@ -274,7 +274,7 @@ fn 测试分类拒绝echo关键词构建与不执行测试选项() {
 }
 
 #[test]
-fn 宿主启动绑定不能从已结束动作旧根或模型自报callId重新签发() {
+fn 宿主启动绑定不能从已结束动作旧根或模型自报call_id重新签发() {
     let fixture = TerminalFixture::new();
     assert!(TerminalExecutionBinding::capture(&fixture.store, &fixture.session, "launch-call", &fixture.job.command,
         &fixture.session, &fixture.binding.root_execution_id).is_err(), "原动作已返回，不能补造启动证明");

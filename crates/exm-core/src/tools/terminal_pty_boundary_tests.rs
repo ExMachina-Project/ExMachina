@@ -160,7 +160,7 @@ fn input预先取消未写任何字节_异常计数和poll错误均不得伪成�
 }
 
 #[test]
-fn cleanup_deadlines独立于输出EOF_escapedholder与未reap有不同未知边界() {
+fn cleanup_deadlines独立于输出_eof_escapedholder与未reap有不同未知边界() {
     let now = tokio::time::Instant::now();
     let budget = PtyCleanupBudget::new(now);
     assert!(budget.expired(now, false, false, true).is_none());
@@ -605,7 +605,7 @@ async fn real_raw满缓冲write在途不占registry或killer锁_取消后原写�
         writer,
         fixture.gateway.kill_interactive(&fixture.session, &id)
     );
-    let error = write.unwrap().err().expect("取消在途输入不能伪成功");
+    let error = write.unwrap().expect_err("取消在途输入不能伪成功");
     assert!(error.to_string().contains("不得自动重发"));
     assert!(!stopped.ok);
     fixture.finished(&id).await;

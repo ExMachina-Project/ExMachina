@@ -2868,7 +2868,7 @@ mod store_tests {
 
     #[cfg(unix)]
     #[test]
-    fn 服务owner_独立lease延长独占而Store仅存弱引用_无宿主不能写账本() {
+    fn 服务owner_独立lease延长独占而_store仅存弱引用_无宿主不能写账本() {
         let root = std::path::PathBuf::from("/tmp/opencode")
             .join(format!("service-owner-lifetime-{}", new_id()));
         let first = Store::open(&root).unwrap();

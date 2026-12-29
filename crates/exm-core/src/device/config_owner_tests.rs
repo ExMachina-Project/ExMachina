@@ -307,7 +307,10 @@ async fn async_disable_and_delete_hold_the_original_idle_adapter_and_both_locks_
             tokio::select! { result = update.as_mut() => panic!("未收到停止证据不能返回成功：{result:?}"), _ = f.probe.entered.notified() => {} }
         }).await.unwrap();
         assert_eq!(f.probe.returned.load(Ordering::SeqCst), 0);
-        assert_eq!(f.probe.received.lock().as_slice(), &[f.original.clone()]);
+        assert_eq!(
+            f.probe.received.lock().as_slice(),
+            std::slice::from_ref(&f.original)
+        );
         assert!(Arc::ptr_eq(&service, &f.core.devices()));
         assert_eq!(service.adapters(), adapters);
         assert!(Arc::ptr_eq(

@@ -195,7 +195,7 @@ fn 同来源metadata变化仍可列历史_不暴露私有proof也不获取文件
 }
 
 #[test]
-fn 原项目A的同ID会话改绑B_新快照和兼容裸ID入口均不泄旧日志() {
+fn 原项目_a的同_id会话改绑_b_新快照和兼容裸_id入口均不泄旧日志() {
     let temp = Temp::new();
     let core = open_core(&temp);
     let a = temp.project("project-a");
@@ -273,7 +273,7 @@ fn 完整原来源及证据来源重绑_拿到新版会话也不能沿用旧摘�
 }
 
 #[test]
-fn 创建身份组快照分区A到B到A未查询_原对象与新版同值快照均不能复活旧任务() {
+fn 创建身份组快照分区_a到_b到_a未查询_原对象与新版同值快照均不能复活旧任务() {
     for target in ["origin", "evidence"] {
         for field in ["created", "snapshot", "partition"] {
             let temp = Temp::new();
@@ -321,7 +321,7 @@ fn 创建身份组快照分区A到B到A未查询_原对象与新版同值快照�
 }
 
 #[test]
-fn 已退役原来源或证据来源不能由恢复同ID会话重新取得管理权() {
+fn 已退役原来源或证据来源不能由恢复同_id会话重新取得管理权() {
     for origin in [true, false] {
         let temp = Temp::new();
         let core = open_core(&temp);
@@ -492,7 +492,7 @@ fn 旧行无完整冻结来源不补签_坏根父执行关系不成为只读证�
 }
 
 #[test]
-fn 重开保留合法旧证据_项目A到B到A未查询恢复仍拒绝原任务() {
+fn 重开保留合法旧证据_项目_a到_b到_a未查询恢复仍拒绝原任务() {
     let temp = Temp::new();
     let core = open_core(&temp);
     let a = temp.project("project-a");

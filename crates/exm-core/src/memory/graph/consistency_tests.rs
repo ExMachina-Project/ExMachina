@@ -146,7 +146,7 @@ fn basic_records(source: &SourceDocument) -> Vec<GraphRecord> {
 }
 
 #[test]
-fn g1_旧工具显式双端落同一图且支持默认关系与别名_无全库接纳或LINKS双写() {
+fn g1_旧工具显式双端落同一图且支持默认关系与别名_无全库接纳或_links双写() {
     let dir = Temp::new();
     let memory = MemoryStore::open(&dir.0).unwrap();
     let a = remember(&memory, "材料A", "项目A使用数据库B");
@@ -190,7 +190,7 @@ fn g1_旧工具显式双端落同一图且支持默认关系与别名_无全库�
 }
 
 #[test]
-fn g1_迁移关系图侧遗忘后旧LINKS不能复活且旧工具重复写不能绕墓碑() {
+fn g1_迁移关系图侧遗忘后旧_links不能复活且旧工具重复写不能绕墓碑() {
     let dir = Temp::new();
     let memory = MemoryStore::open(&dir.0).unwrap();
     let a = remember(&memory, "材料A", "项目A使用数据库B");
@@ -274,7 +274,7 @@ fn g1_迁移关系图侧遗忘后旧LINKS不能复活且旧工具重复写不能
 }
 
 #[test]
-fn g1_原生MemoryStore关联读写也委托同一权威图_不能绕过关系墓碑() {
+fn g1_原生_memory_store关联读写也委托同一权威图_不能绕过关系墓碑() {
     let dir = Temp::new();
     let memory = MemoryStore::open(&dir.0).unwrap();
     let a = remember(&memory, "原生材料A", "合法原文A");
@@ -324,7 +324,7 @@ fn g1_原生MemoryStore关联读写也委托同一权威图_不能绕过关系�
 }
 
 #[test]
-fn g1_未知图格式不能靠旧LINKS读写回退绕过可能存在的治理墓碑() {
+fn g1_未知图格式不能靠旧_links读写回退绕过可能存在的治理墓碑() {
     let dir = Temp::new();
     let memory = MemoryStore::open(&dir.0).unwrap();
     let a = remember(&memory, "材料A", "合法材料A");
@@ -430,7 +430,7 @@ fn g1_隔离备份恢复仅靠权威图重建旧协议投影且保留关系墓�
 }
 
 #[test]
-fn g2_人工给断言添加S2同步维护有依据端点且S1遗忘后独立支持仍可召回() {
+fn g2_人工给断言添加_s2同步维护有依据端点且_s1遗忘后独立支持仍可召回() {
     let dir = Temp::new();
     let memory = MemoryStore::open(&dir.0).unwrap();
     let s1 = remember(&memory, "来源S1", "项目A使用数据库B");
@@ -494,7 +494,7 @@ fn g2_人工给断言添加S2同步维护有依据端点且S1遗忘后独立支�
 }
 
 #[test]
-fn g2_旧图未维护端点也能按S2当前原文补闭包_没有名称稳定标识或仅反驳不能借引用放宽() {
+fn g2_旧图未维护端点也能按_s2当前原文补闭包_没有名称稳定标识或仅反驳不能借引用放宽() {
     for case in [
         "supported",
         "missing-label",
@@ -576,7 +576,7 @@ fn g2_旧图未维护端点也能按S2当前原文补闭包_没有名称稳定�
 }
 
 #[test]
-fn g2_修订可保留失效S1历史定位但只新增当前S2支持_不复活实体墓碑() {
+fn g2_修订可保留失效_s1历史定位但只新增当前_s2支持_不复活实体墓碑() {
     let dir = Temp::new();
     let memory = MemoryStore::open(&dir.0).unwrap();
     let s1 = remember(&memory, "来源S1", "项目A使用数据库B");
@@ -642,7 +642,7 @@ fn g2_修订可保留失效S1历史定位但只新增当前S2支持_不复活实
 }
 
 #[test]
-fn g2_过滤私有S1后仅导出S2可见支持时保持引用闭包() {
+fn g2_过滤私有_s1后仅导出_s2可见支持时保持引用闭包() {
     let dir = Temp::new();
     let memory = MemoryStore::open(&dir.0).unwrap();
     let mut draft =
@@ -701,7 +701,7 @@ fn g2_过滤私有S1后仅导出S2可见支持时保持引用闭包() {
 }
 
 #[test]
-fn g2_私有S2不能借端点闭包改变公共实体路径计数或截断提示() {
+fn g2_私有_s2不能借端点闭包改变公共实体路径计数或截断提示() {
     let dir = Temp::new();
     let memory = MemoryStore::open(&dir.0).unwrap();
     let s1 = remember(&memory, "来源S1", "项目A使用数据库B");

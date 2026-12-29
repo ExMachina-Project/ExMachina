@@ -145,7 +145,7 @@ fn 归档已写后的错误不继续替换正文_保留归档并关闩() {
 }
 
 #[test]
-fn 删除标记或正文移除后失败均保留证据_不重新注入旧JSON() {
+fn 删除标记或正文移除后失败均保留证据_不重新注入旧_json() {
     for barrier in [SkillCommitBarrier::Marker, SkillCommitBarrier::LiveRemoval] {
         let (registry, root) = fixture();
         let current = registry
@@ -195,7 +195,7 @@ fn legacy_fixture(registry: &LocalRegistry, root: &Path) -> (SkillDef, Vec<u8>) 
 }
 
 #[test]
-fn 旧JSON基线或最终正文暂存后核权拒绝不丢原定义_不会留下空槽遮挡旧源() {
+fn 旧_json基线或最终正文暂存后核权拒绝不丢原定义_不会留下空槽遮挡旧源() {
     for reject_at in ["baseline", "content"] {
         let (registry, root) = fixture();
         let (old, bytes) = legacy_fixture(&registry, &root);
@@ -262,7 +262,7 @@ fn 旧JSON基线或最终正文暂存后核权拒绝不丢原定义_不会留下
 }
 
 #[test]
-fn 旧JSON基线发布未确认关闭原生入口_不删除旧档或按新槽猜测成功() {
+fn 旧_json基线发布未确认关闭原生入口_不删除旧档或按新槽猜测成功() {
     let (registry, root) = fixture();
     let (old, bytes) = legacy_fixture(&registry, &root);
     coordination(&root)
@@ -328,7 +328,7 @@ fn 首次创建最终核权拒绝回收本次空槽_后续显式写入无需修�
 }
 
 #[test]
-fn 重开时正文与删除标记冲突只留诊断_不回退旧JSON或自动修复() {
+fn 重开时正文与删除标记冲突只留诊断_不回退旧_json或自动修复() {
     let (registry, root) = fixture();
     let current = registry
         .write_skill_versioned(&skill("ambiguous-state", "不能猜测生效的正文。"))
@@ -421,7 +421,7 @@ fn 原技能可完整读取但归档转义膨胀超限时提前拒绝_不删原�
 }
 
 #[test]
-fn 标准槽为普通文件也不能复活同id旧JSON_读写判定一致() {
+fn 标准槽为普通文件也不能复活同id旧_json_读写判定一致() {
     let (registry, root) = fixture();
     let old = skill("occupied-slot", "不能重新暴露的旧全局正文。");
     let directory = root.join("entities/skills");

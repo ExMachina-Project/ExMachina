@@ -249,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn 非CLI_非用户_未确认和旧配置不得核验_完整pending冲突不得部分清除() {
+    fn 非_cli_非用户_未确认和旧配置不得核验_完整pending冲突不得部分清除() {
         let fixture = Fixture::new();
         fixture.seed_unknown();
         let core = fixture.open();

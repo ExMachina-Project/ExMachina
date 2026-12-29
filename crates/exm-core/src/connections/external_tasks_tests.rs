@@ -367,7 +367,9 @@ fn accepted与非空完成文本均不生成验收成功或零费用() {
     let fixture = Fixture::new(); let handle = fixture.handle(); fixture.bind_remote(&handle, "context-a");
     let result = fixture.event(&handle, 1, json!({"kind":"result","text":"我已全部通过并发布"}));
     let (_, delivery) = fixture.receive(&handle, 2, &result).unwrap();
-    assert_eq!(delivery.unwrap().text.as_deref(), Some("我已全部通过并发布"));
+    let delivery = delivery.unwrap();
+    assert!(matches!(delivery.kind, ExternalContributionKind::Result));
+    assert_eq!(delivery.text.as_deref(), Some("我已全部通过并发布"));
     let view = fixture.view(&handle); assert!(view.result_received);
     assert!(view.local_acceptance == AcceptanceState::NotEvaluated);
     assert!(view.resources.unwrap().remote_cost.is_none());
@@ -395,7 +397,7 @@ fn 精确start关联拒绝旧历史标题prompt和任意验证字段() {
 }
 
 #[test]
-fn 重复贡献只保留一次且同事件异参与乱序CAS拒绝() {
+fn 重复贡献只保留一次且同事件异参与乱序_cas拒绝() {
     let fixture = Fixture::new(); let handle = fixture.handle(); fixture.bind_remote(&handle, "context-a");
     let mut origin = fixture.event(&handle, 1, json!({"kind":"progress","text":"progress"}));
     fixture.receive(&handle, 2, &origin).unwrap();
@@ -738,7 +740,7 @@ fn 历史owner零次回调零写而多回调不能把第一次提交假装撤销
         let owner = HistoryAuthority::new(&fixture, fault);
         let before = std::fs::read(fixture.root.join(COLLECTION).join("state.json")).unwrap();
         let failure = fixture.request_at(NOW + 2000, |request| action_failure(fixture.tasks.cancel(&handle, request,
-            &fixture.services(), Some(&owner)).err().expect("坏 owner 不得成功")));
+            &fixture.services(), Some(&owner)).map(|_| ()).expect_err("坏 owner 不得成功")));
         if fault == HistoryFault::Zero {
             assert!(!failure.action_may_have_completed && failure.domain_commit == ExternalCommitStatus::NotEntered);
             assert_eq!(before, std::fs::read(fixture.root.join(COLLECTION).join("state.json")).unwrap());
@@ -754,7 +756,7 @@ fn 历史owner零次回调零写而多回调不能把第一次提交假装撤销
 fn 历史owner吞掉内层核验失败不交付不发布不记完成审计() {
     let fixture = Fixture::new(); let handle = fixture.handle(); let owner = HistoryAuthority::new(&fixture, HistoryFault::Swallow);
     let before = std::fs::read(fixture.root.join(COLLECTION).join("state.json")).unwrap();
-    let failure = action_failure(observe_with(&fixture, &handle, &owner).err().expect("不能信自报 Ok"));
+    let failure = action_failure(observe_with(&fixture, &handle, &owner).map(|_| ()).expect_err("不能信自报 Ok"));
     assert!(!failure.action_may_have_completed && failure.completion_audit == ExternalAuditStatus::NotEntered);
     assert_eq!(before, std::fs::read(fixture.root.join(COLLECTION).join("state.json")).unwrap());
 }
@@ -769,7 +771,7 @@ fn 历史外层与task锁等待期间撤权均在交付前拒绝() {
         if outer_wait { owner.before_owner = Some((entered.clone(), release.clone())); }
         else { owner.before_callback = Some((entered.clone(), release.clone())); owner.before_task = Some((checked.clone(), resume.clone())); }
         std::thread::scope(|scope| {
-            let worker = scope.spawn(|| observe_with(&fixture, &handle, &owner).err().expect("等待后必须重验"));
+            let worker = scope.spawn(|| observe_with(&fixture, &handle, &owner).map(|_| ()).expect_err("等待后必须重验"));
             entered.wait();
             if outer_wait {
                 owner.invalidated.store(true, Ordering::SeqCst); release.wait();
@@ -789,7 +791,7 @@ fn 历史最多一秒窗口包括初始快照和外层等待且不采用owner长
     let entered = Arc::new(std::sync::Barrier::new(2)); let release = Arc::new(std::sync::Barrier::new(2));
     let mut owner = HistoryAuthority::new(&fixture, HistoryFault::None); owner.before_owner = Some((entered.clone(), release.clone()));
     std::thread::scope(|scope| {
-        let worker = scope.spawn(|| observe_with(&fixture, &handle, &owner).err().expect("长租约不能刷新初始截止"));
+        let worker = scope.spawn(|| observe_with(&fixture, &handle, &owner).map(|_| ()).expect_err("长租约不能刷新初始截止"));
         entered.wait(); std::thread::sleep(Duration::from_millis(MAX_ACCESS_MS + 20)); release.wait();
         let failure = action_failure(worker.join().unwrap()); assert!(!failure.action_may_have_completed);
     });
@@ -798,12 +800,12 @@ fn 历史最多一秒窗口包括初始快照和外层等待且不采用owner长
 }
 
 #[test]
-fn 最终rename撤销历史ACL保持领域零替换但不倒改已经发生的原取消() {
+fn 最终rename撤销历史_acl保持领域零替换但不倒改已经发生的原取消() {
     let fixture = Fixture::new(); let handle = fixture.handle(); fixture.bind_remote(&handle, "context-a");
     let owner = HistoryAuthority::new(&fixture, HistoryFault::RevokeAtPublish);
     let before = std::fs::read(fixture.root.join(COLLECTION).join("state.json")).unwrap();
     let failure = fixture.request_at(NOW + 2000, |request| action_failure(fixture.tasks.cancel(&handle, request,
-        &fixture.services(), Some(&owner)).err().expect("rename 前失权必须拒绝")));
+        &fixture.services(), Some(&owner)).map(|_| ()).expect_err("rename 前失权必须拒绝")));
     assert_eq!(owner.publish_checks.load(Ordering::SeqCst), 1);
     assert!(failure.original_cancel == ExternalCommitStatus::Confirmed && failure.domain_commit == ExternalCommitStatus::RejectedBeforePublish);
     assert!(failure.action_may_have_completed && failure.completion_audit == ExternalAuditStatus::NotEntered);
@@ -819,8 +821,8 @@ fn 历史提交后失权或返回错误分别报告已确认领域和审计并�
         let fixture = Fixture::new(); let handle = fixture.handle(); let owner = HistoryAuthority::new(&fixture, fault);
         let error = if cancel {
             fixture.request_at(NOW + 2000, |request| fixture.tasks.cancel(&handle, request,
-                &fixture.services(), Some(&owner)).err().expect("提交后失权不能交付"))
-        } else { observe_with(&fixture, &handle, &owner).err().expect("观察完成后失权同样不交付") };
+                &fixture.services(), Some(&owner)).map(|_| ()).expect_err("提交后失权不能交付"))
+        } else { observe_with(&fixture, &handle, &owner).map(|_| ()).expect_err("观察完成后失权同样不交付") };
         let failure = action_failure(error);
         assert!(failure.action_may_have_completed && !failure.delivery_authorized
             && failure.completion_audit == ExternalAuditStatus::Recorded);
@@ -838,14 +840,14 @@ fn 完成审计真实文件失败不把领域与原取消已提交包装成普�
     let log = fixture.root.join("dispatch_audit").join(format!("{}.jsonl", fixture.owner.session_id));
     std::fs::create_dir_all(&log).unwrap();
     let failure = fixture.request_at(NOW + 2000, |request| action_failure(fixture.tasks.cancel(&handle, request,
-        &fixture.services(), Some(&fixture.member)).err().expect("审计失败不能交付")));
+        &fixture.services(), Some(&fixture.member)).map(|_| ()).expect_err("审计失败不能交付")));
     assert!(failure.domain_commit == ExternalCommitStatus::Confirmed && failure.original_cancel == ExternalCommitStatus::Confirmed
         && failure.completion_audit == ExternalAuditStatus::Unknown && failure.action_may_have_completed);
     assert!(durable(&fixture).tasks[0].closed);
 }
 
 #[test]
-fn 历史owner在写后panic通过Drop保持关闩及实际关闭事实() {
+fn 历史owner在写后panic通过_drop保持关闩及实际关闭事实() {
     let fixture = Fixture::new(); let handle = fixture.handle(); let owner = HistoryAuthority::new(&fixture, HistoryFault::PanicAfter);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         fixture.request_at(NOW + 2000, |request| { let _ = fixture.tasks.cancel(&handle, request, &fixture.services(), Some(&owner)); });
@@ -862,7 +864,7 @@ fn 当前成员owner零次多次或吞掉callback失败都不能伪造prepare成
         let existing = if fault == OwnerFault::Swallow { Some(fixture.handle()) } else { None };
         *fixture.member.fault.lock() = fault;
         let failure = fixture.request_at(NOW, |request| action_failure(fixture.tasks.prepare_start(&fixture.queued,
-            &fixture.participant, request, &fixture.services(), Some(&fixture.member)).err().expect("坏 owner 不得成功")));
+            &fixture.participant, request, &fixture.services(), Some(&fixture.member)).map(|_| ()).expect_err("坏 owner 不得成功")));
         if fault == OwnerFault::Twice {
             assert!(failure.action_may_have_completed && failure.domain_commit == ExternalCommitStatus::Confirmed);
             assert!(fixture.tasks.inner.unavailable.load(Ordering::SeqCst));
@@ -873,7 +875,7 @@ fn 当前成员owner零次多次或吞掉callback失败都不能伪造prepare成
 }
 
 #[test]
-fn prepare和answer提交后成员失权或返回Err均带不可逆状态而不补票() {
+fn prepare和answer提交后成员失权或返回_err均带不可逆状态而不补票() {
     for answer in [false, true] {
         for fault in [OwnerFault::ErrAfter, OwnerFault::RevokeAfter] {
             let fixture = Fixture::new();
@@ -882,10 +884,10 @@ fn prepare和answer提交后成员失权或返回Err均带不可逆状态而不�
             let error = fixture.request_at(NOW + 2000, |request| {
                 if let Some(handle) = &handle {
                     fixture.tasks.record_answer_attempt(handle, 3, "question-a", &uuid::Uuid::new_v4().to_string(), "只回本任务",
-                        request, &fixture.services(), Some(&fixture.member)).err().expect("回答提交后失权不能交付")
+                        request, &fixture.services(), Some(&fixture.member)).map(|_| ()).expect_err("回答提交后失权不能交付")
                 } else {
                     fixture.tasks.prepare_start(&fixture.queued, &fixture.participant, request,
-                        &fixture.services(), Some(&fixture.member)).err().expect("prepare提交后失权不能交付")
+                        &fixture.services(), Some(&fixture.member)).map(|_| ()).expect_err("prepare提交后失权不能交付")
                 }
             });
             let failure = action_failure(error);
@@ -900,14 +902,14 @@ fn prepare和answer提交后成员失权或返回Err均带不可逆状态而不�
 }
 
 #[test]
-fn 原响应owner零多次吞错和提交后Err均不交付错误贡献() {
+fn 原响应owner零多次吞错和提交后_err均不交付错误贡献() {
     for fault in [OwnerFault::Zero, OwnerFault::Twice, OwnerFault::Swallow, OwnerFault::ErrAfter] {
         let fixture = Fixture::new(); let handle = fixture.handle(); fixture.bind_remote(&handle, "context-a");
         let mut origin = fixture.event(&handle, 1, json!({"kind":"progress","text":"contribution"}));
         if fault == OwnerFault::Swallow { origin.bytes = b"invalid".to_vec(); }
         let owner = FaultOrigin { origin: &origin, fault };
         let error = fixture.request_at(NOW + 1200, |request| fixture.tasks.receive_event(&handle, 2, request,
-            &fixture.services(), Some(&fixture.member), Some(&owner)).err().expect("坏原响应 owner 不得交付"));
+            &fixture.services(), Some(&fixture.member), Some(&owner)).map(|_| ()).expect_err("坏原响应 owner 不得交付"));
         let failure = action_failure(error);
         let committed = matches!(fault, OwnerFault::Twice | OwnerFault::ErrAfter);
         assert_eq!(durable(&fixture).tasks[0].contributions.len(), usize::from(committed));
@@ -917,7 +919,7 @@ fn 原响应owner零多次吞错和提交后Err均不交付错误贡献() {
 }
 
 #[test]
-fn prepare回答及贡献写后panic均跨Drop保留事实和本进程关闩() {
+fn prepare回答及贡献写后panic均跨_drop保留事实和本进程关闩() {
     for phase in ["prepare", "answer", "contribution"] {
         let mut fixture = Fixture::new();
         let handle = if phase != "prepare" { let handle = fixture.handle(); fixture.bind_remote(&handle, "context-a");
@@ -973,18 +975,18 @@ fn 缺少历史loan或原取消借用明确拒绝且不回落裸授权快照() {
     assert!(observe_with(&fixture, &handle, &empty).is_err());
     let owner = HistoryAuthority::new(&fixture, HistoryFault::MissingCancel);
     let failure = fixture.request_at(NOW + 2000, |request| action_failure(fixture.tasks.cancel(&handle, request,
-        &fixture.services(), Some(&owner)).err().expect("缺取消借用必须拒绝")));
+        &fixture.services(), Some(&owner)).map(|_| ()).expect_err("缺取消借用必须拒绝")));
     assert!(!failure.action_may_have_completed && failure.domain_commit == ExternalCommitStatus::NotEntered);
     assert!(!fixture.ledger.get(handle.operation_id()).unwrap().unwrap().admission_closed());
     assert!(!durable(&fixture).tasks[0].closed);
 }
 
 #[test]
-fn 原取消借用自报Ok但未检查或未停止不能成为确认事实() {
+fn 原取消借用自报_ok但未检查或未停止不能成为确认事实() {
     for fault in [HistoryFault::CancelWithoutChecks, HistoryFault::CancelSwallowsCheck] {
         let fixture = Fixture::new(); let handle = fixture.handle(); let owner = HistoryAuthority::new(&fixture, fault);
         let failure = fixture.request_at(NOW + 2000, |request| action_failure(fixture.tasks.cancel(&handle, request,
-            &fixture.services(), Some(&owner)).err().expect("不能把 owner Ok 当作停止证明")));
+            &fixture.services(), Some(&owner)).map(|_| ()).expect_err("不能把 owner Ok 当作停止证明")));
         assert!(failure.original_cancel == ExternalCommitStatus::Unknown && failure.action_may_have_completed);
         assert!(failure.domain_commit == ExternalCommitStatus::NotEntered);
         assert_eq!(fixture.ledger.get(handle.operation_id()).unwrap().unwrap().admission_closed(), fault == HistoryFault::CancelSwallowsCheck);

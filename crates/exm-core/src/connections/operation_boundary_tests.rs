@@ -66,7 +66,7 @@ fn 排队后的较紧准入不能沿用原较大并发或响应预留() {
 }
 
 #[tokio::test]
-async fn HTTP领取两份许可后收紧并发_最终发送准入拒绝且保留未知占槽() {
+async fn http领取两份许可后收紧并发_最终发送准入拒绝且保留未知占槽() {
     let mut fixture = Fixture::new(); fixture.request.capability.limits.max_concurrency = 2;
     fixture.set_effects(BTreeSet::from([CapabilityEffect::Read]));
     let grant = fixture.grant(); let payload = fixture.payload(&grant);

@@ -145,7 +145,7 @@ async fn 丢弃只读查询保留未知读取预留且新显式查询另计数�
 }
 
 #[tokio::test]
-async fn 查询进行中撤权停止等待且不把HTTP取消当本地回收() {
+async fn 查询进行中撤权停止等待且不把_http取消当本地回收() {
     let mut fixture = Fixture::new(); fixture.callback_task();
     let grant = fixture.grant(); let association = fixture.association(&grant); let (ledger, operation) = task(&fixture, &grant, &association);
     let remote = operation.remote().unwrap().clone();

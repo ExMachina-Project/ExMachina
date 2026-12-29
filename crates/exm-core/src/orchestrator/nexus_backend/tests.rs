@@ -373,7 +373,9 @@ async fn backend_refuses_planning_images_and_unverifiable_context_before_launch(
     assert_eq!(messages.len(), 8);
     for (pair, input) in
         messages
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .zip(["plan-only", "image", "protected", "protected"])
     {
         assert_eq!(pair[0].role, MessageRole::User);

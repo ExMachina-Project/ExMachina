@@ -227,7 +227,7 @@ fn 准入owner遗漏重复回调或传入失效窗口均不能签发成功() {
 }
 
 #[tokio::test]
-async fn 发送CAS提交后最终准入失败零外发并关闭原操作但不回滚未知预留() {
+async fn 发送_cas提交后最终准入失败零外发并关闭原操作但不回滚未知预留() {
     let fixture = Fixture::new(); let grant = fixture.grant(); let association = fixture.association(&grant);
     let sends = Arc::new(AtomicUsize::new(0)); let actual = sends.clone();
     let server = HttpServer::spawn(axum::Router::new().route("/", axum::routing::post(move || {
@@ -246,7 +246,7 @@ async fn 发送CAS提交后最终准入失败零外发并关闭原操作但不�
 }
 
 #[tokio::test]
-async fn 已排队发送在开关关闭依赖失效刷新或来源失联后零HTTP外发() {
+async fn 已排队发送在开关关闭依赖失效刷新或来源失联后零_http外发() {
     for cause in ["disabled", "prerequisite", "refresh", "stale", "expired"] {
         let mut fixture = Fixture::new(); let mut authority = Authority::new(&mut fixture);
         let grant = fixture.grant(); let association = fixture.association(&grant); let sends = Arc::new(AtomicUsize::new(0)); let actual = sends.clone();
@@ -273,7 +273,7 @@ async fn 已排队发送在开关关闭依赖失效刷新或来源失联后零HT
 }
 
 #[tokio::test]
-async fn 实际回读后关闭开关拒绝正文交付但当前历史ACL仍可读取未知记录() {
+async fn 实际回读后关闭开关拒绝正文交付但当前历史_acl仍可读取未知记录() {
     let mut fixture = Fixture::new(); let authority = Authority::new(&mut fixture);
     let grant = fixture.grant(); let association = fixture.association(&grant); let sends = Arc::new(AtomicUsize::new(0)); let actual = sends.clone();
     let server = HttpServer::spawn(axum::Router::new().route("/", axum::routing::post(move || {

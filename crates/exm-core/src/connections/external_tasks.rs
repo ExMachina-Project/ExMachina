@@ -178,6 +178,8 @@ pub(crate) struct ExternalTaskAccessRequest<'a> {
     pub grant_id: &'a str,
 }
 
+type ExternalCancelOriginal<'a> = dyn Fn(&dyn Fn() -> Result<()>) -> Result<()> + 'a;
+
 /// 原历史 owner 借用接缝。cancel_original 只能调用已在外层授权的原账本停止 CAS，
 /// 必须消费 final_current 至原停止提交前后；不能调用会重新拿 grant 的 cancel_for_owner。
 /// 既有 grant 服务没有这种持锁历史借用/checked cancel API，故当前无生产实现。
@@ -186,7 +188,7 @@ pub(crate) struct ExternalTaskAccessFrame<'a> {
     pub grant: &'a ConnectionGrant,
     pub until: Instant,
     pub current: &'a dyn Fn() -> Result<()>,
-    pub cancel_original: Option<&'a dyn Fn(&dyn Fn() -> Result<()>) -> Result<()>>,
+    pub cancel_original: Option<&'a ExternalCancelOriginal<'a>>,
 }
 
 impl ExternalParticipantBinding {
@@ -577,7 +579,6 @@ static OPEN_STORES: OnceLock<Mutex<HashMap<PathBuf, OpenTaskRoot>>> = OnceLock::
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ExternalCommitStatus {
     NotEntered,
-    Entered,
     Confirmed,
     Unknown,
     RejectedBeforePublish,
@@ -586,7 +587,6 @@ pub(crate) enum ExternalCommitStatus {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ExternalAuditStatus {
     NotEntered,
-    Entered,
     Recorded,
     Unknown,
 }
@@ -641,9 +641,7 @@ impl ActionProgress {
         let may = |status| {
             matches!(
                 status,
-                ExternalCommitStatus::Confirmed
-                    | ExternalCommitStatus::Entered
-                    | ExternalCommitStatus::Unknown
+                ExternalCommitStatus::Confirmed | ExternalCommitStatus::Unknown
             )
         };
         ExternalTaskActionFailure {
@@ -1290,6 +1288,8 @@ impl ExternalTaskStore {
     /// 原 authenticated answer 入口的发送前旁记录，不是 answer dispatch。缺少原动作
     /// 参数/材料/审批/发送CAS接线时，调用方不得发送；本接口没有任何 outgoing 方法。
     /// 原根先计 Answer，再耐久登记一次未知尝试；失败宁多计，不恢复或上调预算。
+    // 原任务、当前授权、服务和回答版本分别核对，保持现有调用边界。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_answer_attempt(
         &self,
         handle: &ExternalTaskHandle,
@@ -1315,6 +1315,7 @@ impl ExternalTaskStore {
             )
         })
     }
+    #[allow(clippy::too_many_arguments)]
     fn record_answer_attempt_current(
         &self,
         handle: &ExternalTaskHandle,
@@ -1757,6 +1758,7 @@ impl ExternalTaskStore {
         Ok(state.document.tasks[index].clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_current_origin(
         &self,
         handle: &ExternalTaskHandle,
@@ -1773,6 +1775,7 @@ impl ExternalTaskStore {
             )
         })
     }
+    #[allow(clippy::too_many_arguments)]
     fn with_current_origin_attempt(
         &self,
         handle: &ExternalTaskHandle,

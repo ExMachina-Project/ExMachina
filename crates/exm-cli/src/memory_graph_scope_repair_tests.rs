@@ -66,7 +66,7 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn CLI手工JSON计划确认必须明确project_target及全部来源确认开关() {
+fn cli手工_json计划确认必须明确project_target及全部来源确认开关() {
     let fixture = Fixture::new();
     let plan = fixture.plan();
     let request = || RepairConfirmInput {
@@ -141,7 +141,7 @@ fn CLI手工JSON计划确认必须明确project_target及全部来源确认开�
 }
 
 #[test]
-fn CLI闭合解析拒绝客户端任意projectId和重复字段_坏学习来源及版本上限不绕过() {
+fn cli闭合解析拒绝客户端任意project_id和重复字段_坏学习来源及版本上限不绕过() {
     for value in [
         r#"{"expectedRevision":1,"targets":[],"projectId":"client-project"}"#,
         r#"{"expectedRevision":1,"expectedRevision":2,"targets":[]}"#,
@@ -179,7 +179,7 @@ fn CLI闭合解析拒绝客户端任意projectId和重复字段_坏学习来源�
 }
 
 #[test]
-fn CLI待核验优先于底层拒绝且保留pending文件_不提供自动重开清闩() {
+fn cli待核验优先于底层拒绝且保留pending文件_不提供自动重开清闩() {
     let fixture = Fixture::new();
     let plan = fixture.plan();
     let pending = fixture

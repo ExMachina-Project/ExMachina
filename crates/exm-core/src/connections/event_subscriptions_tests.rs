@@ -15,6 +15,30 @@ use std::sync::Barrier;
 
 const NOW: u64 = 10_000;
 
+#[test]
+fn rule_getters_preserve_the_original_grant_scope_and_limits() {
+    let fixture = Fixture::new();
+    let rule = &fixture.rule;
+    let request = fixture.grant.request();
+    assert_eq!(rule.id(), "rule-a");
+    assert_eq!(rule.owner(), &request.owner);
+    assert_eq!(rule.binding(), &request.binding);
+    assert_eq!(rule.grant_id(), fixture.grant.id());
+    assert_eq!(
+        rule.grant_revision(),
+        fixture.grant.authorization_revision()
+    );
+    assert_eq!(rule.capability_id(), request.capability.id);
+    assert_eq!(rule.capability_revision(), request.capability.revision);
+    assert_eq!(
+        rule.event_types(),
+        &BTreeSet::from(["document.changed".into()])
+    );
+    assert_eq!(rule.grant_expires_at_ms(), request.expires_at_ms);
+    assert_eq!(rule.expires_at_ms(), NOW + 240_000);
+    assert_eq!(rule.limits(), SoftwareEventLimits::default());
+}
+
 struct Permissions;
 impl ConnectionPermissionSource for Permissions {
     fn check_owner_access(
@@ -649,7 +673,7 @@ fn wire不能伪造actor会话批准规则计数owner释放或重复字段() {
 }
 
 #[test]
-fn 重复乱序和同ID异正文不入队不重领() {
+fn 重复乱序和同_id异正文不入队不重领() {
     let fixture = Fixture::new();
     let subscription = fixture.approve();
     let ticket = fixture.ticket(&subscription);
@@ -725,7 +749,7 @@ fn 回调墙钟及单调期限均生效_续票不重置水位() {
 }
 
 #[test]
-fn 撤销及同ID重建换代不复活旧票据旧候选或旧事件() {
+fn 撤销及同_id重建换代不复活旧票据旧候选或旧事件() {
     let fixture = Fixture::new();
     let old = fixture.approve();
     let ticket = fixture.ticket(&old);
@@ -936,11 +960,15 @@ fn 事件白名单和载荷上限拒绝_无零无限配置() {
         fixture.receive(&ticket, &event, NOW).unwrap(),
         EventReceiveDisposition::PayloadLimit
     );
-    let mut limits = SoftwareEventLimits::default();
-    limits.max_pending = 0;
+    let limits = SoftwareEventLimits {
+        max_pending: 0,
+        ..Default::default()
+    };
     assert!(limits.validate().is_err());
-    limits = SoftwareEventLimits::default();
-    limits.max_causal_depth = 5;
+    let limits = SoftwareEventLimits {
+        max_causal_depth: 5,
+        ..Default::default()
+    };
     assert!(limits.validate().is_err());
     assert!(fixture
         .store
@@ -1400,7 +1428,7 @@ fn 过期规则候选及宿主时钟倒退都不续期或自动重放() {
 }
 
 #[test]
-fn 真实落盘替换失败关闩跨全部句柄Drop及路径别名仍不清除() {
+fn 真实落盘替换失败关闩跨全部句柄_drop及路径别名仍不清除() {
     let fixture = Fixture::new();
     let subscription = fixture.approve();
     let ticket = fixture.ticket(&subscription);
@@ -1461,7 +1489,8 @@ fn 未知文档版本坏字段缺水位缺因果超容量和跨安装一律拒�
     let ticket = fixture.ticket(&subscription);
     fixture.pending(&subscription, &ticket, 1);
     let original = serde_json::to_value(&fixture.store.inner.state.lock().document).unwrap();
-    let mutations: Vec<Box<dyn Fn(&mut Value)>> = vec![
+    type DocumentMutation = Box<dyn Fn(&mut Value)>;
+    let mutations: Vec<DocumentMutation> = vec![
         Box::new(|value| value["schemaVersion"] = json!(99)),
         Box::new(|value| value["instanceId"] = json!(uuid::Uuid::new_v4().to_string())),
         Box::new(|value| value["rules"][0]["lastSequence"] = json!(99)),
@@ -1495,7 +1524,7 @@ fn 未知文档版本坏字段缺水位缺因果超容量和跨安装一律拒�
 }
 
 #[test]
-fn 缺失坏JSON与符号链接文档均不创建新空订阅() {
+fn 缺失坏_json与符号链接文档均不创建新空订阅() {
     let fixture = Fixture::new();
     fixture.approve();
     let path = fixture.root.join(COLLECTION).join("state.json");
@@ -1812,7 +1841,7 @@ fn 宿主提交后最终拒绝不交付成功且关闩不可因重开清除() {
 }
 
 #[test]
-fn authority提交后panic的Drop也关闩不让同路径重开重新授权() {
+fn authority提交后panic的_drop也关闩不让同路径重开重新授权() {
     struct PanicAfterCommit;
     impl ConnectionEventAuthority for PanicAfterCommit {
         fn with_access(
@@ -1974,7 +2003,7 @@ fn 崩溃前已领取快照重开只派生unknown且无自动确认或重领() {
 }
 
 #[test]
-fn 删除重登相同连接ID新代际不继承原软件规则或grant() {
+fn 删除重登相同连接_id新代际不继承原软件规则或grant() {
     let fixture = Fixture::new();
     let subscription = fixture.approve();
     let ticket = fixture.ticket(&subscription);
@@ -2056,7 +2085,7 @@ fn 历史访问分阶段不要求原grant仍可执行_过期撤销禁用后仍�
 }
 
 #[test]
-fn 无历史owner或当前ACL拒绝时三个入口均零发布零私有交付() {
+fn 无历史owner或当前_acl拒绝时三个入口均零发布零私有交付() {
     for phase in [
         EventAccessPhase::Observe,
         EventAccessPhase::Revoke,
@@ -2086,7 +2115,7 @@ fn 无历史owner或当前ACL拒绝时三个入口均零发布零私有交付() 
 }
 
 #[test]
-fn 等待外层历史ACL锁期间撤权_不借锁前检查写入或交付() {
+fn 等待外层历史_acl锁期间撤权_不借锁前检查写入或交付() {
     for phase in [
         EventAccessPhase::Observe,
         EventAccessPhase::Revoke,
@@ -2175,7 +2204,7 @@ fn 已确认访问但等待event锁时撤权_取得event锁后必须重新查同
 }
 
 #[test]
-fn 撤销与弃pending在文件同步后最终rename重核历史ACL_失权不替换原证据() {
+fn 撤销与弃pending在文件同步后最终rename重核历史_acl_失权不替换原证据() {
     for phase in [EventAccessPhase::Revoke, EventAccessPhase::AbandonPending] {
         let fixture = Fixture::new();
         let subscription = fixture.approve();
@@ -2210,7 +2239,7 @@ fn 撤销与弃pending在文件同步后最终rename重核历史ACL_失权不替
 }
 
 #[test]
-fn 观察数据已构建但外层最终ACL撤权时不交付且不伪造写入() {
+fn 观察数据已构建但外层最终_acl撤权时不交付且不伪造写入() {
     let fixture = Fixture::new();
     let subscription = fixture.approve();
     let ticket = fixture.ticket(&subscription);
@@ -2327,7 +2356,7 @@ fn 历史owner零次或多次回调均拒绝_多次不会覆盖第一次真实�
 }
 
 #[test]
-fn 历史owner吞掉loan核验失败不能以自报Ok交付或发布() {
+fn 历史owner吞掉loan核验失败不能以自报_ok交付或发布() {
     for phase in [
         EventAccessPhase::Observe,
         EventAccessPhase::Revoke,
@@ -2421,7 +2450,7 @@ fn 历史owner提交后panic同样关闩且不抹掉撤销或弃候选事实() {
 }
 
 #[test]
-fn 历史访问核对完整规则不能借同ID或管理可见性更换原owner及grant() {
+fn 历史访问核对完整规则不能借同_id或管理可见性更换原owner及grant() {
     for phase in [
         EventAccessPhase::Observe,
         EventAccessPhase::Revoke,

@@ -421,7 +421,7 @@ fn 旧材料关联双端和反向清单按个体项目会话交集过滤且保�
 }
 
 #[test]
-fn CAS跨open共享且旧记录版本错关联孤边非法方向和循环替代都拒绝() {
+fn cas跨open共享且旧记录版本错关联孤边非法方向和循环替代都拒绝() {
     let dir = Temp::new();
     let graph = MemoryGraphStore::open(&dir.0).unwrap();
     let alias = MemoryGraphStore::open(&dir.0).unwrap();
@@ -1026,7 +1026,7 @@ fn 损坏重复字段未知实体无依据关系敏感来源和超大回执均�
 }
 
 #[test]
-fn 迟到提取不能覆盖人工CAS新版本或在来源遗忘后重新入图() {
+fn 迟到提取不能覆盖人工_cas新版本或在来源遗忘后重新入图() {
     let dir = Temp::new();
     let memory = MemoryStore::open(&dir.0).unwrap();
     let mut draft = MemoryDraft::new(MemoryKind::Fact, "数据库", "项目A使用数据库B");
@@ -1326,7 +1326,7 @@ fn 图种子先过滤权限且模型空间不混合无图时真实回退到合�
 }
 
 #[test]
-fn 私有证据变更不借CAS版本向Agent泄漏且管理投影仍能精确纠错() {
+fn 私有证据变更不借_cas版本向_agent泄漏且管理投影仍能精确纠错() {
     let dir = Temp::new();
     let graph = MemoryGraphStore::open(&dir.0).unwrap();
     commit(&graph, 0, example()).unwrap();
@@ -1375,7 +1375,7 @@ fn 私有证据变更不借CAS版本向Agent泄漏且管理投影仍能精确纠
 }
 
 #[test]
-fn Summary发送领取持久防重复且故障或未知用量不变成自动重试或零费用() {
+fn summary发送领取持久防重复且故障或未知用量不变成自动重试或零费用() {
     let dir = Temp::new();
     let memory = MemoryStore::open(&dir.0).unwrap();
     let mut draft = MemoryDraft::new(MemoryKind::Fact, "数据库", "项目A使用数据库B");

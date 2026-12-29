@@ -431,98 +431,99 @@ async fn real_project_wire_applies_after_exactly_one_original_claim_receipt_on_e
     let request = rig.project().await.unwrap();
     let run = rig.read();
     let state = rig.projection();
-    let observed = rig.capture.requests.lock();
-    assert_eq!(rig.capture.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(observed.len(), 1);
-    let original = &observed[0];
-    let common = rig.common();
-    let reservation = &common["reservations"][0];
-    assert_eq!(reservation["id"], original.claim.id());
-    assert_eq!(reservation["purpose"], "context_pruning");
-    assert_eq!(reservation["actual_tokens"], 18);
-    assert_eq!(state.attempts[0].id, original.claim.id());
-    assert_eq!(state.attempts[0].root_execution, run.id);
-    assert_eq!(state.attempts[0].actual_tokens, Some(18));
-    assert_eq!(
-        (run.model_calls, run.known_tokens, run.reserved_tokens),
-        (1, 18, 0)
-    );
-    assert_eq!(
-        original.claim.purpose(),
-        PeerMaintenancePurpose::ContextPruning
-    );
-    assert_eq!(
-        original.claim.owner().execution_id,
-        original.action_execution
-    );
-    assert_ne!(original.action_execution, run.id);
-    assert_eq!(original.claim.owner().caller.run_id, run.id);
-    assert_eq!(original.claim.owner().reporter, "instance-0");
-    assert_eq!(original.claim.owner().caller.root_session, rig.session.id);
-    assert_eq!(
-        run.reporter_epoch,
-        Some(original.claim.owner().reporter_epoch)
-    );
-    let turn = &run.member_turns[&original.claim.owner().caller.instance_id];
-    assert_eq!(turn.id, original.claim.owner().turn_id);
-    assert_eq!(
-        turn.root_round.as_deref(),
-        Some(original.claim.owner().caller.root_round.as_str())
-    );
-    assert_eq!(
-        turn.member_round.as_deref(),
-        Some(original.claim.owner().caller.member_round.as_str())
-    );
-    assert_eq!(
-        turn.root_round,
-        crate::round_trace::execution_id(&rig.session.id)
-    );
-    assert_eq!(
-        turn.member_round,
-        crate::round_trace::execution_id(&rig.context.session_id)
-    );
-    assert_ne!(
-        original.claim.owner().caller.root_round,
-        original.claim.owner().caller.member_round
-    );
-    assert!(
-        !original
-            .request
-            .messages
+    {
+        let observed = rig.capture.requests.lock();
+        assert_eq!(rig.capture.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(observed.len(), 1);
+        let original = &observed[0];
+        let common = rig.common();
+        let reservation = &common["reservations"][0];
+        assert_eq!(reservation["id"], original.claim.id());
+        assert_eq!(reservation["purpose"], "context_pruning");
+        assert_eq!(reservation["actual_tokens"], 18);
+        assert_eq!(state.attempts[0].id, original.claim.id());
+        assert_eq!(state.attempts[0].root_execution, run.id);
+        assert_eq!(state.attempts[0].actual_tokens, Some(18));
+        assert_eq!(
+            (run.model_calls, run.known_tokens, run.reserved_tokens),
+            (1, 18, 0)
+        );
+        assert_eq!(
+            original.claim.purpose(),
+            PeerMaintenancePurpose::ContextPruning
+        );
+        assert_eq!(
+            original.claim.owner().execution_id,
+            original.action_execution
+        );
+        assert_ne!(original.action_execution, run.id);
+        assert_eq!(original.claim.owner().caller.run_id, run.id);
+        assert_eq!(original.claim.owner().reporter, "instance-0");
+        assert_eq!(original.claim.owner().caller.root_session, rig.session.id);
+        assert_eq!(
+            run.reporter_epoch,
+            Some(original.claim.owner().reporter_epoch)
+        );
+        let turn = &run.member_turns[&original.claim.owner().caller.instance_id];
+        assert_eq!(turn.id, original.claim.owner().turn_id);
+        assert_eq!(
+            turn.root_round.as_deref(),
+            Some(original.claim.owner().caller.root_round.as_str())
+        );
+        assert_eq!(
+            turn.member_round.as_deref(),
+            Some(original.claim.owner().caller.member_round.as_str())
+        );
+        assert_eq!(
+            turn.root_round,
+            crate::round_trace::execution_id(&rig.session.id)
+        );
+        assert_eq!(
+            turn.member_round,
+            crate::round_trace::execution_id(&rig.context.session_id)
+        );
+        assert_ne!(
+            original.claim.owner().caller.root_round,
+            original.claim.owner().caller.member_round
+        );
+        assert!(
+            !original
+                .request
+                .messages
+                .iter()
+                .any(|message| message.content.contains("fixture-b")),
+            "不广播其他实例私有材料"
+        );
+        let payload: Vec<Value> =
+            serde_json::from_str(&original.request.messages.last().unwrap().content).unwrap();
+        assert_eq!(payload.len(), 1);
+        assert!(
+            !payload[0].to_string().contains("不得部署"),
+            "只发送获准候选"
+        );
+        for session in [&rig.session.id, &rig.context.session_id] {
+            let usage = rig.core.store.usage_recent(session, 64);
+            assert_eq!(usage.len(), 1);
+            assert_eq!(usage[0]["id"], original.claim.id());
+            assert_eq!(usage[0]["runId"], run.id);
+            assert_eq!(usage[0]["instanceId"], "instance-0");
+            assert_eq!(usage[0]["kind"], "context_pruning");
+            assert_eq!(usage[0]["promptTokens"], 11);
+            assert_eq!(usage[0]["completionTokens"], 7);
+            assert_eq!(usage[0]["model"], "fixture/pruning");
+        }
+        let mut expected = rig.messages();
+        expected.remove(1);
+        assert_eq!(
+            serde_json::to_value(&request.messages).unwrap(),
+            serde_json::to_value(&expected).unwrap(),
+            "实际wire只去掉宿主证明的旧重复段，所有其他原文、顺序和用户禁令逐字段不变"
+        );
+        assert!(state
+            .history
             .iter()
-            .any(|message| message.content.contains("fixture-b")),
-        "不广播其他实例私有材料"
-    );
-    let payload: Vec<Value> =
-        serde_json::from_str(&original.request.messages.last().unwrap().content).unwrap();
-    assert_eq!(payload.len(), 1);
-    assert!(
-        !payload[0].to_string().contains("不得部署"),
-        "只发送获准候选"
-    );
-    for session in [&rig.session.id, &rig.context.session_id] {
-        let usage = rig.core.store.usage_recent(session, 64);
-        assert_eq!(usage.len(), 1);
-        assert_eq!(usage[0]["id"], original.claim.id());
-        assert_eq!(usage[0]["runId"], run.id);
-        assert_eq!(usage[0]["instanceId"], "instance-0");
-        assert_eq!(usage[0]["kind"], "context_pruning");
-        assert_eq!(usage[0]["promptTokens"], 11);
-        assert_eq!(usage[0]["completionTokens"], 7);
-        assert_eq!(usage[0]["model"], "fixture/pruning");
+            .any(|batch| batch.origin == "automatic" && !batch.changes.is_empty()));
     }
-    let mut expected = rig.messages();
-    expected.remove(1);
-    assert_eq!(
-        serde_json::to_value(&request.messages).unwrap(),
-        serde_json::to_value(&expected).unwrap(),
-        "实际wire只去掉宿主证明的旧重复段，所有其他原文、顺序和用户禁令逐字段不变"
-    );
-    assert!(state
-        .history
-        .iter()
-        .any(|batch| batch.origin == "automatic" && !batch.changes.is_empty()));
-    drop(observed);
     rig.project().await.unwrap();
     assert_eq!(
         rig.capture.calls.load(Ordering::SeqCst),

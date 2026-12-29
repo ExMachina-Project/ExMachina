@@ -464,6 +464,8 @@ impl ApprovedHttpEndpoint {
 
     /// 只允许原领取的远端关联作为状态查询正文；不能发送原提示词、材料或新动作。
     /// status 的实际只读协议及固定路径仍须由原来源/端点 owner 证明，本类型不授信。
+    // 恢复许可、原关联、当前策略和时间分别验证，不合并为可复用授权。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_recovery_query(
         &self,
         permit: &super::operation_recovery::ConnectionRecoveryPermit,
@@ -867,7 +869,35 @@ mod tests {
     }
 
     #[test]
-    fn 普通读取权不隐含给AI外发且拒绝前不读取材料() {
+    fn session_materials_require_the_original_project_and_session() {
+        let fixture = Fixture::new();
+        let owner = &fixture.grant.request().owner;
+        for kind in [
+            OutboundMaterialKind::Artifact,
+            OutboundMaterialKind::SessionHistory,
+        ] {
+            for (project_id, session_id, allowed) in [
+                ("project-a", "session-a", true),
+                ("project-b", "session-a", false),
+                ("project-a", "session-b", false),
+                ("project-b", "session-b", false),
+            ] {
+                let material = ResolvedOutboundMaterial {
+                    kind,
+                    reference: "synthetic-session-material".into(),
+                    scope: OutboundMaterialScope::Session {
+                        project_id: project_id.into(),
+                        session_id: session_id.into(),
+                    },
+                    content: json!("synthetic content"),
+                };
+                assert_eq!(check_scope(&material, owner).is_ok(), allowed);
+            }
+        }
+    }
+
+    #[test]
+    fn 普通读取权不隐含给_ai外发且拒绝前不读取材料() {
         let fixture = Fixture::new();
         let source = Materials::local();
         let mut request = fixture.grant.request().clone();
@@ -986,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    fn 白名单有界并拒绝URL路径空引用和根对象混用() {
+    fn 白名单有界并拒绝_url路径空引用和根对象混用() {
         let fixture = Fixture::new();
         for invalid in [
             "",

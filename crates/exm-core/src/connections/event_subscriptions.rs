@@ -271,6 +271,8 @@ pub(crate) enum EventAccessPhase {
     AbandonPending,
 }
 
+type EventAccessCallback<'a> = dyn FnMut(Instant, &dyn Fn() -> Result<()>) -> Result<()> + 'a;
+
 /// 私有借用式宿主扩展点，无默认允许实现。None 直接拒绝，不能从请求/body 选择实现。
 /// with_current 必须在当前 grant→登记→来源/适配器→配置/自动化/目标/根 owner 同步
 /// 段内恰好调用一次；核对完整 rule、明确批准、当前权限/预算/取消及期限。仅给 enabled
@@ -288,7 +290,7 @@ pub(crate) trait ConnectionEventAuthority: Send + Sync {
         &self,
         rule: &SoftwareEventRule,
         phase: EventAccessPhase,
-        accessed: &mut dyn FnMut(Instant, &dyn Fn() -> Result<()>) -> Result<()>,
+        accessed: &mut EventAccessCallback<'_>,
     ) -> Result<()>;
     fn with_current(
         &self,

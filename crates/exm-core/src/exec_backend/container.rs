@@ -1567,7 +1567,7 @@ mod linux {
     }
 
     enum RuntimeDriver {
-        Pinned(HostPins),
+        Pinned(Box<HostPins>),
         #[cfg(test)]
         Fixture(Arc<dyn FixtureRuntime>),
     }
@@ -1653,7 +1653,7 @@ mod linux {
                     binding,
                     verification,
                     owner_nonce: format!("owner-{}", new_id()),
-                    driver: RuntimeDriver::Pinned(pins),
+                    driver: RuntimeDriver::Pinned(Box::new(pins)),
                     jobs: parking_lot::Mutex::new(OwnedJobs {
                         jobs: BTreeMap::new(),
                         operations: BTreeMap::new(),

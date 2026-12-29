@@ -4869,7 +4869,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn 耐久Drop屏障覆盖内存中先前完成状态_所有快捷返回保持未知() {
+    async fn 耐久_drop屏障覆盖内存中先前完成状态_所有快捷返回保持未知() {
         let temp = Temp::new();
         let store = Arc::new(crate::store::Store::open(&temp.0).unwrap());
         let ledger = Arc::new(ledger::BackendJobLedger::open(store));

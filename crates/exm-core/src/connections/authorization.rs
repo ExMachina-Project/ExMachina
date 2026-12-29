@@ -1834,7 +1834,7 @@ mod tests {
     }
 
     #[test]
-    fn 撤销CAS与重开存储不恢复旧授权() {
+    fn 撤销_cas与重开存储不恢复旧授权() {
         let fixture = Fixture::new();
         let grant = fixture.grant();
         assert!(fixture
@@ -3589,7 +3589,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn HTTP真实传输只发一次且202和完整正文不形成任务成功或释放远端槽() {
+    async fn http真实传输只发一次且202和完整正文不形成任务成功或释放远端槽() {
         use super::super::operation_state::{AcceptanceState, EffectState, ExecutionState};
         let calls = Arc::new(AtomicUsize::new(0));
         let handler_calls = calls.clone();
@@ -3665,7 +3665,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn HTTP排队后来源失权会在实际发送前再次拒绝且丢弃许可不留可重发状态() {
+    async fn http排队后来源失权会在实际发送前再次拒绝且丢弃许可不留可重发状态() {
         use super::super::operation_state::{EffectState, ExecutionState};
         let calls = Arc::new(AtomicUsize::new(0));
         let handler_calls = calls.clone();
@@ -3716,7 +3716,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn HTTP响应超限关闭同根准入并保留未确认费用与响应预留() {
+    async fn http响应超限关闭同根准入并保留未确认费用与响应预留() {
         use super::super::operation_transport::ConnectionHttpFailure;
         let server = HttpServer::spawn(axum::Router::new().route(
             "/",
@@ -3755,7 +3755,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn HTTP取消只停止本地等待不虚构远端已停或释放并发且不泄露正文() {
+    async fn http取消只停止本地等待不虚构远端已停或释放并发且不泄露正文() {
         use super::super::operation_state::{EffectState, RemoteCancellation};
         use super::super::operation_transport::ConnectionHttpFailure;
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -3822,7 +3822,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn HTTP完整回读后撤权不能交付正文且坏JSON不能变成协议结果() {
+    async fn http完整回读后撤权不能交付正文且坏_json不能变成协议结果() {
         let server = HttpServer::spawn(axum::Router::new().route(
             "/",
             axum::routing::post(|| async {
@@ -3879,7 +3879,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn HTTP写后部分响应断连不重试且保留未知状态和未确认读取() {
+    async fn http写后部分响应断连不重试且保留未知状态和未确认读取() {
         use super::super::operation_state::{EffectState, ExecutionState};
         use super::super::operation_transport::ConnectionHttpFailure;
         let mut fixture = Fixture::new();
@@ -3950,7 +3950,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn HTTP重定向和非JSON响应不会成为额外调用或可交付正文() {
+    async fn http重定向和非_json响应不会成为额外调用或可交付正文() {
         use super::super::operation_transport::ConnectionHttpFailure;
         let followed = Arc::new(AtomicUsize::new(0));
         let destination_calls = followed.clone();
@@ -4021,7 +4021,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn HTTP已批准动作排队后切换计划模式仍必须零发送() {
+    async fn http已批准动作排队后切换计划模式仍必须零发送() {
         let calls = Arc::new(AtomicUsize::new(0));
         let handler_calls = calls.clone();
         let server = HttpServer::spawn(axum::Router::new().route(
@@ -4059,7 +4059,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn HTTP排队耗时包含在原绝对截止中且过期不会刷新传输timeout() {
+    async fn http排队耗时包含在原绝对截止中且过期不会刷新传输timeout() {
         use super::super::operation_state::ExecutionState;
         use super::super::operation_transport::ConnectionHttpFailure;
         let calls = Arc::new(AtomicUsize::new(0));
@@ -4097,7 +4097,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn HTTP发送和交付都重新检查原根预算但不会重复扣除发送额度() {
+    async fn http发送和交付都重新检查原根预算但不会重复扣除发送额度() {
         let calls = Arc::new(AtomicUsize::new(0));
         let handler_calls = calls.clone();
         let server = HttpServer::spawn(axum::Router::new().route(
@@ -4178,7 +4178,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn HTTP当前可信墙钟向前只缩短期限且回读时间不能退回原排队时间() {
+    async fn http当前可信墙钟向前只缩短期限且回读时间不能退回原排队时间() {
         use super::super::operation_transport::ConnectionHttpFailure;
         let calls = Arc::new(AtomicUsize::new(0));
         let handler_calls = calls.clone();
@@ -4230,7 +4230,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn HTTP真实回读后必需审计失败不交付正文或结算未确认预留() {
+    async fn http真实回读后必需审计失败不交付正文或结算未确认预留() {
         use super::super::operation_transport::ConnectionHttpFailure;
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -4299,7 +4299,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn HTTP回读账本真实替换失败关闭句柄且重开保留未知并发与字节预留() {
+    async fn http回读账本真实替换失败关闭句柄且重开保留未知并发与字节预留() {
         use super::super::operation_ledger::ConnectionOperationLedger;
         use super::super::operation_state::ExecutionState;
         use super::super::operation_transport::ConnectionHttpFailure;

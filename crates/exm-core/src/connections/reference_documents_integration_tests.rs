@@ -285,7 +285,7 @@ async fn 相同grant不能以另一正文认领原写入响应() {
 }
 
 #[tokio::test]
-async fn 原始响应重复身份字段不能经Value折叠后绕过严格协议() {
+async fn 原始响应重复身份字段不能经_value折叠后绕过严格协议() {
     use axum::response::IntoResponse;
     let documents = Documents::new();
     let server = HttpServer::spawn(axum::Router::new().route("/", axum::routing::post(|headers: axum::http::HeaderMap| async move {

@@ -570,7 +570,7 @@ fn 文件归属_符号链接_魔数_完整日志和重开都保守处理() {
 
 #[cfg(unix)]
 #[test]
-fn PDF尾标和类型摘要必须真实匹配_伪造尾标不登记() {
+fn pdf尾标和类型摘要必须真实匹配_伪造尾标不登记() {
     let rig = Rig::new(true);
     let good = rig.root.join("workspace/.exmachina/outbox/report.pdf");
     std::fs::write(&good, b"%PDF-1.7\nfixture\n%%EOF\n").unwrap();
@@ -755,7 +755,7 @@ fn 提案入口复用完整产物和正文边界_不接受伪造或控制字符�
 
 #[cfg(unix)]
 #[test]
-fn 空说明与完整UTF8字节上限不被误拒() {
+fn 空说明与完整_utf8字节上限不被误拒() {
     for caption in [
         String::new(),
         format!("{}ab", "界".repeat(2730)),

@@ -377,7 +377,7 @@ fn 双向闭包缺来源端点实体断言或关系均拒绝_超过256不截断_
 }
 
 #[test]
-fn 记录CAS图CAS正文版本及计划摘要改变均在屏障前拒绝() {
+fn 记录_cas图_cas正文版本及计划摘要改变均在屏障前拒绝() {
     let fixture = make_fixture(false, false);
     let original = make_plan(&fixture);
     let mut stale = original.clone();
@@ -525,7 +525,7 @@ fn 未接纳旧弱边不被修复静默丢弃或猜作同项目_完整已接纳�
 }
 
 #[test]
-fn 当前来源新元数据使完整next无效时也必须在Memory回调前拒绝() {
+fn 当前来源新元数据使完整next无效时也必须在_memory回调前拒绝() {
     let fixture = make_fixture(false, false);
     fixture
         .memory
@@ -1034,7 +1034,7 @@ fn assert_pending_closed(
 }
 
 #[test]
-fn HistoryEntryGraph前后及清屏障前失败保留真实证据_全部句柄释放后重开仍闭闩() {
+fn history_entry_graph前后及清屏障前失败保留真实证据_全部句柄释放后重开仍闭闩() {
     for barrier in [
         RepairBarrier::AfterPending,
         RepairBarrier::BeforeHistory,
@@ -1137,7 +1137,7 @@ fn HistoryEntryGraph前后及清屏障前失败保留真实证据_全部句柄�
 }
 
 #[test]
-fn 图日志快照head发布各失败窗口也关闭Memory且不能靠普通图显式重开绕过() {
+fn 图日志快照head发布各失败窗口也关闭_memory且不能靠普通图显式重开绕过() {
     for barrier in [
         CommitBarrier::Prepared,
         CommitBarrier::Snapshot,

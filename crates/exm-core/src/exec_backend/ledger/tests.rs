@@ -211,7 +211,7 @@ fn 非法准入不覆盖旧作业_坏候选不写成功且发布guard保留未�
 }
 
 #[test]
-fn 日志按真实UTF8字节截断_重复项不消耗预算() {
+fn 日志按真实_utf8字节截断_重复项不消耗预算() {
     let mut snapshot = starting();
     snapshot.evidence.logs.push("原日志".into());
     let remaining = MAX_JOB_LOG_BYTES - snapshot.evidence.logs[0].len();
