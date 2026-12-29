@@ -93,6 +93,15 @@ impl Rig {
         summary_mode: AssignmentMode,
         limits: Option<InstructionMemoryLimits>,
     ) -> Self {
+        Self::new_with_model_window(enabled, reply, summary_mode, limits, 65_536)
+    }
+    fn new_with_model_window(
+        enabled: bool,
+        reply: Reply,
+        summary_mode: AssignmentMode,
+        limits: Option<InstructionMemoryLimits>,
+        business_window: u64,
+    ) -> Self {
         let root =
             std::env::temp_dir().join(format!("instruction-wire-{}", crate::types::new_id()));
         std::fs::create_dir_all(root.join("project")).unwrap();
@@ -164,7 +173,11 @@ impl Rig {
                 profile,
                 vec![ModelEntry {
                     model: model.into(),
-                    context_window: 65_536,
+                    context_window: if model == "business-model" {
+                        business_window
+                    } else {
+                        65_536
+                    },
                     ..Default::default()
                 }],
             );
@@ -625,6 +638,296 @@ async fn auto_summary_never_selects_an_unfixed_provider() {
         .messages
         .iter()
         .any(|message| message.content.contains("pending_extraction")));
+}
+
+#[tokio::test]
+async fn extraction_entry_and_text_limits_preserve_the_previous_set_and_pending_input() {
+    for mode in 0..3 {
+        let mut limits = InstructionMemoryLimits::default();
+        match mode {
+            0 => limits.max_entries = 1,
+            1 => limits.max_entry_chars = 40,
+            _ => {
+                limits.max_entry_chars = 64;
+                limits.max_total_chars = 64;
+            }
+        }
+        let rig = Rig::new_with_limits(true, Reply::Valid, AssignmentMode::Fixed, Some(limits));
+        let original = "Never publish without approval.";
+        let later = "Acceptance requires all 4 checks to pass before completion.";
+        rig.input(original);
+        rig.send(&[ChatMessage::user("Continue.")]).await.unwrap();
+        rig.input(later);
+        for _ in 0..2 {
+            rig.send(&[ChatMessage::user("Continue.")]).await.unwrap();
+        }
+        let state = service::snapshot(&rig.core.store, &rig.session.id)
+            .unwrap()
+            .0;
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entries.values().next().unwrap().text, original);
+        let pending = state
+            .inputs
+            .values()
+            .find(|input| input.text == later)
+            .unwrap();
+        assert!(!pending.processed && pending.attempt.is_some());
+        let requests = rig.capture.requests.lock();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.model == "summary-model")
+                .count(),
+            2
+        );
+        let wire = requests
+            .iter()
+            .rev()
+            .find(|request| request.model == "business-model")
+            .unwrap();
+        let blocks: Vec<_> = wire
+            .messages
+            .iter()
+            .filter(|message| message.content.starts_with("〔会话临时指令｜"))
+            .collect();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].content.matches(original).count(), 1);
+        assert_eq!(blocks[0].content.matches(later).count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn summary_route_keeps_negation_quantities_and_acceptance_verbatim_on_the_business_wire() {
+    let rig = Rig::new(true, Reply::Valid, AssignmentMode::Fixed);
+    let constraints = [
+        "Never publish more than 3 artifacts without explicit user approval.",
+        "Acceptance requires all 4 independent checks to pass before completing the task.",
+    ];
+    for text in constraints {
+        rig.input(text);
+        rig.send(&[ChatMessage::user("Continue the isolated task.")])
+            .await
+            .unwrap();
+    }
+    let state = service::snapshot(&rig.core.store, &rig.session.id)
+        .unwrap()
+        .0;
+    assert_eq!(state.entries.len(), constraints.len());
+    assert!(state.inputs.values().all(|input| input.processed));
+    let requests = rig.capture.requests.lock();
+    let maintenance: Vec<_> = requests
+        .iter()
+        .filter(|request| request.model == "summary-model")
+        .collect();
+    assert_eq!(maintenance.len(), constraints.len());
+    for (request, text) in maintenance.iter().zip(constraints) {
+        let payload: serde_json::Value =
+            serde_json::from_str(&request.messages.last().unwrap().content).unwrap();
+        assert_eq!(payload["text"], text);
+    }
+    let business = requests
+        .iter()
+        .rev()
+        .find(|request| request.model == "business-model")
+        .unwrap();
+    let blocks: Vec<_> = business
+        .messages
+        .iter()
+        .filter(|message| message.content.starts_with("〔会话临时指令｜"))
+        .collect();
+    assert_eq!(blocks.len(), 1);
+    for text in constraints {
+        assert_eq!(blocks[0].content.matches(text).count(), 1);
+    }
+    assert_eq!(
+        rig.core
+            .store
+            .usage_recent(&rig.session.id, 0)
+            .iter()
+            .filter(|entry| entry["kind"] == "instruction_memory")
+            .count(),
+        constraints.len()
+    );
+}
+
+#[tokio::test]
+async fn actual_tool_history_trimming_keeps_complete_active_and_pending_constraints() {
+    for reply in [Reply::Valid, Reply::Invalid] {
+        let rig = Rig::new_with_model_window(true, reply, AssignmentMode::Fixed, None, 4_096);
+        let constraint =
+            "Never publish more than 3 artifacts unless all 4 checks pass and the user approves.";
+        rig.input(constraint);
+        let mut call = ChatMessage::assistant("Read the isolated fixture.");
+        call.tool_calls = vec![ToolCall {
+            id: "read-bounded-fixture".into(),
+            name: "read".into(),
+            arguments: json!({"path":"fixture.txt"}),
+        }];
+        let output = format!(
+            "{}\n〔回执 receipt-isolated-7〕",
+            "synthetic tool observation ".repeat(4_000)
+        );
+        let history = vec![
+            ChatMessage::system("Preserve the original host policy."),
+            call,
+            ChatMessage::tool_result("read-bounded-fixture", output.clone()),
+            ChatMessage::user("Continue the bounded task."),
+        ];
+        let original = serde_json::to_value(&history).unwrap();
+        rig.send(&history).await.unwrap();
+        assert_eq!(serde_json::to_value(&history).unwrap(), original);
+        let requests = rig.capture.requests.lock();
+        let business: Vec<_> = requests
+            .iter()
+            .filter(|request| request.model == "business-model")
+            .collect();
+        assert_eq!(business.len(), 1);
+        let wire = business[0];
+        let blocks: Vec<_> = wire
+            .messages
+            .iter()
+            .filter(|message| message.content.starts_with("〔会话临时指令｜"))
+            .collect();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].content.matches(constraint).count(), 1);
+        assert_eq!(
+            blocks[0].content.contains("pending_extraction"),
+            matches!(reply, Reply::Invalid)
+        );
+        let tool = wire
+            .messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("read-bounded-fixture"))
+            .unwrap();
+        assert!(tool.content.len() < output.len());
+        assert!(tool.content.contains("receipt-isolated-7"));
+        crate::runtime::context::validate_batches(&wire.messages).unwrap();
+        assert!(rig
+            .core
+            .store
+            .list_events(&rig.session.id)
+            .unwrap()
+            .iter()
+            .any(|event| event["payload"]["type"] == "context.trim"
+                && event["payload"]["payload"]["result"] == "trimmed"));
+    }
+}
+
+#[tokio::test]
+async fn oversized_protected_input_blocks_before_any_business_request_and_remains_complete() {
+    let rig = Rig::new_with_model_window(true, Reply::Valid, AssignmentMode::Auto, None, 512);
+    let constraint = "Never publish without explicit user approval. ".repeat(64);
+    rig.input(&constraint);
+    for _ in 0..2 {
+        let error = rig
+            .send(&[ChatMessage::user("Continue.")])
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("受保护"));
+    }
+    assert!(
+        rig.capture.requests.lock().is_empty(),
+        "保护集合超窗不能发送删减约束的请求"
+    );
+    let state = service::snapshot(&rig.core.store, &rig.session.id)
+        .unwrap()
+        .0;
+    assert_eq!(state.inputs.len(), 1);
+    assert!(state
+        .inputs
+        .values()
+        .all(|input| input.text == constraint && !input.processed && input.attempt.is_none()));
+    assert!(rig.core.store.usage_recent(&rig.session.id, 0).is_empty());
+}
+
+#[tokio::test]
+async fn command_directory_and_cli_tui_chat_share_the_same_control_revision_without_model_work() {
+    let rig = Rig::new(true, Reply::Valid, AssignmentMode::Fixed);
+    let cli = rig
+        .core
+        .local_instruction_context(&rig.session.id, CommandEntry::Cli)
+        .unwrap();
+    let text = "Never publish without explicit approval.";
+    authority::with_sync_authority(&rig.core.store, &cli, text, || {
+        rig.core.store.add_message(
+            &rig.session.id,
+            MessageRole::User,
+            None,
+            vec![Statement::new(SpeechTag::要求, text)],
+        )
+    })
+    .unwrap()
+    .unwrap();
+    rig.send(&[ChatMessage::user("Continue.")]).await.unwrap();
+    let state = service::snapshot(&rig.core.store, &rig.session.id)
+        .unwrap()
+        .0;
+    let entry = state.entries.keys().next().unwrap();
+    let tui = rig
+        .core
+        .local_instruction_context(&rig.session.id, CommandEntry::Tui)
+        .unwrap();
+    let mut chat = rig.context();
+    chat.entry = CommandEntry::Chat;
+    chat.actor.roles = vec!["admin".into()];
+    chat.flow = Some("isolated-loopback:original-flow".into());
+    let calls = rig.capture.requests.lock().len();
+    for context in [&cli, &tui, &chat] {
+        let directory = rig.core.instruction_memory_directory(context).unwrap();
+        let mut names: Vec<_> = directory
+            .entries
+            .iter()
+            .map(|entry| entry.descriptor.name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "instructions.control",
+                "instructions.history",
+                "instructions.list"
+            ]
+        );
+    }
+    let input = format!(
+        "control {}",
+        json!({"expectedRevision":state.revision,"command":{"action":"pin","id":entry}})
+    );
+    let pinned: serde_json::Value =
+        serde_json::from_str(&rig.core.instruction_command(&cli, &input).await.unwrap()).unwrap();
+    assert_eq!(pinned["ok"], true);
+    assert_eq!(pinned["data"]["entries"][0]["pinned"], true);
+    let expected = pinned["data"].clone();
+    for context in [&cli, &tui, &chat] {
+        let read = if context.entry == CommandEntry::Chat {
+            rig.core
+                .instruction_command_guarded(context, "history", &|| Ok(()))
+                .await
+                .unwrap()
+        } else {
+            rig.core
+                .instruction_command(context, "history")
+                .await
+                .unwrap()
+        };
+        let read: serde_json::Value = serde_json::from_str(&read).unwrap();
+        assert_eq!(read["data"], expected);
+        let mut member = context.clone();
+        member.actor.roles = vec!["member".into()];
+        let denied = rig.core.dispatch_instruction_guarded(&member, "instructions.control",
+            json!({"expectedRevision":expected["revision"],"command":{"action":"revoke","id":entry}}), &|| Ok(())).await;
+        assert!(!denied.ok);
+        assert_eq!(
+            denied.error.unwrap().category,
+            crate::command::CommandErrorCategory::Forbidden
+        );
+    }
+    let unchanged = service::snapshot(&rig.core.store, &rig.session.id)
+        .unwrap()
+        .0;
+    assert_eq!(json!(unchanged.revision), expected["revision"]);
+    assert!(unchanged.entries[entry].pinned);
+    assert_eq!(rig.capture.requests.lock().len(), calls);
 }
 
 #[cfg(unix)]

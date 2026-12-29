@@ -852,9 +852,24 @@ pub(crate) async fn read_inbound_response(
 }
 
 #[cfg(test)]
+#[path = "instruction_command_tests.rs"]
+mod instruction_command_tests;
+
+#[cfg(test)]
 mod inbound_download_tests {
     use super::*;
     fn rig() -> (
+        std::sync::Arc<exm_core::Core>,
+        Channel,
+        InboundMediaDestination,
+        crate::platform::TestDirs,
+    ) {
+        rig_with_instruction_memory(false)
+    }
+
+    pub(super) fn rig_with_instruction_memory(
+        instruction_memory: bool,
+    ) -> (
         std::sync::Arc<exm_core::Core>,
         Channel,
         InboundMediaDestination,
@@ -866,6 +881,7 @@ mod inbound_download_tests {
         let mut cfg = exm_core::config::ExmConfig::load(&root);
         cfg.use_mock = true;
         cfg.memory_enabled = false;
+        cfg.experiments.instruction_memory = instruction_memory;
         cfg.mcp_servers.clear();
         cfg.data_dir = root.join("data");
         cfg.agents_dir = root.join("agents");

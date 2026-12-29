@@ -1,4 +1,4 @@
-//! 未运行的peer前置维护接线/会计夹具；内存provider不是模型质量或产物验收。
+//! 隔离的peer前置维护接线/会计夹具。执行记录见spec，内存provider不证明模型质量或产物验收。
 use super::*;
 use crate::{
     command::{CommandActor, CommandActorKind, CommandEntry},

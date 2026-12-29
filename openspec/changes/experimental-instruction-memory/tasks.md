@@ -60,3 +60,17 @@
 | 4.4、4.5 | recovery_tests 全组、reenable_requires_head_and_explicit_pending_input_selection、child_inherits_subset_not_private_pending_input_and_deleted_parent_stops_injection。包含冷进程、undo/fork、删除、关闭重开、缺来源、迟到发布与未知用量屏障。 |
 
 脚本 provider 的请求级 5 项也均通过，已确认关闭零维护、固定 Summary 路由、损坏/未知提取保留原文、工具历史与 steering 后单份保护和重开投影开关。当前这些证据还没有覆盖所有组派发/收束、同步/后台派生、保护集合超窗、真实传统压缩和全部维护时限边界，因此 2.2、2.5、3.1–3.4、4.2、5.1 继续保持待验收。5.2 等待剩余入口及完整门禁。该轮 CI 整体因其他两项夹具失败，不能据此宣称全部 spec 完成。所有调用为隔离脚本或 mock，没有调用真实模型、开启生产实验或部署。
+
+## 2026-12-29 维护限额增补
+
+CI 运行 52554264415、提交 d1c2c333 的三项新增请求测试均通过。maintenance_timeout_keeps_raw_constraint_and_does_not_repeat_the_attempt 覆盖 500ms 超时、完整原文保留及再次业务请求不重提取。maintenance_input_limit_preserves_the_entire_pending_requirement_without_model_work 覆盖 256 字符封套上限、零维护调用与完整 pending。maintenance_call_and_output_limits_keep_later_input_pending_in_the_original_budget 覆盖一次共享维护调用和 64 token 输出请求上限，后续业务调用不重置预算。空数组、损坏 JSON 与未知用量继续保留原输入并禁止自动重试。
+
+否定词、数量和验收逐字回读、条数与文本提取失败、真实工具历史裁剪、保护集合超窗及跨入口同版本查询的新专项继续补充，因此 2.2、2.5、3.4 与 4.2 尚不据此勾选。该轮普通 Rust 2815/2815、特权浏览器 3/3、Windows、WebUI、工作台与 OpenAPI 门禁通过。实际执行容器和 E2E 构建权限仍失败，整体 CI 未通过。
+
+## 2026-12-29 请求保护与真实聊天闸门增补
+
+新增五项 request_tests 专项，分别覆盖提取条数及单条/总文本上限、Summary 请求中的否定词/数量/验收原文、真实工具历史裁剪、保护集合超窗时零业务请求，以及 CLI/TUI/guarded Chat 同版本控制。超限用例保留旧有效集合与完整 pending，不因后续业务请求重领维护预算。
+
+Gateway 的 instruction_command_tests 另经生产 admit_inbound 入口验证私聊和群聊。测试持久登记本通道管理员并冻结原输入，对比 CLI/TUI 与聊天同一会话、项目、revision 和 taskRef，随后覆盖成员写入、旧 CAS、登记中撤销管理员和原流换绑。失权场景保留旧通道快照，要求实时登记检查拒绝旧授权，且不创建模型轮次或改写替代会话。该测试在 Windows 编译但显式忽略执行，耐久行为仍需 Unix。
+
+以上新增专项尚未取得新 HEAD Linux 执行结果，2.2、2.5、3.4、4.2 保持未完成。既有 CI 通过记录不扩展为本批通过，也不覆盖尚缺的组规划/派发/收束、同步/后台派生或完整传统压缩端到端链。
