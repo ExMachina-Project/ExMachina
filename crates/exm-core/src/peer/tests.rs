@@ -1606,3 +1606,6 @@ fn mismatched_session_document_key_blocks_freeze_before_any_update() {
 
 #[path = "state_recovery_tests.rs"]
 mod state_recovery_tests;
+
+#[path = "completion_evidence_tests.rs"]
+mod completion_evidence_tests;
