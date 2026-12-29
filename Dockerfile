@@ -22,8 +22,9 @@ WORKDIR /build
 # 国内网络环境：rustup/cargo 走 rsproxy 镜像（static.rust-lang.org 在部分路由器 DNS 下超时）
 ENV RUSTUP_DIST_SERVER=https://rsproxy.cn
 ENV RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
-# apt 源同样换国内（deb.debian.org 为 Fastly CDN，该网络下不可达）
-RUN sed -i 's|deb.debian.org|mirrors.ustc.edu.cn|g' /etc/apt/sources.list.d/debian.sources
+# 默认沿用 Debian 官方源，受限网络可用构建参数显式指定镜像。
+ARG DEBIAN_MIRROR=deb.debian.org
+RUN sed -i "s|deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources
 # libxdo-dev：enigo 键鼠控制链接 libxdo（dbus 已 vendored，无需系统包）
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libxdo-dev git ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
@@ -51,8 +52,9 @@ WORKDIR /app
 # 命令面口径：终端白名单 AllowRule 允许的非开发工具链命令，镜像必须提供——否则审批流走完才失败，
 # 浪费轮次与信任（审计实证：7 张审批单 failed 全为工具缺失）。开发工具链（node/cargo/go/gcc…）
 # 属宿主机编码场景，不进镜像。
-# apt 源换国内（deb.debian.org 为 Fastly CDN，该网络下不可达）
-RUN sed -i 's|deb.debian.org|mirrors.ustc.edu.cn|g' /etc/apt/sources.list.d/debian.sources \
+# 默认沿用 Debian 官方源，工作台阶段继承这里的显式镜像配置。
+ARG DEBIAN_MIRROR=deb.debian.org
+RUN sed -i "s|deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources \
     && apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git libxdo3 libx11-6 libxcb1 libxext6 libxinerama1 libxtst6 libxkbcommon0 \
       python3 jq sqlite3 xxd \
