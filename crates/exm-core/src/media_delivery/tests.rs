@@ -326,6 +326,9 @@ impl Drop for Rig {
 #[path = "source_binding_tests.rs"]
 mod source_binding_tests;
 
+#[path = "loopback_tests.rs"]
+mod loopback_tests;
+
 #[path = "format_confirmation_tests.rs"]
 mod format_confirmation_tests;
 

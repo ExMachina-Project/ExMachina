@@ -102,3 +102,11 @@
 默认待确认、精确批准仅一次发送，以及 task_waiver_does_not_confirm_another_proposal_or_the_following_task 均实际通过。本任务免确认仅绑定当前提案，不扩散到同任务其他提案或后续任务。产物变化、失权、停止、重绑和迟到回执继续保持拒绝或待核验。此处使用内存连接器和独立测试资源 owner，没有真实平台上传或费用。
 
 8.2 仍待 CLI/TUI/聊天各入口的原生预览专项证明，当前格式回读与 Gateway 实际字节响应只覆盖其中一部分。8.4 的生产连接器与独立材料外发/费用 owner 尚未装配。8.5 的内存故障矩阵已通过，真实 loopback 连接器证据继续补充。该轮普通 Rust 为 2809/2809 通过、16 项跳过，特权浏览器 3/3 通过，但四项真实执行容器验收失败，整轮 CI 未通过，不能据此接纳 7.4 或综合门禁。
+
+## 2026-12-29 跨入口预览与 HTTP 连接器增补
+
+management_tests 新增 CLI/TUI/guarded Chat 对同一 outbox 登记的 PNG、静音 WAV、结构 MP4、头尾 PDF 和 JSON 预览，逐项比较原字节、摘要、来源及校验能力，observed/played/published 均应为 false，且不产生 delivery 或模型用量。
+
+loopback_tests 新增本机 HTTP 连接器专项，仅监听 127.0.0.1 并使用合成字节。夹具覆盖精确成功、远端保存后超时、响应断连、错误指纹和 HTTP 503。未确认应零 POST，批准后单次 POST，未知结果禁止重发并通过只读 GET 核验原 delivery/request/指纹/媒体摘要。核验不能重开准入或重复结算。客户端禁代理、重定向和自动重试，正文有界。
+
+这两项均等待新 HEAD Linux 实跑，8.2、8.5 继续保持未完成。guarded Chat 领域预览也不替代真实平台上传或生产账号证明，8.4 的连接器与独立外发/费用 owner 缺口保留。

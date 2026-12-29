@@ -118,6 +118,122 @@ impl Drop for Rig {
 }
 
 #[tokio::test]
+async fn cli_tui_and_guarded_chat_preview_the_same_registered_formats_without_playing_or_publishing(
+) {
+    let rig = Rig::new();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(2, 2))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let mut wave = b"RIFF".to_vec();
+    wave.extend(1636u32.to_le_bytes());
+    wave.extend(b"WAVEfmt ");
+    wave.extend(16u32.to_le_bytes());
+    wave.extend(1u16.to_le_bytes());
+    wave.extend(1u16.to_le_bytes());
+    wave.extend(8000u32.to_le_bytes());
+    wave.extend(16000u32.to_le_bytes());
+    wave.extend(2u16.to_le_bytes());
+    wave.extend(16u16.to_le_bytes());
+    wave.extend(b"data");
+    wave.extend(1600u32.to_le_bytes());
+    wave.extend([0; 1600]);
+    let mut mp4 = Vec::new();
+    for (kind, body) in [
+        (b"ftyp", b"isom0000".as_slice()),
+        (b"moov", b"x".as_slice()),
+        (b"mdat", b"x".as_slice()),
+    ] {
+        mp4.extend(((body.len() + 8) as u32).to_be_bytes());
+        mp4.extend(kind);
+        mp4.extend(body);
+    }
+    let samples = [
+        (
+            "image.png",
+            png.into_inner(),
+            "image",
+            "bounded_image_decode_checked_not_content_reviewed",
+        ),
+        (
+            "silence.wav",
+            wave,
+            "audio",
+            "audio_frames_duration_checked_not_played",
+        ),
+        (
+            "structure.mp4",
+            mp4,
+            "video",
+            "container_structure_checked_not_decoded_or_watched",
+        ),
+        (
+            "document.pdf",
+            b"%PDF-1.7 header-footer fixture %%EOF".to_vec(),
+            "document",
+            "header_footer_checked_renderer_unavailable",
+        ),
+        (
+            "data.json",
+            br#"{"fixture":true}"#.to_vec(),
+            "document",
+            "utf8_structure_checked_not_content_reviewed",
+        ),
+    ];
+    let cli = rig
+        .core
+        .local_media_context(&rig.session.id, CommandEntry::Cli)
+        .unwrap();
+    let tui = rig
+        .core
+        .local_media_context(&rig.session.id, CommandEntry::Tui)
+        .unwrap();
+    for (name, bytes, kind, validation) in samples {
+        let path = format!(".exmachina/outbox/{name}");
+        std::fs::write(rig.root.join("project").join(&path), &bytes).unwrap();
+        {
+            let _round = crate::round_trace::RoundGuard::begin(&rig.session.id);
+            rig.core
+                .store
+                .outbox_push(&rig.session.id, kind, &path, "isolated format fixture")
+                .unwrap();
+        }
+        let (artifact, actual) = rig.core.media_preview(&cli, &path).unwrap();
+        assert_eq!(actual, bytes);
+        assert_eq!(artifact.source_session, rig.session.id);
+        assert!(artifact.task_id.is_some());
+        assert_eq!(artifact.sha256, digest(&bytes));
+        assert_eq!(artifact.validation, validation);
+        for context in [&cli, &tui, &rig.context] {
+            let input = format!("preview {path}");
+            let response = if context.entry == CommandEntry::Chat {
+                rig.core
+                    .media_command_guarded_entered(
+                        context,
+                        &input,
+                        tokio::time::Instant::now(),
+                        &|| Ok(()),
+                    )
+                    .await
+                    .unwrap()
+            } else {
+                rig.core.media_command(context, &input).await.unwrap()
+            };
+            let response: Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(
+                response["artifact"],
+                serde_json::to_value(&artifact).unwrap()
+            );
+            for fact in ["observed", "played", "published"] {
+                assert_eq!(response[fact], false);
+            }
+        }
+    }
+    assert!(rig.records()["records"].as_object().unwrap().is_empty());
+    assert!(rig.core.store.usage_recent(&rig.session.id, 0).is_empty());
+}
+
+#[tokio::test]
 async fn 通道角色不能替代当前权限回调_无guard读取与裁决均拒绝() {
     let rig = Rig::new();
     let pending = rig.proposal();
