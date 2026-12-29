@@ -300,6 +300,7 @@ impl Rig {
 }
 
 mod candidate_tests;
+mod tool_gates;
 
 #[tokio::test]
 async fn explicit_context_keeps_every_uncovered_message_until_business_threshold() {

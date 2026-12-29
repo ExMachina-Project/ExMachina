@@ -5,6 +5,8 @@ use crate::orchestrator::request_context::{
 use crate::provider::{ChatMessage, ToolCall, ToolSpec};
 use crate::runtime::context::request_chars;
 
+mod evidence_tests;
+
 #[derive(Clone, Copy)]
 enum Action {
     Fail,

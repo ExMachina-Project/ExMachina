@@ -32,12 +32,31 @@ pub(super) fn hash_valid(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProjectionAction {
     Keep,
     Exclude,
     Summarize { summary: String },
+}
+
+impl<'de> Deserialize<'de> for ProjectionAction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Empty struct variants enforce unknown-field rejection for keep/exclude.
+        // Serde's internally tagged unit variants otherwise ignore extra fields.
+        #[derive(Deserialize)]
+        #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+        enum StrictAction {
+            Keep {},
+            Exclude {},
+            Summarize { summary: String },
+        }
+        Ok(match StrictAction::deserialize(deserializer)? {
+            StrictAction::Keep {} => Self::Keep,
+            StrictAction::Exclude {} => Self::Exclude,
+            StrictAction::Summarize { summary } => Self::Summarize { summary },
+        })
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -53,6 +72,24 @@ pub struct Proposal {
     pub source_version: String,
     pub reason: String,
     pub action: ProjectionAction,
+}
+
+impl Proposal {
+    pub(super) fn validate_shape(&self) -> Result<()> {
+        reference(&self.fragment_id)?;
+        ensure!(hash_valid(&self.source_version), "片段来源版本无效");
+        ensure!(
+            !self.reason.trim().is_empty() && self.reason.len() <= 1024,
+            "治理理由为空或超限"
+        );
+        if let ProjectionAction::Summarize { summary } = &self.action {
+            ensure!(
+                !summary.trim().is_empty() && summary.len() <= 8192,
+                "空摘要或超限"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,7 +229,9 @@ pub(crate) fn wire_chars(messages: &[Wire]) -> usize {
         })
         .fold(0usize, usize::saturating_add)
 }
-fn evidence(text: &str) -> bool {
+/// Shared by fragment selection and final request trimming. A marker only
+/// requires preservation and never proves completion or grants authority.
+pub(crate) fn has_evidence_marker(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     [
         "验收",
@@ -200,6 +239,9 @@ fn evidence(text: &str) -> bool {
         "回执",
         "未完成",
         "未确认",
+        "未验证",
+        "未收束",
+        "待处理",
         "审批",
         "失败",
         "冲突",
@@ -214,10 +256,13 @@ fn evidence(text: &str) -> bool {
         "artifact",
         "taskid",
         "task_id",
+        "task id",
         "jobid",
         "job_id",
+        "job id",
         "callid",
         "call_id",
+        "call id",
         "exitcode",
         "exit_code",
         "exit code",
@@ -226,6 +271,8 @@ fn evidence(text: &str) -> bool {
         "failed",
         "unknown",
         "unconfirmed",
+        "blocker",
+        "test_result",
     ]
     .iter()
     .any(|word| text.contains(word))
@@ -301,7 +348,7 @@ impl Fragment {
         let Some(first) = self.messages.first() else {
             return Ok(None);
         };
-        if !first.images.is_empty() || evidence(&first.content) {
+        if !first.images.is_empty() || has_evidence_marker(&first.content) {
             return Ok(None);
         }
         let mut observations = Vec::new();
@@ -321,7 +368,7 @@ impl Fragment {
             let Some(body) = tool_body(result, &call.name, &call.id) else {
                 return Ok(None);
             };
-            if !result.images.is_empty() || evidence(body) {
+            if !result.images.is_empty() || has_evidence_marker(body) {
                 return Ok(None);
             }
             observations.push((&call.name, &call.arguments, body));
@@ -412,7 +459,7 @@ impl Catalog {
             }
             if !row.tool_calls.is_empty()
                 || !row.attachments.is_empty()
-                || messages.iter().any(|m| evidence(&m.content))
+                || messages.iter().any(|m| has_evidence_marker(&m.content))
             {
                 protection.push("evidence_or_resource".into());
             }
@@ -527,7 +574,7 @@ impl Catalog {
             let body = messages[index..end].to_vec();
             if body
                 .iter()
-                .any(|message| !message.images.is_empty() || evidence(&message.content))
+                .any(|message| !message.images.is_empty() || has_evidence_marker(&message.content))
             {
                 protection.push("evidence_or_resource".into());
             }
@@ -779,6 +826,7 @@ impl Catalog {
         );
         let mut seen = BTreeSet::new();
         for proposal in proposals {
+            proposal.validate_shape()?;
             let fragment = self
                 .fragments
                 .iter()
@@ -788,10 +836,6 @@ impl Catalog {
                 seen.insert(&proposal.fragment_id)
                     && fragment.info.source_version == proposal.source_version,
                 "重复或陈旧片段建议"
-            );
-            ensure!(
-                !proposal.reason.trim().is_empty() && proposal.reason.len() <= 1024,
-                "治理理由为空或超限"
             );
             if !matches!(proposal.action, ProjectionAction::Keep) {
                 ensure!(
@@ -815,9 +859,7 @@ impl Catalog {
             }
             if let ProjectionAction::Summarize { summary } = &proposal.action {
                 ensure!(
-                    !summary.trim().is_empty()
-                        && summary.len() <= 8192
-                        && summary.chars().count().saturating_add(256) < fragment.info.chars,
+                    summary.chars().count().saturating_add(256) < fragment.info.chars,
                     "空摘要、超限或没有净节省"
                 );
             }

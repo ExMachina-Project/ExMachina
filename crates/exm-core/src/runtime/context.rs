@@ -88,43 +88,10 @@ pub(crate) fn validate_next_calls(
 }
 
 fn protected_line(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    [
-        "验收",
-        "未完成",
-        "未验证",
-        "未收束",
-        "未确认",
-        "待处理",
-        "审批",
-        "回执",
-        "证据",
-        "产物",
-        "失败",
-        "冲突",
-        "禁止",
-        "不得",
-        "必须",
-        "约束",
-        "acceptance",
-        "blocker",
-        "pending",
-        "approval",
-        "unknown",
-        "failed",
-        "error",
-        "test_result",
-        "artifact",
-        "evidence",
-        "receipt",
-        "taskid",
-        "task_id",
-        "task id",
-        "jobid",
-        "job_id",
-    ]
-    .iter()
-    .any(|key| lower.contains(key))
+    crate::context_pruning::has_evidence_marker(line)
+        || ["禁止", "不得", "必须", "约束"]
+            .iter()
+            .any(|key| line.contains(key))
 }
 
 const TRIM_MARK: &str = "…[历史内容已裁剪]…";
@@ -285,6 +252,8 @@ pub(crate) fn bound_round_context(
 mod tests {
     use super::*;
     use crate::provider::ToolCall;
+
+    mod evidence;
 
     fn tool_message(call_id: &str, content: String) -> ChatMessage {
         let mut message = ChatMessage::tool_result(call_id, content);

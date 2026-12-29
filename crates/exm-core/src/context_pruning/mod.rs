@@ -7,7 +7,8 @@ pub(crate) mod request;
 mod service;
 mod store;
 pub(crate) use model::{
-    digest, history_source_version, legacy_summary, reference, wire_chars, Catalog,
+    digest, has_evidence_marker, history_source_version, legacy_summary, reference, wire_chars,
+    Catalog,
 };
 pub use model::{
     Batch, Decision, FragmentInfo, FragmentState, ProjectionAction, ProjectionState, Proposal,

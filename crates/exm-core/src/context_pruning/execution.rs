@@ -6,6 +6,9 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::{future::Future, sync::Arc};
 
+mod arguments;
+use arguments::ToolArgs;
+
 #[derive(Clone)]
 struct View {
     agent: String,
@@ -87,6 +90,7 @@ pub(crate) fn tool(
     name: &str,
     args: &Value,
 ) -> Result<Value> {
+    let args = ToolArgs::parse(name, args)?;
     let view = EXECUTION_VIEW
         .try_with(|view| view.lock().clone())
         .ok()
@@ -105,49 +109,37 @@ pub(crate) fn tool(
         Ok(())
     };
     current()?;
-    let object = args.as_object().context("片段工具参数必须为对象")?;
     let service = ProjectionStore::open(store)?;
     let state = service.read(&catalog.session)?;
-    if name == "context_view" {
-        ensure!(
-            object
-                .keys()
-                .all(|key| matches!(key.as_str(), "fragmentId")),
-            "不能指定session/path/其他来源"
-        );
-        if let Some(id) = object.get("fragmentId") {
-            let id = id.as_str().context("fragmentId类型错误")?;
-            let fragment = catalog
-                .fragments
-                .iter()
-                .find(|fragment| fragment.info.fragment_id == id)
-                .context("片段不在本执行可见目录")?;
+    let (expected, proposals) = match args {
+        ToolArgs::View(id) => {
+            let value = if let Some(id) = id {
+                let fragment = catalog
+                    .fragments
+                    .iter()
+                    .find(|fragment| fragment.info.fragment_id == id)
+                    .context("片段不在本执行可见目录")?;
+                ensure!(
+                    fragment.info.chars <= 32_768,
+                    "展开片段超过工具返回上限；使用已持有上下文，不截短原文"
+                );
+                json!({"revision":state.revision,"source":fragment.info,"messages":fragment.messages,"state":state.fragment(id)})
+            } else {
+                json!({"revision":state.revision,"fragmentCount":catalog.fragments.len(),"fragments":catalog.fragments.iter().rev().take(128).map(|fragment|
+            json!({"source":fragment.info,"state":state.fragment(&fragment.info.fragment_id)})).collect::<Vec<_>>(),"listBound":128})
+            };
+            current()?;
             ensure!(
-                fragment.info.chars <= 32_768,
-                "展开片段超过工具返回上限；使用已持有上下文，不截短原文"
+                service.read(&catalog.session)?.revision == state.revision,
+                super::PruneConflict
             );
-            return Ok(
-                json!({"revision":state.revision,"source":fragment.info,"messages":fragment.messages,"state":state.fragment(id)}),
-            );
+            return Ok(value);
         }
-        return Ok(
-            json!({"revision":state.revision,"fragmentCount":catalog.fragments.len(),"fragments":catalog.fragments.iter().rev().take(128).map(|fragment|
-            json!({"source":fragment.info,"state":state.fragment(&fragment.info.fragment_id)})).collect::<Vec<_>>(),"listBound":128}),
-        );
-    }
-    ensure!(
-        name == "context_prune"
-            && object
-                .keys()
-                .all(|key| matches!(key.as_str(), "expectedRevision" | "proposals")),
-        "不是受限片段提议，或含其他session/path"
-    );
-    let expected = object
-        .get("expectedRevision")
-        .and_then(Value::as_u64)
-        .context("缺少expectedRevision")?;
-    let proposals: Vec<Proposal> =
-        serde_json::from_value(object.get("proposals").context("缺少proposals")?.clone())?;
+        ToolArgs::Prune {
+            revision,
+            proposals,
+        } => (revision, proposals),
+    };
     let validate = || -> Result<()> {
         current()?;
         let version = super::digest(&super::ProtectionSnapshot::read(store, &catalog.session))?;
