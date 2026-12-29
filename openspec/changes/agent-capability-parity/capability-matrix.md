@@ -177,3 +177,9 @@
 - **9.1–9.3，跨入口。** `agent-capability-parity` 负责契约与实际回执对账。依赖恢复后在隔离工作区运行 `cargo check --workspace --all-targets --locked`、`npm run test:rust`（nextest 0.9.96，串行、零重试）、`npm run test:rust-doc`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 和 `npm run e2e`。按 `.github/workflows/ci.yml` 用 `EXM_OPENAPI_CONTRACT_EXCHANGES` 保存真实响应，执行 `cargo run -p exm-cli --bin exm --locked -- openapi --out "$RUNNER_TEMP/openapi.json"` 和 `python scripts/check-openapi.py "$RUNNER_TEMP/openapi.json" --exchanges "$RUNNER_TEMP/openapi-exchanges.json"`。还须逐条核对[命令安全矩阵](command-security-matrix.md)的权限、事件、最终效果和审计。以上 Rust、OpenAPI 及全入口回归本批未执行。
 - **9.4，真实任务。** `agent-capability-parity` 负责对照结果，工作台负责隔离运行。9.4 引用的工作台 8.4 在当前[任务清单](../agent-practical-workbench/tasks.md)中无同号项，须确认映射。8.1 和 8.5 尚缺实际验收。MiniMax 三类任务须另获授权和费用、请求、token、工具步数预算，每批最多 90 分钟；目前未执行。
 - **9.5，证据复核。** `agent-capability-parity` 负责矩阵。按原表核对 18 个名称与唯一归属、逐项检查来源和失败记录。新增“已覆盖”结论必须能定位到相同作用域的确定性断言、实际文件、事件或回执；只有源码、缺依赖、失败或退出码丢失时不得升级。最后运行 `openspec validate agent-capability-parity --strict` 并保留独立输出。严格校验只验证规格结构。
+
+## 2026-12-29 执行后端验收更新
+
+本节补充上述历史快照，外部项目版本与来源保持原记录。执行后端当前为部分覆盖，任务 7.1、7.2、7.3 已有实跑依据。PR #61 的 Linux CI 运行 52520625311、提交 `4da0bec6` 中，监督/能力/选择 52/52、耐久账本 4/4、宿主登记 25/25、管理权限 11/11、真实 loopback HTTP 16/16 全部逐项通过。对应源码至 `3bad9d46` 没有变化，具体契约见[执行后端文档](../../../docs/execution-backends.md)。
+
+容器静态及领域夹具另通过 36/36，四项真实容器用例尚待专用 CI 实跑，7.4 保持未完成。新步骤固定既有工作台采用的 Debian 基座摘要，只访问一次性 CI Docker daemon、临时工作区和空客户端配置，不登记生产后端。生产独立核验 owner、真实产品后端和 Windows 可中断 PTY 能力仍保留原边界。该轮 CI 整体失败，后续文档测试、OpenAPI、E2E 继续独立验收。
