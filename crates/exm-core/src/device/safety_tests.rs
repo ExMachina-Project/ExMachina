@@ -108,6 +108,44 @@ async fn audio_requires_complete_media_and_exact_subject_before_adapter_use() {
 }
 
 #[tokio::test]
+async fn oversized_or_long_audio_is_rejected_before_adapter_admission() {
+    let (service, adapter, ctx) = rig(DeviceCapability::AudioOutput);
+    let mut audio = wav();
+    audio.truncate(44);
+    audio[4..8].copy_from_slice(&32036u32.to_le_bytes());
+    audio[40..44].copy_from_slice(&32000u32.to_le_bytes());
+    audio.resize(32044, 0);
+    assert_eq!(audio_duration_ms(&audio).unwrap(), 2000);
+    {
+        let mut config = service.config.write();
+        config.max_audio_duration_secs = 1;
+        config.max_audio_bytes = audio.len() as u64;
+    }
+    let long = service
+        .audio_play(&ctx, "fixture-device", &audio)
+        .await
+        .unwrap_err();
+    assert_eq!(long.category, DeviceErrorCategory::LimitExceeded);
+    assert!(long.message.contains("时长"));
+    {
+        let mut config = service.config.write();
+        config.max_audio_duration_secs = 2;
+        config.max_audio_bytes = audio.len() as u64 - 1;
+    }
+    let large = service
+        .audio_play(&ctx, "fixture-device", &audio)
+        .await
+        .unwrap_err();
+    assert_eq!(large.category, DeviceErrorCategory::LimitExceeded);
+    assert!(large.message.contains("大小"));
+    assert!(adapter.played().is_empty());
+    assert!(adapter.action_calls().is_empty());
+    assert!(service.active_requests().is_empty());
+    assert!(service.audits().is_empty());
+    assert!(!service.is_closed());
+}
+
+#[tokio::test]
 async fn camera_confirmation_is_one_use_and_media_must_fully_decode() {
     let (service, adapter, ctx) = rig(DeviceCapability::ImageCapture);
     assert_eq!(
