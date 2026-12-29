@@ -6,6 +6,45 @@ use crate::{
 };
 use serde_json::{json, Value};
 
+/// Inspect using host-native components, then encode the service's relative path.
+/// Windows separators must not turn a valid original inbox into another root.
+fn inbound_relative_path(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    session_id: &str,
+) -> Result<String, MediaError> {
+    use std::path::Component;
+    let components = path
+        .strip_prefix(root)
+        .ok()
+        .and_then(|relative| {
+            relative
+                .components()
+                .map(|part| match part {
+                    Component::Normal(value) => value.to_str(),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| {
+            MediaError::new(
+                "invalid_media",
+                "入站材料不在原会话冻结项目的受控inbox；未读取、复制或改绑",
+            )
+        })?;
+    if components.len() != 5
+        || components[0] != ".exmachina"
+        || components[1] != "inbox"
+        || components[3] != session_id
+    {
+        return Err(MediaError::new(
+            "invalid_media",
+            "入站材料没有匹配原会话的冻结子目录；不从其他会话或旧无来源缓存补材料",
+        ));
+    }
+    Ok(components.join("/"))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(
     from = "MediaManagementWire",
@@ -341,25 +380,8 @@ impl crate::Core {
             ));
         }
         let root = self.inbound_media_root(&session)?;
-        let relative = path
-            .strip_prefix(&root)
-            .ok()
-            .and_then(|path| path.to_str())
-            .filter(|path| path.starts_with(".exmachina/inbox/"))
-            .ok_or_else(|| {
-                MediaError::new(
-                    "invalid_media",
-                    "入站材料不在原会话冻结项目的受控inbox；未读取、复制或改绑",
-                )
-            })?;
-        let components: Vec<_> = relative.split('/').collect();
-        if components.len() != 5 || components[3] != session_id {
-            return Err(MediaError::new(
-                "invalid_media",
-                "入站材料没有匹配原会话的冻结子目录；不从其他会话或旧无来源缓存补材料",
-            ));
-        }
-        let result = super::inspect_with_source(&session, None, relative, declared, true)?;
+        let relative = inbound_relative_path(&root, path, session_id)?;
+        let result = super::inspect_with_source(&session, None, &relative, declared, true)?;
         if !self.media_delivery.source_current(&session) {
             return Err(MediaError::new(
                 "not_found",
@@ -728,6 +750,47 @@ impl crate::Core {
 #[cfg(test)]
 mod protocol_tests {
     use super::*;
+
+    #[test]
+    fn native_inbox_components_keep_original_session_and_service_path() {
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["shot.png", "报告 1.txt"] {
+            let path = directory
+                .path()
+                .join(".exmachina")
+                .join("inbox")
+                .join("channel")
+                .join("original-session")
+                .join(name);
+            assert_eq!(
+                inbound_relative_path(directory.path(), &path, "original-session").unwrap(),
+                format!(".exmachina/inbox/channel/original-session/{name}")
+            );
+        }
+    }
+
+    #[test]
+    fn native_inbox_components_reject_other_roots_sessions_and_traversal() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        for path in [
+            root.join(".exmachina/inbox/channel/other-session/shot.png"),
+            root.join(".exmachina/inbox/channel/original-session/nested/shot.png"),
+            root.join(".exmachina/inbox/channel/original-session/../shot.png"),
+            root.join(".exmachina/inbox/channel/shot.png"),
+            root.join(".exmachina/inbox-other/channel/original-session/shot.png"),
+            root.join("other/inbox/channel/original-session/shot.png"),
+            root.with_extension("other")
+                .join(".exmachina/inbox/channel/original-session/shot.png"),
+        ] {
+            assert!(
+                inbound_relative_path(root, &path, "original-session").is_err(),
+                "unexpected inbox path accepted: {}",
+                path.display()
+            );
+        }
+    }
+
     #[test]
     fn fieldless_media_command_rejects_unknown_identity_fields() {
         let list = json!({"op":"list"});
