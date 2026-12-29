@@ -326,6 +326,9 @@ impl Drop for Rig {
 #[path = "source_binding_tests.rs"]
 mod source_binding_tests;
 
+#[path = "format_confirmation_tests.rs"]
+mod format_confirmation_tests;
+
 #[cfg(unix)]
 #[tokio::test]
 async fn 默认待确认_精确确认后只发一次并保存完整回执() {
