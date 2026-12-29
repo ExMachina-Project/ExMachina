@@ -130,7 +130,8 @@ impl LlmProvider for GroupScript {
                     ..Default::default()
                 });
             }
-            json!({"sourceAgent":agent,"taskNodeId":node,"status":"done","statements":[],
+            json!({"sourceAgent":agent,"taskNodeId":node,"status":"done",
+                "statements":[Statement::report(format!("Completed bounded local observation {node}"))],
                 "summary":format!("Completed bounded local observation {node}"),
                 "evidence":[],"artifacts":[],"risks":[],"blockers":[],"confidence":1.0})
             .to_string()
@@ -172,6 +173,47 @@ impl LlmProvider for GroupScript {
         Ok(response)
     }
 }
+#[tokio::test]
+async fn scripted_worker_reports_satisfy_the_production_contract_after_one_read() {
+    let script = GroupScript {
+        requests: Mutex::new(Vec::new()),
+    };
+    for (node, worker) in [("T1", "worker-a"), ("T2", "worker-b")] {
+        let dispatch = ChatMessage::user(format!(
+            "【要求】以下是本节点的调度指令（DispatchOrder）{}",
+            json!({"taskNodeId":node})
+        ));
+        let response = script
+            .chat(ChatRequest::new("business-model", vec![dispatch.clone()]))
+            .await
+            .unwrap();
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(
+            response.tool_calls[0].arguments["path"],
+            format!("{worker}.txt")
+        );
+        let report = script
+            .chat(ChatRequest::new(
+                "business-model",
+                vec![
+                    dispatch,
+                    ChatMessage::tool_result(
+                        &response.tool_calls[0].id,
+                        "bounded local observation",
+                    ),
+                ],
+            ))
+            .await
+            .unwrap();
+        assert!(report.tool_calls.is_empty());
+        let report = crate::parse::parse_sync_report(&report.content).unwrap();
+        assert_eq!(report.source_agent, worker);
+        assert_eq!(report.task_node_id, node);
+        assert_eq!(report.status, crate::types::SyncStatus::Done);
+    }
+    assert_eq!(script.requests.lock().len(), 4);
+}
+
 #[tokio::test]
 #[cfg_attr(not(unix), ignore = "requires Unix durable instruction storage")]
 async fn group_planning_dispatch_and_convergence_keep_current_constraints_without_parent_or_sibling_private_history(
@@ -306,6 +348,18 @@ async fn group_planning_dispatch_and_convergence_keep_current_constraints_withou
                 .any(|message| message.content.starts_with("〔会话临时指令｜"))
         })
         .collect();
+    let rejected: Vec<_> = rig
+        .core
+        .store
+        .list_events(&rig.session.id)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event["kind"] == "report.rejected")
+        .collect();
+    assert!(
+        rejected.is_empty(),
+        "脚本回流必须一次满足生产契约：{rejected:?}"
+    );
     assert_eq!(wires.len(), 6, "规划一次、每个子任务两次、收束一次");
     let mut workers = 0;
     for wire in &wires {

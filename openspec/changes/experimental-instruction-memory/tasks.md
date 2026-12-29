@@ -98,3 +98,5 @@ delegation_request_tests 新增真实 ToolGateway spawn 入口的同步/后台�
 两项新增夹具已通过 Windows workspace/all-targets Clippy 和格式检查，Unix 实跑仍未执行，3.2、5.1 保持未完成。单体/定向聊天与同步/后台派生的前一版新增夹具已通过 Windows workspace/all-targets Clippy，尚无 Unix 执行证据，3.1、3.3 也保持未完成。以上均为本地未提交改动，不引用旧 HEAD 的远端结果替代新源码验收。
 
 2026-12-30 核对 CI 运行 52589992488、提交 c9a8f694 的逐项日志，接纳 3.1 与 3.3。single_and_directed_chat_loops_keep_one_constraint_block_after_tools_and_steering 与 synchronous_and_background_spawn_keep_constraints_without_tools_or_cross_parent_control 均在 Linux 实际通过，相关请求夹具源码与该提交一致。前者捕获单体及定向聊天的首次、工具循环和 steering 请求，后者核对同步/后台子执行的约束快照、工具范围及跨父会话控制拒绝。组规划与冷恢复组合夹具因管理命令使用缺少 admin 的测试身份而失败，修复后仍须重新实跑，3.2、5.1、综合门禁 5.2 保持未完成。整轮普通 Rust 为 2827 通过、2 失败、16 跳过，E2E 为 310 通过、5 失败，没有据此接纳整轮门禁。
+
+2026-12-30 请求夹具修复待复验。CI 52600152056 的普通 Rust 用例为 2831 通过、2 失败、16 跳过，E2E 315/315、特权浏览器 3/3、固定容器 4/4 通过。两项失败分别来自组脚本报告缺少至少一条 statement，及冷重开结束任务时输入提出者与控制身份不一致。本批让报告满足既有 SyncReport 契约，保留六次组请求与四次 worker 请求的严格断言，并增加直接调用生产报告解析器的脚本回归。请求夹具统一使用生产 local_instruction_context 身份，没有修改同一提出者校验。3.2、5.1 继续等待新提交的 Linux 实际请求验收。

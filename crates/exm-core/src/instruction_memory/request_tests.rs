@@ -1,7 +1,7 @@
 //! 隔离请求夹具，只用脚本 provider。各项执行与验收范围见对应任务记录。
 use super::*;
 use crate::{
-    command::{CommandActor, CommandActorKind, CommandEntry},
+    command::CommandEntry,
     command_service::CommandTransportContext,
     config::{ExmConfig, InstructionMemoryLimits, ModelEntry},
     model_routing::{AssignmentMode, ModelAssignment, ModelPurpose, ModelRouting},
@@ -24,6 +24,8 @@ mod delegation_request_tests;
 mod group_request_tests;
 #[path = "loop_request_tests.rs"]
 mod loop_request_tests;
+#[path = "projection_request_tests.rs"]
+mod projection_request_tests;
 #[path = "recovery_loop_request_tests.rs"]
 mod recovery_loop_request_tests;
 
@@ -264,19 +266,9 @@ impl Rig {
         }
     }
     fn context(&self) -> CommandTransportContext {
-        CommandTransportContext {
-            entry: CommandEntry::Cli,
-            actor: CommandActor {
-                id: "wire-fixture-owner".into(),
-                kind: CommandActorKind::User,
-                roles: vec!["owner".into()],
-            },
-            authenticated: true,
-            session: Some(self.session.id.clone()),
-            project: self.session.workspace.clone(),
-            flow: None,
-            capabilities: Vec::new(),
-        }
+        self.core
+            .local_instruction_context(&self.session.id, CommandEntry::Cli)
+            .unwrap()
     }
     fn input(&self, text: &str) {
         // Match the production entry's default-off path without constructing
