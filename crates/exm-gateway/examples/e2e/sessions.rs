@@ -224,6 +224,7 @@ pub(super) async fn stage_session_archive(e: &Env, c: &mut Checker) -> anyhow::R
 pub(super) async fn stage_archive_by_flow(e: &Env, c: &mut Checker) -> anyhow::Result<()> {
     let base = &e.base;
     let client = &e.client;
+    let project = e.project_root()?;
 
     // ---- 来源标注与按流归档（session-management）----
     {
@@ -231,6 +232,8 @@ pub(super) async fn stage_archive_by_flow(e: &Env, c: &mut Checker) -> anyhow::R
         let all: serde_json::Value = client
             .get(format!("{base}/sessions?all=true"))
             .header("x-auth-key", "e2e-secret")
+            .header("x-exm-workspace", &project)
+            .query(&[("workspace", &project)])
             .send()
             .await?
             .json()
@@ -243,11 +246,20 @@ pub(super) async fn stage_archive_by_flow(e: &Env, c: &mut Checker) -> anyhow::R
                 .map(|s| s["origin"] == "channel:e2e-hook:user-a" && s["originLabel"].is_string())
                 .unwrap_or(false),
         );
+        let console: serde_json::Value = client
+            .get(format!("{base}/sessions?all=true"))
+            .header("x-auth-key", "e2e-secret")
+            .send()
+            .await?
+            .json()
+            .await?;
         c.check(
             "控制台会话来源为 console",
-            arr.iter().any(|s| {
-                !s["title"].as_str().unwrap_or("").starts_with("channel:")
-                    && s["origin"] == "console"
+            console.as_array().is_some_and(|rows| {
+                rows.iter().any(|s| {
+                    !s["title"].as_str().unwrap_or("").starts_with("channel:")
+                        && s["origin"] == "console"
+                })
             }),
         );
 
@@ -281,6 +293,8 @@ pub(super) async fn stage_archive_by_flow(e: &Env, c: &mut Checker) -> anyhow::R
         let all2: serde_json::Value = client
             .get(format!("{base}/sessions?all=true"))
             .header("x-auth-key", "e2e-secret")
+            .header("x-exm-workspace", &project)
+            .query(&[("workspace", &project)])
             .send()
             .await?
             .json()

@@ -395,6 +395,11 @@ async fn 原生浏览器_标签页句柄和popup发现保持会话隔离() {
         "Browser task fixture"
     );
 
+    // 页面还会异步装载表单，等待该真实 DOM 变更结束后再签发点击引用。
+    browser
+        .wait_for_selector("#form-host[aria-busy=false]", Duration::from_secs(2))
+        .await
+        .unwrap();
     let popup_link = browser
         .locate_element(Some("link"), Some("Open popup"), None, None, None)
         .await

@@ -1117,34 +1117,51 @@ async fn main() -> anyhow::Result<()> {
             "生图未配置：image_gen 不在工具清单",
             specs.iter().all(|s| s.name != "image_gen"),
         );
-        // 注入替身闭包（Mock 环境等价回接）：执行 → outbox 登记 image 产物
+        let image_session = core.create_session_for_target_in(
+            "isolated image artifact",
+            &core.registry.active_scope(),
+            Some(root.canonicalize()?.to_string_lossy().into_owned()),
+        )?;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(2, 2))
+            .write_to(&mut png, image::ImageFormat::Png)?;
+        let png = png.into_inner();
+        // 合成完整 PNG 并登记真实原会话，只验证本地产物，不执行外发。
         core.orchestrator()
             .tools
-            .set_image_gen(std::sync::Arc::new(|_p, _s| {
-                Box::pin(async {
-                    Ok(vec![
-                        0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4,
-                    ])
-                })
+            .set_image_gen(std::sync::Arc::new(move |_p, _s| {
+                let bytes = png.clone();
+                Box::pin(async move { Ok(bytes) })
             }));
         let r = core
             .orchestrator()
             .tools
             .execute(
                 "orchestrator",
-                "s-e2e-img",
+                &image_session.id,
                 &[ToolName::ImageGen],
                 ToolName::ImageGen,
                 &serde_json::json!({ "prompt": "e2e test image", "size": "1024x1024" }),
             )
             .await;
         c.check("生图替身执行成功", r.ok);
-        let outbox = core.store.outbox_drain("s-e2e-img").unwrap_or_default();
+        if !r.ok {
+            eprintln!("isolated image fixture {:?}", r.error);
+        }
+        let outbox = core.store.outbox_drain(&image_session.id)?;
         c.check(
             "生图产物登记（kind=image）",
             outbox.len() == 1
                 && outbox[0]["kind"] == "image"
                 && outbox[0]["path"].as_str().unwrap_or("").ends_with(".png"),
+        );
+        c.check(
+            "生图来源绑定原会话且未发布",
+            outbox.first().is_some_and(|row| {
+                row["sourceSession"] == image_session.id
+                    && row["media"]["sourceSession"] == image_session.id
+                    && row["deliveryState"] == "awaiting_user_confirmation"
+            }),
         );
     }
 
@@ -1182,20 +1199,28 @@ async fn main() -> anyhow::Result<()> {
         let kroki_addr = kroki_listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(kroki_listener, kroki_app).await.unwrap() });
         let orch = core.orchestrator();
+        let chart_session = core.create_session_for_target_in(
+            "isolated chart artifact",
+            &core.registry.active_scope(),
+            Some(root.canonicalize()?.to_string_lossy().into_owned()),
+        )?;
         orch.tools
             .set_chart_endpoint(&format!("http://{kroki_addr}"));
         let r = orch
             .tools
             .execute(
                 "orchestrator",
-                "s-e2e-chart",
+                &chart_session.id,
                 &[ToolName::RenderChart],
                 ToolName::RenderChart,
                 &serde_json::json!({ "mermaid": "flowchart TD\n  A[入站] --> B[回复]" }),
             )
             .await;
         c.check("图表渲染执行成功", r.ok);
-        let outbox = core.store.outbox_drain("s-e2e-chart").unwrap_or_default();
+        if !r.ok {
+            eprintln!("isolated chart fixture {:?}", r.error);
+        }
+        let outbox = core.store.outbox_drain(&chart_session.id)?;
         c.check(
             "图表产物登记（kind=file / .svg）",
             outbox.len() == 1
@@ -1596,4 +1621,20 @@ struct Env {
     fake_port: std::sync::OnceLock<u16>,
     key_stats: std::sync::Arc<Mutex<std::collections::HashMap<String, u32>>>,
     prompt_log: std::sync::Arc<Mutex<Vec<String>>>,
+}
+
+impl Env {
+    fn project_root(&self) -> anyhow::Result<String> {
+        Ok(self.root.canonicalize()?.to_string_lossy().into_owned())
+    }
+
+    fn authenticated_client(&self) -> anyhow::Result<reqwest::Client> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-auth-key", "e2e-secret".parse()?);
+        Ok(reqwest::Client::builder()
+            .default_headers(headers)
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()?)
+    }
 }

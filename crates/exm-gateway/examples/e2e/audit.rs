@@ -128,16 +128,9 @@ pub(super) async fn stage_audit_usage(e: &Env, c: &mut Checker) -> anyhow::Resul
             .json()
             .await?;
         c.check("派发审计端点结构有效", dispatch["items"].is_array());
-        // 会话用量：既有会话（预算块已跑过工具）→ tokens 返回结构含用量字段
-        // 全量视角找（channel 会话归 single:machina scope，按组查会漏——platform 段
-        // 「通道会话按 key 复用创建」同款口径）
-        let any_sid = core
-            .list_sessions()
-            .unwrap_or_default()
-            .iter()
-            .find(|s| s.title.contains("channel:e2e-hook") || s.title.contains("预算"))
-            .map(|s| s.id.clone())
-            .unwrap_or_default();
+        // 新建自持会话，不依赖其他阶段的标题、项目或已删除记录。
+        let usage_session = core.create_session("isolated usage endpoint")?;
+        let any_sid = &usage_session.id;
         let tokens: serde_json::Value = client
             .get(format!("{base}/sessions/{any_sid}/tokens"))
             .header("x-auth-key", "e2e-secret")
@@ -145,36 +138,72 @@ pub(super) async fn stage_audit_usage(e: &Env, c: &mut Checker) -> anyhow::Resul
             .await?
             .json()
             .await?;
-        let tok_ok = tokens.get("promptTokens").is_some()
-            || tokens.get("prompt_tokens").is_some()
-            || tokens.get("total").is_some()
-            || tokens.get("used").is_some();
+        let tok_ok = tokens["promptTokens"] == 0
+            && tokens["completionTokens"] == 0
+            && tokens["calls"] == 0
+            && tokens["measured"] == false;
         c.check("会话用量端点返回结构", tok_ok);
+        core.delete_session(any_sid)?;
     }
 
     Ok(())
 }
 
-/// 资产下载语义（REST 通用约定：404 不存在 / 403 越界口径分离）
+/// 资产只读取原会话已登记来源，未登记路径不暴露文件是否存在。
 pub(super) async fn stage_asset_semantics(e: &Env, c: &mut Checker) -> anyhow::Result<()> {
     let base = &e.base;
     let client = &e.client;
 
-    // ---- 资产下载语义（REST 通用约定：404 不存在 / 403 越界口径分离）----
+    let session = e.core.create_session_for_target_in(
+        "isolated asset download",
+        &e.core.registry.active_scope(),
+        Some(e.project_root()?),
+    )?;
+    // 缺原会话的旧 URL 必须拒绝。
     {
+        let missing_session = client
+            .get(format!("{base}/asset/download?path=no-such-file.txt"))
+            .header("x-auth-key", "e2e-secret")
+            .send()
+            .await?;
+        c.check(
+            "资产下载缺原会话 400",
+            missing_session.status().as_u16() == 400,
+        );
         let dl404: reqwest::Response = client
             .get(format!("{base}/asset/download?path=no-such-file.txt"))
+            .query(&[("sessionId", &session.id)])
             .header("x-auth-key", "e2e-secret")
             .send()
             .await?;
         c.check("资产下载：不存在文件 404", dl404.status().as_u16() == 404);
         let dl403: reqwest::Response = client
             .get(format!("{base}/asset/download?path=../../etc/passwd"))
+            .query(&[("sessionId", &session.id)])
             .header("x-auth-key", "e2e-secret")
             .send()
             .await?;
-        c.check("资产下载：路径越界 403", dl403.status().as_u16() == 403);
+        c.check("资产下载未登记越界路径 404", dl403.status().as_u16() == 404);
     }
+    let path = format!("asset-{}.json", uuid::Uuid::new_v4());
+    let bytes = br#"{"isolated":"registered source"}"#;
+    std::fs::write(e.root.join(&path), bytes)?;
+    e.core
+        .store
+        .outbox_push(&session.id, "file", &path, "isolated asset")?;
+    let download = client
+        .get(format!("{base}/asset/download"))
+        .query(&[("sessionId", &session.id), ("path", &path)])
+        .header("x-auth-key", "e2e-secret")
+        .send()
+        .await?;
+    let status = download.status();
+    let downloaded = download.bytes().await?;
+    c.check(
+        "资产下载只返回原会话已登记完整字节",
+        status.is_success() && downloaded.as_ref() == bytes,
+    );
+    e.core.delete_session(&session.id)?;
 
     Ok(())
 }

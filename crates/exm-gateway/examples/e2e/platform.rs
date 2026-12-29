@@ -6,8 +6,21 @@ use super::*;
 pub(super) async fn stage_platform_docs10(e: &Env, c: &mut Checker) -> anyhow::Result<()> {
     let data_dir = &e.data_dir;
     let base = &e.base;
-    let client = &e.client;
     let core = &e.core;
+    let mut cfg = (*core.config()).clone();
+    let previous_key = std::mem::replace(&mut cfg.security.auth_key, "e2e-secret".into());
+    core.apply_config(cfg)?;
+    let authenticated = e.authenticated_client()?;
+    let client = &authenticated;
+    let project = e.project_root()?;
+    // 仓库编成中的旧 modelHint 不参与此离线夹具的模型选择。
+    if core.registry.single_exists("machina") {
+        core.registry.set_agent_model_routing(
+            None,
+            "machina",
+            exm_core::model_routing::ModelRouting::default(),
+        )?;
+    }
 
     // ---- 平台能力（docs/10）：技能清单 / 定时任务 / 通道 / 审批 ----
     let skills: serde_json::Value = client
@@ -161,6 +174,8 @@ pub(super) async fn stage_platform_docs10(e: &Env, c: &mut Checker) -> anyhow::R
 
     let sessions: serde_json::Value = client
         .get(format!("{base}/sessions?all=true"))
+        .header("x-exm-workspace", &project)
+        .query(&[("workspace", &project)])
         .send()
         .await?
         .json()
@@ -255,6 +270,7 @@ pub(super) async fn stage_platform_docs10(e: &Env, c: &mut Checker) -> anyhow::R
         tokio::time::sleep(Duration::from_millis(200)).await;
         let evs: serde_json::Value = client
             .get(format!("{base}/sessions/{inj_sid}/events?limit=100"))
+            .header("x-exm-workspace", &project)
             .send()
             .await?
             .json()
@@ -654,13 +670,21 @@ pub(super) async fn stage_platform_docs10(e: &Env, c: &mut Checker) -> anyhow::R
         approve_missing.status().as_u16() == 404,
     );
 
+    let mut cfg = (*core.config()).clone();
+    cfg.security.auth_key = previous_key;
+    core.apply_config(cfg)?;
     Ok(())
 }
 
 /// Channel accounts can be bound to an agent group.
 pub(super) async fn stage_channel_bind_group(e: &Env, c: &mut Checker) -> anyhow::Result<()> {
     let base = &e.base;
-    let client = &e.client;
+    let mut cfg = (*e.core.config()).clone();
+    let previous_key = std::mem::replace(&mut cfg.security.auth_key, "e2e-secret".into());
+    e.core.apply_config(cfg)?;
+    let authenticated = e.authenticated_client()?;
+    let client = &authenticated;
+    let project = e.project_root()?;
 
     // ---- 通道账号绑定组（docs/11）----
     let bind_group: serde_json::Value = client
@@ -695,6 +719,8 @@ pub(super) async fn stage_channel_bind_group(e: &Env, c: &mut Checker) -> anyhow
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let all_sessions: serde_json::Value = client
         .get(format!("{base}/sessions?all=true"))
+        .header("x-exm-workspace", &project)
+        .query(&[("workspace", &project)])
         .send()
         .await?
         .json()
@@ -717,6 +743,9 @@ pub(super) async fn stage_channel_bind_group(e: &Env, c: &mut Checker) -> anyhow
         .delete(format!("{base}/groups/e2e-chan"))
         .send()
         .await;
+    let mut cfg = (*e.core.config()).clone();
+    cfg.security.auth_key = previous_key;
+    e.core.apply_config(cfg)?;
 
     Ok(())
 }
