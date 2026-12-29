@@ -422,7 +422,8 @@ mod linux {
             let executable_stamp = FileStamp::of(&meta);
             let mut runtime = runtime;
             let mut hash = Sha256::new();
-            let mut buf = [0u8; 8192];
+            // 大块有界读取，避免对固定 ELF 的每 8 KiB 都派发一次阻塞 I/O。
+            let mut buf = vec![0u8; 1024 * 1024];
             let mut size = 0u64;
             let mut magic = Vec::new();
             loop {
@@ -987,6 +988,8 @@ mod linux {
         auto_remove: bool,
         binds: Option<Vec<String>>,
         tmpfs: BTreeMap<String, String>,
+        // Docker 的 nil 设备列表编码为 null。字段仍必需，任何非空列表仍拒绝。
+        #[serde(deserialize_with = "nullable_devices")]
         devices: Vec<serde_json::Value>,
         mounts: Vec<InspectConfiguredMount>,
         device_requests: Option<Vec<serde_json::Value>>,
@@ -1008,6 +1011,8 @@ mod linux {
         kind: String,
         source: String,
         target: String,
+        // Docker mount.Mount 以 omitempty 省略 false，实际挂载的 RW 仍独立核对。
+        #[serde(default)]
         read_only: bool,
         bind_options: InspectBindOptions,
     }
@@ -1060,6 +1065,12 @@ mod linux {
         oom_killed: bool,
         started_at: String,
         finished_at: String,
+    }
+
+    fn nullable_devices<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<serde_json::Value>, D::Error> {
+        Option::<Vec<serde_json::Value>>::deserialize(deserializer).map(Option::unwrap_or_default)
     }
 
     fn unique_labels<'de, D: serde::Deserializer<'de>>(

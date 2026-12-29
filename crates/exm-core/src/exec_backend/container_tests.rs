@@ -118,6 +118,47 @@ fn inspect_value(plan: &LaunchPlan, status: &str) -> Value {
 
 fn inspect_bytes(plan: &LaunchPlan, status: &str) -> Vec<u8> { serde_json::to_vec(&inspect_value(plan, status)).unwrap() }
 
+#[test]
+fn inspect_requires_explicit_empty_or_null_devices_and_rejects_any_device_mapping() {
+    let plan = plan();
+    for devices in [Value::Null, json!([])] {
+        let mut value = inspect_value(&plan, "created");
+        value["HostConfig"]["Devices"] = devices;
+        assert!(parse_inspect(&serde_json::to_vec(&value).unwrap(), &plan, None).is_ok());
+    }
+    for devices in [json!([{ "PathOnHost": "/dev/null", "PathInContainer": "/dev/null", "CgroupPermissions": "rwm" }]),
+        json!({}), json!(false), json!("null")] {
+        let mut value = inspect_value(&plan, "created");
+        value["HostConfig"]["Devices"] = devices;
+        assert!(parse_inspect(&serde_json::to_vec(&value).unwrap(), &plan, None).is_err());
+    }
+    let mut value = inspect_value(&plan, "created");
+    value["HostConfig"].as_object_mut().unwrap().remove("Devices");
+    assert!(parse_inspect(&serde_json::to_vec(&value).unwrap(), &plan, None).is_err(),
+        "缺失字段不能冒充明确的空设备列表");
+    let value = inspect_bytes(&plan, "created");
+    let duplicate = String::from_utf8(value).unwrap().replace("\"Devices\":[]", "\"Devices\":null,\"Devices\":[]");
+    assert!(parse_inspect(duplicate.as_bytes(), &plan, None).is_err());
+}
+
+#[test]
+fn omitted_false_mount_readonly_still_requires_the_exact_effective_mount_mode() {
+    for read_only in [false, true] {
+        let mut plan = plan();
+        plan.read_only = read_only;
+        let mut value = inspect_value(&plan, "created");
+        value["HostConfig"]["Mounts"][0].as_object_mut().unwrap().remove("ReadOnly");
+        assert_eq!(parse_inspect(&serde_json::to_vec(&value).unwrap(), &plan, None).is_ok(), !read_only);
+        value["Mounts"][0]["RW"] = json!(!value["Mounts"][0]["RW"].as_bool().unwrap());
+        assert!(parse_inspect(&serde_json::to_vec(&value).unwrap(), &plan, None).is_err(),
+            "配置字段省略不能覆盖实际挂载权限不符");
+    }
+    let plan = plan();
+    let mut value = inspect_value(&plan, "created");
+    value["HostConfig"]["Mounts"][0]["ReadOnly"] = Value::Null;
+    assert!(parse_inspect(&serde_json::to_vec(&value).unwrap(), &plan, None).is_err());
+}
+
 struct ScriptedRuntime {
     replies: parking_lot::Mutex<VecDeque<Result<CliReply, String>>>,
     calls: parking_lot::Mutex<Vec<Vec<String>>>,
@@ -733,6 +774,36 @@ struct ApprovedFixture {
     launcher: ContainerBackendLauncher,
 }
 
+impl ApprovedFixture {
+    async fn start(&self, job_id: &str) -> BackendJobHandle {
+        match self.launcher.start(&self.job, job_id).await {
+            Ok(handle) => handle,
+            Err(error) => {
+                // 仅诊断本夹具原始作业。不会重试 create/start，也不清除 unknown。
+                let original = self.launcher.owner.jobs.lock().jobs.get(job_id).cloned();
+                if let Some(record) = original {
+                    let mut entry = record.lock().await;
+                    if entry.create_attempted {
+                        let target = entry.container_id.clone().unwrap_or_else(|| entry.plan.name.clone());
+                        let diagnostic = self.launcher.owner.call(&mut entry, vec![
+                            "container".into(), "inspect".into(), "--format".into(),
+                            INSPECT_FORMAT.into(), "--".into(), target,
+                        ], CLI_OUTPUT_LIMIT).await;
+                        if let Ok(reply) = diagnostic {
+                            // 显式批准的隔离夹具只含合成命令、空配置和非凭据 canary。
+                            tokio::fs::write(self.root.join("container-inspect.json"), &reply.stdout).await.unwrap();
+                            if let Err(parse_error) = serde_json::from_slice::<ContainerInspect>(&reply.stdout) {
+                                tokio::fs::write(self.root.join("container-inspect-schema-error.txt"), parse_error.to_string()).await.unwrap();
+                            }
+                        }
+                    }
+                }
+                panic!("unknown; retain original fixture/owner at {}: {error}", self.root.display());
+            }
+        }
+    }
+}
+
 async fn approved_fixture(command: Vec<String>, artifacts: Vec<String>) -> ApprovedFixture {
     let read = |key: &str| std::env::var(key).unwrap_or_else(|_| panic!("ignored fixture requires explicit pre-approved {key}"));
     assert_eq!(read("EXM_CONTAINER_FIXTURE_APPROVED"), "local-isolated-image-only");
@@ -790,7 +861,7 @@ async fn real_container_identity_readonly_root_no_network_and_project_bytes() {
         "显式 ignored 夹具必须先在宿主设置非凭据 canary，不能用空环境证明秘密未透传");
     let script = "test \"$(id -u):$(id -g)\" = 1001:1001 && test -z \"$EXM_HOST_PRIVATE_SENTINEL\" && test ! -S /var/run/docker.sock && ! touch /forbidden-root && test -z \"$(awk 'NR>1 {print}' /proc/net/route)\" && printf container-bytes > /workspace/result.txt";
     let fixture = approved_fixture(vec!["/bin/sh".into(), "-c".into(), script.into()], vec!["result.txt".into()]).await;
-    let handle = fixture.launcher.start(&fixture.job, "job-real-isolation").await.unwrap();
+    let handle = fixture.start("job-real-isolation").await;
     let (code, artifacts, logs) = wait_stopped(&fixture, &handle).await;
     assert_eq!(code, 0);
     assert_eq!(artifacts, fixture.job.spec.artifacts);
@@ -805,7 +876,7 @@ async fn real_container_identity_readonly_root_no_network_and_project_bytes() {
 #[ignore = "需要本地批准镜像与显式隔离执行；验证失败保留原容器，不自动重跑"]
 async fn real_container_nonzero_exit_is_not_runtime_stdout_success() {
     let fixture = approved_fixture(vec!["/bin/sh".into(), "-c".into(), "printf 'Ready exitCode=0'; exit 17".into()], Vec::new()).await;
-    let handle = fixture.launcher.start(&fixture.job, "job-real-exit17").await.unwrap();
+    let handle = fixture.start("job-real-exit17").await;
     assert_eq!(wait_stopped(&fixture, &handle).await.0, 17);
     fixture.launcher.reap(&handle).await.unwrap();
     tokio::fs::remove_dir_all(&fixture.root).await.unwrap();
@@ -815,7 +886,7 @@ async fn real_container_nonzero_exit_is_not_runtime_stdout_success() {
 #[ignore = "需要本地批准镜像；显式 cancel 后核验同完整 ID/owner exited 并回收"]
 async fn real_container_cancel_requires_independently_stopped_process_namespace() {
     let fixture = approved_fixture(vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()], Vec::new()).await;
-    let handle = fixture.launcher.start(&fixture.job, "job-real-cancel").await.unwrap();
+    let handle = fixture.start("job-real-cancel").await;
     fixture.launcher.cancel(&handle).await.unwrap();
     assert_eq!(fixture.launcher.reap(&handle).await.unwrap().code, None);
     tokio::fs::remove_dir_all(&fixture.root).await.unwrap();
@@ -828,7 +899,7 @@ async fn real_container_deadline_keeps_unknown_and_never_replays_write() {
     fixture.job.spec.timeout_ms = 6_000;
     fixture.job.request.resources.timeout_ms = 6_000;
     fixture.job.selection.resources.timeout_ms = 6_000;
-    let handle = fixture.launcher.start(&fixture.job, "job-real-deadline").await.unwrap();
+    let handle = fixture.start("job-real-deadline").await;
     tokio::time::sleep(Duration::from_secs(7)).await;
     assert!(matches!(fixture.launcher.poll(&handle).await, BackendJobPoll::Disconnected { .. }));
     let outcome = fixture.launcher.reap(&handle).await.unwrap();
