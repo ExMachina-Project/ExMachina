@@ -297,7 +297,7 @@ else
   cd "$DIR"
   npm install --no-audit --no-fund || fail "npm install 失败" "检查 Node 版本（≥ $NODE_MIN）与网络（可换 npm 镜像）"
   npm run build:webui || fail "WebUI 构建失败" "进 webui/ 手动 npm install && npm run build 排查"
-  cargo build --release -p exm-gateway || fail "Rust 编译失败" "查看上方报错；常见为依赖下载失败，重跑即可续编"
+  cargo build --locked --release -p exm-gateway || fail "Rust 编译失败" "查看上方报错；常见为依赖下载失败，重跑即可续编"
   ok "构建完成（耗时 $(elapsed $T_BUILD)s）"
 
   step "启动网关（端口 $PORT）"

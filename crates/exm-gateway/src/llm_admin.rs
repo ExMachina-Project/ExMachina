@@ -1,4 +1,4 @@
-//! 多厂商模型档案接入层（docs/11）：档案 CRUD / 热切换 / 连通测试。
+//! Model-profile endpoints for CRUD, live switching, and connectivity tests.
 //! 所有档案都是 OpenAI 兼容端点（OpenAI/DeepSeek/通义/Kimi/智谱/Ollama/vLLM…），
 //! 切换档案 = 更新配置并 apply_config 热重建运行时。
 
@@ -8,7 +8,8 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use exm_core::config::{LlmProfile, ModelEntry};
+use exm_core::config::{ClientIdentity, CompactionTrigger, LlmProfile, ModelEntry};
+use exm_core::provider::{ChatMessage, ChatRequest, OpenAiCompatibleProvider};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -37,13 +38,16 @@ fn profile_json(p: &LlmProfile) -> Value {
     let models: Vec<Value> = p
         .models
         .iter()
-        .map(|m| json!({ "model": m.model, "vision": m.vision, "audio": m.audio, "contextWindow": m.context_window }))
+        .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
         .collect();
     json!({
         "id": p.id, "name": p.name, "baseUrl": p.base_url,
+        "revision": p.revision,
         "apiKey": mask_key(&p.api_key),
         "apiKeys": keys,
         "apiFormat": if p.api_format.is_empty() { "openai" } else { &p.api_format },
+        "effectiveApiFormat": p.client_identity.effective_format(&p.api_format),
+        "clientIdentity": p.client_identity,
         "model": p.model,
         "models": models,
         "fallback": p.fallback,
@@ -63,6 +67,9 @@ pub async fn list_profiles(State(st): State<AppState>) -> impl IntoResponse {
 pub struct LlmProfileBody {
     #[serde(default)]
     pub id: Option<String>,
+    /// 客户端读取档案时的原版本；存在时必须匹配，显式策略更新不得省略。
+    #[serde(default)]
+    pub expected_revision: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -78,6 +85,9 @@ pub struct LlmProfileBody {
     pub clear_keys: bool,
     #[serde(default)]
     pub api_format: Option<String>,
+    /// 缺省沿用旧身份；传默认对象显式关闭。
+    #[serde(default)]
+    pub client_identity: Option<ClientIdentity>,
     #[serde(default)]
     pub model: Option<String>,
     /// 模型清单（模型名 + 视觉/语音能力开关）；缺省 = 沿用旧清单
@@ -93,11 +103,25 @@ pub struct LlmProfileBody {
 pub struct ModelEntryBody {
     pub model: String,
     #[serde(default)]
-    pub vision: bool,
+    pub vision: Option<bool>,
     #[serde(default)]
-    pub audio: bool,
+    pub audio: Option<bool>,
     #[serde(default)]
     pub context_window: Option<u64>,
+    #[serde(default)]
+    pub purposes: Option<Vec<exm_core::model_routing::ModelPurpose>>,
+    #[serde(default)]
+    pub cost: Option<exm_core::model_routing::ModelCost>,
+    #[serde(default)]
+    pub usage_notes: Option<String>,
+    #[serde(default)]
+    pub auto_eligible: Option<bool>,
+    /// 省略沿用该档案同名模型的旧策略；显式继承清除，null 不代表保留。
+    #[serde(
+        default,
+        deserialize_with = "exm_core::config::deserialize_compaction_trigger"
+    )]
+    pub compaction_trigger: Option<CompactionTrigger>,
 }
 
 /// Key 池条目：结构化提交让「沿用位」携带旧池引用（删行/插行后不串位），纯掩码字符串保持兼容
@@ -108,6 +132,65 @@ pub enum ApiKeyEntry {
     Text(String),
     /// 沿用旧池第 keep 把键（0 起）
     Keep { keep: usize },
+}
+
+fn profile_revision_matches(existing: Option<&LlmProfile>, body: &LlmProfileBody) -> bool {
+    match body.expected_revision.as_deref() {
+        Some(revision) => {
+            !revision.is_empty() && existing.is_some_and(|profile| profile.revision == revision)
+        }
+        None => {
+            // 旧客户端省略新字段仍可局部更新；不能借此为显式策略重签读取基线。
+            !existing.is_some_and(|_| {
+                body.models.as_ref().is_some_and(|models| {
+                    models
+                        .iter()
+                        .any(|model| model.compaction_trigger.is_some())
+                })
+            })
+        }
+    }
+}
+
+fn validate_model_input(models: Option<&[ModelEntryBody]>) -> Result<(), &'static str> {
+    for model in models.unwrap_or_default() {
+        if model.compaction_trigger.is_some() {
+            exm_core::config::validate_compaction_identity(&model.model)?;
+        }
+    }
+    Ok(())
+}
+
+fn config_write_error(error: anyhow::Error) -> axum::response::Response {
+    if let Some(device) = error.downcast_ref::<exm_core::device::DeviceError>() {
+        if device.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ok":false,"code":"device_commit_unconfirmed","requestId":device.request_id,
+                    "commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
+                    "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"
+                })),
+            )
+                .into_response();
+        }
+    }
+    if error.is::<exm_core::ConfigRevisionConflict>() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+                "replayAllowed":false,"retryAutomatically":false,
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"
+            })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"error":error.to_string()})),
+    )
+        .into_response()
 }
 
 fn resolve_profile_input(existing: Option<&LlmProfile>, v: &LlmProfileBody) -> LlmProfile {
@@ -174,18 +257,36 @@ fn resolve_profile_input(existing: Option<&LlmProfile>, v: &LlmProfileBody) -> L
     // 重复首键收敛（Key 变两把修复）：污染数据形态是「主 Key == 池[0] 且来自 keep/掩码沿用」。
     // 仅当首键经沿用再现（非明文输入）且与主 Key 同串时剔除——用户明文输入与主 Key 同串
     // 是显式行为（比如故意放两把做热备），保留。
-    if !first_key_from_plain && api_keys.first().is_some_and(|k| *k == key) {
+    // 局部更新未提交密钥时完整保留旧池，包括用户显式录入的同值首键。
+    if (pool_intent_given || v.api_key.is_some())
+        && !first_key_from_plain
+        && api_keys.first().is_some_and(|k| *k == key)
+    {
         api_keys.remove(0);
     }
     // 模型清单：缺省沿用旧清单；提交时空值模型名剔除。默认模型若不在清单中自动补入（能力未标记）。
     let mut models: Vec<ModelEntry> = match &v.models {
         Some(list) => list
             .iter()
-            .map(|m| ModelEntry {
-                model: m.model.trim().to_string(),
-                vision: m.vision,
-                audio: m.audio,
-                context_window: m.context_window.unwrap_or(0),
+            .map(|m| {
+                let old = existing
+                    .and_then(|p| p.models.iter().find(|entry| entry.model == m.model.trim()))
+                    .cloned()
+                    .unwrap_or_default();
+                ModelEntry {
+                    model: m.model.trim().to_string(),
+                    vision: m.vision.unwrap_or(old.vision),
+                    audio: m.audio.unwrap_or(old.audio),
+                    context_window: m.context_window.unwrap_or(old.context_window),
+                    purposes: m.purposes.clone().unwrap_or(old.purposes),
+                    cost: m.cost.unwrap_or(old.cost),
+                    usage_notes: m.usage_notes.clone().unwrap_or(old.usage_notes),
+                    auto_eligible: m.auto_eligible.unwrap_or(old.auto_eligible),
+                    compaction_trigger: m
+                        .compaction_trigger
+                        .or(old.compaction_trigger)
+                        .filter(|trigger| !trigger.is_inherit()),
+                }
             })
             .filter(|m| !m.model.is_empty())
             .collect(),
@@ -201,12 +302,18 @@ fn resolve_profile_input(existing: Option<&LlmProfile>, v: &LlmProfileBody) -> L
     if !model_name.is_empty() && !models.iter().any(|m| m.model == model_name) {
         models.insert(
             0,
-            ModelEntry {
-                model: model_name.clone(),
-                vision: false,
-                audio: false,
-                context_window: 0,
-            },
+            existing
+                .and_then(|profile| {
+                    profile
+                        .models
+                        .iter()
+                        .find(|model| model.model == model_name)
+                })
+                .cloned()
+                .unwrap_or_else(|| ModelEntry {
+                    model: model_name.clone(),
+                    ..Default::default()
+                }),
         );
     }
     LlmProfile {
@@ -214,6 +321,7 @@ fn resolve_profile_input(existing: Option<&LlmProfile>, v: &LlmProfileBody) -> L
             .id
             .clone()
             .unwrap_or_else(|| existing.map(|e| e.id.clone()).unwrap_or_default()),
+        revision: String::new(),
         name: v.name.clone().unwrap_or_else(|| {
             existing
                 .map(|e| e.name.clone())
@@ -230,6 +338,11 @@ fn resolve_profile_input(existing: Option<&LlmProfile>, v: &LlmProfileBody) -> L
             .api_format
             .clone()
             .unwrap_or_else(|| existing.map(|e| e.api_format.clone()).unwrap_or_default()),
+        client_identity: v.client_identity.clone().unwrap_or_else(|| {
+            existing
+                .map(|e| e.client_identity.clone())
+                .unwrap_or_default()
+        }),
         model: model_name,
         fallback: match v.fallback.as_deref() {
             None => existing.and_then(|e| e.fallback.clone()),
@@ -244,10 +357,28 @@ pub async fn save_profile(
     State(st): State<AppState>,
     Json(b): Json<LlmProfileBody>,
 ) -> impl IntoResponse {
-    let mut cfg = (*st.core.config()).clone();
+    let expected = st.core.config();
+    let mut cfg = (*expected).clone();
     let existing =
         b.id.as_deref()
             .and_then(|id| cfg.llm_profiles.iter().find(|p| p.id == id));
+    if let Err(error) = st.core.preflight_config_snapshot(&expected) {
+        return config_write_error(error);
+    }
+    if !profile_revision_matches(existing, &b) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok":false,"code":"llm_profile_revision_conflict",
+                "commitUnconfirmed":false,"replayAllowed":false,"retryAutomatically":false,
+                "error":"档案读取版本缺失或已变化；未写入，请显式重读后重新确认"
+            })),
+        )
+            .into_response();
+    }
+    if let Err(error) = validate_model_input(b.models.as_deref()) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response();
+    }
     let mut profile = resolve_profile_input(existing, &b);
     if profile.id.is_empty() {
         profile.id = format!("p{}", &exm_core::types::new_id()[..6]);
@@ -259,12 +390,53 @@ pub async fn save_profile(
         )
             .into_response();
     }
+    if let Err(error) = profile.client_identity.request_headers() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": error.to_string() })),
+        )
+            .into_response();
+    }
+    if let Err(error) = exm_core::config::validate_compaction_models(&profile.models) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response();
+    }
+    if profile.models.iter().any(|model| {
+        model
+            .compaction_trigger
+            .is_some_and(|trigger| !trigger.is_inherit())
+    }) {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "code":"compaction_trigger_unavailable",
+                "error":"逐模型触发的计数、发布与预算运行时尚未就绪，未保存覆盖",
+                "retryAutomatically":false
+            })),
+        )
+            .into_response();
+    }
+    if profile.models.len() > 1000
+        || profile.models.iter().any(|m| {
+            m.model.len() > 256 || m.usage_notes.chars().count() > 2000 || m.purposes.len() > 11
+        })
+    {
+        return (StatusCode::BAD_REQUEST,Json(json!({"error":"模型目录最多 1000 项，模型名最多 256 字节，适用场景最多 2000 字符，用途最多 11 项"}))).into_response();
+    }
+    // 仅修改目录时保留运行中生效的环境覆盖、默认模型和密钥池。
+    let connection_changed = existing.is_none_or(|old| {
+        old.base_url != profile.base_url
+            || old.api_key != profile.api_key
+            || old.api_keys != profile.api_keys
+            || old.api_format != profile.api_format
+            || old.client_identity != profile.client_identity
+            || old.model != profile.model
+    });
     if let Some(slot) = cfg.llm_profiles.iter_mut().find(|p| p.id == profile.id) {
         *slot = profile.clone();
     } else {
         cfg.llm_profiles.push(profile.clone());
     }
-    if cfg.active_profile == profile.id {
+    if cfg.active_profile == profile.id && connection_changed {
         // 与 activate_profile 同口径：清空键剔除 + 主 Key 补位 + 与主 Key 同串去重
         let mut keys: Vec<String> = profile
             .api_keys
@@ -280,19 +452,25 @@ pub async fn save_profile(
             api_key: profile.api_key.clone(),
             api_keys: keys,
             api_format: profile.api_format.clone(),
+            client_identity: profile.client_identity.clone(),
             model: profile.model.clone(),
         };
     }
     cfg.use_mock = cfg.use_mock || exm_core::config::mock_enabled_from_env();
-    match st.core.apply_config(cfg) {
-        Ok(_) => {
-            Json(json!({ "ok": true, "id": profile.id, "mock": st.core.is_mock() })).into_response()
+    match st.core.apply_config_snapshot_if_current(&expected, cfg) {
+        Ok(committed) => {
+            let saved = committed
+                .llm_profiles
+                .iter()
+                .find(|saved| saved.id == profile.id)
+                .expect("本次配置发布保留了已验证的档案");
+            Json(
+                json!({ "ok": true, "id": saved.id, "mock": committed.use_mock,
+                "revision":saved.revision }),
+            )
+            .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(error) => config_write_error(error),
     }
 }
 
@@ -300,7 +478,8 @@ pub async fn delete_profile(
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let mut cfg = (*st.core.config()).clone();
+    let expected = st.core.config();
+    let mut cfg = (*expected).clone();
     if cfg.llm_profiles.len() <= 1 {
         return (
             StatusCode::BAD_REQUEST,
@@ -325,13 +504,28 @@ pub async fn delete_profile(
             api_key: first.api_key.clone(),
             api_keys: keys,
             api_format: first.api_format.clone(),
+            client_identity: first.client_identity.clone(),
             model: first.model.clone(),
         };
     }
     cfg.use_mock = cfg.use_mock || exm_core::config::mock_enabled_from_env();
     let active = cfg.active_profile.clone();
-    match st.core.apply_config(cfg) {
+    match st.core.apply_config_if_current(&expected, cfg) {
         Ok(_) => Json(json!({ "ok": true, "active": active })).into_response(),
+        Err(error) if error.downcast_ref::<exm_core::device::DeviceError>().is_some_and(|error|
+            error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"code":"device_commit_unconfirmed",
+                "requestId":error.downcast_ref::<exm_core::device::DeviceError>().and_then(|error| error.request_id.as_deref()),
+                "commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
+                "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"})),
+        ).into_response(),
+        Err(error) if error.is::<exm_core::ConfigRevisionConflict>() => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+                "replayAllowed":false,"retryAutomatically":false,
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"})),
+        ).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
@@ -348,7 +542,8 @@ pub async fn activate_profile(
     let Some(id) = b.id.clone() else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "需要 id" }))).into_response();
     };
-    let mut cfg = (*st.core.config()).clone();
+    let expected = st.core.config();
+    let mut cfg = (*expected).clone();
     let Some(p) = cfg.llm_profiles.iter().find(|p| p.id == id).cloned() else {
         return (
             StatusCode::NOT_FOUND,
@@ -368,13 +563,28 @@ pub async fn activate_profile(
         api_key: p.api_key,
         api_keys: keys,
         api_format: p.api_format.clone(),
+        client_identity: p.client_identity.clone(),
         model: p.model,
     };
     cfg.use_mock = cfg.use_mock || exm_core::config::mock_enabled_from_env();
-    match st.core.apply_config(cfg) {
+    match st.core.apply_config_if_current(&expected, cfg) {
         Ok(_) => {
             Json(json!({ "ok": true, "active": id, "mock": st.core.is_mock() })).into_response()
         }
+        Err(error) if error.downcast_ref::<exm_core::device::DeviceError>().is_some_and(|error|
+            error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"code":"device_commit_unconfirmed",
+                "requestId":error.downcast_ref::<exm_core::device::DeviceError>().and_then(|error| error.request_id.as_deref()),
+                "commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
+                "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"})),
+        ).into_response(),
+        Err(error) if error.is::<exm_core::ConfigRevisionConflict>() => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+                "replayAllowed":false,"retryAutomatically":false,
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"})),
+        ).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
@@ -383,7 +593,7 @@ pub async fn activate_profile(
     }
 }
 
-/// 连通测试：向端点发一条 1-token 请求（真实网络，10s 超时）
+/// 连通测试：复用真实请求与响应解析（16 token，30s 超时），草稿不落盘。
 pub async fn test_profile(
     State(st): State<AppState>,
     Json(b): Json<LlmProfileBody>,
@@ -393,23 +603,26 @@ pub async fn test_profile(
         Some(id) => cfg.llm_profiles.iter().find(|p| p.id == *id).cloned(),
         None => Some(LlmProfile {
             id: "resolved".into(),
+            revision: String::new(),
             name: "resolved".into(),
             base_url: cfg.llm.base_url.clone(),
             api_key: cfg.llm.api_key.clone(),
             api_keys: cfg.llm.api_keys.clone(),
             api_format: cfg.llm.api_format.clone(),
+            client_identity: cfg.llm.client_identity.clone(),
             model: cfg.llm.model.clone(),
             models: Vec::new(),
             fallback: None,
         }),
     };
-    let Some(p) = profile else {
+    let Some(saved) = profile else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "档案不存在" })),
         )
             .into_response();
     };
+    let p = resolve_profile_input(Some(&saved), &b);
     // 探针密钥：主 Key 优先，为空则回落 Key 池首键（与连通测试对齐已配置的键）
     let probe_key = if p.api_key.trim().is_empty() {
         p.api_keys.first().cloned().unwrap_or_default()
@@ -422,64 +635,80 @@ pub async fn test_profile(
         )
         .into_response();
     }
-    // 按档案协议构造 1-token 探针（URL / 鉴权头 / 请求体各不相同）
-    let base = p.base_url.trim_end_matches('/');
-    let model = p.model.as_str();
-    let fmt = if p.api_format.is_empty() {
-        "openai"
-    } else {
-        p.api_format.as_str()
+    let provider = match OpenAiCompatibleProvider::with_format(&p.base_url, vec![], &p.api_format)
+        .with_client_identity(&p.client_identity)
+    {
+        Ok(provider) => provider,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": error.to_string() })),
+            )
+                .into_response()
+        }
     };
-    let client = reqwest::Client::new();
-    let rb = match fmt {
-        "anthropic" => client
-            .post(format!("{base}/v1/messages"))
-            .header("x-api-key", &probe_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&json!({
-                "model": model, "max_tokens": 1,
-                "messages": [{ "role": "user", "content": "ping" }],
-            })),
-        "azure" => client
-            .post(format!(
-                "{base}/openai/deployments/{model}/chat/completions?api-version=2024-10-21"
-            ))
-            .header("api-key", &probe_key)
-            .json(&json!({
-                "messages": [{ "role": "user", "content": "ping" }], "max_tokens": 1,
-            })),
-        "gemini" => client
-            .post(format!("{base}/v1beta/models/{model}:generateContent"))
-            .header("x-goog-api-key", &probe_key)
-            .json(&json!({
-                "contents": [{ "role": "user", "parts": [{ "text": "ping" }] }],
-                "generationConfig": { "maxOutputTokens": 1 },
-            })),
-        _ => client
-            .post(format!("{base}/chat/completions"))
-            .bearer_auth(&probe_key)
-            .json(&json!({
-                "model": model,
-                "messages": [{ "role": "user", "content": "ping" }],
-                "max_tokens": 1,
-            })),
-    };
+    let mut request = ChatRequest::new(&p.model, vec![ChatMessage::user("ping")]);
+    request.max_tokens = Some(16);
+    let stream = provider.chat_uses_stream();
+    let rb = provider.chat_http_request(&probe_key, &request, stream);
+    let preview = provider.identity_preview(&p.model);
     let t0 = std::time::Instant::now();
-    let resp = rb.timeout(std::time::Duration::from_secs(10)).send().await;
-    let latency_ms = t0.elapsed().as_millis() as u64;
+    let resp = rb.timeout(std::time::Duration::from_secs(30)).send().await;
     match resp {
         Ok(r) => {
             let status = r.status().as_u16();
-            let body = r.text().await.unwrap_or_default();
+            let result = if (200..300).contains(&status) {
+                provider
+                    .parse_chat_http_response(r, stream)
+                    .await
+                    .map(|_| ())
+                    .map_err(|_| anyhow::anyhow!("上游响应无效、未完成或包含错误事件"))
+            } else {
+                let body = r.text().await.unwrap_or_default();
+                Err(anyhow::anyhow!(
+                    OpenAiCompatibleProvider::rejected_request_summary(status, &body)
+                ))
+            };
+            let latency_ms = t0.elapsed().as_millis() as u64;
             Json(json!({
-                "ok": (200..300).contains(&status),
+                "ok": result.is_ok(),
                 "status": status,
                 "latencyMs": latency_ms,
-                "snippet": body.chars().take(300).collect::<String>(),
+                "identity": preview,
+                "error": result.err().map(|error| error.to_string()),
             }))
             .into_response()
         }
-        Err(e) => Json(json!({ "ok": false, "latencyMs": latency_ms, "error": e.to_string() })).into_response(),
+        Err(error) => {
+            let error = OpenAiCompatibleProvider::transport_error("模型服务连通测试失败", error);
+            Json(json!({ "ok": false, "latencyMs": t0.elapsed().as_millis() as u64, "identity":preview,"error": error.to_string() })).into_response()
+        }
+    }
+}
+
+/// A local preview never contacts the upstream or returns authentication headers.
+pub async fn preview_identity(
+    State(st): State<AppState>,
+    Json(body): Json<LlmProfileBody>,
+) -> axum::response::Response {
+    let config = st.core.config();
+    let existing = body
+        .id
+        .as_ref()
+        .and_then(|id| config.llm_profiles.iter().find(|profile| &profile.id == id));
+    if body.id.is_some() && existing.is_none() {
+        return (StatusCode::NOT_FOUND, Json(json!({"error":"档案不存在"}))).into_response();
+    }
+    let profile = resolve_profile_input(existing, &body);
+    match OpenAiCompatibleProvider::with_format(&profile.base_url, vec![], &profile.api_format)
+        .with_client_identity(&profile.client_identity)
+    {
+        Ok(provider) => Json(provider.identity_preview(&profile.model)).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":error.to_string()})),
+        )
+            .into_response(),
     }
 }
 
@@ -515,7 +744,8 @@ pub async fn put_capabilities(
     State(st): State<AppState>,
     Json(b): Json<CapabilitiesBody>,
 ) -> impl IntoResponse {
-    let mut cfg = (*st.core.config()).clone();
+    let expected = st.core.config();
+    let mut cfg = (*expected).clone();
     if let Some(v) = b.speech {
         cfg.speech_model = v.trim().to_string();
     }
@@ -529,7 +759,7 @@ pub async fn put_capabilities(
         cfg.memory_semantic_model = v.trim().to_string();
     }
     cfg.use_mock = cfg.use_mock || exm_core::config::mock_enabled_from_env();
-    match st.core.apply_config(cfg) {
+    match st.core.apply_config_if_current(&expected, cfg) {
         Ok(_) => {
             let cfg = st.core.config();
             Json(json!({
@@ -541,6 +771,20 @@ pub async fn put_capabilities(
             }))
             .into_response()
         }
+        Err(error) if error.downcast_ref::<exm_core::device::DeviceError>().is_some_and(|error|
+            error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"code":"device_commit_unconfirmed",
+                "requestId":error.downcast_ref::<exm_core::device::DeviceError>().and_then(|error| error.request_id.as_deref()),
+                "commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
+                "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"})),
+        ).into_response(),
+        Err(error) if error.is::<exm_core::ConfigRevisionConflict>() => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+                "replayAllowed":false,"retryAutomatically":false,
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"})),
+        ).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
@@ -558,6 +802,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/llm/active", axum::routing::put(activate_profile))
         .route("/api/llm/test", post(test_profile))
+        .route("/api/llm/identity", post(preview_identity))
         .route("/api/llm/models", post(list_provider_models))
         .route(
             "/api/llm/capabilities",
@@ -566,6 +811,10 @@ pub fn routes() -> Router<AppState> {
 }
 
 // ---------------------------------------------------------------- 远端模型清单拉取（模型页「获取可用模型」）
+
+#[cfg(test)]
+#[path = "llm_admin/compaction_tests.rs"]
+mod compaction_tests;
 
 /// 拉取端点的可用模型清单：按档案 id 解析（沿用已存密钥，掩码语义安全）或显式端点+明文密钥。
 /// openai → GET /models；anthropic → GET /v1/models；gemini → GET /v1beta/models；
@@ -581,6 +830,8 @@ pub struct ListModelsBody {
     pub api_key: Option<String>,
     #[serde(default)]
     pub api_format: Option<String>,
+    #[serde(default)]
+    pub client_identity: Option<ClientIdentity>,
 }
 
 pub async fn list_provider_models(
@@ -588,7 +839,7 @@ pub async fn list_provider_models(
     Json(b): Json<ListModelsBody>,
 ) -> impl IntoResponse {
     let cfg = st.core.config();
-    let (base, probe_key, fmt): (String, String, String) = if let Some(id) = &b.id {
+    let (base, probe_key, fmt, identity) = if let Some(id) = &b.id {
         let Some(p) = cfg.llm_profiles.iter().find(|p| p.id == *id) else {
             return (
                 StatusCode::NOT_FOUND,
@@ -609,6 +860,9 @@ pub async fn list_provider_models(
             } else {
                 p.api_format.clone()
             },
+            b.client_identity
+                .clone()
+                .unwrap_or_else(|| p.client_identity.clone()),
         )
     } else {
         let base = b
@@ -628,14 +882,34 @@ pub async fn list_provider_models(
             base,
             b.api_key.clone().unwrap_or_default(),
             b.api_format.clone().unwrap_or_else(|| "openai".into()),
+            b.client_identity.clone().unwrap_or_default(),
         )
     };
+    let provider = match OpenAiCompatibleProvider::with_format(&base, vec![], &fmt)
+        .with_client_identity(&identity)
+    {
+        Ok(provider) => provider,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": error.to_string() })),
+            )
+                .into_response()
+        }
+    };
+    let identity_headers = provider.request_identity_headers();
+    let base = provider.api_base();
+    let fmt = identity.effective_format(&fmt);
     if probe_key.trim().is_empty() {
         return Json(json!({ "ok": false, "configured": false, "models": [], "message": "尚未配置 API Key" }))
             .into_response();
     }
     let client = reqwest::Client::new();
-    let rb = match fmt.as_str() {
+    let rb = match fmt {
+        "anthropic" if base.ends_with("/v1") => client
+            .get(format!("{base}/models"))
+            .header("x-api-key", &probe_key)
+            .header("anthropic-version", "2023-06-01"),
         "anthropic" => client
             .get(format!("{base}/v1/models"))
             .header("x-api-key", &probe_key)
@@ -652,7 +926,11 @@ pub async fn list_provider_models(
         }
         _ => client.get(format!("{base}/models")).bearer_auth(&probe_key),
     };
-    let resp = rb.timeout(std::time::Duration::from_secs(12)).send().await;
+    let resp = rb
+        .headers(identity_headers)
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await;
     match resp {
         Ok(r) => {
             let status = r.status().as_u16();
@@ -702,12 +980,14 @@ mod key_tests {
     fn existing() -> LlmProfile {
         LlmProfile {
             id: "p1".into(),
+            revision: String::new(),
             name: "测试档案".into(),
             base_url: "https://api.test.com/v1".into(),
             api_key: "sk-main".into(),
             api_keys: vec!["sk-pool-1".into(), "sk-pool-2".into()],
             models: vec![],
             api_format: "openai".into(),
+            client_identity: ClientIdentity::default(),
             model: "m1".into(),
             fallback: None,
         }

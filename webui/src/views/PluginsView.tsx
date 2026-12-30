@@ -1,6 +1,7 @@
 /** 插件管理：四层扩展模型（数据/声明式/进程/内置）的统一管理面 + 索引目录安装流 */
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
+  Alert,
   Button,
   Card,
   Descriptions,
@@ -21,6 +22,11 @@ import { PageHeader } from "../components/PageHeader";
 import { BrandEmpty } from "../components/BrandEmpty";
 import { MaskedPasswordInput } from "../components/MaskedInput";
 import { useT } from "../i18n/core";
+import { PageToolbar, ReadState, ScopeBadge } from "../components/PageState";
+import { useReadResource } from "../hooks/useReadResource";
+import { confirmDiscard, useUnsavedChanges } from "../settingsNavigation";
+import { useIsNarrow } from "../useIsNarrow";
+import { pluginSourceFromHash } from "./channels/sourceNavigation";
 
 /** 形态 → 标签色 */
 // 表单类别 → 资产灰阶语汇：仅 process（可执行体）保留品牌紫点缀，其余中性
@@ -50,55 +56,38 @@ const INDEX_STATUS: Record<string, { key: string; color?: string }> = {
   incompatible: { key: "plugins.catalog.incompatible", color: "red" },
 };
 
-export function PluginsView(): React.ReactElement {
+export function PluginsView({ sourceRoute = location.hash }: { sourceRoute?: string }): React.ReactElement {
   const t = useT();
-  const [plugins, setPlugins] = useState<PluginSummary[]>([]);
-  const [loading, setLoading] = useState(false);
   const [detail, setDetail] = useState<PluginDetail | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
   const [toggling, setToggling] = useState<string | null>(null);
   // 索引目录（plugin-ecosystem 3.4）
-  const [indexEntries, setIndexEntries] = useState<
-    { id: string; name: string; version: string; description: string; status: string; localVersion?: string; exmMin?: string }[]
-  >([]);
-  const [indexLoading, setIndexLoading] = useState(false);
-  const [indexError, setIndexError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [installing, setInstalling] = useState<string | null>(null);
   // 凭据表单（详情抽屉内）
   const [credForm, setCredForm] = useState<Record<string, string>>({});
   const [credFields, setCredFields] = useState<{ key: string; label: string; sensitive: boolean }[]>([]);
   const [savingCreds, setSavingCreds] = useState(false);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const r = await api.plugins();
-      setPlugins(r.plugins ?? []);
-    } catch (e) {
-      message.error(String(e));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  const loadIndex = useCallback(async () => {
-    setIndexLoading(true);
-    setIndexError(null);
-    try {
-      const r = await api.pluginIndex();
-      setIndexEntries(r.entries ?? []);
-    } catch (e) {
-      setIndexError(String(e));
-    } finally {
-      setIndexLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-    void loadIndex();
-  }, [load, loadIndex]);
+  const [sourceNavigation, setSourceNavigation] = useState(() => pluginSourceFromHash(sourceRoute));
+  const [installedSearch, setInstalledSearch] = useState(() => sourceNavigation ?? "");
+  const [credentialsDirty, setCredentialsDirty] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [detailId, setDetailId] = useState<string | null>(null);
+  const detailSequence = useRef(0);
+  const pendingCredentials = useRef(false);
+  const narrow = useIsNarrow();
+  useEffect(() => () => { ++detailSequence.current; }, []);
+  useUnsavedChanges(detailOpen && credentialsDirty, savingCreds);
+  const installed = useReadResource("plugins", api.plugins);
+  const catalog = useReadResource("plugin-index", api.pluginIndex);
+  const plugins = installed.data?.plugins ?? [];
+  const indexEntries = catalog.data?.entries ?? [];
+  const loading = installed.loading;
+  const indexLoading = catalog.loading;
+  const load = installed.refresh;
+  const loadIndex = catalog.refresh;
 
   const toggle = async (id: string, enabled: boolean) => {
     setToggling(id);
@@ -114,10 +103,12 @@ export function PluginsView(): React.ReactElement {
   };
 
   const remove = async (id: string) => {
+    if (savingCreds) return;
     try {
       await api.deletePlugin(id);
       message.success(`已卸载 ${id}`);
-      setDetailOpen(false);
+      ++detailSequence.current;
+      setCredentialsDirty(false); setDetailOpen(false);
       await Promise.all([load(), loadIndex()]);
     } catch (e) {
       message.error(String(e));
@@ -153,11 +144,14 @@ export function PluginsView(): React.ReactElement {
   };
 
   // 详情抽屉打开：拉详情 + 凭据区（含清单声明的键位）
-  const openDetail = async (id: string) => {
+  const loadDetail = async (id: string) => {
+    const request = ++detailSequence.current;
+    setDetailId(id); setDetailOpen(true); setDetailLoading(true); setDetailError(null); setSaveError(null);
+    if (detail?.id !== id) { setDetail(null); setCredForm({}); setCredFields([]); }
     try {
-      const d = await api.pluginDetail(id);
+      const [d, cr] = await Promise.all([api.pluginDetail(id), api.pluginCredentials(id)]);
+      if (request !== detailSequence.current) return;
       setDetail(d);
-      setDetailOpen(true);
       // 凭据键位：清单 channel.credentials（或 manifest 凭据声明）+ 已配置键
       const fields: { key: string; label: string; sensitive: boolean }[] = [];
       const m = d.manifest as {
@@ -166,34 +160,37 @@ export function PluginsView(): React.ReactElement {
       for (const c of m.channel?.credentials ?? []) {
         fields.push({ key: c.key, label: c.label || c.key, sensitive: !!c.sensitive });
       }
-      setCredFields(fields);
       // 已配置凭据回显（掩码值直接展示——提交时掩码串不覆盖真值）
-      try {
-        const cr = await api.pluginCredentials(id);
-        setCredForm({ ...(cr.credentials ?? {}) });
+      setCredForm({ ...(cr.credentials ?? {}) });
         // 配置了但清单未声明的键也展示（数据面完整）
         for (const k of Object.keys(cr.credentials ?? {})) {
           if (!fields.some((f) => f.key === k)) {
             fields.push({ key: k, label: k, sensitive: true });
           }
         }
-      } catch {
-        setCredForm({});
-      }
+      setCredFields(fields);
+      setCredentialsDirty(false);
     } catch (e) {
-      message.error(String(e));
-    }
+      if (request === detailSequence.current) setDetailError(String(e));
+    } finally { if (request === detailSequence.current) setDetailLoading(false); }
   };
+  const openDetail = (id: string) => { if (!savingCreds) confirmDiscard(detailOpen && credentialsDirty, () => { void loadDetail(id); }); };
 
   const saveCreds = async (id: string) => {
+    if (pendingCredentials.current || detailLoading || detailError) return;
+    pendingCredentials.current = true;
     setSavingCreds(true);
+    setSaveError(null);
     try {
       await api.setPluginCredentials(id, credForm);
       message.success(t("plugins.credentials.saved"));
+      setCredentialsDirty(false);
       setDetailOpen(false);
     } catch (e) {
+      setSaveError(String(e));
       message.error(String(e));
     } finally {
+      pendingCredentials.current = false;
       setSavingCreds(false);
     }
   };
@@ -226,6 +223,8 @@ export function PluginsView(): React.ReactElement {
     return tags;
   };
 
+  const visiblePlugins = plugins.filter((plugin) => sourceNavigation ? plugin.id === sourceNavigation :
+    `${plugin.id} ${plugin.name} ${plugin.description}`.toLocaleLowerCase().includes(installedSearch.trim().toLocaleLowerCase()));
   const filteredIndex = indexEntries.filter((e) => {
     const q = search.trim().toLowerCase();
     if (!q) return true;
@@ -237,21 +236,27 @@ export function PluginsView(): React.ReactElement {
   });
 
   return (
-    <div className="view-scroll">
+    <div className="view-scroll scope-managed-page plugins-pane">
       <PageHeader
         title={t("plugins.title")}
+        scope={<ScopeBadge source="instance">{t("scope.pluginVisibility")}</ScopeBadge>}
         actions={
           <Button icon={<ReloadOutlined />} onClick={() => { void load(); void loadIndex(); }} loading={loading}>
             {t("common.refresh")}
           </Button>
         }
       />
+      <PageToolbar><Input allowClear aria-label={t("common.search")} placeholder={t("common.search")} value={installedSearch}
+        onChange={(event) => { setSourceNavigation(null); setInstalledSearch(event.target.value); }} /></PageToolbar>
+      {sourceNavigation && <Alert type="info" showIcon title={t("nexus.catalogPluginSourceSelected", { id: sourceNavigation })}
+        action={<Button href="#/nexus/directory">{t("nexus.catalogReturn")}</Button>} />}
+      <ReadState loading={loading} hasData={Boolean(installed.data)} error={installed.error} onRetry={() => void load()} />
       <Spin spinning={loading}>
-        {plugins.length === 0 && !loading ? (
-          <BrandEmpty description="plugins/ 目录为空——从下方目录安装，或放入插件包" className="pane-empty" />
+        {visiblePlugins.length === 0 && !loading && !installed.error ? (
+          <BrandEmpty description={installedSearch ? t("ux.noResults") : "plugins/ 目录为空——从下方目录安装，或放入插件包"} className="pane-empty" />
         ) : (
           <div className="card-grid">
-            {plugins.map((p) => (
+            {visiblePlugins.map((p) => (
               <Card
                 key={p.id}
                 title={
@@ -268,6 +273,7 @@ export function PluginsView(): React.ReactElement {
                   <Space>
                     <Switch
                       checked={p.enabled}
+                      aria-label={`${t("plugins.title")} · ${p.id}`}
                       loading={toggling === p.id}
                       disabled={p.form === "virtual"}
                       onChange={(v) => void toggle(p.id, v)}
@@ -277,8 +283,6 @@ export function PluginsView(): React.ReactElement {
                     </Button>
                   </Space>
                 }
-                onClick={() => void openDetail(p.id)}
-                style={{ cursor: "pointer" }}
               >
                 <Space orientation="vertical" size={4}>
                   <Typography.Text type="secondary">{p.description || p.id}</Typography.Text>
@@ -287,9 +291,7 @@ export function PluginsView(): React.ReactElement {
                     <>{capabilityTags(p)}</>
                   </Space>
                   {p.error && (
-                    <Typography.Text type="danger" style={{ fontSize: 12 }}>
-                      {p.error}
-                    </Typography.Text>
+                    <details><summary>{t("read.details")}</summary><div className="page-full-text">{p.error}</div></details>
                   )}
                 </Space>
               </Card>
@@ -302,15 +304,17 @@ export function PluginsView(): React.ReactElement {
       <div style={{ marginTop: 24 }}>
         <PageHeader
           title={t("plugins.catalog")}
+          scope={<ScopeBadge source="instance" />}
           actions={
-            <Space>
+            <Space wrap>
               <Input
                 allowClear
                 prefix={<SearchOutlined />}
                 placeholder={t("plugins.catalog.searchPh")}
+                aria-label={t("plugins.catalog.searchPh")}
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                style={{ width: 220 }}
+                style={{ width: "min(220px, 100%)" }}
               />
               <Button
                 icon={<CloudDownloadOutlined />}
@@ -322,9 +326,8 @@ export function PluginsView(): React.ReactElement {
             </Space>
           }
         />
-        {indexError ? (
-          <BrandEmpty description={t("plugins.catalog.fetchFail", { err: indexError })} className="pane-empty" />
-        ) : filteredIndex.length === 0 && !indexLoading ? (
+        <ReadState loading={indexLoading} hasData={Boolean(catalog.data)} error={catalog.error} onRetry={() => void loadIndex()} />
+        {filteredIndex.length === 0 && !indexLoading && !catalog.error ? (
           <BrandEmpty description={search ? t("plugins.catalog.noMatch") : t("plugins.catalog.empty")} className="pane-empty" />
         ) : (
           <Table
@@ -332,7 +335,8 @@ export function PluginsView(): React.ReactElement {
             size="small"
             loading={indexLoading}
             dataSource={filteredIndex}
-            pagination={false}
+            pagination={{ pageSize: 20, hideOnSinglePage: true }}
+            scroll={{ x: 600 }}
             columns={[
               {
                 title: "插件",
@@ -405,24 +409,26 @@ export function PluginsView(): React.ReactElement {
                     );
                   if (e.status === "updatable")
                     return (
+                      <Popconfirm title={t("plugins.confirmInstall")} description={`${e.id} · ${e.version}`} onConfirm={() => updateFromIndex(e.id)}>
                       <Button
                         size="small"
                         type="primary"
                         loading={installing === e.id}
-                        onClick={() => void updateFromIndex(e.id)}
                       >
                         {t("plugins.catalog.update")}
                       </Button>
+                      </Popconfirm>
                     );
                   return (
+                    <Popconfirm title={t("plugins.confirmInstall")} description={`${e.id} · ${e.version}`} onConfirm={() => installFromIndex(e.id, false)}>
                     <Button
                       size="small"
                       type="primary"
                       loading={installing === e.id}
-                      onClick={() => void installFromIndex(e.id, false)}
                     >
                       {t("plugins.catalog.install")}
                     </Button>
+                    </Popconfirm>
                   );
                 },
               },
@@ -446,10 +452,13 @@ export function PluginsView(): React.ReactElement {
           )
         }
         open={detailOpen}
-        onClose={() => setDetailOpen(false)}
-        size={520}
+        onClose={() => { if (!savingCreds) confirmDiscard(credentialsDirty, () => { ++detailSequence.current; setDetailOpen(false); }); }}
+        size={narrow ? "100%" : 520}
         destroyOnHidden
       >
+        <ScopeBadge source="bound" value={detailId}>{t("scope.instanceHint")}</ScopeBadge>
+        <ReadState loading={detailLoading} hasData={Boolean(detail)} error={detailError} onRetry={detailId ? () => openDetail(detailId) : undefined} />
+        <ReadState loading={false} hasData={false} error={saveError} />
         {detail && (
           <Space orientation="vertical" size={16} style={{ width: "100%" }}>
             <Descriptions
@@ -511,16 +520,21 @@ export function PluginsView(): React.ReactElement {
                         {f.sensitive ? t("plugins.credentials.sensitive") : ""}
                       </Typography.Text>
                       <MaskedPasswordInput
+                        disabled={savingCreds || detailLoading || Boolean(detailError)}
+                        aria-label={f.label}
                         value={credForm[f.key] ?? ""}
                         placeholder={f.sensitive ? t("plugins.credentials.phSensitive") : ""}
-                        onChange={(e) => setCredForm({ ...credForm, [f.key]: e.target.value })}
+                        onChange={(e) => { setCredForm({ ...credForm, [f.key]: e.target.value }); setCredentialsDirty(true); }}
                       />
                     </Space>
                   ))}
                   <Button
+                    aria-label={t("plugins.credentials.save")}
+                    aria-busy={savingCreds}
                     type="primary"
                     size="small"
                     loading={savingCreds}
+                    disabled={!credentialsDirty || detailLoading || Boolean(detailError)}
                     onClick={() => void saveCreds(detail.id)}
                   >
                     {t("plugins.credentials.save")}
@@ -540,9 +554,11 @@ export function PluginsView(): React.ReactElement {
                 </Popconfirm>
               )}
               {detail.installation && (
-                <Button loading={installing === detail.id} onClick={() => void updateFromIndex(detail.id)}>
+                <Popconfirm title={t("plugins.confirmInstall")} description={detail.id} onConfirm={() => updateFromIndex(detail.id)}>
+                <Button disabled={savingCreds} loading={installing === detail.id}>
                   {t("plugins.detail.checkUpdate")}
                 </Button>
+                </Popconfirm>
               )}
             </Space>
           </Space>

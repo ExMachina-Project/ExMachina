@@ -5,6 +5,9 @@
 //! ③ spawn 派生检索子任务（真执行器路径）
 //! ④ 严格审批下 git commit（审批单 → 批准 → 代执行）
 
+#[path = "common/registry_fixture.rs"]
+mod registry_fixture;
+
 use exm_core::types::{SpeechTag, Statement};
 
 fn core() -> exm_core::Core {
@@ -13,6 +16,7 @@ fn core() -> exm_core::Core {
     let mut cfg = exm_core::config::ExmConfig::load(&dir);
     cfg.use_mock = true;
     cfg.memory_enabled = false;
+    registry_fixture::seed_registry(&cfg.agents_dir);
     exm_core::Core::with_config(cfg).expect("创建 Core 失败")
 }
 
@@ -20,7 +24,9 @@ fn core() -> exm_core::Core {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 场景1_计划模式改代码全流程() {
     let core = core();
-    let s = core.create_session("计划改码").unwrap();
+    let s = core
+        .create_channel_session("计划改码", &core.active_group())
+        .unwrap();
     core.set_plan_mode(&s.id, true);
     let orch = core.orchestrator().clone();
     // 规划期：两次写（建文件 + 改文件）均拦截为条目；一次读放行
@@ -92,12 +98,14 @@ async fn 场景2_工作台改代码与回滚() {
         tools: vec![],
         when_to_call: String::new(),
         link: None,
+        link_mode: Default::default(),
         dependencies: vec![],
         composable_with: vec![],
         input_schema: Default::default(),
         output_schema: Default::default(),
         prompt_file: String::new(),
         model_hint: None,
+        model_routing: None,
         max_steps: None,
     };
     core.registry().upsert_agent("t", orch_def, None).unwrap();
@@ -139,6 +147,13 @@ async fn 场景2_工作台改代码与回滚() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 场景3_spawn派生检索子任务() {
     let core = core();
+    let caller = serde_json::from_value(serde_json::json!({
+        "identifier": "a1", "name": "检索主智能体", "description": "派生检索测试",
+        "domain": "测试", "tier": "unit"
+    }))
+    .unwrap();
+    core.registry().upsert_single(caller, None).unwrap();
+    core.registry().set_active_single(Some("a1")).unwrap();
     let s = core.create_session("派生").unwrap();
     // 准备检索目标文件
     std::fs::write(
@@ -153,7 +168,11 @@ async fn 场景3_spawn派生检索子任务() {
         .execute(
             "a1",
             &s.id,
-            &[exm_core::types::ToolName::Spawn],
+            &[
+                exm_core::types::ToolName::Spawn,
+                exm_core::types::ToolName::Grep,
+                exm_core::types::ToolName::Read,
+            ],
             exm_core::types::ToolName::Spawn,
             &serde_json::json!({
                 "task": "在工作区检索关键字 ALPHA-X9 并报告所在文件与行",

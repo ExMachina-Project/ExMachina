@@ -38,6 +38,7 @@ mod tests {
             kind: "image".into(),
             path: path.into(),
             name: "pic.png".into(),
+            source_session: None,
         }
     }
 

@@ -98,7 +98,7 @@ async fn worker_loop(mut socket: WebSocket, st: AppState) {
                             })
                         };
                         if let Some(evt) = evt {
-                            let _ = hub.events.send(evt);
+                            exm_core::types::broadcast_core_event(&hub.events, evt);
                         }
                     }
                     WorkerFrame::Report { did, report } => {

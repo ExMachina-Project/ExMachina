@@ -1,11 +1,34 @@
-//! gateway/agents_admin —— 自 lib.rs 按资源域拆出（纯搬移，零行为变更）
+//! HTTP endpoints for agent roster management.
 
 use super::*;
 
 // ---------------------------------------------------------------- 编制
 
-pub(crate) async fn list_agents(State(st): State<AppState>) -> impl IntoResponse {
-    Json(serde_json::to_value(st.core.registry().list_active()).unwrap_or(Value::Null))
+#[derive(Deserialize)]
+pub(crate) struct AgentListQuery {
+    target: Option<String>,
+}
+
+pub(crate) async fn list_agents(
+    State(st): State<AppState>,
+    Query(q): Query<AgentListQuery>,
+) -> impl IntoResponse {
+    let reg = st.core.registry();
+    let agents = match q.target.as_deref() {
+        None => reg.list_active(),
+        Some(target) => match target.strip_prefix("single:") {
+            Some(id) if reg.single_exists(id) => reg.single(id).into_iter().collect(),
+            None if reg.group_exists(target) => reg.agents_in_group(target),
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "操作对象不存在" })),
+                )
+                    .into_response()
+            }
+        },
+    };
+    Json(json!(agents)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -29,11 +52,15 @@ pub(crate) struct CreateAgentBody {
     /// 默认模型（"档案ID" 或 "档案ID/模型名"；缺省 = 跟随所属组/全局生效档案）
     #[serde(default)]
     model: Option<String>,
+    link: Option<String>,
+    link_mode: Option<exm_core::types::LinkMode>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentUpdateBody {
+    /// 组 ID 或 single:<id>。旧客户端省略时只允许唯一命中。
+    pub target: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -52,6 +79,7 @@ pub struct AgentUpdateBody {
     /// 空串 = 解绑
     #[serde(default)]
     pub link: Option<String>,
+    pub link_mode: Option<exm_core::types::LinkMode>,
 }
 
 impl AgentUpdateBody {
@@ -63,6 +91,7 @@ impl AgentUpdateBody {
             capabilities: self.capabilities,
             tools: self.tools,
             model_hint: self.model_hint,
+            link_mode: self.link_mode,
             // 语义映射：None（未传）= 不动；Some("")（空串）= 解绑；Some(id) = 绑定
             link: self.link.map(|v| {
                 let t = v.trim();
@@ -80,6 +109,21 @@ pub(crate) async fn create_agent(
     State(st): State<AppState>,
     Json(b): Json<CreateAgentBody>,
 ) -> impl IntoResponse {
+    let group = b
+        .group
+        .clone()
+        .unwrap_or_else(|| st.core.registry().active_group());
+    let (link, link_mode) =
+        match crate::nexus_api::create_binding(&st, b.link.as_deref(), b.link_mode, Some(&group)) {
+            Ok(binding) => binding,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": error.to_string() })),
+                )
+                    .into_response()
+            }
+        };
     // 模板创建:工具面/能力/提示词由模板提供,仅 identifier 必填(name/description 缺省用模板默认)
     if let Some(tpl) = b
         .template
@@ -98,7 +142,14 @@ pub(crate) async fn create_agent(
         let result = st
             .core
             .registry()
-            .create_agent_from_template(&gid, tpl, &b.identifier, &b.name, &b.description)
+            .create_agent_from_template_with_link(
+                &gid,
+                tpl,
+                &b.identifier,
+                &b.name,
+                &b.description,
+                link.map(|id| (id, link_mode)),
+            )
             .inspect(|saved| {
                 if was_empty {
                     let _ = st.core.registry().set_primary(&gid, &saved.identifier);
@@ -132,7 +183,9 @@ pub(crate) async fn create_agent(
         output_schema: Default::default(),
         prompt_file: String::new(),
         model_hint: b.model.filter(|s| !s.trim().is_empty()),
-        link: None,
+        model_routing: None,
+        link,
+        link_mode,
         max_steps: None,
     };
     // 目标组：显式指定时写入该组（首个个体自动成为该组主智能体），否则激活组
@@ -173,7 +226,9 @@ pub(crate) async fn remove_agent_from_group(
     match st.core.registry().remove_agent(&gid, &identifier) {
         Ok(_) => Json(json!({ "ok": true })).into_response(),
         // 幂等 200（D4 决议推广，审计 REST P1-2）：目标个体/组已删 → 成功
-        Err(e) if e.to_string().contains("不存在") => Json(json!({ "ok": true })).into_response(),
+        Err(e) if e.to_string().contains("不存在") => {
+            Json(json!({ "ok": true })).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": e.to_string() })),
@@ -189,7 +244,9 @@ pub(crate) async fn remove_agent(
     match st.core.remove_agent(&identifier) {
         Ok(_) => Json(json!({ "ok": true })).into_response(),
         // 幂等 200（D4 决议推广，审计 REST P1-2）：目标已删 → 成功
-        Err(e) if e.to_string().contains("不存在") => Json(json!({ "ok": true })).into_response(),
+        Err(e) if e.to_string().contains("不存在") => {
+            Json(json!({ "ok": true })).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": e.to_string() })),
@@ -226,24 +283,21 @@ pub(crate) async fn update_agent(
     Path(identifier): Path<String>,
     Json(b): Json<AgentUpdateBody>,
 ) -> impl IntoResponse {
-    // 连结体代理绑定校验（gateway 持有 config：link_id 必须指向已存在的连结体）
-    if let Some(id) = b.link.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-        if !st.core.config().nexus.links.iter().any(|l| l.id == id) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("连结体不存在: {id}（先在「智能连结」页添加）") })),
-            )
-                .into_response();
-        }
-    }
-    match st
-        .core
-        .registry()
-        .update_agent(&identifier, &b.into_patch())
-    {
-        Ok(saved) => Json(serde_json::to_value(saved).unwrap_or(Value::Null)).into_response(),
+    let target = b.target.clone();
+    match crate::nexus_api::update_binding(
+        &st,
+        target.as_deref(),
+        &identifier,
+        &b.into_patch(),
+        |_, _| Ok(()),
+    ) {
+        Ok((_, saved)) => Json(serde_json::to_value(saved).unwrap_or(Value::Null)).into_response(),
         Err(e) => (
-            StatusCode::BAD_REQUEST,
+            if e.to_string().starts_with("绑定冲突") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            },
             Json(json!({ "error": e.to_string() })),
         )
             .into_response(),

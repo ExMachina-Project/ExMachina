@@ -1,39 +1,69 @@
-/** 对话视图（整合控制台）：左栏 = 组切换 + 会话列表；右侧 = 消息流 + 实时流 + 输入 */
+/** 对话视图（整合控制台）：左栏 = 会话列表；右侧 = 消息流 + 实时流 + 输入 */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Button, Card, Dropdown, Input, Modal, Popconfirm, Select, Space, Spin, Tag, message } from "antd";
-import { ApartmentOutlined, ArrowLeftOutlined, ArrowUpOutlined, CheckOutlined, CloudUploadOutlined, CloseOutlined, EditOutlined, MessageOutlined, MoreOutlined, PaperClipOutlined, PauseCircleOutlined, PlusOutlined, PushpinOutlined, RobotOutlined, SearchOutlined, TeamOutlined, UnorderedListOutlined, UserOutlined } from "@ant-design/icons";
+import { Alert, Badge, Button, Card, Dropdown, Input, Modal, message } from "antd";
+import { ApartmentOutlined, ArrowLeftOutlined, BellOutlined, CloudUploadOutlined, DeleteOutlined, DeploymentUnitOutlined, EditOutlined, ExportOutlined, InboxOutlined, MessageOutlined, MoreOutlined, PaperClipOutlined, PlusOutlined, PushpinOutlined, RobotOutlined, SearchOutlined, TeamOutlined, UnorderedListOutlined, UserOutlined } from "@ant-design/icons";
 import { createPortal } from "react-dom";
 import { useIsNarrow, NARROW_QUERY } from "../useIsNarrow";
 import { ChatMessages } from "./chat/ChatMessages";
 import { ChatComposer } from "./chat/ChatComposer";
+import { PeerBoard } from "../../../client/src/components/PeerBoard";
+import { ContextPruningPanel } from "../../../client/src/components/ContextPruningPanel";
+import { contextPruningApi } from "../api/contextPruning";
+import { InstructionMemoryPanel } from "../../../client/src/components/InstructionMemoryPanel";
+import { MediaDeliveryPanel } from "../../../client/src/components/MediaDeliveryPanel";
+import { mediaApi } from "../api/media";
+import { instructionsApi } from "../api/instructions";
+import { PeerStartSelector } from "../../../client/src/components/PeerStartSelector";
+import type { PeerStartOptions } from "../../../client/src/api/peer";
+import { peerApi } from "../api/peer";
 import { useChatStream } from "../hooks/useChatStream";
 import { useAttachments } from "../hooks/useAttachments";
 import { useSubbarSlot } from "../components/Subbar";
 
-import { api, type LlmProfile, isDestructiveCommand, assetUrl, downloadUrl } from "../api";
-import { agentIdEn } from "../models";
-import { isAutoSessionTitle, isTaskSideTitle } from "../session";
+import { api, type LlmProfile, authHeaders, serverBase } from "../api";
+import { isTaskSideTitle } from "../session";
 import { useExm, type TimelineItem } from "../store";
 import { useT } from "../i18n/core";
 import { relativeTime } from "../time";
+import { openOperationTargetSession, refreshOperationScope, useOperationContext, useOperationScope } from "../operationContext";
+import { ReadState, ScopeBadge } from "../components/PageState";
 
 interface TargetInfo { mode: "group" | "single"; id: string; name?: string }
 
+function sessionTarget(
+  binding: string | undefined,
+  groups: { id: string; name: string; primary?: string }[],
+  agents: { identifier: string; name: string }[],
+  directory: { kind: "single" | "group"; id: string; name: string }[],
+): TargetInfo | null {
+  if (!binding) return null;
+  if (binding.startsWith("single:")) {
+    const id = binding.slice("single:".length);
+    const known = directory.find((item) => item.kind === "single" && item.id === id);
+    const agent = agents.find((item) => item.identifier === id);
+    return { mode: "single", id, name: known?.name ?? agent?.name ?? id };
+  }
+  const group = groups.find((item) => item.id === binding);
+  const known = directory.find((item) => item.kind === "group" && item.id === binding);
+  return { mode: "group", id: binding, name: known?.name ?? group?.name ?? binding };
+}
+
 import { PlanCard } from "../components/PlanCard";
+import { ContextSourcesCard } from "../components/ContextSourcesCard";
 import { TaskGraphDag } from "../components/TaskGraphDag";
 import { Markdown } from "../components/Markdown";
 import { AsciiMeter } from "../components/Ascii";
-import { ToolCallList } from "../components/ToolCall";
-import { FileMentionPopup, mentionCandidates, type MentionState } from "../components/FileMention";
+import { mentionCandidates, type MentionState } from "../components/FileMention";
 import { workbenchTree, type WorkbenchNode } from "../api";
 import { copyText } from "../components/Markdown";
-import { UsageBar } from "../components/UsageBar";
-import { ProcessSteps, MessageProcess } from "../components/ProcessSteps";
+import { MessageProcess } from "../components/ProcessSteps";
 import { TimelineTag } from "../components/TimelineTag";
 import { SkeletonList } from "../components/SkeletonList";
-import { OrbitRings } from "../components/OrbitRings";
 import { TurnOps } from "../components/HistoryOps";
-import { Emblem } from "../components/Emblem";
+import { SessionManagementDrawer } from "../components/SessionManagementDrawer";
+import { AgentWorkDrawer } from "../components/AgentWorkDrawer";
+import { SessionApprovalsDrawer } from "../components/SessionApprovalsDrawer";
+import { SuperAgentStatus } from "../../../client/src/components/SuperAgentStatus";
 
 import type { ChatMessage } from "../types";
 
@@ -46,12 +76,17 @@ export function MessageBubble({ m, turn, ops, orchLabel }: { m: ChatMessage; tur
   const imSender = isUser && m.agentId?.startsWith("im:") ? m.agentId.slice(3) : null;
   // 群聊旁听：agentId 带 imctx: 前缀 = 门控期记录的他人群消息（Agent 可见上下文，非直接指令）
   const ambientSender = isUser && m.agentId?.startsWith("imctx:") ? m.agentId.slice(6) : null;
+  // 运行中引导（capability-parity 3.5）：agentId 带 steer: 前缀 = 轮次运行中插入的
+  // steering 输入——不另起轮次，只引导当前任务；刷新后靠此标记区分普通输入
+  const steerSource = isUser && m.agentId?.startsWith("steer:") ? m.agentId.slice(6) : null;
   const title = isUser
     ? autoOrigin
       ? tb("chat.role.auto")
       : ambientSender !== null
         ? ambientSender || tb("chat.role.ambient")
-        : imSender ?? tb("chat.role.user")
+        : steerSource !== null
+          ? tb("chat.role.steer")
+          : imSender ?? tb("chat.role.user")
     : m.role === "orchestrator"
       ? (orchLabel ?? tb("chat.role.orchestrator"))
       : (m.agentId ?? tb("chat.role.system"));
@@ -66,6 +101,7 @@ export function MessageBubble({ m, turn, ops, orchLabel }: { m: ChatMessage; tur
         {isUser ? <UserOutlined /> : <RobotOutlined />} <b>{title}</b>
         {autoOrigin && <span className="auto-tag">{autoOrigin}</span>}
         {ambientSender !== null && <span className="auto-tag ambient-tag">{tb("chat.role.ambient")}</span>}
+        {steerSource !== null && <span className="auto-tag steer-tag">{steerSource || "steering"}</span>}
         {turn != null && <span className="msg-turn mono">#{turn}</span>}
         {time && <span className="msg-time mono">{time}</span>}
         <button
@@ -92,33 +128,11 @@ export function MessageBubble({ m, turn, ops, orchLabel }: { m: ChatMessage; tur
         turn={m.turn ?? turn}
       />
       <Markdown text={m.statements.map((s) => s.text).join("\n\n")} />
-      {/* 产物附件（send-file 能力）：文件/图片卡片，点击下载（工作区相对路径经
-          /api/asset/download；IM 通道直发不进这里，仅控制台会话） */}
+      {/* Event metadata does not authorize bytes. Never auto-read generated
+          files or synthesize generic asset URLs from these historical paths. */}
       {m.artifacts && m.artifacts.length > 0 && (
         <div className="msg-artifacts">
-          {m.artifacts.map((a, i) => {
-            const name = a.path.split("/").pop() || a.path;
-            // 后端登记统一为工作区相对路径；绝对路径兜底截取（旧数据容错）
-            const rel = a.path;
-            const href = downloadUrl(rel);
-            return a.kind === "image" ? (
-              <a key={i} className="msg-artifact image" href={href} target="_blank" rel="noreferrer">
-                <img src={assetUrl(rel)} alt={a.caption || name} />
-                {a.caption && <span className="msg-artifact-caption">{a.caption}</span>}
-              </a>
-            ) : a.kind === "voice" ? (
-              <div key={i} className="msg-artifact voice">
-                <div className="msg-artifact-caption">{a.caption || "语音回复"}</div>
-                <audio controls preload="none" src={assetUrl(rel)} />
-              </div>
-            ) : (
-              <a key={i} className="msg-artifact file" href={href} download={name}>
-                <PaperClipOutlined />
-                <span className="msg-artifact-name">{name}</span>
-                {a.caption && <span className="msg-artifact-caption">{a.caption}</span>}
-              </a>
-            );
-          })}
+          <span className="msg-artifact file"><PaperClipOutlined />{tb("media.registeredHint")}</span>
         </div>
       )}
     </Card>
@@ -160,52 +174,80 @@ export { relativeTime } from "../time";
 
 export function ChatView(): React.ReactElement {
   const t = useT();
-  const {     messages, focusMessage, liveOrch, liveThinking, liveParts, runToolCalls, approvals,
+  const {     messages, focusMessage, liveOrch, liveThinking, liveParts, runToolCalls, runProgress, terminalJobs, approvals,
     timeline, timelineSession, running, send, wsConnected, decideApproval,
-    sessions, sessionId, selectSession, newSession,
-    groups, activeGroup, setTarget,
+    sessions, sessionId, selectSession, sessionLoading, sessionError, sessionSelectionRevision,
+    groups, activeGroup, agents, selectedSession,
     toggleSessionPin, unreadCounts, markAllRead,
     loadGroups,
     sessionsLoaded,
     plan, planApplied, planPending, decidePlan,
+    workflow,
+    contextSources, contextGaps, setContextSource, refreshContextSource,
     todo,
     taskQueue,
     spawns, clearSpawns,
-    graph,
+    graph, peerVersion, contextPruningVersion, instructionMemoryVersion, mediaVersion, superHalt,
   } = useExm();
-  const { bottomRef, stickRef, showBottomBtn, usage } = useChatStream(sessionId ?? undefined, messages, running, approvals);
-  const { images, addImage, removeImage, clearImages } = useAttachments();
+  const operationDirectory = useOperationContext((state) => state.directory);
+  const operationTarget = useOperationContext((state) => state.target);
+  const operationStatus = useOperationContext((state) => state.status);
+  const operationScope = useOperationScope();
+  const [openingTarget, setOpeningTarget] = useState(false);
+  const openingTargetRef = useRef(false);
+  const canOpenTarget = operationStatus === "ready" && Boolean(operationTarget && operationDirectory.some((item) => item.kind === operationTarget.kind && item.id === operationTarget.id));
+  const openTarget = async (create: boolean) => {
+    if (openingTargetRef.current || !canOpenTarget) return;
+    openingTargetRef.current = true;
+    setOpeningTarget(true);
+    try { if (await openOperationTargetSession(create)) setScreen("thread"); }
+    catch (error) { message.error(String(error)); }
+    finally { openingTargetRef.current = false; setOpeningTarget(false); }
+  };
+  const streamKey = useMemo(() => ({ liveOrch, liveThinking, liveParts, runToolCalls, timeline, runProgress, terminalJobs, spawns }), [liveOrch, liveThinking, liveParts, runToolCalls, timeline, runProgress, terminalJobs, spawns]);
+  const { bottomRef, stickRef, showBottomBtn, usage } = useChatStream(sessionId ?? undefined, messages, running, approvals, streamKey);
+  const { images, addImage, removeImage, setImages } = useAttachments(sessionId);
 
   // 会话编排图内嵌（graph-inline）：当前会话有编排图时在消息流上方给可折叠卡——
   // 看图不必跳「编排」页（那页保留全局会话切换视角）
   const [dagOpen, setDagOpen] = useState(true);
-  const [target, setTargetInfo] = useState<TargetInfo>({ mode: "group", id: activeGroup });
-  const [singles, setSinglesList] = useState<{ identifier: string; name: string; modelHint?: string | null }[]>([]);
+  // 上下文来源卡（6.3）：清单每次向 Core 取（null = 尚未成功拉取过）；
+  // 写操作的回执如实呈现——刷新失败是 Core 的 200 + ok=false，不是异常
+  const onContextDisable = useCallback((key: string) => {
+    const sid = sessionId;
+    if (!sid) return;
+    setContextSource(sid, key, true).catch((e: unknown) => message.error(t("ctx.actionFailed", { error: String(e).slice(0, 160) })));
+  }, [sessionId, setContextSource, t]);
+  const onContextEnable = useCallback((key: string) => {
+    const sid = sessionId;
+    if (!sid) return;
+    setContextSource(sid, key, false).catch((e: unknown) => message.error(t("ctx.actionFailed", { error: String(e).slice(0, 160) })));
+  }, [sessionId, setContextSource, t]);
+  const onContextRefresh = useCallback(async (key: string) => {
+    const sid = sessionId;
+    if (!sid) return;
+    try {
+      const { ok, error } = await refreshContextSource(sid, key);
+      const isFile = contextSources?.find((s) => s.key === key)?.kind === "file";
+      if (!ok) {
+        message.warning(t("ctx.refreshFailed", { key, error }));
+      } else if (isFile) {
+        message.success(t("ctx.refreshOk", { key }));
+      } else {
+        message.info(t("ctx.refreshObserved", { key }));
+      }
+    } catch (e) {
+      message.error(t("ctx.actionFailed", { error: String(e).slice(0, 160) }));
+    }
+  }, [sessionId, refreshContextSource, contextSources, t]);
   const [profiles, setProfiles] = useState<LlmProfile[]>([]);
   const [activeProfileId, setActiveProfileId] = useState("");
-
-  const loadTarget = useCallback(async () => {
-    try {
-      const t = await api.getTarget();
-      setTargetInfo({ mode: t.mode, id: t.id, name: t.name });
-      const s = await api.listSingles();
-      setSinglesList(s.singles.map((x) => ({ identifier: x.identifier, name: x.name, modelHint: x.modelHint })));
-    } catch {
-      // 目标接口不可用时退回组模式展示
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadTarget();
-  }, [loadTarget, activeGroup]);
-  // 会话管理页操作（归档/恢复/删除/重命名/置顶）后同步左栏：轻量重拉列表
+  // 会话管理抽屉操作（归档/恢复/删除/重命名/置顶）后同步左栏：轻量重拉列表
   // （同一后端事实源；归档态在服务端默认过滤，左栏自然隐藏）
   useEffect(() => {
-    const h = () => {
-      api.listSessions().then((list) => useExm.setState({ sessions: list })).catch(() => undefined);
-    };
+    const h = () => { void refreshOperationScope(); };
     window.addEventListener("exm:flows-refresh", h);
-    return () => window.removeEventListener("exm:flows-refresh", h);
+    return () => { window.removeEventListener("exm:flows-refresh", h); };
   }, []);
   useEffect(() => {
     api.llmProfiles().then((r) => {
@@ -214,12 +256,6 @@ export function ChatView(): React.ReactElement {
     }).catch(() => undefined);
   }, []);
 
-  const changeTarget = async (value: string) => {
-    const [mode, id] = value.startsWith("single:") ? (["single", value.slice(7)] as const) : (["group", value.slice(6)] as const);
-    await setTarget(mode, id);
-    message.success(mode === "single" ? t("chat.switchedSingle", { id }) : t("chat.switchedGroup", { id }));
-    await loadTarget();
-  };
   // 检索命中定位（session-search）：消息就绪后滚动到目标消息并短暂高亮；
   // 切到其它会话时丢弃过期请求（导航可能晚于用户再次切换）。
   useEffect(() => {
@@ -249,14 +285,22 @@ export function ChatView(): React.ReactElement {
   }, [focusMessage, sessionId, messages]);
 
   const [text, setText] = useState("");
-  const [expandedSpawns, setExpandedSpawns] = useState<string[]>([]);
+  const [peerChoice, setPeerChoice] = useState<{ session: string; options: PeerStartOptions } | null>(null);
+  const sendPendingRef = useRef(false);
   /** `@` 文件提及（对话即编码）：输入 @ 触发候选弹层，选中插入路径 */
   const [mention, setMention] = useState<MentionState>({ open: false, query: "", start: 0 });
   const [mentionIdx, setMentionIdx] = useState(0);
   const [mentionNodes, setMentionNodes] = useState<WorkbenchNode[]>([]);
   const [mentionLoading, setMentionLoading] = useState(false);
+  const [mentionLoaded, setMentionLoaded] = useState(false);
   const mentionSeqRef = useRef(0);
   const [sessionFilter, setSessionFilter] = useState("");
+  /** 会话管理直接从对话打开，列表与消息流保持同一上下文。 */
+  const [sessionManagerOpen, setSessionManagerOpen] = useState(false);
+  const [agentWorkOpen, setAgentWorkOpen] = useState(false);
+  const [approvalsOpen, setApprovalsOpen] = useState(false);
+  const sessionApprovals = approvals.filter((item) => sessionId && item.sessionId === sessionId);
+  useEffect(() => { setApprovalsOpen(false); }, [sessionId]);
   /** 竖屏导航 = 列表页 / 会话页 两个独立页面（对标主流移动端）：
    *  进入应用先落在会话列表，点某条会话才进入该会话页，会话页有返回按钮回到列表。
    *  带深链（#/chat/<id>）时直接进会话页；桌面端两栏并排，screen 恒为 thread。 */
@@ -276,14 +320,33 @@ export function ChatView(): React.ReactElement {
   /** 上箭头召回的游标（null = 未处于召回态） */
   const recallIdxRef = useRef<number | null>(null);
   // 子会话 = 派发运行台账：只读查看子个体过程流（不允许在子会话里开工新轮次）
-  const isSubSession = Boolean(sessions.find((s) => s.id === sessionId)?.title.startsWith("sub:"));
+  const isSubSession = Boolean((selectedSession?.groupType === "peer" && selectedSession.parentSession && selectedSession.parentUpto == null) || sessions.find((s) => s.id === sessionId)?.title.startsWith("sub:"));
 
   const doSend = () => {
-    if (isSubSession) return;
+    if (isSubSession || sendPendingRef.current) return;
     if (text.trim()) {
-      void send(text, images);
-      setText("");
-      clearImages();
+      const submittedText = text;
+      const submittedImages = [...images];
+      if (sessionId) useExm.getState().setDraft(sessionId, submittedText);
+      sendPendingRef.current = true;
+      void send(submittedText, submittedImages, undefined, undefined, peerChoice?.session === sessionId ? peerChoice.options : undefined)
+        .then((accepted) => {
+          if (!accepted) return;
+          if (useExm.getState().sessionId === sessionId) {
+            setText((current) => current === submittedText ? "" : current);
+          }
+          setImages((current) => {
+            const remaining = [...current];
+            for (const submitted of submittedImages) {
+              const index = remaining.indexOf(submitted);
+              if (index >= 0) remaining.splice(index, 1);
+            }
+            return remaining;
+          });
+        })
+        .finally(() => {
+          sendPendingRef.current = false;
+        });
     }
   };
 
@@ -292,13 +355,18 @@ export function ChatView(): React.ReactElement {
     if (!sessionId) return;
     setText(useExm.getState().drafts[sessionId] ?? "");
     recallIdxRef.current = null;
+    setMention({ open: false, query: "", start: 0 });
+    mentionSeqRef.current += 1;
+    setMentionNodes([]);
+    setMentionLoaded(false);
+    setMentionLoading(false);
   }, [sessionId]);
 
   /** 检测输入末尾的 `@提及` 片段：光标前最近一个未被空格隔断的 @ 起段即触发 */
   const detectMention = useCallback((value: string, caret: number) => {
     const before = value.slice(0, caret);
     const at = before.lastIndexOf("@");
-    if (at < 0) {
+    if (at < 0 || (at > 0 && !/\s/.test(before[at - 1]))) {
       setMention((m) => ({ ...m, open: false }));
       return;
     }
@@ -311,15 +379,16 @@ export function ChatView(): React.ReactElement {
     setMention({ open: true, query: seg, start: at });
   }, []);
 
-  /** 文件树懒加载：首次触发 @ 时拉取一次（会话期内缓存；深层目录由模型 read 工具承担） */
+  /** Cache an empty tree too; otherwise an open popup repeatedly fetches an empty workspace. */
   useEffect(() => {
-    if (!mention.open || mentionNodes.length > 0 || mentionLoading) return;
+    if (!mention.open || mentionLoaded || mentionLoading) return;
     const seq = ++mentionSeqRef.current;
     setMentionLoading(true);
     void workbenchTree("", 6)
       .then((r) => {
         if (seq !== mentionSeqRef.current) return;
         setMentionNodes(r.nodes);
+        setMentionLoaded(true);
       })
       .catch(() => {
         if (seq === mentionSeqRef.current) setMention((m) => ({ ...m, open: false }));
@@ -327,24 +396,24 @@ export function ChatView(): React.ReactElement {
       .finally(() => {
         if (seq === mentionSeqRef.current) setMentionLoading(false);
       });
-  }, [mention.open, mentionNodes.length, mentionLoading]);
+  }, [mention.open, mentionLoaded, mentionLoading]);
 
   /** 选中候选：把 @片段 替换为 `路径 `（占位插入，路径中的 @/空格风险由过滤端点保证不存在） */
   const applyMention = useCallback((path: string) => {
-    setText((prev) => {
-      const after = prev.slice(mention.start).replace(/@[^\s@]*/, "");
-      return prev.slice(0, mention.start) + path + after + " ";
-    });
+    const after = text.slice(mention.start).replace(/@[^\s@]*/, "");
+    const next = text.slice(0, mention.start) + path + " " + after.replace(/^ /, "");
+    setText(next);
+    if (sessionId) useExm.getState().setDraft(sessionId, next);
     setMention({ open: false, query: "", start: 0 });
     setMentionIdx(0);
     // 焦点回输入框（弹层点击会抢焦点）
     requestAnimationFrame(() => {
-      const el = document.querySelector<HTMLTextAreaElement>(".composer-textarea textarea");
+      const el = document.querySelector<HTMLTextAreaElement>("textarea.composer-textarea, .composer-textarea textarea");
       el?.focus();
       const pos = mention.start + path.length + 1;
       el?.setSelectionRange(pos, pos);
     });
-  }, [mention]);
+  }, [mention, sessionId, text]);
 
   /** 提及弹层键盘导航（textarea onKeyDown 转发）：↑↓ 移动、Enter/Tab 选中、Esc 关闭。
    *  返回 true = 已接管该键，宿主不得再触发发送。 */
@@ -354,7 +423,7 @@ export function ChatView(): React.ReactElement {
       const cands = mentionCandidates(mentionNodes, mention.query);
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        setMentionIdx((i) => Math.min(i + 1, cands.length - 1));
+        setMentionIdx((i) => Math.max(0, Math.min(i + 1, cands.length - 1)));
         return true;
       }
       if (e.key === "ArrowUp") {
@@ -378,8 +447,14 @@ export function ChatView(): React.ReactElement {
     [mention, mentionNodes, mentionIdx, applyMention],
   );
 
+  const boundSession = selectedSession ?? (sessionId ? sessions.find((session) => session.id === sessionId) : null);
+  const isPeer = boundSession?.groupType === "peer";
+  // 会话绑定是资源事实源；它必须先于侧栏默认值，避免选择 B 后把 A 的消息、模型
+  // 或发送路径误认为已改绑。没有会话的极短初始化窗口才使用当前组作渲染兜底。
+  const target = sessionTarget(boundSession?.groupId, groups, agents, operationDirectory)
+    ?? { mode: operationTarget?.kind ?? "group", id: operationTarget?.id ?? activeGroup, name: operationTarget?.name ?? activeGroup };
   const currentModel = target.mode === "single"
-    ? (singles.find((x) => x.identifier === target.id)?.modelHint ?? "")
+    ? (agents.find((x) => x.identifier === target.id)?.modelHint ?? "")
     : (groups.find((g) => g.id === target.id)?.model ?? "");
   // 单智能体模式：交互主体 = 该个体，过程（工具/思考）与正文同源——
   // liveOrch 卡已聚合 thinking 与工具栏（runToolCalls），liveParts 若再建卡
@@ -387,12 +462,11 @@ export function ChatView(): React.ReactElement {
   const liveUnitEntries = Object.entries(liveParts).filter(
     ([agent, v]) => v.length > 0 && !(target.mode === "single" && agent === target.id),
   );
-  const activeMeta = groups.find((g) => g.id === activeGroup);
-  // 指挥体显示名（10）：智能体模式显示该智能体名；组模式显示「指挥体 [组名]」
-  const orchLabel = target.mode === "single"
-    ? (singles.find((x) => x.identifier === target.id)?.name ?? target.id)
-    : t("chat.orchGroup", { group: activeMeta?.name ?? target.id });
-  const targetValue = target.mode === "single" ? `single:${target.id}` : `group:${target.id}`;
+  const activeMeta = groups.find((g) => g.id === target.id);
+  // 对话主体是会话所属组的主智能体，不是组的显示名；组名另行显示。
+  const orchLabel = isPeer ? t("peer.peer") : target.mode === "single"
+    ? (target.name ?? target.id)
+    : agents.find((agent) => agent.identifier === activeMeta?.primary)?.name ?? activeMeta?.primary ?? t("chat.role.orchestrator");
   const activeProfile = profiles.find((p) => p.id === activeProfileId);
   const modelOptions = [
     {
@@ -415,26 +489,12 @@ export function ChatView(): React.ReactElement {
       } else {
         await api.setGroupModel(target.id, value);
       }
-      await Promise.all([loadTarget(), loadGroups()]);
+      await loadGroups();
       message.success(t("common.saved"));
     } catch (e) {
       message.error(t("common.saveFailed", { err: String(e).slice(0, 120) }));
     }
   };
-  const targetOptions = [
-    {
-      label: t("chat.groupLabel"),
-      options: groups.map((g) => ({
-        value: `group:${g.id}`,
-        label: `${g.name}（${g.id}${g.builtin ? ` · ${t("chat.builtin")}` : ""}）`,
-      })),
-    },
-    {
-      label: t("chat.singlesLabel"),
-      options: singles.map((s) => ({ value: `single:${s.identifier}`, label: s.name })),
-    },
-  ];
-
   /** 会话归属的组名（列表副标题） */
   const groupNameOf = useCallback(
     (gid: string) => groups.find((g) => g.id === gid)?.name ?? gid,
@@ -535,6 +595,61 @@ export function ChatView(): React.ReactElement {
     setEditing({ turn, text: msg ? msg.statements.map((s) => s.text).join("\n") : "" });
   };
 
+  const exportSession = async (id: string, title: string, format: "markdown" | "json") => {
+    try {
+      const response = await fetch(`${serverBase()}/api/sessions/${id}/export?format=${format}`, { headers: authHeaders() });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const url = URL.createObjectURL(await response.blob());
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `${title.replace(/[\\/:*?"<>|]/g, "_") || "session"}-${new Date().toISOString().slice(0, 10)}.${format === "json" ? "json" : "md"}`;
+      anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      message.success(t("chat.exportDone"));
+    } catch (error) {
+      message.error(t("chat.exportFailed", { err: String(error) }));
+    }
+  };
+
+  const archiveSession = async (id: string, title: string) => {
+    try {
+      await api.batchSessions("archive", [id]);
+      message.success(t("sessions.archivedOne", { name: title }));
+      if (id === sessionId) {
+        const next = visibleSessions.find((session) => session.id !== id);
+        if (next) await selectSession(next.id);
+        else useExm.getState().clearSession();
+      }
+      window.dispatchEvent(new Event("exm:flows-refresh"));
+    } catch (error) {
+      message.error(t("sessions.batchFailed", { err: String(error) }));
+    }
+  };
+
+  const deleteSession = (id: string, title: string) => {
+    Modal.confirm({
+      title: t("common.confirmDelete", { name: title }),
+      content: t("sessions.deleteConfirmBody"),
+      okButtonProps: { danger: true, disabled: id === sessionId && running },
+      onOk: async () => {
+        try {
+          await api.deleteSession(id);
+          useExm.setState((state) => ({ sessions: state.sessions.filter((session) => session.id !== id) }));
+          if (id === sessionId) {
+            const next = visibleSessions.find((session) => session.id !== id);
+            if (next) await selectSession(next.id);
+            else useExm.getState().clearSession();
+          }
+          message.success(t("sessions.deletedOne", { name: title }));
+          window.dispatchEvent(new Event("exm:flows-refresh"));
+        } catch (error) {
+          // 原请求失败保留原资源/草稿；static Modal结束旧确认，不泄漏未处理拒绝或自动重放。
+          message.error(t("common.saveFailed", { err: `${id} · ${String(error)}` }));
+        }
+      },
+    });
+  };
+
   const doEdit = async () => {
     if (!sessionId || !editing) return;
     setHistoryBusy(true);
@@ -581,26 +696,35 @@ export function ChatView(): React.ReactElement {
           <span className="rail-head-count">{visibleSessions.length}</span>
         </div>
         <div className="rail-section">
-          {/* 标题行：左「01 交互目标」右「主智能体」提示，普通流 flex 同排（窄面板不叠字） */}
+          <ScopeBadge source="default" value={operationTarget ? `${operationTarget.name} · ${operationTarget.kind}:${operationTarget.id}` : t("operation.none")} />
+          <ReadState loading={operationScope.loading} hasData={operationScope.hasData} error={operationScope.error} onRetry={() => void refreshOperationScope()} />
+          <div className="page-toolbar operation-session-actions">
+            <Button aria-label={t("operation.openSession")} size="small" disabled={!canOpenTarget} loading={openingTarget} onClick={() => void openTarget(false)}>{t("operation.openSession")}</Button>
+            <Button aria-label={t("operation.newSession")} size="small" icon={<PlusOutlined />} disabled={!canOpenTarget} loading={openingTarget} onClick={() => void openTarget(true)}>{t("operation.newSession")}</Button>
+          </div>
+          {/* 这里展示资源事实，不再复制侧栏的操作默认选择器。 */}
           <div className="rail-target-row">
             <div className="rail-label">
-              <span className="rail-no">01</span> {t("chat.target")} <span className="rail-label-en">[TARGET]</span>
+              <span className="rail-no">01</span> {t("chat.sessions")} <span className="rail-label-en">[SESSION]</span>
             </div>
             {target.mode === "single" ? (
-              <div className="rail-hint">{t("chat.soloMode")} · <span className="mono">{agentIdEn(target.id)}</span></div>
+              <div className="rail-hint">{t("operation.single")} · <span className="mono">{target.id}</span></div>
             ) : (
               activeMeta && (
-                <div className="rail-hint">{t("chat.primary")}：<span className="mono">{activeMeta.primary ? agentIdEn(activeMeta.primary) : t("chat.unset")}</span></div>
+                <div className="rail-hint">{t("chat.primary")}：<span className="mono">{activeMeta.primary ?? t("chat.unset")}</span></div>
               )
             )}
           </div>
-          <Select
-            value={targetValue}
-            style={{ width: "100%" }}
-            className="target-select"
-            onChange={(v) => void changeTarget(v)}
-            options={targetOptions}
-          />
+          <div
+            className="chat-session-binding"
+            data-scope="session-binding"
+            role="status"
+             aria-label={boundSession ? `${t("chat.sessions")} ${t("chat.target")}: ${target.name ?? target.id}` : t("scope.noSession")}
+             title={boundSession ? `${target.name ?? target.id} · ${target.mode}:${target.id}` : t("scope.noSession")}
+          >
+            <span className="chat-session-binding-name">{boundSession ? target.name ?? target.id : t("scope.noSession")}</span>
+            {boundSession && <span className="mono chat-session-binding-id">{target.mode}:{target.id}</span>}
+          </div>
         </div>
         {/* 聊天流（chat flow）：外部 IM 的对话单元——一个群/私聊一条流，点流跳到绑定会话 */}
         {/* 聊天流已迁「聊天」页（信息架构 2026-11：对话页只留用户直连会话） */}
@@ -616,14 +740,15 @@ export function ChatView(): React.ReactElement {
               value={sessionFilter}
               onChange={(e) => setSessionFilter(e.target.value)}
             />
-            {/* 会话管理入口（session-management）：管理职能解耦到管理页，左栏留直达 */}
+            {/* 会话管理入口：管理能力留在对话上下文内，不再跳独立页面 */}
             <Button
               size="small"
               type="text"
               className="session-manage-btn"
               icon={<UnorderedListOutlined />}
-              title={t("nav.sessions")}
-              onClick={() => useExm.getState().requestNav("sessions")}
+              title={t("chat.manageSessions")}
+              aria-label={t("chat.manageSessions")}
+              onClick={() => setSessionManagerOpen(true)}
             />
           </div>
           <div className="session-list">
@@ -654,10 +779,9 @@ export function ChatView(): React.ReactElement {
                         size="small"
                         icon={<PlusOutlined />}
                         className="rail-new-session"
-                        onClick={() => {
-                          void newSession();
-                          setScreen("thread"); // 竖屏：新建后直接进会话页
-                        }}
+                        disabled={!canOpenTarget}
+                        loading={openingTarget}
+                        onClick={() => void openTarget(true)}
                       >
                         {t("session.new")}
                       </Button>
@@ -667,9 +791,12 @@ export function ChatView(): React.ReactElement {
                 {g.items.map((s) => (
                   <div
                     key={s.id}
-                    className={`session-row ${s.id === sessionId ? "active" : ""}`}
+                     className={`session-row ${s.id === sessionId ? "active" : ""}`}
+                     role="button"
+                     tabIndex={0}
+                     onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void selectSession(s.id).catch((error) => message.error(String(error))); if (narrow) setScreen("thread"); } }}
                     onClick={() => {
-                      void selectSession(s.id);
+                       void selectSession(s.id).catch((error) => message.error(String(error)));
                       if (narrow) setScreen("thread"); // 竖屏：点会话才进入该会话页
                     }}
                   >
@@ -723,9 +850,7 @@ export function ChatView(): React.ReactElement {
                         </>
                       );
                     })()}
-                    {/* 操作收进「⋮」菜单：管理项（导出/删除/归档）在会话管理页，
-                        左栏只留轻操作（重命名/置顶）——左栏是「切换」不是「管理」
-                        （session-management：管理职能解耦到 SessionsView） */}
+                     {/* 操作收进「⋮」菜单：切换与管理在同一会话上下文完成 */}
                     <span className="session-ops" onClick={(e) => e.stopPropagation()}>
                       <Dropdown
                         trigger={["click"]}
@@ -737,14 +862,20 @@ export function ChatView(): React.ReactElement {
                               icon: <PushpinOutlined />,
                               label: s.pinned ? t("chat.unpin") : t("chat.pin"),
                             },
+                            { key: "export", icon: <ExportOutlined />, label: t("chat.export") },
+                            { key: "archive", icon: <InboxOutlined />, label: t("sessions.archiveOne"), disabled: s.id === sessionId && running },
+                            { key: "delete", icon: <DeleteOutlined />, label: t("chat.delete"), danger: true, disabled: s.id === sessionId && running },
                             { type: "divider" },
-                            { key: "manage", icon: <UnorderedListOutlined />, label: t("chat.manageInSessions") },
+                            { key: "manage", icon: <UnorderedListOutlined />, label: t("chat.manageSessions") },
                           ],
                           onClick: ({ key, domEvent }) => {
                             domEvent.stopPropagation();
                             if (key === "rename") setRenaming({ id: s.id, title: s.title });
                             else if (key === "pin") void toggleSessionPin(s.id, !s.pinned);
-                            else if (key === "manage") useExm.getState().requestNav("sessions");
+                            else if (key === "export") void exportSession(s.id, s.title, "markdown");
+                            else if (key === "archive") void archiveSession(s.id, s.title);
+                            else if (key === "delete") deleteSession(s.id, s.title);
+                            else if (key === "manage") setSessionManagerOpen(true);
                           },
                         }}
                       >
@@ -770,10 +901,9 @@ export function ChatView(): React.ReactElement {
                   <Button
                     type="primary"
                     icon={<PlusOutlined />}
-                    onClick={() => {
-                      void newSession();
-                      setScreen("thread");
-                    }}
+                    disabled={!canOpenTarget}
+                    loading={openingTarget}
+                    onClick={() => void openTarget(true)}
                   >
                     {t("session.new")}
                   </Button>
@@ -794,11 +924,15 @@ export function ChatView(): React.ReactElement {
       <div className="chat-wrap">
         <div className="console-bar">
           <span className="console-title">{t("nav.chat")}</span>
-          <span className="page-en">CHAT</span>
+          <span className="page-en console-en">CHAT</span>
           <span className="console-sep" />
-          <span className="readout"><span className="k">MODE</span> <span className="v">{target.mode === "single" ? "SOLO" : "GROUP"}</span></span>
-          <span className="readout"><span className="k">STATE</span> <span className={`v${running ? " v-live" : ""}`}>{running ? "RUNNING" : "IDLE"}</span></span>
-
+          <span className="readout console-session-scope" data-scope="session-binding" title={boundSession ? `${target.name ?? target.id} · ${target.mode}:${target.id}` : t("scope.noSession")}>
+            <span className="k">{t("chat.sessions")}</span>
+            <span className="v">{boundSession ? target.name ?? target.id : t("scope.noSession")}</span>
+            {boundSession && <span className="mono console-session-scope-id">{target.mode}:{target.id}</span>}
+          </span>
+          <span className="readout console-mode"><span className="k">MODE</span> <span className="v">{!boundSession ? "NONE" : target.mode === "single" ? "SOLO" : "GROUP"}</span></span>
+          <span className="readout console-state"><span className="k">STATE</span> <span className={`v${running ? " v-live" : ""}`}>{running ? "RUNNING" : "IDLE"}</span></span>
           {usage && (
             <span className="readout console-usage">
               <span className="k">TOKENS</span>
@@ -807,22 +941,60 @@ export function ChatView(): React.ReactElement {
               <span className="v">{usage.measured ? usage.estimate : `~${usage.estimate}`}</span>
             </span>
           )}
-          {/* 竖屏：返回会话列表页（列表页与本页是两个页面，不是叠加抽屉） */}
-          {narrow && (
-            <button className="rail-back" onClick={() => setScreen("list")} aria-label={t("chat.sessions")}>
-              <ArrowLeftOutlined />
-              <span className="rail-back-label">{t("chat.sessionsShort")}</span>
-            </button>
-          )}
-          <span className={`status-led ${wsConnected ? "ok" : "bad"}`} style={{ marginLeft: "auto" }} />
+          <div className="console-actions">
+            {/* 竖屏：返回会话列表页；会话工具入口在连接指示灯前保持相邻。 */}
+            {narrow && (
+              <button className="rail-back" onClick={() => setScreen("list")} aria-label={t("chat.sessions")}>
+                <ArrowLeftOutlined />
+                <span className="rail-back-label">{t("chat.sessionsShort")}</span>
+              </button>
+            )}
+            <Button className="agent-work-trigger" size="small" type="text" icon={<DeploymentUnitOutlined />} disabled={!sessionId}
+              aria-label={t("agentWork.open" as never)} title={t("agentWork.open" as never)} onClick={() => setAgentWorkOpen(true)} />
+            <Badge count={sessionApprovals.length} size="small">
+              <Button className="session-approvals-trigger" size="small" type="text" icon={<BellOutlined />} disabled={!sessionId}
+                aria-label={t("chat.approvalsOpen")} title={t("chat.approvalsOpen")} onClick={() => setApprovalsOpen(true)} />
+            </Badge>
+            <span className={`status-led ${wsConnected ? "ok" : "bad"}`} />
+          </div>
         </div>
+        <ReadState loading={sessionLoading} hasData={Boolean(selectedSession)} error={sessionError} />
         {!wsConnected && <Alert type="warning" title={t("chat.wsDown")} showIcon className="ws-alert app-banner" />}
+        {boundSession && !isSubSession && !sessionLoading && <ContextPruningPanel key={`pruning:${boundSession.id}:${boundSession.workspace}:${sessionSelectionRevision}`} api={contextPruningApi}
+          sessionId={boundSession.id} workspace={boundSession.workspace ?? ""} refreshVersion={contextPruningVersion} connected={wsConnected} t={t} />}
+        {boundSession && !isSubSession && !sessionLoading && <InstructionMemoryPanel key={`instructions:${boundSession.id}:${boundSession.workspace}:${sessionSelectionRevision}`} api={instructionsApi}
+          sessionId={boundSession.id} workspace={boundSession.workspace ?? ""} refreshVersion={instructionMemoryVersion} connected={wsConnected} t={t} />}
+        {boundSession && !isSubSession && <MediaDeliveryPanel api={mediaApi} sessionId={boundSession.id}
+          workspace={boundSession.workspace ?? ""} refreshVersion={mediaVersion} connected={wsConnected} t={t} />}
+        {isPeer && boundSession && !isSubSession && !sessionLoading && <PeerBoard key={`${boundSession.id}:${boundSession.workspace}:${sessionSelectionRevision}`} api={peerApi}
+          sessionId={boundSession.id} groupId={boundSession.groupId} workspace={boundSession.workspace ?? ""} approvals={approvals} refreshVersion={peerVersion} connected={wsConnected}
+          onEvidence={(id) => void selectSession(id, { rootId: boundSession.id, groupId: boundSession.groupId, workspace: boundSession.workspace ?? "" })
+            .catch((error: unknown) => message.error(String(error)))} t={t} />}
         {/* 计划模式（plan-mode-tools）：模式决定权归 agent——用户对话中要求先计划、
             或 agent 判断任务复杂/高风险时自行切换（plan__mode 工具）。
             UI 只呈现状态徽标（plan.mode 事件实时刷新），不再提供硬开关；
             计划批准后自动回放执行并回执行模式，全程无需手动切换 */}
         <div className="plan-mode-bar">
-          {plan?.mode === "plan" && (
+          {/* 工作流关联徽标条（capability-parity 4.6）：goal/spec/plan 三层同源
+              只读呈现——写操作走 CLI（exm goal/spec/plan）或聊天命令（/goal /spec
+              /plan），WebUI 不承担第二事实源；workflow.* 事件失效后自动刷新 */}
+          {workflow?.goal && (
+            <span className={`wf-badge wf-goal-${workflow.goal.status}`} title={t("workflow.goalHint", { objective: workflow.goal.objective })}>
+              🎯 {t("workflow.goalBadge", {
+                status: t(`workflow.goalStatus.${workflow.goal.status}`),
+                revision: String(workflow.goal.revision),
+              })}
+            </span>
+          )}
+          {workflow?.spec && (
+            <span className="wf-badge wf-spec" title={t("workflow.specHint", { objective: workflow.spec.objective })}>
+              📄 {t("workflow.specBadge", {
+                revision: String(workflow.spec.revision),
+                linked: workflow.spec.goalId ? t("workflow.linked") : t("workflow.unlinked"),
+              })}
+            </span>
+          )}
+          {workflow?.plan.mode === "plan" && (
             <span className="plan-mode-hint" title={t("plan.modeHint")}>
               📋 {t("plan.modePlan")}
             </span>
@@ -849,54 +1021,18 @@ export function ChatView(): React.ReactElement {
             ))}
           </div>
         )}
-        {/* 任务队列（task-queue）：智能体入队的新任务（并行/排队）实时状态条 */}
+        {/* 任务队列（capability-parity 3.5 六态呈现）：queued/running 实时状态条 +
+            blocked/pending_recovery 异常态提示（done/failed/cancelled 收束后不常驻） */}
         {taskQueue && (taskQueue.running > 0 || taskQueue.queued > 0) && (
           <div className="tq-strip">
             {taskQueue.items
-              .filter((it) => it.status === "queued" || it.status === "running")
+              .filter((it) => it.status === "queued" || it.status === "running" || it.status === "blocked" || it.status === "pending_recovery")
               .map((it) => (
-                <span key={it.id} className={`tq-chip tq-${it.status}`}>
-                  {it.status === "running" ? "⚙️" : "⏳"}
-                  {it.runMode === "parallel" ? "[并行]" : "[队列]"} {it.task.length > 40 ? `${it.task.slice(0, 40)}…` : it.task}
+                <span key={it.id} className={`tq-chip tq-${it.status}`} title={it.note || undefined}>
+                  {it.status === "running" ? "⚙️" : it.status === "blocked" ? "⛔" : it.status === "pending_recovery" ? "🛟" : "⏳"}
+                  {it.runMode === "parallel" ? "[并行]" : it.source === "webui" || it.source === "chat" || it.source === "cli" ? `[队列]` : "[队列]"} {it.task.length > 40 ? `${it.task.slice(0, 40)}…` : it.task}
                 </span>
               ))}
-          </div>
-        )}
-        {/* 后台子任务卡（spec subagent-spawn WebUI 呈现）：运行中 spinner + 终态展开 + 清除 */}
-        {spawns.length > 0 && (
-          <div className="spawns-strip">
-            {spawns.map((s) => (
-              <div key={s.spawnId} className={`spawn-card spawn-${s.status}`}>
-                <div
-                  className="spawn-card-head"
-                  onClick={() => setExpandedSpawns((prev) => (prev.includes(s.spawnId) ? prev.filter((x) => x !== s.spawnId) : [...prev, s.spawnId]))}
-                >
-                  <span className="spawn-status-icon">
-                    {s.status === "running" ? (
-                      <Spin size="small" />
-                    ) : s.status === "done" ? (
-                      "✅"
-                    ) : s.status === "timeout" ? (
-                      "⏱"
-                    ) : (
-                      "❌"
-                    )}
-                  </span>
-                  <span className="spawn-preview">{s.preview || s.spawnId}</span>
-                  {s.status !== "running" && s.resultPreview && (
-                    <span className="spawn-expand-hint">
-                      {expandedSpawns.includes(s.spawnId) ? t("spawn.foldLess") : t("spawn.foldMore")}
-                    </span>
-                  )}
-                </div>
-                {s.status !== "running" && s.resultPreview && expandedSpawns.includes(s.spawnId) && (
-                  <pre className="spawn-result">{s.resultPreview}</pre>
-                )}
-              </div>
-            ))}
-            <Button type="link" size="small" className="spawn-clear" onClick={clearSpawns}>
-              {t("spawn.clear")}
-            </Button>
           </div>
         )}
         {plan && (plan.items.length > 0 || planPending) && (
@@ -923,6 +1059,18 @@ export function ChatView(): React.ReactElement {
             {dagOpen && <TaskGraphDag graph={graph} />}
           </div>
         ) : null}
+        {/* 上下文来源卡（capability-parity 6.3）：文件/记忆/检索/技能四类来源的
+            状态、禁用位与缺失原因。事实源只有 Core——清单整表向 Core 取，
+            停用/恢复/重读打同一治理接口；通道 /context 与 CLI exm context 同源 */}
+        <ContextSourcesCard
+          sources={contextSources ?? []}
+          gaps={contextGaps}
+          loading={contextSources === null}
+          onDisable={onContextDisable}
+          onEnable={onContextEnable}
+          onRefresh={(key) => void onContextRefresh(key)}
+        />
+        <SuperAgentStatus halt={superHalt} sessionId={sessionId} running={running} t={t} />
         <ChatMessages
           renderMessages={renderMessages}
           running={running}
@@ -937,7 +1085,11 @@ export function ChatView(): React.ReactElement {
           timeline={timeline}
           timelineSession={timelineSession}
           runToolCalls={runToolCalls}
-          approvals={approvals}
+          runProgress={runProgress}
+          terminalJobs={terminalJobs}
+          spawns={spawns}
+          onClearSpawns={clearSpawns}
+          approvals={sessionApprovals}
           sessionId={sessionId}
           showBottomBtn={showBottomBtn}
           bottomRef={bottomRef}
@@ -955,7 +1107,11 @@ export function ChatView(): React.ReactElement {
           TimelineRows={TimelineRows}
         />
 
+        {isPeer && boundSession && !isSubSession && <PeerStartSelector key={boundSession.id} agents={agents}
+          value={peerChoice?.session === boundSession.id ? peerChoice.options : undefined}
+          onChange={(options) => setPeerChoice({ session: boundSession.id, options })} disabled={running || sessionLoading} t={t} />}
         <ChatComposer
+          peerMode={isPeer}
           mention={mention}
           mentionNodes={mentionNodes}
           mentionLoading={mentionLoading}
@@ -1007,6 +1163,13 @@ export function ChatView(): React.ReactElement {
             />
           </Modal>
         )}
+        {sessionManagerOpen && <SessionManagementDrawer open onClose={() => setSessionManagerOpen(false)} />}
+        {approvalsOpen && sessionId && <SessionApprovalsDrawer key={sessionId} sessionId={sessionId}
+          sessionTitle={selectedSession?.title ?? sessions.find((session) => session.id === sessionId)?.title ?? ""}
+          onClose={() => setApprovalsOpen(false)} />}
+        {agentWorkOpen && <AgentWorkDrawer open onClose={() => setAgentWorkOpen(false)} sessionId={sessionId}
+          sessionTitle={sessions.find((session) => session.id === sessionId)?.title ?? ""} running={running} graph={graph}
+          liveParts={liveParts} toolCalls={runToolCalls} messages={messages} timeline={timeline} agents={agents} targetLabel={orchLabel} />}
         {editing && (
           <Modal
             open

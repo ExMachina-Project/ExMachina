@@ -92,6 +92,137 @@ docker run --rm \
 curl http://localhost:4173/api/version   # gitHash 应为 <commit>
 ```
 
+### 可选任务工作台镜像
+
+源码构建只需本仓。`COPY crates ./crates` 同时包含模型协议、请求引擎和领域运行时。
+镜像只复制公共 Cargo 配置，不使用 `.cargo/local.toml` 或额外的 `--build-context`。
+缺少本仓模块、未同步锁文件或无法获取常规依赖时，构建会失败。
+部署未提交工作区时，镜像标签及 `GIT_HASH` 应包含工作区内容摘要，不能冒称纯提交版本。
+
+默认 `docker build .` 仍生成轻量运行镜像；需要在容器内执行 Node/npm
+项目任务、创建 Python venv 安装 pip 依赖或运行 headless Chromium 时，必须显式选择
+`workbench` 目标。该目标把 Node 22/npm、Python venv/pip、Chromium 和 Noto 字体放入镜像，
+不依赖宿主机工具，
+并预置 `exm` 执行身份的 npm/pip 用户缓存目录：
+
+```bash
+GIT_HASH=$(git rev-parse --short HEAD)
+docker build --target workbench \
+  --build-arg "GIT_HASH=$GIT_HASH" \
+  -t "exmachina-workbench:$GIT_HASH" .
+
+# 直接运行时也必须固定执行身份、工作区和状态/项目边界；不要挂载生产状态、
+# 源码根目录或 docker.sock。更完整的缓存与 entities 配置见下方 compose 文件。
+docker run --rm --name exmachina-workbench \
+  --user 911:911 --workdir /workspace \
+  -e EXM_WORKSPACE_ROOT=/workspace -e HOME=/home/exm \
+  -p 4173:4173 \
+  -v exmachina-workbench-state:/app/.exmachina \
+  -v exmachina-workbench-state:/workspace/.exmachina \
+  -v exmachina-workbench-project:/workspace \
+  "exmachina-workbench:$GIT_HASH"
+```
+
+容器内可用 `node --version`、`npm --version`、`python3 -m venv`
+和 `python3 -m pip` 验证工作台工具链。浏览器验收应实际运行类似下面的
+loopback/data URL 截图命令并回读 PNG，而不是只检查 `/usr/bin/chromium`：
+
+```bash
+docker run --rm --user 911:911 --env HOME=/home/exm \
+  exmachina-workbench:"$GIT_HASH" sh -eu -c \
+  'chromium --headless=new --no-sandbox --disable-dev-shm-usage \
+    --user-data-dir=/home/exm/browser-profile \
+    --screenshot=/home/exm/browser-shot.png --window-size=800,600 \
+    "data:text/html,<h1>workbench</h1>" && test -s /home/exm/browser-shot.png'
+```
+
+这些只是环境/启动检查，不等于项目
+构建或浏览器任务已经验收。依赖安装仍遵守 Agent 的工作区、网络和审批策略，
+空间或权限不足时应报告受阻，不回落到宿主工具。
+
+工作台运行配置使用独立的 `deploy/docker-compose.workbench.yml`。它只创建
+`exmachina-workbench-*` 命名卷：项目、状态、entities、npm/pip/Cargo 缓存分离，
+容器以镜像内 uid 911 运行，工作区固定为 `/workspace`。它不挂载生产 `.exmachina`、
+仓库源码、宿主 Docker socket 或宿主工具：
+
+```bash
+EXM_WORKBENCH_IMAGE=exmachina-workbench:"$GIT_HASH" \
+  docker compose -f deploy/docker-compose.workbench.yml up -d
+# 工作台入口：http://localhost:4175
+docker compose -f deploy/docker-compose.workbench.yml down
+```
+
+重建容器只应复用这些显式命名卷；不要把 `./`、`/var/run/docker.sock` 或生产状态卷
+添加到该文件。Rust 扩展镜像可复用同一编排文件，只需将
+`EXM_WORKBENCH_IMAGE` 指向 `rust-workbench` 镜像。
+
+需要 Rust/cargo 或 C 编译工具时，再显式选择 `rust-workbench` 扩展目标；它额外包含
+锁定的 Rust 1.92 toolchain、gcc/make/pkg-config，并通过 `EXM_RUST_TOOLCHAIN`
+和镜像 label 暴露版本。普通 `workbench` 和默认轻量镜像不包含这些扩展能力，
+能力查询应如实报告 `rustc`/`cargo` 缺口：
+
+```bash
+docker build --target rust-workbench \
+  --build-arg GIT_HASH="$GIT_HASH" \
+  -t exmachina-rust-workbench:"$GIT_HASH" .
+```
+
+无外部 registry 依赖的小项目可在该容器内用 `cargo test --offline` 验证；
+未选择扩展或空间不足时不得回落到宿主编译器。
+
+### 确定性代码与开发服务容器验收
+
+以下入口使用本地脚本化 provider 驱动真实网关/Core 工具，不调用生产模型，不代表 MiniMax 真实模型验收通过。
+应显式选用当前源码构建的镜像；旧镜像缺少当前协议字段时验收失败，不降低断言或回落到宿主执行：
+
+```bash
+python3 -B scripts/workbench_source.py --project .
+python3 -B scripts/workbench_code_acceptance.py \
+  --image "exmachina-workbench:$GIT_HASH" --language node
+python3 -B scripts/workbench_code_acceptance.py \
+  --image "exmachina-rust-workbench:$GIT_HASH" --language rust
+python3 -B scripts/workbench_service_acceptance.py \
+  --image "exmachina-workbench:$GIT_HASH"
+python3 -B scripts/workbench_document_acceptance.py \
+  --image "exmachina-data-workbench:$GIT_HASH" \
+  --without-dependencies-image "exmachina-workbench:$GIT_HASH"
+```
+
+- `--project .` 核对工作区成员、路径来源、锁文件和本地核心源码，输出版本与摘要。此步骤不下载依赖或编译。
+- 本地和 CI 都使用当前源码树。`--source crates/exm-agent-core` 可以单独计算核心源码摘要，正式构建仍以镜像内的 `cargo build --locked` 为准。
+- 代码入口验证既有测试实际失败、Agent `read`/`patch`、真实构建/测试通过、生成产物及 Git 差异，核对 HEAD/index 不变。Node 与 Rust 独立报告；缺 Rust 镜像不能算作整项通过。
+- 服务入口分别验证数字 UID、具名用户和缺失用户；有效身份下覆盖前台、后台、审批回放的 UID/GID、HOME/cwd 和环境净化，实际读取 HTTP 内容、回收 stdout/stderr，并拒绝跨会话/项目 poll/kill。停止或到期后必须关闭三层进程树及监听端口。
+- 服务重建验收只复制该次合成项目和状态的有界快照，强制停止并移除原容器，再新建容器回读 `interrupted`/`unknown`、保留输出及核验提示，断言原命令没有重放；不使用生产状态或宿主挂载。
+- 文档入口核对镜像内验证脚本摘要和固定依赖版本，实际生成、提取并回读 PDF/DOCX/XLSX；基础镜像必须明确报告缺依赖且不产生夹具。正反例任一不符均失败，不以缺依赖的非零退出冒充正例通过。
+- 入口先执行 `scripts/agent-acceptance.json` 的资源预检。验收容器断网、只读根文件系统、非 root、移除 capabilities、限制 CPU/内存/进程与 tmpfs；oracle 固化于派生镜像的只读 `/opt`，不向宿主发布端口。脚本只清理自己创建的容器和临时镜像标签。
+- JSON 结果、Git patch 和日志写入 `/tmp/opencode/workbench-code-*`、`/tmp/opencode/workbench-service-*` 或 `/tmp/opencode/workbench-document-*`，不进入 Git。任一断言、依赖、时限或清理失败均以非零状态退出，不静默跳过。
+
+### 可选数据/文档依赖层
+
+PDF 和 Office 文档依赖不包含在默认轻量镜像或普通 `workbench` 中。需要这些格式时显式构建
+`data-workbench`；该目标继承 `workbench`，并在独立 `/opt/exm-data-venv` 中安装以下固定版本：
+
+- PDF：`pypdf==6.9.2` 提取文本，`reportlab==5.0.1` 生成 PDF；固定其支持库 `pillow==13.0.0`、`charset-normalizer==3.5.3`。
+- DOCX：`python-docx==1.2.0` 生成并读取文档段落，固定 `lxml==6.2.0` 和 `typing_extensions==4.16.0`。
+- XLSX：`openpyxl==3.1.5` 生成并读取工作表单元格，固定 `et-xmlfile==2.0.0`。
+
+这只声明上述库支持的小型文本/表格读写，不代表 OCR、PDF 页面布局保真、宏、公式计算或全部 Office 特性支持。其他镜像没有这些库时，这些格式不可用，不应报告为已就绪。
+
+```bash
+GIT_HASH=$(git rev-parse --short HEAD)
+docker build --target data-workbench \
+  --build-arg "GIT_HASH=$GIT_HASH" \
+  -t "exmachina-data-workbench:$GIT_HASH" .
+
+# 夹具在容器内临时生成、提取/回读并清理；关闭网络与根文件系统写入。
+docker run --rm --network=none --read-only --user 911:911 \
+  --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
+  "exmachina-data-workbench:$GIT_HASH" \
+  python /opt/exm-data-validation.py
+```
+
+验证器会逐项实际生成并回读 PDF、DOCX、XLSX 夹具；任一 Python 包缺失或内容不符即以失败退出，不会把跳过当作通过。依赖清单位于 `scripts/workbench-data-requirements.txt`，验证器位于 `scripts/workbench_document_validation.py`。
+
 > 注意 `-p exmachina`（项目名）与「部署目录挂**宿主原始绝对路径**」两处不能省：
 > 省略 `-p` 会让 compose 按挂载目录名起项目、误建新卷；挂到 `/host` 之类非原始路径
 > 则 compose 里的相对挂载（`./entities` 等）会解析到错误位置。
@@ -110,9 +241,8 @@ cp /path/to/ExMachina/deploy/docker-compose.yml .
 cp -r /path/to/ExMachina/entities .
 # .env 若在旧目录,一并拷贝
 
-# 3. 卷迁移:沿用旧命名卷(项目名不变则卷名不变)
-#    旧项目名 exmachina 的卷:exmachina_exmachina-state / exmachina_exmachina-plugins
-#    新目录项目名不同时,需显式指定或重标卷——最简单:compose 里用外部卷声明
+# 3. 卷迁移:当前仓库根开发栈使用项目名 exmachina-dev
+#    Docker 卷名为 exmachina-dev_exmachina-dev-state / exmachina-dev_exmachina-dev-plugins
 docker volume ls | grep exmachina
 
 # 4. 启动(镜像模式)
@@ -125,10 +255,10 @@ docker compose up -d
 volumes:
   exmachina-state:
     external: true
-    name: exmachina_exmachina-state
+    name: exmachina-dev_exmachina-dev-state
   exmachina-plugins:
     external: true
-    name: exmachina_exmachina-plugins
+    name: exmachina-dev_exmachina-dev-plugins
 ```
 
 ## 与开发仓库隔离
@@ -136,3 +266,10 @@ volumes:
 - 开发仓库根的 `docker-compose.yml` 是**开发栈**（build 源码、项目名 `exmachina-dev`、端口 4174）；
 - 本目录是**生产栈**（拉镜像、项目名 `exmachina`、端口 4173）；
 - 两者项目名/容器名/卷名互不冲突，可同机共存。
+
+## 执行能力诊断
+
+- `exm doctor` 和网关 `GET /api/selfcheck` 提供环境诊断；`GET /api/capabilities` 还可按当前 HTTP 身份、会话及项目查看工具授权和 `taskEnvironment`。
+- 快照按配置的终端执行身份检查项目访问和依赖路径。`detected` 仅表示程序文件被发现，`unverified` 表示尚未执行功能验收；查询不会启动浏览器/插件、安装依赖、写探针文件或发出审批。
+- 轻量镜像缺少某个开发运行时会报告对应缺口，但不隐藏 terminal 工具本身。需要 Node、Python、浏览器或编译工具时，应选择包含该依赖的明确工作台镜像；不得依赖宿主机偶然安装的软件。
+- 只读快照不证明 build/test、浏览器会话或操作系统隔离已成功。此类结论须由单独、明确授权的验收任务实际验证；能力缺口不会静默回退到网关身份或宿主权限。

@@ -6,6 +6,7 @@ license.workspace = true
 description = "EXMACHINA 核心运行时：多智能体编排、任务 DAG 调度、协议契约、持久化"
 
 [dependencies]
+exm-agent-core.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -20,6 +21,8 @@ base64 = "0.22"
 uuid.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
+sha2 = "0.10"
+hmac = "0.12"
 parking_lot = "0.12"
 tokio-tungstenite.workspace = true
 # 仓库检索工具（grep/glob）：ignore 尊重 .gitignore，regex 提供正则匹配
@@ -33,15 +36,24 @@ flate2.workspace = true
 enigo = "0.3"
 xcap = { version = "0.4", features = ["vendored"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Explicit interactive terminal backend; only activated by terminal(interactive=true).
+portable-pty = "0.9"
+tempfile = "3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 # MCP http 传输冒烟：测试内起最小 JSON-RPC 服务器
 axum.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Windows 沙箱加固：作业对象（内存/进程数上限 + KILL_ON_JOB_CLOSE 整树终止）
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
+    "Win32_System_Threading",
 ] }

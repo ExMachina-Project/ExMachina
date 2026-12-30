@@ -7,7 +7,7 @@
 
 ### Requirement: 视频元信息工具
 
-`video__summary(videoId)`：SHALL 返回标题、UP主、时长、播放/弹幕/评论数、简介、分区、发布时间。两平台同构。
+`video__summary(videoId, platform?)`：SHALL 返回标题、UP主、时长、播放/弹幕/评论数、简介、分区、发布时间。两平台同构；当链接或合法标识不能唯一确定平台且多个平台启用时 MUST 要求 `platform`。
 
 #### Scenario: 元信息一次拿全
 - **WHEN** 智能体传入候选清单中的视频标识
@@ -43,7 +43,7 @@
 
 ### Requirement: UP主与相关视频工具
 
-`video__uploader(uploaderId)`：SHALL 返回 UP主/频道公开信息与近期投稿（限量）；`video__related(videoId)`：SHALL 返回相关/推荐视频（限量，结构同候选清单）。
+`video__uploader(uploaderId, platform?)`：SHALL 返回 UP主/频道公开信息与近期投稿（限量）；`video__related(videoId, platform?)`：SHALL 返回相关/推荐视频（限量，结构同候选清单）。在多个平台启用时，无法从入参确定平台的 `uploader` MUST 要求显式 `platform`。
 
 #### Scenario: UP主近作可见
 - **WHEN** 智能体查询 UP主
@@ -51,7 +51,7 @@
 
 ### Requirement: 站内搜索工具
 
-`video__search(query)`：SHALL 执行平台内搜索，返回结构同候选清单（标识/标题/UP主/数据），供智能体按倾向自行发现视频。
+`video__search(query, platform)`：SHALL 执行指定平台内搜索，返回结构同候选清单（标识/标题/UP主/数据），供智能体按倾向自行发现视频；多个平台启用时 MUST 显式指定 `platform`，不得按注册顺序默选。
 
 #### Scenario: 自主搜索发现
 - **WHEN** 智能体对候选不感兴趣，用倾向词搜索

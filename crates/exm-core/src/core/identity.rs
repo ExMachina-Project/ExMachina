@@ -53,69 +53,112 @@ impl Core {
         flow_name: Option<&str>,
         is_group: bool,
     ) -> Option<String> {
-        let flock = self.flow_lock_arc(channel_id, chat_key);
-        let _g = flock.lock();
-        // 锁内直接读流文档（不走 flow_active_session——那会重复拿同一把锁，死锁）：
-        // 绑定有效且会话仍存在 → 复用（他人可能已在此临界区建好绑定）
-        if let Some(flow) = self.channel_flow(channel_id, chat_key) {
-            if let Some(sid) = flow.active_session.clone() {
-                if self.store.get_session(&sid).ok().flatten().is_some() {
-                    // 流名回填（空填不覆盖；与 ensure_flow_named 同语义但在锁内）
-                    if let Some(n) = flow_name.filter(|n| !n.trim().is_empty()) {
-                        if flow.display_name.trim().is_empty() {
-                            let mut f = flow.clone();
-                            f.display_name = n.trim().to_string();
-                            f.is_group = f.is_group || is_group;
-                            let _ = self.store.put_channel_flow(&f);
+        let id = Self::flow_id(channel_id, chat_key);
+        self.store.with_channel_flow(&id, |mutation| {
+            // 锁内直接读流文档（不走 flow_active_session——那会重复拿同一把锁，死锁）：
+            // 绑定有效且会话仍存在 → 复用（他人可能已在此临界区建好绑定）
+            let existing_flow = mutation.read_for(channel_id, chat_key).ok()?;
+            if let Some(flow) = &existing_flow {
+                if let Some(sid) = flow.active_session.clone() {
+                    if self.store.get_session(&sid).ok()?.is_some() {
+                        // 流名回填（空填不覆盖；与 ensure_flow_named 同语义但在锁内）
+                        if let Some(n) = flow_name.filter(|n| !n.trim().is_empty()) {
+                            if flow.display_name.trim().is_empty() {
+                                let mut f = flow.clone();
+                                f.display_name = n.trim().to_string();
+                                f.is_group = f.is_group || is_group;
+                                let _ = mutation.put(&f);
+                            }
                         }
+                        return Some(sid);
                     }
-                    return Some(sid);
                 }
             }
-        }
-        // 旧 title 会话认领（升级迁移），否则新建
-        let legacy = self
-            .store
-            .list_sessions_in_group(scope)
-            .ok()
-            .and_then(|list| list.into_iter().find(|s| s.title == title));
-        let sid = match legacy {
-            Some(s) => s.id,
-            None => self.store.create_session(title, scope).ok()?.id,
-        };
-        // 回写绑定也直接操作（bind_flow_session_named 内部重复拿锁）：
-        // 读流→合并名→写回，单临界区内完成
-        let mut flow = self.channel_flow(channel_id, chat_key).unwrap_or_else(|| ChannelFlow {
-            id: Self::flow_id(channel_id, chat_key),
-            channel_id: channel_id.to_string(),
-            chat_key: chat_key.to_string(),
-            display_name: flow_name.unwrap_or("").trim().to_string(),
-            is_group,
-            active_session: None,
-            last_message: String::new(),
-            last_active_at: String::new(),
-            created_at: now_iso(),
-        });
-        if flow.display_name.trim().is_empty() {
-            if let Some(n) = flow_name {
-                flow.display_name = n.trim().to_string();
+            // 旧 title 会话认领（升级迁移），否则新建
+            let candidates = self.store.list_sessions_in_group(scope).ok()?;
+            let mut candidates = candidates
+                .into_iter()
+                .filter(|session| session.title == title);
+            let legacy = candidates.next();
+            if candidates.next().is_some() {
+                return None;
             }
-        }
-        flow.is_group = flow.is_group || is_group;
-        flow.active_session = Some(sid.clone());
-        flow.last_active_at = now_iso();
-        let _ = self.store.put_channel_flow(&flow);
-        Some(sid)
+            let sid = match legacy {
+                Some(s) => s.id,
+                None => {
+                    // 仅新会话选取未来默认，并立即冻结；旧会话缺项目不在这里补绑。
+                    self.create_channel_session(title, scope).ok()?.id
+                }
+            };
+            // 回写绑定也直接操作（bind_flow_session_named 内部重复拿锁）：
+            // 读流→合并名→写回，单临界区内完成
+            let mut flow = existing_flow.unwrap_or_else(|| ChannelFlow {
+                id: Self::flow_id(channel_id, chat_key),
+                channel_id: channel_id.to_string(),
+                chat_key: chat_key.to_string(),
+                display_name: flow_name.unwrap_or("").trim().to_string(),
+                is_group,
+                active_session: None,
+                last_message: String::new(),
+                last_active_at: String::new(),
+                created_at: now_iso(),
+            });
+            if flow.display_name.trim().is_empty() {
+                if let Some(n) = flow_name {
+                    flow.display_name = n.trim().to_string();
+                }
+            }
+            flow.is_group = flow.is_group || is_group;
+            flow.active_session = Some(sid.clone());
+            flow.last_active_at = now_iso();
+            mutation.put(&flow).ok()?;
+            Some(sid)
+        })
     }
+    /// 只给未来新会话选择一次默认项目，不读取旧title或修改流绑定。
+    pub fn create_channel_session(
+        &self,
+        title: &str,
+        scope: &str,
+    ) -> anyhow::Result<crate::types::Session> {
+        let workspace = self
+            .registry
+            .active_workspace()
+            .or_else(|| {
+                self.registry
+                    .group_meta(scope)
+                    .and_then(|meta| meta.workspace)
+            })
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| self.config().workspace_root.clone());
+        let workspace = if workspace.is_absolute() {
+            workspace
+        } else {
+            self.config().workspace_root.join(workspace)
+        };
+        let workspace = crate::workspace::pinned(&workspace.to_string_lossy())?;
+        self.create_session_for_target_in(
+            title,
+            scope,
+            Some(workspace.to_string_lossy().into_owned()),
+        )
+    }
+    /// 通道输入/回帖的原会话快照检查；无项目的旧会话可发文本，但不能借此获得材料读取权。
+    pub fn check_channel_session(&self, original: &crate::types::Session) -> anyhow::Result<()> {
+        self.store.check_channel_session(original)
+    }
+
     /// 取流（不存在返回 None）
     pub fn channel_flow(&self, channel_id: &str, chat_key: &str) -> Option<ChannelFlow> {
         self.store
-            .get_channel_flow(&Self::flow_id(channel_id, chat_key))
+            .get_channel_flow_for(channel_id, chat_key)
             .ok()
             .flatten()
     }
     pub fn channel_flows(&self, channel_id: Option<&str>) -> Vec<ChannelFlow> {
-        self.store.list_channel_flows(channel_id).unwrap_or_default()
+        self.store
+            .list_channel_flows(channel_id)
+            .unwrap_or_default()
     }
     /// 保存流（upsert）
     pub fn save_channel_flow(&self, flow: &ChannelFlow) -> anyhow::Result<()> {
@@ -133,7 +176,13 @@ impl Core {
     }
     pub fn bump_flow_unread(&self, channel_id: &str, chat_key: &str) {
         let id = Self::flow_id(channel_id, chat_key);
-        if self.store.get_channel_flow(&id).ok().flatten().is_none() {
+        if self
+            .store
+            .get_channel_flow_for(channel_id, chat_key)
+            .ok()
+            .flatten()
+            .is_none()
+        {
             return;
         }
         let mut m = self.flow_unread.lock();
@@ -158,16 +207,17 @@ impl Core {
     pub fn flow_active_session(&self, channel_id: &str, chat_key: &str) -> Option<String> {
         // 临界区（竞态 P1-3）：查绑定 + 失效清理原子化——与 bind/touch 互斥，
         // 防止清理与他方回写交错抹掉刚落的绑定
-        let lock = self.flow_lock_arc(channel_id, chat_key);
-        let _g = lock.lock();
-        let flow = self.channel_flow(channel_id, chat_key)?;
-        let sid = flow.active_session?;
-        // 会话可能已被用户在控制台删除：失效绑定顺带清理，下次重建
-        if self.store.get_session(&sid).ok().flatten().is_none() {
-            let _ = self.drop_channel_flow(&flow.id);
-            return None;
-        }
-        Some(sid)
+        let id = Self::flow_id(channel_id, chat_key);
+        self.store.with_channel_flow(&id, |mutation| {
+            let flow = mutation.read_for(channel_id, chat_key).ok()??;
+            let sid = flow.active_session?;
+            // 会话可能已被用户在控制台删除：失效绑定顺带清理，下次重建
+            if self.store.get_session(&sid).ok()?.is_none() {
+                let _ = mutation.delete();
+                return None;
+            }
+            Some(sid)
+        })
     }
     /// 把流绑定到会话（流不存在则创建；顺带刷最后活跃）
     pub fn bind_flow_session(
@@ -191,14 +241,17 @@ impl Core {
         if display_name.trim().is_empty() {
             return;
         }
-        let Some(mut flow) = self.channel_flow(channel_id, chat_key) else {
-            return;
-        };
-        if flow.display_name.trim().is_empty() {
-            flow.display_name = display_name.trim().to_string();
-            flow.is_group = flow.is_group || is_group;
-            let _ = self.store.put_channel_flow(&flow);
-        }
+        let id = Self::flow_id(channel_id, chat_key);
+        self.store.with_channel_flow(&id, |mutation| {
+            let Ok(Some(mut flow)) = mutation.read_for(channel_id, chat_key) else {
+                return;
+            };
+            if flow.display_name.trim().is_empty() {
+                flow.display_name = display_name.trim().to_string();
+                flow.is_group = flow.is_group || is_group;
+                let _ = mutation.put(&flow);
+            }
+        });
     }
     /// bind_flow_session 带名变体：建流时直接落展示名（避免先建空名流再补名
     /// 的窗口期——控制台流列表显示裸 chat_key 不可辨认）
@@ -210,14 +263,171 @@ impl Core {
         display_name: Option<&str>,
         is_group: Option<bool>,
     ) -> anyhow::Result<()> {
+        self.bind_flow_session_named_inner(
+            channel_id,
+            chat_key,
+            session_id,
+            display_name,
+            is_group,
+            None,
+        )
+    }
+
+    /// /reset只替换冻结时的原绑定；None是已完整读取确认的未绑定，不是读取失败。
+    pub fn bind_flow_session_named_checked(
+        &self,
+        channel_id: &str,
+        chat_key: &str,
+        session_id: &str,
+        expected_active: Option<&str>,
+        display_name: Option<&str>,
+        is_group: Option<bool>,
+    ) -> anyhow::Result<()> {
+        self.bind_flow_session_named_inner(
+            channel_id,
+            chat_key,
+            session_id,
+            display_name,
+            is_group,
+            Some(expected_active),
+        )
+    }
+
+    /// 停止请求、原快照归档与换绑共用流锁；None只能由成功读取的未绑定输入传入。
+    /// 失败可能留下未绑定候选，但其唯一标题不被普通入站的legacy标题认领。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The guarded reset binds the original channel session and display metadata to a caller authority check."
+    )]
+    pub fn reset_channel_flow_session_guarded(
+        &self,
+        channel_id: &str,
+        chat_key: &str,
+        original: Option<&Session>,
+        initial_scope: Option<&str>,
+        display_name: Option<&str>,
+        is_group: bool,
+        check: &dyn Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<(Session, Option<usize>)> {
+        let id = Self::flow_id(channel_id, chat_key);
+        self.store.with_channel_flow(&id, |mutation| {
+            check()?;
+            let current = mutation.read_for(channel_id, chat_key)?;
+            anyhow::ensure!(
+                current
+                    .as_ref()
+                    .and_then(|flow| flow.active_session.as_deref())
+                    == original.map(|session| session.id.as_str()),
+                "原流绑定已变化；不停止、归档或覆盖后来的会话"
+            );
+            if let Some(original) = original {
+                self.check_channel_session(original)?;
+            }
+            let title = format!("channel:{channel_id}:{chat_key}:reset:{}", new_id());
+            let candidate = match original {
+                Some(original) => self.registry.with_group_type(&original.group_id, |_| {
+                    self.store.create_channel_reset_candidate(&title, original)
+                })?,
+                None => self.create_channel_session(
+                    &title,
+                    initial_scope
+                        .ok_or_else(|| anyhow::anyhow!("未绑定输入缺少可核验的初始目标"))?,
+                )?,
+            };
+            check()?;
+            let mut stopped_tools = None;
+            let archived = if let Some(original) = original {
+                self.check_channel_session(original)?;
+                if crate::round_trace::is_running(&original.id) {
+                    // stop只证明已请求取消；不能宣称工具/远端进程已经终止。
+                    stopped_tools = Some(self.stop_session(&original.id)?);
+                }
+                check()?;
+                Some(self.store.archive_channel_session_checked(original)?)
+            } else {
+                None
+            };
+            check()?;
+            if let Some(archived) = &archived {
+                self.store.check_channel_control_receipt(archived)?;
+            }
+            self.check_channel_session(&candidate)?;
+            let mut flow = current.unwrap_or_else(|| ChannelFlow {
+                id: id.clone(),
+                channel_id: channel_id.into(),
+                chat_key: chat_key.into(),
+                display_name: String::new(),
+                is_group,
+                active_session: None,
+                last_message: String::new(),
+                last_active_at: String::new(),
+                created_at: now_iso(),
+            });
+            if flow.display_name.trim().is_empty() {
+                flow.display_name = display_name.unwrap_or("").trim().into();
+            }
+            flow.is_group |= is_group;
+            flow.active_session = Some(candidate.id.clone());
+            flow.last_message.clear();
+            flow.last_active_at = now_iso();
+            check()?;
+            mutation.put_durable(&flow)?;
+            Ok((candidate, stopped_tools))
+        })
+    }
+
+    /// /stop也在原流临界区重核，不在查找与停止之间作用于已经脱离原输入的会话。
+    pub fn stop_channel_flow_session_guarded(
+        &self,
+        channel_id: &str,
+        chat_key: &str,
+        original: &Session,
+        check: &dyn Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<usize> {
+        let id = Self::flow_id(channel_id, chat_key);
+        self.store.with_channel_flow(&id, |mutation| {
+            let flow = mutation.read_for(channel_id, chat_key)?;
+            anyhow::ensure!(
+                flow.as_ref()
+                    .and_then(|flow| flow.active_session.as_deref())
+                    == Some(original.id.as_str()),
+                "原流绑定已变化；不停止旧会话或后来绑定"
+            );
+            self.check_channel_session(original)?;
+            check()?;
+            self.stop_session(&original.id)
+        })
+    }
+
+    fn bind_flow_session_named_inner(
+        &self,
+        channel_id: &str,
+        chat_key: &str,
+        session_id: &str,
+        display_name: Option<&str>,
+        is_group: Option<bool>,
+        expected_active: Option<Option<&str>>,
+    ) -> anyhow::Result<()> {
         // 临界区（竞态 P1-3）：读流→建/改→回写原子化——并发 bind（同流两条消息
         // 各建会话）不再互抹绑定、不再双建流文档
-        let flock = self.flow_lock_arc(channel_id, chat_key);
-        let _g = flock.lock();
         let id = Self::flow_id(channel_id, chat_key);
-        let mut flow = self
-            .channel_flow(channel_id, chat_key)
-            .unwrap_or(ChannelFlow {
+        self.store.with_channel_flow(&id, |mutation| {
+            let current = mutation.read_for(channel_id, chat_key)?;
+            if let Some(expected) = expected_active {
+                anyhow::ensure!(
+                    current
+                        .as_ref()
+                        .and_then(|flow| flow.active_session.as_deref())
+                        == expected,
+                    "原流绑定已变化；不覆盖后来的会话"
+                );
+                let session = self
+                    .store
+                    .get_session(session_id)?
+                    .ok_or_else(|| anyhow::anyhow!("新绑定会话不存在"))?;
+                self.check_channel_session(&session)?;
+            }
+            let mut flow = current.unwrap_or(ChannelFlow {
                 id: id.clone(),
                 channel_id: channel_id.to_string(),
                 chat_key: chat_key.to_string(),
@@ -228,18 +438,19 @@ impl Core {
                 last_active_at: String::new(),
                 created_at: now_iso(),
             });
-        // 既有流只补空名（不覆盖用户自定义）
-        if flow.display_name.trim().is_empty() {
-            if let Some(n) = display_name {
-                flow.display_name = n.trim().to_string();
+            // 既有流只补空名（不覆盖用户自定义）
+            if flow.display_name.trim().is_empty() {
+                if let Some(n) = display_name {
+                    flow.display_name = n.trim().to_string();
+                }
             }
-        }
-        if let Some(g) = is_group {
-            flow.is_group = flow.is_group || g;
-        }
-        flow.active_session = Some(session_id.to_string());
-        flow.last_active_at = now_iso();
-        self.store.put_channel_flow(&flow)
+            if let Some(g) = is_group {
+                flow.is_group = flow.is_group || g;
+            }
+            flow.active_session = Some(session_id.to_string());
+            flow.last_active_at = now_iso();
+            mutation.put(&flow)
+        })
     }
     /// 流的消息预览回写（入站消息落库后调用；不建流——只有 begin 才建）
     pub fn touch_flow_message(
@@ -250,14 +461,15 @@ impl Core {
     ) -> anyhow::Result<()> {
         // 临界区（竞态 P1-3）：读改写原子化——touch 的整流写回不再覆盖
         // 期间他方落的 bind（active_session）
-        let flock = self.flow_lock_arc(channel_id, chat_key);
-        let _g = flock.lock();
-        if let Some(mut flow) = self.channel_flow(channel_id, chat_key) {
-            flow.last_message = preview.chars().take(120).collect();
-            flow.last_active_at = now_iso();
-            self.store.put_channel_flow(&flow)?;
-        }
-        Ok(())
+        let id = Self::flow_id(channel_id, chat_key);
+        self.store.with_channel_flow(&id, |mutation| {
+            if let Some(mut flow) = mutation.read_for(channel_id, chat_key)? {
+                flow.last_message = preview.chars().take(120).collect();
+                flow.last_active_at = now_iso();
+                mutation.put(&flow)?;
+            }
+            Ok(())
+        })
     }
     /// 签发一次性配对码（8 位短码，TTL 由调用方给）
     pub fn issue_pairing_code(
@@ -339,5 +551,4 @@ impl Core {
         self.store.put_identity(&identity)?;
         Ok(identity)
     }
-
 }

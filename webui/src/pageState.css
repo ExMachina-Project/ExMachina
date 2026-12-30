@@ -1,0 +1,116 @@
+/* 页面范围/反馈扩展：沿用主题令牌，只约束采用本契约的组件和页面。 */
+.page-head-scoped .page-head-row { flex-wrap: wrap; gap: 12px; }
+.page-head-scoped .page-head-main { flex-basis: 280px; }
+.page-head-scoped .page-actions { flex: 0 1 auto; max-width: 100%; }
+.page-head-scoped :is(.page-title, .page-desc) { overflow-wrap: anywhere; }
+.page-scope { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0; margin-top: 8px; font-size: 12px; line-height: 1.6; }
+.page-scope-label { flex: none; color: var(--muted); border: 1px solid var(--line); padding: 0 5px; }
+.page-scope-value { min-width: 0; overflow-wrap: anywhere; color: var(--text); }
+.page-scope-hint { color: var(--muted); overflow-wrap: anywhere; }
+.page-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; margin: 10px 0; }
+.page-toolbar > :is(.ant-input-affix-wrapper, .ant-input, .ant-select, .operation-filter) { flex: 1 1 180px; min-width: 0; max-width: 100%; }
+.operation-filter, .resource-picker { width: 220px; max-width: 100%; min-width: 0; }
+.operation-filter > .ant-select { width: 100%; min-width: 0; }
+.operation-filter .page-read-state { margin-bottom: 0; }
+.page-read-state { flex: none; margin: 8px 0; max-width: 100%; }
+.page-read-state .ant-alert-content { min-width: 0; overflow-wrap: anywhere; }
+.page-read-state .ant-alert-action { flex: none; }
+.page-loading { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+.page-error-detail { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow-y: auto; }
+.page-full-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow-y: auto; }
+.flows-rail > :is(.page-toolbar, .page-scope, .page-read-state) { margin-left: 10px; margin-right: 10px; }
+.flows-thread > :is(.page-scope, .page-read-state) { margin: 8px 14px; }
+.flows-thread-head { flex-wrap: wrap; }
+.flows-rail { min-width: 0; }
+.flows-rail > :is(.flows-rail-head, .page-toolbar, .page-scope) { flex: none; }
+.subbar-rail .sider-subpanel .flows-rail .flows-rail-head { justify-content: space-between; gap: 6px; }
+.subbar-rail .sider-subpanel .flows-rail .flows-title,
+.subbar-rail .sider-subpanel .flows-rail .flows-refresh-trigger { display: inline-flex; }
+.flows-thread > :is(.flows-thread-head, .page-scope) { flex: none; }
+.flows-thread :is(.flows-msg-head, .flows-channel-head) { flex-wrap: wrap; overflow-wrap: anywhere; }
+.flows-rail :is(.flow-item, .flows-channel-head):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.flows-channel-name { min-width: 0; overflow-wrap: anywhere; }
+.graph-pane .graph-wrap { max-width: 100%; overflow: auto; max-height: 65dvh; }
+.graph-node:focus-visible rect:first-of-type { stroke: var(--accent); stroke-width: 3; }
+.graph-node-list { margin: 12px 0; }
+.graph-node-list ul { padding-left: 20px; }
+.graph-node-list .ant-btn { white-space: normal; height: auto; text-align: start; overflow-wrap: anywhere; }
+.graph-node-detail, .graph-node-detail pre { overflow-wrap: anywhere; white-space: pre-wrap; }
+.ledger-pane .ledger-wrap :is(p, li, .ant-list-item, .ledger-evidence) { overflow-wrap: anywhere; }
+.ledger-evidence-row { flex-wrap: wrap; gap: 6px; }
+.ledger-evidence { flex: 1 1 160px; min-width: 0; }
+.ledger-evidence-source { flex-basis: 100%; min-width: 0; color: var(--muted); }
+.ledger-evidence-source pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow-y: auto; }
+.skills-pane .skill-card .ant-card-head-wrapper { flex-wrap: wrap; gap: 6px; padding-block: 6px; }
+.skills-pane .skill-card .ant-card-head-title { flex-basis: 140px; min-width: 0; white-space: normal; }
+.skills-pane .skill-card .ant-card-extra { max-width: 100%; margin-inline-start: 0; }
+.skills-pane :is(.skill-card, .skill-line, .ant-space-item), .skill-history { min-width: 0; overflow-wrap: anywhere; }
+.skills-pane :is(.skill-line, .skill-card) .ant-tag { max-width: 100%; white-space: normal; }
+.skill-history .ant-modal-title { padding-inline-end: 26px; }
+.skill-history .page-toolbar { justify-content: space-between; }
+.skill-history-row { padding-block: 12px; border-top: 1px solid var(--line); }
+.skill-history-header { display: flex; gap: 4px 8px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }
+.skill-history-header .ant-btn { margin-inline-start: auto; }
+:is(.skills-pane, .skill-history) .skill-details summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.scope-managed-page :is(.ant-table-cell, .ant-card-head-title) { overflow-wrap: anywhere; }
+.directory-selected { outline: 1px solid var(--accent); outline-offset: 2px; }
+.scope-managed-page details > summary, .ledger-pane details > summary, .graph-node-list > summary { cursor: pointer; }
+.scope-managed-page { min-width: 0; }
+.scope-managed-page :is(.page-toolbar, .audit-row, .event-row) > * { min-width: 0; }
+.scope-managed-page :is(.audit-row, .event-row) { flex-wrap: wrap; overflow-wrap: anywhere; }
+.activity-pane :is(.audit-row, .event-row, .tl-text, .usage-think) { overflow-wrap: anywhere; }
+.activity-pane .usage-think { white-space: pre-wrap; max-height: 320px; overflow-y: auto; }
+.event-date-filter { display: flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; font-size: 12px; }
+.event-date-filter .ant-input { min-width: 0; width: 190px; }
+.event-entry { border-bottom: 1px solid var(--line); }
+.approvals-list { display: grid; gap: 12px; }
+.approval-entry { min-width: 0; padding: 12px; border: 1px solid var(--line); }
+.approval-entry .page-toolbar { margin: 0 0 8px; }
+.approval-entry .mono { overflow-wrap: anywhere; }
+.approval-entry pre { margin: 8px 0; }
+.approvals-pagination { display: flex; flex-wrap: wrap; justify-content: flex-end; margin: 12px 0; }
+.nexus-panel :is(.nexus-link-row, .nexus-link-row > .ant-space) { flex-wrap: wrap; }
+.nexus-panel :is(.nexus-link-row > b, .nexus-link-row > .mono, .nexus-endpoint) { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+.nexus-panel .nexus-topo-detail { overflow-wrap: anywhere; }
+.nexus-panel .topo-detail-head { flex-wrap: wrap; }
+.nexus-panel .topo-edge-row { flex-wrap: wrap; }
+.nexus-panel .topo-edge-row > div { flex: 1 1 100px; min-width: 0; }
+.nexus-save-error { margin-block: 10px; overflow-wrap: anywhere; }
+.group-settings-page .nexus-binding-tag { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.nexus-panel .topo-node:focus-visible .topo-node-circle { stroke-width: 4; stroke: var(--text-hi); }
+.device-panel, .device-topology { margin-top: 20px; min-width: 0; }
+.device-panel, .device-topology, .device-dialog { overflow-wrap: anywhere; }
+.device-support { margin-block: 8px; line-height: 1.6; }
+.device-support summary { cursor: pointer; width: fit-content; max-width: 100%; padding-block: 4px; color: var(--text-hi); }
+.device-support summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.device-support ul { padding-inline-start: 1.4em; }
+.device-support :is(p, ul, li) { margin-block: 6px; }
+.device-panel .device-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block: 10px; }
+.device-panel :is(.device-row > *, .ant-card, .ant-alert), .device-dialog .ant-alert { min-width: 0; max-width: 100%; }
+.device-panel .ant-tag, .device-panel .ant-btn, .device-dialog .ant-btn { white-space: normal; height: auto; min-height: 26px; }
+.device-panel .ant-tag { line-height: 24px; }
+.device-inventory .page-toolbar { align-items: stretch; }
+.device-inventory-section { min-width: 0; margin-block: 12px; }
+.device-pagination { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block: 10px; }
+.device-pagination > span { min-width: 0; overflow-wrap: anywhere; }
+.device-panel .ant-card, .device-topology details, .device-grants > div, .device-activities, .device-dialog .ant-alert { margin-block: 8px; }
+.device-topology details { padding: 8px; border-bottom: 1px solid var(--line); }
+.device-dialog .ant-modal-body { max-height: 60dvh; overflow-y: auto; }
+.device-dialog label { display: block; margin-block: 8px; }
+.device-dialog .ant-modal-footer { display: flex; flex-wrap: wrap; justify-content: flex-end; row-gap: 6px; }
+.device-dialog .device-discard-prompt { max-width: 100%; }
+.plugins-pane :is(.ant-card-head-wrapper, .ant-card-head-title > .ant-space) { flex-wrap: wrap; gap: 8px; }
+.plugins-pane .ant-card-head-title { min-width: 0; white-space: normal; }
+.plugins-pane .ant-card-head-title .ant-space-item { min-width: 0; overflow-wrap: anywhere; }
+.plugins-pane .ant-card-extra { margin-inline-start: 0; }
+@media (max-width: 860px) {
+  /* 矮屏中工具栏/长错误与候选共用一个滚动区，避免把候选挤成零高度。 */
+  .flows-shell .flows-rail { overflow-y: auto; }
+  .flows-shell .flows-list { flex: none; overflow-y: visible; }
+}
+@media (max-width: 760px) {
+  .page-head-scoped .page-actions { justify-content: flex-start; width: 100%; }
+  .page-head-scoped .page-actions > :is(.operation-filter, .resource-picker) { flex: 1 1 160px; }
+  .ledger-pane .ledger-wrap .ant-card .ant-card-body { max-height: none; overflow-y: visible; }
+  .skills-pane .ant-card-head-wrapper { align-items: flex-start; }
+}

@@ -1,9 +1,9 @@
 //! 视频观看工具组（video__*）：智能体在观看会话内自主调用的工具面。
 //!
-//! - 观看工具（B站 7 + YouTube 5 同构）：summary/subtitle/danmaku/comments/uploader/related/search
+//! - 观看工具（B站 8 + YouTube 5 同构）：summary/subtitle/danmaku/comments/uploader/related/search/shots
 //! - 互动工具：video__act（评论/回复，系统硬闸门链：目标核验/清洗/配额/buvid/dry-run/审批）
 //! - 注册面：动态命名空间工具（ToolGateway::register_dynamic_tool），schema 随
-//!   function calling 下发；仅视频通道的观看会话注入（普通会话不注册）。
+//!   function calling 下发；全局点播合并名称，自动观看会话保持原通道绑定。
 //!
 //! 平台差异：同一工具名双平台同构，凭 Channel.kind 路由；YouTube 无弹幕，
 //! danmaku 返回「该平台无弹幕数据」。接口失败返回结构化错误（不中断轮次）。
@@ -11,16 +11,18 @@
 use super::*;
 use exm_core::config::CustomTool;
 use exm_core::tools::{dynamic_exec_images, DynamicToolExec};
-use serde_json::{json, Value};
-use std::collections::BTreeSet;
 use parking_lot::Mutex;
-use std::sync::{Arc};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// 单个观看会话的运行期状态（工具间共享：已见评论/视频/步数/配额引用）
 #[derive(Default)]
 pub(crate) struct WatchSession {
     /// videoId 归一缓存（原始输入 → 归一 id；同会话重复输入零重复解析）
     pub resolved_ids: std::collections::HashMap<String, String>,
+    /// 已校验的 B 站字幕快照（按通道 + 视频隔离，最近使用的放末尾）。分页不重新选轨。
+    subtitle_snapshots: Vec<Arc<BiliSubtitleSnapshot>>,
     /// 本会话已见评论 id 集合（act 回复目标的核验面——防编造 id）
     pub seen_comments: BTreeSet<String>,
     /// 本会话已发动作数（与全局每日配额联动由调用方在 act 内检查）
@@ -30,6 +32,32 @@ pub(crate) struct WatchSession {
     /// 观感摘要（收束时智能体产出——由 prompt 引导写在最终回复，工具不设此项；
     /// 此字段留给 act/报告填写动作面）
     pub acted_notes: Vec<String>,
+}
+
+impl WatchSession {
+    fn cached_subtitle(&mut self, channel: &str, video: &str) -> Option<Arc<BiliSubtitleSnapshot>> {
+        let i = self
+            .subtitle_snapshots
+            .iter()
+            .position(|s| s.channel_id == channel && matches_bvid(Some(&s.video_id), video))?;
+        let snapshot = self.subtitle_snapshots.remove(i);
+        self.subtitle_snapshots.push(snapshot.clone());
+        Some(snapshot)
+    }
+
+    fn pin_subtitle(&mut self, snapshot: BiliSubtitleSnapshot) -> Arc<BiliSubtitleSnapshot> {
+        // 同轮并发请求可能各自下载一次；只采用先完成的快照，后续页保持同一轨道/总页数。
+        if let Some(existing) = self.cached_subtitle(&snapshot.channel_id, &snapshot.video_id) {
+            return existing;
+        }
+        // 普通点播会话可长时间存活，避免字幕全文缓存随观看数量无限增长。
+        if self.subtitle_snapshots.len() >= 8 {
+            self.subtitle_snapshots.remove(0);
+        }
+        let snapshot = Arc::new(snapshot);
+        self.subtitle_snapshots.push(snapshot.clone());
+        snapshot
+    }
 }
 
 /// 全局会话表（session_id → 观看状态；进程生命周期）
@@ -55,7 +83,7 @@ pub(crate) fn drop_session(session_id: &str) {
 
 // ---------------------------------------------------------------- videoId 归一解析
 
-/// videoId 归一：裸号直通 / 长链正则抽取 / b23.tv 短链一层重定向展开。
+/// videoId 归一：裸号直通 / 平台长链路径抽取 / b23.tv 短链一层重定向展开。
 /// 解析失败原样返回（下游平台接口报「视频不存在」）。
 /// 同步部分纯字符串处理；短链展开是唯一的异步分支（调用方 await）。
 pub(crate) fn normalize_video_id(input: &str) -> String {
@@ -79,63 +107,255 @@ pub(crate) fn normalize_video_id(input: &str) -> String {
     raw.to_string()
 }
 
-/// 是否裸视频号形态（不含 URL 结构）
-fn is_bare_id(s: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum VideoPlatform {
+    Bilibili,
+    Youtube,
+}
+
+impl VideoPlatform {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Bilibili => "bilibili",
+            Self::Youtube => "youtube",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Bilibili => "B站",
+            Self::Youtube => "YouTube",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bilibili" | "bili" | "b站" => Some(Self::Bilibili),
+            "youtube" | "yt" => Some(Self::Youtube),
+            _ => None,
+        }
+    }
+}
+
+fn video_url(input: &str) -> Option<reqwest::Url> {
+    let raw = input.trim();
+    let url = if raw.contains("://") {
+        reqwest::Url::parse(raw).ok()?
+    } else {
+        reqwest::Url::parse(&format!("https://{}", raw.trim_start_matches("//"))).ok()?
+    };
+    (matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
+/// 只根据 URL 的受支持主机判断平台；不接受任意字符串中的域名片段。
+fn platform_from_url(input: &str) -> Option<VideoPlatform> {
+    let url = video_url(input)?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "bilibili.com" | "www.bilibili.com" | "m.bilibili.com" | "b23.tv"
+    ) {
+        Some(VideoPlatform::Bilibili)
+    } else if matches!(
+        host.as_str(),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtu.be"
+    ) {
+        Some(VideoPlatform::Youtube)
+    } else {
+        None
+    }
+}
+
+fn is_bare_bilibili_id(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
-    if lower.starts_with("bv") && s.len() >= 8 {
-        return true; // BV1xxxx…
-    }
-    if let Some(num) = lower.strip_prefix("av") {
-        return !num.is_empty() && num.chars().all(|c| c.is_ascii_digit());
-    }
-    // YouTube videoId：恰 11 位、字母数字-_、非 URL
+    (lower.starts_with("bv") && s.len() >= 8)
+        || lower
+            .strip_prefix("av")
+            .is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn is_valid_bilibili_id(s: &str) -> bool {
+    (s.len() == 12
+        && s.get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bv1"))
+        && s.bytes().all(|c| c.is_ascii_alphanumeric()))
+        || s.to_ascii_lowercase()
+            .strip_prefix("av")
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit()))
+}
+
+fn is_bare_youtube_id(s: &str) -> bool {
     s.len() == 11
         && !s.contains('/')
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// 返回视频标识本身能确定的平台；普通查询词/上传者 id 不会被猜测。
+fn platform_from_video_input(input: &str) -> Option<VideoPlatform> {
+    let input = input.trim();
+    platform_from_url(input).or_else(|| {
+        match (is_valid_bilibili_id(input), is_bare_youtube_id(input)) {
+            (true, false) => Some(VideoPlatform::Bilibili),
+            (false, true) => Some(VideoPlatform::Youtube),
+            // av + 9 位数字也满足 YouTube 标识规则，存在歧义时必须明确平台。
+            _ => None,
+        }
+    })
+}
+
+fn requested_platform(name: &str, args: &Value) -> anyhow::Result<Option<VideoPlatform>> {
+    let explicit = match args.get("platform") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .and_then(VideoPlatform::parse)
+                .ok_or_else(|| anyhow::anyhow!("platform 必须是 bilibili 或 youtube"))?,
+        ),
+    };
+    let input = args
+        .get("videoId")
+        .and_then(Value::as_str)
+        .filter(|_| !matches!(name, "video__search" | "video__uploader"));
+    if let Some(input) = input.filter(|input| input.contains('/') || input.contains("://")) {
+        anyhow::ensure!(
+            platform_from_url(input).is_some(),
+            "videoId 不是受支持的视频平台链接"
+        );
+    }
+    let inferred = input.and_then(platform_from_video_input);
+    if let (Some(explicit), Some(inferred)) = (explicit, inferred) {
+        anyhow::ensure!(
+            explicit == inferred,
+            "platform={} 与 videoId 所指平台={} 冲突，已拒绝路由",
+            explicit.kind(),
+            inferred.kind()
+        );
+    }
+    Ok(explicit.or(inferred))
+}
+
+fn enabled_ondemand_channels(core: &Core) -> Vec<Channel> {
+    if !super::plugin_enabled(core) {
+        return Vec::new();
+    }
+    let mut by_kind = BTreeMap::<String, Channel>::new();
+    for ch in platform::load_channels(core) {
+        if ch.enabled && super::is_video_platform(&ch.kind) {
+            by_kind.entry(ch.kind.clone()).or_insert(ch);
+        }
+    }
+    by_kind.into_values().collect()
+}
+
+/// 纯路由选择：全局点播工具只从当前仍启用的每个平台首通道中选取。
+/// 该函数不执行网络请求，便于对冲突、歧义和注册顺序做确定性验收。
+fn select_ondemand_channel(
+    channels: &[Channel],
+    name: &str,
+    args: &Value,
+) -> anyhow::Result<Channel> {
+    anyhow::ensure!(
+        !channels.is_empty(),
+        "无可用视频通道（视频插件或通道已停用）"
+    );
+    let requested = requested_platform(name, args)?;
+    let selected = match requested {
+        Some(platform) => channels.iter().find(|ch| ch.kind == platform.kind()),
+        None if channels.len() == 1 => channels.first(),
+        None => None,
+    };
+    let Some(channel) = selected else {
+        if requested.is_none() {
+            let kinds = channels
+                .iter()
+                .map(|ch| ch.kind.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!("平台不明确；当前可用平台为 {kinds}，请在调用中提供 platform");
+        }
+        let platform = requested.unwrap();
+        anyhow::bail!("平台 {} 当前没有启用的视频通道", platform.label());
+    };
+    Ok(channel.clone())
+}
+
+/// 是否裸视频号形态（不含 URL 结构）
+fn is_bare_id(s: &str) -> bool {
+    is_bare_bilibili_id(s) || is_bare_youtube_id(s)
+}
+
 /// 从 B 站 URL 抽取 BV 号（bilibili.com/video/BV…；容忍查询串/锚点）
 fn extract_bili_from_url(url: &str) -> Option<String> {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| {
-        regex::Regex::new(r"(?:bilibili\.com|b23\.tv)/video/(BV[0-9A-Za-z]{8,})").unwrap()
-    });
-    re.captures(url)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
+    let parsed = video_url(url)?;
+    if platform_from_url(url) != Some(VideoPlatform::Bilibili) {
+        return None;
+    }
+    let mut segments = parsed.path_segments()?;
+    if segments.next()? != "video" {
+        return None;
+    }
+    let id = segments.next()?;
+    (id.len() >= 8
+        && id
+            .get(..2)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bv"))
+        && id.bytes().all(|c| c.is_ascii_alphanumeric()))
+    .then(|| id.to_string())
 }
 
 /// 从 YouTube URL 抽取 videoId（watch?v= / youtu.be/ / shorts/ / live/）
 fn extract_yt_from_url(url: &str) -> Option<String> {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| {
-        regex::Regex::new(
-            r#"(?:youtube\.com/(?:watch\?v=|shorts/|live/)|youtu\.be/)([0-9A-Za-z_-]{11})"#,
-        )
-        .unwrap()
-    });
-    re.captures(url)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
+    let parsed = video_url(url)?;
+    if platform_from_url(url) != Some(VideoPlatform::Youtube) {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let id = if host == "youtu.be" || host.ends_with(".youtu.be") {
+        parsed.path_segments()?.next()?.to_string()
+    } else if parsed
+        .path_segments()
+        .and_then(|mut segments| segments.next())
+        .is_some_and(|segment| matches!(segment, "shorts" | "live"))
+    {
+        parsed.path_segments()?.nth(1)?.to_string()
+    } else {
+        parsed
+            .query_pairs()
+            .find(|(key, _)| key == "v")
+            .map(|(_, value)| value.into_owned())?
+    };
+    is_bare_youtube_id(&id).then_some(id)
 }
 
-/// b23.tv 短链一层重定向展开（GET 跟随一次 Location；失败返回 None 原样透传）
+/// b23.tv 短链一层重定向展开（GET 只读 Location，不请求目标；失败返回 None 原样透传）
 pub(crate) async fn expand_b23(input: &str) -> Option<String> {
     let short = input.trim();
-    if !short.contains("b23.tv") {
+    if video_url(short).and_then(|url| {
+        url.host_str()
+            .map(|host| host.eq_ignore_ascii_case("b23.tv"))
+    }) != Some(true)
+    {
         return None;
     }
     // 归一短链形态（无协议头补 https://）
-    let url = if short.starts_with("http") {
-        format!("https://{short}")
-    } else {
-        short.to_string()
-    }
-    .replace("http://b23.tv", "https://b23.tv");
+    let url = b23_url(short);
     let resp = super::head_no_redirect(&url).await.ok()?;
     let loc = resp.headers().get("location")?.to_str().ok()?.to_string();
     extract_bili_from_url(&loc)
+}
+
+fn b23_url(short: &str) -> String {
+    video_url(short)
+        .and_then(|mut url| {
+            url.set_scheme("https").ok()?;
+            Some(url.to_string())
+        })
+        .unwrap_or_else(|| short.to_string())
 }
 
 /// 分发入口的归一收口：同步归一 + 短链展开 + 会话缓存
@@ -149,7 +369,12 @@ async fn resolve_video_id(st: &Arc<Mutex<WatchSession>>, input: &str) -> String 
         return hit.clone();
     }
     let mut id = normalize_video_id(&raw);
-    if id == raw && raw.contains("b23.tv") {
+    if id == raw
+        && video_url(&raw).and_then(|url| {
+            url.host_str()
+                .map(|host| host.eq_ignore_ascii_case("b23.tv"))
+        }) == Some(true)
+    {
         if let Some(expanded) = expand_b23(&raw).await {
             id = expanded;
         }
@@ -178,7 +403,10 @@ fn spec(name: &str, desc: &str, params: Value) -> CustomTool {
 fn video_id_param(desc: &str) -> Value {
     json!({
         "type": "object",
-        "properties": { "videoId": { "type": "string", "description": format!("{desc}；可直接传完整链接或 b23.tv 短链（系统自动归一）") } },
+        "properties": {
+            "videoId": { "type": "string", "description": format!("{desc}；可直接传完整链接或 b23.tv 短链（系统自动归一）") },
+            "platform": { "type": "string", "enum": ["bilibili", "youtube"], "description": "多平台同时启用且标识无法唯一判断时必填；与链接/标识冲突会拒绝" }
+        },
         "required": ["videoId"]
     })
 }
@@ -193,12 +421,13 @@ pub(crate) fn watch_tool_specs(kind: &str) -> Vec<CustomTool> {
         ),
         spec(
             "video__subtitle",
-            "字幕全文（带时间戳，超长分页）；无字幕时明确告知",
+            "字幕全文（带时间戳，超长分页）；先取第 1 页建立固定字幕快照，续页沿用同一 videoId；无字幕或来源校验失败时明确告知",
             json!({
                 "type": "object",
                 "properties": {
                     "videoId": { "type": "string", "description": "视频标识" },
-                    "page": { "type": "integer", "description": "页码（从 1 起；缺省第 1 页）" }
+                    "platform": { "type": "string", "enum": ["bilibili", "youtube"], "description": "多平台时用于明确平台" },
+                    "page": { "type": "integer", "description": "页码（从 1 起；缺省第 1 页；续页须已取同一 videoId 的第 1 页）" }
                 },
                 "required": ["videoId"]
             }),
@@ -210,6 +439,7 @@ pub(crate) fn watch_tool_specs(kind: &str) -> Vec<CustomTool> {
                 "type": "object",
                 "properties": {
                     "videoId": { "type": "string", "description": "视频标识" },
+                    "platform": { "type": "string", "enum": ["bilibili", "youtube"], "description": "多平台时用于明确平台" },
                     "page": { "type": "integer", "description": "页码（从 1 起）" },
                     "sort": { "type": "string", "enum": ["hot", "time"], "description": "排序（缺省 hot）" }
                 },
@@ -221,7 +451,10 @@ pub(crate) fn watch_tool_specs(kind: &str) -> Vec<CustomTool> {
             "UP主/频道公开信息与近期投稿（限量）",
             json!({
                 "type": "object",
-                "properties": { "uploaderId": { "type": "string", "description": "UP主 mid / 频道 channelId" } },
+                "properties": {
+                    "uploaderId": { "type": "string", "description": "UP主 mid / 频道 channelId" },
+                    "platform": { "type": "string", "enum": ["bilibili", "youtube"], "description": "多平台同时启用时必填" }
+                },
                 "required": ["uploaderId"]
             }),
         ),
@@ -230,7 +463,10 @@ pub(crate) fn watch_tool_specs(kind: &str) -> Vec<CustomTool> {
             "平台内搜索视频（结果结构同候选清单：标识/标题/作者/数据）",
             json!({
                 "type": "object",
-                "properties": { "query": { "type": "string", "description": "搜索词（可用兴趣词）" } },
+                "properties": {
+                    "query": { "type": "string", "description": "搜索词（可用兴趣词）" },
+                    "platform": { "type": "string", "enum": ["bilibili", "youtube"], "description": "多平台同时启用时必填，不能静默选择平台" }
+                },
                 "required": ["query"]
             }),
         ),
@@ -243,6 +479,7 @@ pub(crate) fn watch_tool_specs(kind: &str) -> Vec<CustomTool> {
                 "type": "object",
                 "properties": {
                     "videoId": { "type": "string", "description": "视频标识（bvid）" },
+                    "platform": { "type": "string", "enum": ["bilibili", "youtube"], "description": "多平台时用于明确平台" },
                     "segment": { "type": "integer", "description": "时间分段序号（0 起，每段约 6 分钟；缺省 = 全片概览）" }
                 },
                 "required": ["videoId"]
@@ -261,6 +498,7 @@ pub(crate) fn watch_tool_specs(kind: &str) -> Vec<CustomTool> {
                 "type": "object",
                 "properties": {
                     "videoId": { "type": "string", "description": "视频标识（bvid）；可直接传完整链接或 b23.tv 短链（系统自动归一）" },
+                    "platform": { "type": "string", "enum": ["bilibili", "youtube"], "description": "多平台时用于明确平台" },
                     "startSec": { "type": "integer", "description": "起始时间（秒；缺省 = 开头）" },
                     "count": { "type": "integer", "description": "抽帧数 1-8（缺省 4；每帧间隔约 10-60 秒，覆盖视频不同阶段）" }
                 },
@@ -275,11 +513,12 @@ pub(crate) fn watch_tool_specs(kind: &str) -> Vec<CustomTool> {
 pub(crate) fn act_tool_spec() -> CustomTool {
     spec(
         "video__act",
-        "互动动作：发表评论或回复（回复目标必须是本会话已见评论）。评论须像真人的随手短评：一句一个具体点，无套话无排比无总结升华，延续你自己的说话方式；受每日配额/字数清洗/dry-run/审批闸门约束",
+        "互动草案：拟写评论或回复（回复目标必须是本会话已见评论），受每日配额/字数清洗/dry-run/审批闸门约束。生产外发连接器和独立owner尚未接线，旧开关或审批通过不能实际发布；不得声称已发送",
         json!({
             "type": "object",
             "properties": {
                 "videoId": { "type": "string", "description": "视频标识" },
+                "platform": { "type": "string", "enum": ["bilibili", "youtube"], "description": "多平台时用于明确平台；与 videoId 冲突会拒绝" },
                 "comment": { "type": "string", "description": "评论文本（对视频直接评论；与 replyText 二选一）。写法：短、具体、口语化——说一个真实的点（画面/台词/细节），不要面面俱到，不要「总的来说」类套话，不要排比与感叹号轰炸，纯文本无 Markdown" },
                 "replyText": { "type": "string", "description": "回复文本（与 comment 二选一，需同时给 replyTo）。写法同 comment：短、具体、像聊天" },
                 "replyTo": { "type": "string", "description": "回复目标评论 id（须为本会话已见评论的 id）" }
@@ -292,38 +531,40 @@ pub(crate) fn act_tool_spec() -> CustomTool {
 // ---------------------------------------------------------------- 全局点播注册
 
 /// 全局点播注册表指纹（上次注册时的通道绑定快照；变更即重建）。
-/// Vec<(平台, 通道 fingerprint)>：任一平台通道增删/启停/凭据变化即重建工具闭包。
+/// Vec<(平台, 通道 id + fingerprint)>：任一平台通道增删/启停/凭据变化即重建工具闭包。
 type OndemandFp = Vec<(String, String)>;
+type OndemandRegistration = (std::sync::Weak<exm_core::tools::ToolGateway>, OndemandFp);
 
-fn ondemand_fp() -> &'static Mutex<Option<OndemandFp>> {
-    static F: std::sync::OnceLock<Mutex<Option<OndemandFp>>> = OnceLock::new();
+fn ondemand_fp() -> &'static Mutex<Option<OndemandRegistration>> {
+    static F: std::sync::OnceLock<Mutex<Option<OndemandRegistration>>> = OnceLock::new();
     F.get_or_init(|| Mutex::new(None))
 }
 
-/// 维护全局点播工具面：存在启用的视频通道 → 注册 video__* 为全局动态工具
-/// （全体个体可见）；全部停用/删除 → 注销。多平台时按平台各绑首个启用通道。
-/// 与 reconcile() 同周期调用（10s 内收敛）。
+/// 维护全局点播工具面：存在启用的视频通道 → 每个 video__* 只注册一次，
+/// 调用时根据参数从当前仍启用的平台通道中选路；全部停用/删除 → 注销。
+/// 自动观看不走这里，仍由 build_watch_injections 绑定原始通道。
 pub(crate) fn reconcile_ondemand(core: &Arc<Core>) {
-    // 各平台取首个启用通道（与 push_channel_text 取 first 同口径）
-    let mut by_kind: std::collections::BTreeMap<String, Channel> =
-        std::collections::BTreeMap::new();
-    for ch in platform::load_channels(core) {
-        if ch.enabled && super::is_video_platform(&ch.kind) && !by_kind.contains_key(&ch.kind) {
-            by_kind.insert(ch.kind.clone(), ch);
-        }
-    }
+    let channels = enabled_ondemand_channels(core);
     // 注册指纹：平台 → 通道 fingerprint（凭据/配置变化即重建闭包）
-    let fp: Vec<(String, String)> = by_kind
+    let fp: Vec<(String, String)> = channels
         .iter()
-        .map(|(k, ch)| (k.clone(), super::fingerprint(ch)))
+        .map(|ch| {
+            (
+                ch.kind.clone(),
+                format!("{}:{}", ch.id, super::fingerprint(ch)),
+            )
+        })
         .collect();
+    let gateway = core.orchestrator().tools.clone();
     {
         let last = ondemand_fp().lock();
-        if *last == Some(fp.clone()) {
+        // apply_config/编成切换会重建 ToolGateway；通道没变也必须向新网关重挂。
+        if last.as_ref().is_some_and(|(registered, previous)| {
+            registered.ptr_eq(&Arc::downgrade(&gateway)) && previous == &fp
+        }) {
             return; // 无变化
         }
     }
-    let gateway = core.orchestrator().tools.clone();
     // 先全部注销（通道全停时清面；平台消失时回收该平台工具）
     for name in [
         "video__summary",
@@ -333,52 +574,85 @@ pub(crate) fn reconcile_ondemand(core: &Arc<Core>) {
         "video__uploader",
         "video__related",
         "video__search",
+        "video__shots",
         "video__act",
     ] {
-        gateway.unregister_dynamic_tool(name);
+        core.unregister_dynamic_tool_ephemeral(name);
     }
-    for ch in by_kind.values() {
-        for (mut spec, exec) in build_injections(core, ch) {
-            // 点播纪律段（spec.md「点播评论真实发送边界」）：随工具面注册注入，
-            // 与通道启停同生命周期——评论必须经 video__act 真实发送或如实报告失败，
-            // 禁止把评论文本写进最终回复冒充已发布；dry-run 结果转述时必须标注未发送。
-            spec.description = format!(
-                "{desc}\n\n[使用纪律] 评论必须经 video__act 提交才算完成评论任务；\
-                 video__* 工具结果里的拟发文案若标注 [dry-run] 即未实际发送，转述时必须\
-                 告知用户「未实际发送」；本工具组不可用时如实报告无法评论，不得以文本交差。",
-                desc = spec.description
-            );
-            gateway.register_dynamic_tool(spec, exec);
-        }
+    for mut spec in merged_ondemand_specs(&channels) {
+        // 点播纪律段（spec.md「点播评论真实发送边界」）：随工具面注册注入，
+        // 与通道启停同生命周期——评论必须经 video__act 真实发送或如实报告失败，
+        // 禁止把评论文本写进最终回复冒充已发布；dry-run 结果转述时必须标注未发送。
+        spec.description = format!(
+            "{desc}\n\n[使用纪律] 评论必须经 video__act 提交才算完成评论任务；\
+             video__* 工具结果里的拟发文案若标注 [dry-run] 即未实际发送，转述时必须\
+             告知用户「未实际发送」；本工具组不可用时如实报告无法评论，不得以文本交差。",
+            desc = spec.description
+        );
+        let name = spec.name.clone();
+        core.register_dynamic_tool_ephemeral(spec, build_ondemand_exec(core, &channels, name));
     }
-    *ondemand_fp().lock() = Some(fp);
+    *ondemand_fp().lock() = Some((Arc::downgrade(&gateway), fp));
 }
 
-/// 全局工具执行入口的兜底：工具已注册但通道已停用/删除（注册表尚未收敛）时
-/// 执行闭包内自检通道可用性，返回未配置提示而非恐慌。
-async fn guard_channel_alive(ch: &Channel) -> anyhow::Result<()> {
-    // 通道快照仍有效 = enabled（注册时已过滤；reconcile 周期内的停用由闭包重建兜底）
-    if !ch.enabled {
-        anyhow::bail!("未配置可用的视频通道（通道已停用）；请在控制台「通道」页启用后再试");
+fn merged_ondemand_specs(channels: &[Channel]) -> Vec<CustomTool> {
+    let mut specs = BTreeMap::<String, CustomTool>::new();
+    for channel in channels {
+        for spec in watch_tool_specs(&channel.kind)
+            .into_iter()
+            .chain(std::iter::once(act_tool_spec()))
+        {
+            specs.entry(spec.name.clone()).or_insert(spec);
+        }
     }
-    Ok(())
+    let platforms: Vec<_> = channels
+        .iter()
+        .map(|ch| ch.kind.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    specs.into_values().map(|mut spec| {
+        spec.description.push_str(&format!(
+            "\n[点播路由] 已启用平台：{}。按 platform 或视频链接/合法标识选路；依据冲突会拒绝。多平台搜索/上传者查询必须指定 platform。弹幕/相关推荐/抽帧仅支持 B站。",
+            platforms.join(", ")
+        ));
+        spec.parameters["properties"]["platform"]["enum"] = json!(platforms);
+        if platforms.len() > 1 && matches!(spec.name.as_str(), "video__search" | "video__uploader") {
+            spec.parameters["required"].as_array_mut().unwrap().push(json!("platform"));
+        }
+        spec
+    }).collect()
 }
 
 // ---------------------------------------------------------------- 执行面注册
 
-/// 构建观看会话的完整注入集（观看工具组 + act 互动工具）。
-/// 每工具绑定通道快照（kind/凭据），执行闭包路由到 dispatch_tool。
-/// 观看轮次经 inject_session_tools 注入专属会话；全局点播经 register_dynamic_tool
-/// 注册全体可见——执行面同一闭包，会话内注入优先于全局注册。
+/// 单通道点播闭包用于旧边界回归；全局点播改由 build_ondemand_exec 合并选路。
+#[cfg(test)]
 pub(crate) fn build_injections(
     core: &Arc<Core>,
     ch: &Channel,
 ) -> Vec<(CustomTool, DynamicToolExec)> {
+    build_injections_for(core, ch, WatchTrigger::OnDemand)
+}
+
+pub(crate) fn build_watch_injections(
+    core: &Arc<Core>,
+    ch: &Channel,
+) -> Vec<(CustomTool, DynamicToolExec)> {
+    build_injections_for(core, ch, WatchTrigger::Automatic)
+}
+
+fn build_injections_for(
+    core: &Arc<Core>,
+    ch: &Channel,
+    trigger: WatchTrigger,
+) -> Vec<(CustomTool, DynamicToolExec)> {
     let mut out: Vec<(CustomTool, DynamicToolExec)> = watch_tool_specs(&ch.kind)
         .into_iter()
         .chain(std::iter::once(act_tool_spec()))
-        .map(|s| {
-            let exec = build_exec(core.clone(), ch.clone(), s.name.clone());
+        .map(|mut s| {
+            s.parameters["properties"]["platform"]["enum"] = json!([ch.kind]);
+            let exec = build_exec(core.clone(), ch.clone(), s.name.clone(), trigger);
             (s, exec)
         })
         .collect();
@@ -386,7 +660,12 @@ pub(crate) fn build_injections(
     out
 }
 
-fn build_exec(core: Arc<Core>, ch: Channel, name: String) -> DynamicToolExec {
+fn build_exec(
+    core: Arc<Core>,
+    ch: Channel,
+    name: String,
+    trigger: WatchTrigger,
+) -> DynamicToolExec {
     // 执行闭包：路由到具体工具实现；错误统一为结构化文本（工具结果 ok=false）
     dynamic_exec_images(move |_agent, session, args| {
         let core = core.clone();
@@ -394,12 +673,54 @@ fn build_exec(core: Arc<Core>, ch: Channel, name: String) -> DynamicToolExec {
         let name = name.clone();
         let session = session.to_string();
         async move {
-            // 兜底自检：全局点播闭包可能滞后于通道停用（reconcile 10s 收敛窗内）
-            if let Err(e) = guard_channel_alive(&ch).await {
-                return Ok((e.to_string(), Vec::new()));
-            }
-            let st = session_state(&session);
-            dispatch_tool(&core, &name, &ch, &session, &st, args).await
+            with_live_guard(&core, &ch, trigger, async {
+                let st = session_state(&session);
+                dispatch_tool(&core, &name, &ch, &session, &st, trigger, args).await
+            })
+            .await
+        }
+    })
+}
+
+/// 下发时记录可选平台和通道身份；快照不构成授权，调用前重读选中通道。
+/// 原通道停用/删除时旧调用失败，不静默切换同平台备用账号或其他平台。
+fn build_ondemand_exec(core: &Arc<Core>, channels: &[Channel], name: String) -> DynamicToolExec {
+    let core = Arc::downgrade(core);
+    let channels = channels.to_vec();
+    dynamic_exec_images(move |_agent, session, args| {
+        let core = core.clone();
+        let channels = channels.clone();
+        let name = name.clone();
+        let session = session.to_string();
+        async move {
+            let core = core
+                .upgrade()
+                .ok_or_else(|| anyhow::anyhow!("视频运行时已释放"))?;
+            anyhow::ensure!(
+                !act_gates().lock().contains_key(&session)
+                    && !core
+                        .orchestrator()
+                        .tools
+                        .session_tool_specs(&session)
+                        .iter()
+                        .any(|spec| spec.name.starts_with("video__")),
+                "观看会话仅允许调用绑定原通道的会话工具，不能回落到全局点播"
+            );
+            let ch = select_ondemand_channel(&channels, &name, &args)?;
+            with_live_guard(&core, &ch, WatchTrigger::OnDemand, async {
+                let st = session_state(&session);
+                dispatch_tool(
+                    &core,
+                    &name,
+                    &ch,
+                    &session,
+                    &st,
+                    WatchTrigger::OnDemand,
+                    args,
+                )
+                .await
+            })
+            .await
         }
     })
 }
@@ -412,8 +733,19 @@ async fn dispatch_tool(
     ch: &Channel,
     session: &str,
     st: &Arc<Mutex<WatchSession>>,
+    trigger: WatchTrigger,
     args: Value,
 ) -> anyhow::Result<(String, Vec<String>)> {
+    let ch = live_channel(core, ch, trigger)?;
+    let ch = &ch;
+    if let Some(requested) = requested_platform(name, &args)? {
+        anyhow::ensure!(
+            requested.kind() == ch.kind,
+            "请求平台 {} 与绑定通道平台 {} 冲突，已拒绝；自动观看不能切换通道",
+            requested.kind(),
+            ch.kind
+        );
+    }
     // videoId 归一收口：所有吃 videoId 的工具统一过 resolve（裸号/长链/短链 → 归一 id）
     let vid =
         |k: &str| -> Option<String> { args.get(k).and_then(|v| v.as_str()).map(str::to_string) };
@@ -426,6 +758,7 @@ async fn dispatch_tool(
             let id = resolve_video_id(st, &vid("videoId").unwrap_or_default()).await;
             tool_subtitle(
                 ch,
+                st,
                 id,
                 args.get("page").and_then(|p| p.as_u64()).unwrap_or(1),
             )
@@ -499,7 +832,7 @@ async fn dispatch_tool(
             if let Some(obj) = a.as_object_mut() {
                 obj.insert("videoId".into(), serde_json::Value::String(id));
             }
-            tool_act(core, ch, st, session, a)
+            tool_act(core, ch, st, session, trigger, a)
                 .await
                 .map(|s| (s, vec![]))
         }
@@ -536,7 +869,9 @@ async fn tool_summary(ch: &Channel, video_id: String) -> anyhow::Result<String> 
             let desc = exm_core::tools::wrap_external_for(
                 "视频简介",
                 &format!("bilibili {video_id}"),
-                d.get("desc").and_then(|v| v.as_str()).unwrap_or("（无简介）"),
+                d.get("desc")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("（无简介）"),
                 4000,
             );
             let out = format!(
@@ -572,18 +907,42 @@ async fn tool_summary(ch: &Channel, video_id: String) -> anyhow::Result<String> 
             let desc = exm_core::tools::wrap_external_for(
                 "视频简介",
                 &format!("youtube {video_id}"),
-                item.pointer("/snippet/description").and_then(|v| v.as_str()).unwrap_or("（无简介）"),
+                item.pointer("/snippet/description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("（无简介）"),
                 4000,
             );
             let out = format!(
                 "标题：{}\n频道：{}\n时长：{}\n播放：{}\n评论：{}\n点赞：{}\n发布：{}\n\n{desc}",
-                placeholder(item.pointer("/snippet/title").and_then(|v| v.as_str()).unwrap_or("")),
-                placeholder(item.pointer("/snippet/channelTitle").and_then(|v| v.as_str()).unwrap_or("")),
-                placeholder(item.pointer("/contentDetails/duration").and_then(|v| v.as_str()).unwrap_or("")),
-                item.pointer("/statistics/viewCount").and_then(as_u64).unwrap_or(0),
-                item.pointer("/statistics/commentCount").and_then(as_u64).unwrap_or(0),
-                item.pointer("/statistics/likeCount").and_then(as_u64).unwrap_or(0),
-                placeholder(item.pointer("/snippet/publishedAt").and_then(|v| v.as_str()).unwrap_or("")),
+                placeholder(
+                    item.pointer("/snippet/title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                ),
+                placeholder(
+                    item.pointer("/snippet/channelTitle")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                ),
+                placeholder(
+                    item.pointer("/contentDetails/duration")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                ),
+                item.pointer("/statistics/viewCount")
+                    .and_then(as_u64)
+                    .unwrap_or(0),
+                item.pointer("/statistics/commentCount")
+                    .and_then(as_u64)
+                    .unwrap_or(0),
+                item.pointer("/statistics/likeCount")
+                    .and_then(as_u64)
+                    .unwrap_or(0),
+                placeholder(
+                    item.pointer("/snippet/publishedAt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                ),
             );
             Ok(out)
         }
@@ -593,8 +952,381 @@ async fn tool_summary(ch: &Channel, video_id: String) -> anyhow::Result<String> 
 
 const SUBTITLE_PAGE_LINES: usize = 120;
 
+struct BiliSubtitleSnapshot {
+    channel_id: String,
+    video_id: String,
+    cid: u64,
+    duration: u64,
+    track_id: String,
+    language: String,
+    lines: Vec<Value>,
+}
+
+impl BiliSubtitleSnapshot {
+    fn page(&self, page: u64) -> anyhow::Result<String> {
+        Ok(format!(
+            "字幕来源：bilibili {}；cid={}；字幕轨={}（{}）；视频时长={}。本会话分页使用同一份已校验字幕快照。\n{}",
+            self.video_id, self.cid, self.track_id, self.language, fmt_mmss(self.duration),
+            format_subtitle_pages(&self.lines, usize::try_from(page)?)?,
+        ))
+    }
+}
+
+fn matches_bvid(actual: Option<&str>, expected: &str) -> bool {
+    let Some(actual) = actual else { return false };
+    match (
+        actual
+            .strip_prefix("BV")
+            .or_else(|| actual.strip_prefix("bv")),
+        expected
+            .strip_prefix("BV")
+            .or_else(|| expected.strip_prefix("bv")),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => actual == expected,
+    }
+}
+
+fn bili_video_identity(view: &Value, video_id: &str) -> anyhow::Result<(u64, u64)> {
+    api_ok(view)?;
+    anyhow::ensure!(
+        matches_bvid(view.pointer("/data/bvid").and_then(Value::as_str), video_id),
+        "来源视频不匹配（请求 {video_id}），已拒绝将响应作为观看依据"
+    );
+    let cid = view
+        .pointer("/data/pages/0/cid")
+        .and_then(as_u64)
+        .or_else(|| view.pointer("/data/cid").and_then(as_u64))
+        .filter(|cid| *cid > 0)
+        .ok_or_else(|| anyhow::anyhow!("无法取得视频 cid"))?;
+    let duration = view
+        .pointer("/data/pages/0/duration")
+        .and_then(as_u64)
+        .or_else(|| view.pointer("/data/duration").and_then(as_u64))
+        .filter(|duration| *duration > 0)
+        .ok_or_else(|| anyhow::anyhow!("无法取得视频时长，不能校验观看材料来源"))?;
+    Ok((cid, duration))
+}
+
+fn subtitle_track<'a>(
+    player: &'a Value,
+    video_id: &str,
+    cid: u64,
+) -> anyhow::Result<Option<&'a Value>> {
+    // 风控/鉴权错误不能被吞成「无字幕」，否则模型会把取材失败当成正常无轨。
+    api_ok(player)?;
+    anyhow::ensure!(
+        matches_bvid(
+            player.pointer("/data/bvid").and_then(Value::as_str),
+            video_id
+        ) && player.pointer("/data/cid").and_then(as_u64) == Some(cid),
+        "字幕播放器响应的视频/cid 不匹配（请求 {video_id}，cid={cid}），已拒绝作为观看依据"
+    );
+    let subs = player
+        .pointer("/data/subtitle/subtitles")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("平台响应缺少字幕轨列表，无法确认是否有字幕"))?;
+    Ok(subs
+        .iter()
+        .find(|s| {
+            s.get("lan")
+                .and_then(Value::as_str)
+                .is_some_and(|lan| lan.contains("zh"))
+        })
+        .or_else(|| subs.first()))
+}
+
+fn validate_subtitle_lines(lines: &[Value], duration: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        lines.iter().any(|line| line
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|content| !content.trim().is_empty())),
+        "字幕正文没有可用文本，不能作为观看依据"
+    );
+    let mut previous = 0.0;
+    for (i, line) in lines.iter().enumerate() {
+        let from = line.get("from").and_then(Value::as_f64);
+        let to = line.get("to").and_then(Value::as_f64);
+        let valid = from.zip(to).is_some_and(|(from, to)| {
+            from.is_finite() && to.is_finite() && from >= previous && to >= from
+                // 字幕尾句可能略超视频取整时长；容忍 2 秒，而非接受另一视频的长轨道。
+                && to <= duration as f64 + 2.0
+        });
+        anyhow::ensure!(valid,
+            "字幕时间范围与视频时长不匹配或顺序异常（第 {} 行，视频 {} 秒），疑似字幕来源错误；已拒绝作为观看依据，请改用 video__shots 核实画面",
+            i + 1, duration
+        );
+        previous = from.unwrap_or_default();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod manual_watch_tests {
+    use super::*;
+
+    const VIDEO: &str = "BV1qDHF69EiZ";
+    const CID: u64 = 43_085_202_957;
+
+    fn channel() -> Channel {
+        serde_json::from_value(json!({
+            "id": "manual-bili", "type": "bilibili", "enabled": true,
+            "createdAt": "", "config": { "watch": "false", "comment": "false", "reply": "false" }
+        }))
+        .unwrap()
+    }
+
+    fn core() -> Arc<Core> {
+        let dir =
+            std::env::temp_dir().join(format!("exm-manual-video-{}", exm_core::types::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = exm_core::config::ExmConfig::load(&dir);
+        cfg.use_mock = true;
+        cfg.memory_enabled = false;
+        Arc::new(Core::with_config(cfg).unwrap())
+    }
+
+    fn snapshot(video: &str, track: &str, line_count: usize) -> BiliSubtitleSnapshot {
+        BiliSubtitleSnapshot {
+            channel_id: "manual-bili".into(),
+            video_id: video.into(),
+            cid: CID,
+            duration: 335,
+            track_id: track.into(),
+            language: "zh-CN".into(),
+            lines: (0..line_count)
+                .map(|i| {
+                    json!({
+                        "from": i as f64 / 2.0, "to": (i + 1) as f64 / 2.0,
+                        "content": format!("{track} 第{i}句"),
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn manual_b23_url_协议头不重复且裸短链补齐() {
+        for input in [
+            "b23.tv/abc",
+            "http://b23.tv/abc",
+            "https://b23.tv/abc",
+            "//b23.tv/abc",
+            "HTTPS://B23.TV/abc",
+        ] {
+            assert_eq!(b23_url(input), "https://b23.tv/abc");
+        }
+    }
+
+    #[test]
+    fn manual_subtitle_校验视频与cid并保留平台错误() {
+        let view = json!({"code": 0, "data": {
+            "bvid": VIDEO, "cid": CID, "duration": 335,
+            "pages": [{"cid": CID, "duration": 335}]
+        }});
+        assert_eq!(bili_video_identity(&view, VIDEO).unwrap(), (CID, 335));
+        assert_eq!(
+            bili_video_identity(&view, "bv1qDHF69EiZ").unwrap(),
+            (CID, 335)
+        );
+        assert!(
+            bili_video_identity(&view, "BV1qdHF69EiZ").is_err(),
+            "BV 号主体大小写不能混同"
+        );
+        assert!(bili_video_identity(&view, "BV1xx411c7mD").is_err());
+        let player = json!({"code": 0, "data": {
+            "bvid": VIDEO, "cid": CID,
+            "subtitle": {"subtitles": [
+                {"id_str": "en", "lan": "en"}, {"id_str": "zh", "lan": "zh-CN"}
+            ]}
+        }});
+        assert_eq!(
+            subtitle_track(&player, VIDEO, CID).unwrap().unwrap()["id_str"],
+            "zh"
+        );
+        assert!(subtitle_track(&player, VIDEO, CID + 1).is_err());
+        assert!(subtitle_track(&player, "BV1xx411c7mD", CID).is_err());
+        let error = subtitle_track(&json!({"code": -352, "message": "风控"}), VIDEO, CID)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("code=-352"),
+            "平台失败不能伪报无字幕：{error}"
+        );
+        let no_tracks = json!({"code": 0, "data": {
+            "bvid": VIDEO, "cid": CID, "subtitle": {"subtitles": []}
+        }});
+        assert!(subtitle_track(&no_tracks, VIDEO, CID).unwrap().is_none());
+    }
+
+    #[test]
+    fn manual_subtitle_拒绝超过335秒的视频串轨材料() {
+        let valid = vec![
+            json!({"from": 0.0, "to": 2.0, "content": "开场"}),
+            json!({"from": 333.0, "to": 335.8, "content": "结束"}),
+        ];
+        assert!(validate_subtitle_lines(&valid, 335).is_ok());
+        let mismatch = vec![json!({"from": 393.0, "to": 438.0, "content": "其他视频的解说"})];
+        let error = validate_subtitle_lines(&mismatch, 335)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("视频 335 秒") && error.contains("已拒绝作为观看依据"),
+            "{error}"
+        );
+        for line in [
+            json!({"from": -1.0, "to": 2.0, "content": "异常"}),
+            json!({"from": 2.0, "to": 1.0, "content": "异常"}),
+            json!({"from": 0.0, "content": "缺结束时间"}),
+            json!({"from": 0.0, "to": 2.0}),
+        ] {
+            assert!(validate_subtitle_lines(&[line], 335).is_err());
+        }
+    }
+
+    #[test]
+    fn manual_subtitle_分页固定快照且视频通道隔离() {
+        let mut st = WatchSession::default();
+        let first = st.pin_subtitle(snapshot(VIDEO, "original", 400));
+        assert!(first.page(1).unwrap().contains("第 1/4 页"));
+        let changed = st.pin_subtitle(snapshot(VIDEO, "changed", 300));
+        assert!(Arc::ptr_eq(&first, &changed), "不能随翻页换轨道和总页数");
+        let page = changed.page(2).unwrap();
+        assert!(
+            page.contains("第 2/4 页") && page.contains("original 第120句"),
+            "{page}"
+        );
+        assert!(!page.contains("changed"));
+        assert!(
+            page.contains(VIDEO) && page.contains(&format!("cid={CID}")),
+            "应带来源标识"
+        );
+        assert!(st.cached_subtitle("manual-bili", "bv1qDHF69EiZ").is_some());
+        assert!(st.cached_subtitle("manual-bili", "BV1qdHF69EiZ").is_none());
+        assert!(st.cached_subtitle("manual-bili", "BV1xx411c7mD").is_none());
+        assert!(st.cached_subtitle("other-channel", VIDEO).is_none());
+        assert!(first.page(0).is_err());
+        assert!(first.page(u64::MAX).unwrap().contains("没有更多字幕"));
+        for i in 0..10 {
+            st.pin_subtitle(snapshot(&format!("other-{i}"), "other", 1));
+        }
+        assert_eq!(st.subtitle_snapshots.len(), 8, "长会话全文缓存须有上限");
+    }
+
+    #[test]
+    fn manual_tools_配置重建恢复注册且停用回收shots() {
+        let core = core();
+        let ch = channel();
+        platform::save_channels(&core, std::slice::from_ref(&ch)).unwrap();
+        reconcile_ondemand(&core);
+        let old = core.orchestrator().tools.clone();
+        assert!(old.dynamic_tool("video__shots").is_some());
+        core.apply_config((*core.config()).clone()).unwrap();
+        let new = core.orchestrator().tools.clone();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert!(new.dynamic_tool("video__summary").is_none());
+        reconcile_ondemand(&core);
+        for name in ["video__summary", "video__subtitle", "video__shots"] {
+            assert!(new.dynamic_tool(name).is_some(), "新网关需要恢复 {name}");
+        }
+        let mut disabled = ch;
+        disabled.enabled = false;
+        platform::save_channels(&core, &[disabled]).unwrap();
+        reconcile_ondemand(&core);
+        assert!(new
+            .dynamic_tool_names()
+            .iter()
+            .all(|name| !name.starts_with("video__")));
+    }
+
+    #[tokio::test]
+    async fn manual_tools_watch关闭仍可离线点播字幕分页() {
+        let core = core();
+        let ch = channel();
+        platform::save_channels(&core, &[ch]).unwrap();
+        reconcile_ondemand(&core);
+        let sid = format!("manual-subtitle-{}", exm_core::types::new_id());
+        session_state(&sid)
+            .lock()
+            .pin_subtitle(snapshot(VIDEO, "manual", 400));
+        let (_, exec) = core
+            .orchestrator()
+            .tools
+            .dynamic_tool("video__subtitle")
+            .unwrap();
+        for page in [1, 2] {
+            let output = exec("machina", &sid, json!({"videoId": VIDEO, "page": page})).await;
+            assert!(output.ok, "watch=false 不能禁用手动观看：{}", output.text);
+            assert!(
+                output.text.contains(&format!("第 {page}/4 页")),
+                "{}",
+                output.text
+            );
+            assert!(output.images.is_empty());
+        }
+        let different = exec(
+            "machina",
+            &sid,
+            json!({"videoId": "BV1xx411c7mD", "page": 2}),
+        )
+        .await;
+        assert!(
+            !different.ok && different.text.contains("同一个 videoId"),
+            "不能把别的视频当成目标视频的第 2 页：{}",
+            different.text
+        );
+        let mut replacement = channel();
+        replacement.id = "manual-bili-replacement".into();
+        let mut replaced_snapshot = snapshot(VIDEO, "replacement", 400);
+        replaced_snapshot.channel_id = replacement.id.clone();
+        session_state(&sid).lock().pin_subtitle(replaced_snapshot);
+        platform::save_channels(&core, &[replacement]).unwrap();
+        reconcile_ondemand(&core);
+        let (_, new_exec) = core
+            .orchestrator()
+            .tools
+            .dynamic_tool("video__subtitle")
+            .unwrap();
+        let output = new_exec("machina", &sid, json!({"videoId": VIDEO})).await;
+        assert!(
+            output.ok && output.text.contains("replacement 第0句"),
+            "配置相同但通道 id 更换也必须重绑：{}",
+            output.text
+        );
+        drop_session(&sid);
+    }
+
+    #[tokio::test]
+    async fn manual_shots_项目目录保存的图像可被运行时读取() {
+        let core = core();
+        let project = core.config().workspace_root.join("manual-project");
+        std::fs::create_dir_all(&project).unwrap();
+        exm_core::workspace::scope(Some(project.clone()), async {
+            let dir = shots_directory(&core);
+            assert_eq!(dir, project.join(".exmachina/video_shots"));
+            std::fs::create_dir_all(&dir).unwrap();
+            image::RgbImage::from_pixel(1, 1, image::Rgb([1, 2, 3]))
+                .save(dir.join("manual-test.png"))
+                .unwrap();
+            let data = core
+                .orchestrator()
+                .tools
+                .read_image_data_url(".exmachina/video_shots/manual-test.png")
+                .unwrap();
+            assert!(data.starts_with("data:image/png;base64,"));
+        })
+        .await;
+    }
+}
+
 /// video__subtitle：B站 CC/AI 字幕（分页）；YouTube captions 轨
-async fn tool_subtitle(ch: &Channel, video_id: String, page: u64) -> anyhow::Result<String> {
+async fn tool_subtitle(
+    ch: &Channel,
+    st: &Arc<Mutex<WatchSession>>,
+    video_id: String,
+    page: u64,
+) -> anyhow::Result<String> {
     if video_id.trim().is_empty() {
         anyhow::bail!("缺少 videoId");
     }
@@ -603,44 +1335,32 @@ async fn tool_subtitle(ch: &Channel, video_id: String, page: u64) -> anyhow::Res
     }
     match ch.kind.as_str() {
         "bilibili" => {
+            if let Some(snapshot) = st.lock().cached_subtitle(&ch.id, &video_id) {
+                return snapshot.page(page);
+            }
+            anyhow::ensure!(page == 1,
+                "本会话没有 {video_id} 的固定字幕快照（尚未获取或已过期）；请先对同一个 videoId 调用 page=1，不能跨视频续页"
+            );
             let view = bili_get(
                 ch,
                 &format!("https://api.bilibili.com/x/web-interface/view?bvid={video_id}"),
             )
             .await?;
-            api_ok(&view)?;
-            let d = view.get("data").cloned().unwrap_or(Value::Null);
-            let cid = d
-                .pointer("/pages/0/cid")
-                .and_then(as_u64)
-                .or_else(|| d.get("cid").and_then(as_u64))
-                .unwrap_or(0);
-            if cid == 0 {
-                anyhow::bail!("无法取得字幕轨 cid");
-            }
+            let (cid, duration) = bili_video_identity(&view, &video_id)?;
             let player = bili_get(
                 ch,
                 &format!("https://api.bilibili.com/x/player/v2?bvid={video_id}&cid={cid}"),
             )
             .await?;
-            let subs = player
-                .pointer("/data/subtitle/subtitles")
-                .and_then(|s| s.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let url = subs
-                .iter()
-                .find(|s| {
-                    s.get("lan")
-                        .and_then(|l| l.as_str())
-                        .map(|l| l.contains("zh"))
-                        .unwrap_or(false)
-                })
-                .or_else(|| subs.first())
-                .and_then(|s| s.get("subtitle_url").and_then(|u| u.as_str()));
-            let Some(mut url) = url.map(str::to_string) else {
-                return Ok("该视频无字幕（B站无 CC 字幕且无 AI 字幕）。请用 video__danmaku / video__comments 了解内容与观众反应".into());
+            let Some(track) = subtitle_track(&player, &video_id, cid)? else {
+                return Ok(format!("未获取字幕正文（{video_id}，cid={cid}；当前登录态未返回可用字幕轨）。可用 video__shots 查看抽样画面；简介/弹幕/评论只是辅助资料，不能据此声称已听取对白或完整观看视频。"));
             };
+            let mut url = track
+                .get("subtitle_url")
+                .and_then(Value::as_str)
+                .filter(|url| !url.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("字幕轨缺少正文地址，未获取可核验字幕"))?
+                .to_string();
             if url.starts_with("//") {
                 url = format!("https:{url}");
             }
@@ -648,19 +1368,42 @@ async fn tool_subtitle(ch: &Channel, video_id: String, page: u64) -> anyhow::Res
                 .get(&url)
                 .send()
                 .await
-                .map_err(|e| anyhow::anyhow!("字幕下载失败：{e}"))?
+                .map_err(|e| anyhow::anyhow!("字幕下载失败：{}", e.without_url()))?
+                .error_for_status()
+                .map_err(|e| anyhow::anyhow!("字幕下载失败：{}", e.without_url()))?
                 .json::<Value>()
                 .await
-                .map_err(|e| anyhow::anyhow!("字幕解析失败：{e}"))?;
+                .map_err(|e| anyhow::anyhow!("字幕解析失败：{}", e.without_url()))?;
             let lines = doc
                 .get("body")
                 .and_then(|b| b.as_array())
                 .cloned()
-                .unwrap_or_default();
+                .ok_or_else(|| anyhow::anyhow!("字幕正文缺少 body 数组，未获取可核验字幕"))?;
             if lines.is_empty() {
-                return Ok("该视频无字幕（字幕轨为空）".into());
+                return Ok(format!(
+                    "未获取字幕正文（{video_id}，cid={cid}；字幕轨为空），不能作为已观看依据"
+                ));
             }
-            format_subtitle_pages(&lines, page as usize)
+            validate_subtitle_lines(&lines, duration)?;
+            let snapshot = st.lock().pin_subtitle(BiliSubtitleSnapshot {
+                channel_id: ch.id.clone(),
+                video_id,
+                cid,
+                duration,
+                track_id: track
+                    .get("id_str")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| track.get("id").and_then(as_u64).map(|id| id.to_string()))
+                    .unwrap_or_else(|| "未知".into()),
+                language: track
+                    .get("lan")
+                    .and_then(Value::as_str)
+                    .unwrap_or("未知")
+                    .to_string(),
+                lines,
+            });
+            snapshot.page(page)
         }
         "youtube" => {
             // captions.list 需 OAuth；用 API Key 能列轨，正文多数需权限——失败时明确降级说明
@@ -680,7 +1423,7 @@ async fn tool_subtitle(ch: &Channel, video_id: String, page: u64) -> anyhow::Res
                 .cloned()
                 .unwrap_or_default();
             if items.is_empty() {
-                return Ok("该视频无字幕（YouTube 无 caption 轨）。请用 video__summary 的简介与 video__comments 了解内容".into());
+                return Ok("未获取字幕正文（YouTube 未返回 caption 轨）；简介与评论只是辅助资料，不能据此声称已听取对白或完整观看视频".into());
             }
             let track = items
                 .iter()
@@ -703,7 +1446,7 @@ async fn tool_subtitle(ch: &Channel, video_id: String, page: u64) -> anyhow::Res
                 .and_then(|l| l.as_str())
                 .unwrap_or("");
             Ok(format!(
-                "该视频有字幕轨（{lang} {name}），但正文下载需视频所有者授权（OAuth caption download）。\n建议：简介 + 评论区（video__comments）已足够形成观感；如需逐句内容可结合弹幕（若为B站）"
+                "该视频有字幕轨（{lang} {name}），但正文下载需视频所有者授权（OAuth caption download）。\n尚未获取字幕正文；简介与评论只是辅助资料，不能据此声称已听取对白或完整观看视频。当前工具没有视频下载/语音转写回退。"
             ))
         }
         other => anyhow::bail!("不支持的平台：{other}"),
@@ -711,6 +1454,7 @@ async fn tool_subtitle(ch: &Channel, video_id: String, page: u64) -> anyhow::Res
 }
 
 fn format_subtitle_pages(lines: &[Value], page: usize) -> anyhow::Result<String> {
+    anyhow::ensure!(page > 0, "page 从 1 起");
     let total_pages = lines.len().div_ceil(SUBTITLE_PAGE_LINES);
     if page > total_pages {
         return Ok(format!(
@@ -1166,7 +1910,10 @@ async fn tool_uploader(ch: &Channel, uploader_id: String) -> anyhow::Result<Stri
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let mut out = format!("频道：{name}\n订阅：{subs}\n简介：{}\n\n近期投稿：\n", exm_core::tools::wrap_external_for("频道简介", name, desc, 2000));
+            let mut out = format!(
+                "频道：{name}\n订阅：{subs}\n简介：{}\n\n近期投稿：\n",
+                exm_core::tools::wrap_external_for("频道简介", name, desc, 2000)
+            );
             for x in items.iter().take(8) {
                 let t = x
                     .pointer("/snippet/title")
@@ -1293,6 +2040,14 @@ fn act_gates() -> &'static Mutex<std::collections::HashMap<String, Arc<ActGate>>
     G.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+fn shots_directory(core: &Core) -> std::path::PathBuf {
+    // 与 ToolGateway::read_image_data_url 使用同一生效根，否则项目/组工作区会静默丢图。
+    core.registry
+        .effective_workspace(&core.config().workspace_root)
+        .join(".exmachina")
+        .join("video_shots")
+}
+
 /// video__shots：B 站官方 videoshot 雪碧图抽帧——视觉模态直看画面。
 /// 雪碧图 = 网格 JPG（img_x_len × img_y_len 帧/图，多图各 100 帧按序铺满全片）。
 /// 帧时间表在 index 数组（画面变化自适应间隔，非匀速）——按目标时间查表定位帧。
@@ -1322,11 +2077,7 @@ async fn tool_shots(
         &format!("https://api.bilibili.com/x/web-interface/view?bvid={video_id}"),
     )
     .await?;
-    api_ok(&view)?;
-    let duration = view.pointer("/data/duration").and_then(as_u64).unwrap_or(0);
-    if duration == 0 {
-        anyhow::bail!("无法获取视频时长（视频不存在或已下架？）");
-    }
+    let (_, duration) = bili_video_identity(&view, video_id)?;
     // 雪碧图索引（index=1 带帧时间表：index[n] = 第 n 帧截取秒，自适应间隔）
     let vs = bili_get(
         ch,
@@ -1345,10 +2096,7 @@ async fn tool_shots(
         })
         .unwrap_or_default();
     if images.is_empty() {
-        return Ok((
-            format!("该视频无画面抽帧数据（{video_id}，可能未生成预览）"),
-            vec![],
-        ));
+        anyhow::bail!("该视频无画面抽帧数据（{video_id}，可能未生成预览）；未获得可观察图像，不能作为已观看依据");
     }
     let x_len = data.get("img_x_len").and_then(as_u64).unwrap_or(10).max(1) as u32; // 每行帧数
     let fw = data.get("img_x_size").and_then(as_u64).unwrap_or(480) as u32; // 单帧宽
@@ -1389,11 +2137,7 @@ async fn tool_shots(
         .map(|i| (start + i * step).min(duration.saturating_sub(1)))
         .collect();
 
-    let dir = core
-        .config()
-        .workspace_root
-        .join(".exmachina")
-        .join("video_shots");
+    let dir = shots_directory(core);
     std::fs::create_dir_all(&dir)?;
     // 雪碧图缓存（同图多帧只下载一次）
     let mut sheet_cache: std::collections::HashMap<usize, Option<image::DynamicImage>> =
@@ -1455,18 +2199,15 @@ async fn tool_shots(
         saved.push((t, format!(".exmachina/video_shots/{name}")));
     }
     if saved.is_empty() {
-        return Ok((
-            format!("画面抽帧失败（雪碧图下载或裁切均未产出；{video_id}）"),
-            vec![],
-        ));
+        anyhow::bail!("画面抽帧失败（雪碧图下载或裁切均未产出；{video_id}）；未获得可观察图像，不能作为已观看依据");
     }
     let list = saved
         .iter()
-        .map(|(t, p)| format!("{}s → {}", fmt_mmss(*t), p))
+        .map(|(t, p)| format!("采样请求 {} → {}", fmt_mmss(*t), p))
         .collect::<Vec<_>>()
         .join("\n");
     let note = format!(
-        "已抽取 {} 帧画面（覆盖 {}–{}），图像已附带——请直接观察画面内容（构图/字幕画面/界面演示），与 summary/subtitle 文本互补：\n{list}",
+        "已生成 {} 张平台预览抽样帧（采样请求区间 {}–{}；实际时刻以平台预览为准，非完整播放，未提取音频）。仅在本轮实际收到并观察附图后描述画面；若未收到图像请如实报告，不能把生成文件当作已观看：\n{list}",
         saved.len(),
         fmt_mmss(saved[0].0),
         fmt_mmss(saved[saved.len() - 1].0),
@@ -1587,6 +2328,7 @@ async fn tool_act(
     ch: &Channel,
     st: &Arc<Mutex<WatchSession>>,
     session: &str,
+    trigger: WatchTrigger,
     args: Value,
 ) -> anyhow::Result<String> {
     let video_id = args
@@ -1647,6 +2389,8 @@ async fn tool_act(
     } else {
         anyhow::bail!("需提供 comment（评论）或 replyText+replyTo（回复），不能都为空");
     };
+    let ch = live_act_channel(core, ch, trigger, target.is_some())?;
+    let ch = &ch;
 
     // 闸门 2：内容清洗（字数上限 + markdown/指令痕迹去除）。
     // 超长/AI 味套话不静默截断——回给模型明确反馈，下一轮自我修正
@@ -1705,15 +2449,18 @@ async fn tool_act(
             .unwrap_or("")
             .to_string();
     }
+    let ch = live_act_channel(core, ch, trigger, target.is_some())?;
+    let ch = &ch;
+    let current = Settings::from_channel(ch);
 
     // 闸门 4：dry-run 分流（不落平台）
-    if gate.dry_run {
+    if gate.dry_run || current.dry_run {
         gate.actions_today
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         sync_ondemand_quota(core, ch, session, &gate);
         st.lock().acted += 1;
         return Ok(format!(
-            "[dry-run] 拟{}：{}{}｜目标视频 {}（{}）\n（dry-run 模式开启，未发送至平台；正式发送请在通道配置关闭 dryRun）",
+            "[dry-run] 拟{}：{}{}｜目标视频 {}（{}）\n（dry-run 模式开启，未发送至平台；关闭dryRun也不授予发布权，须另有统一确认、生产连接器和独立外发owner）",
             kind, text,
             target.map(|t| format!("（回复 id={t}）")).unwrap_or_default(),
             if item.title.trim().is_empty() { &video_id } else { &item.title },
@@ -1722,7 +2469,7 @@ async fn tool_act(
     }
 
     // 闸门 5：审批模式（always = 产审批单，批准代发/拒绝跳过；off = 直接发）
-    if gate.approval == "always" {
+    if gate.approval == "always" || current.approval == "always" {
         return create_act_approval(
             core,
             ch,
@@ -1734,9 +2481,13 @@ async fn tool_act(
             target.as_ref(),
             &item,
             &video_id,
+            trigger,
         )
         .await;
     }
+
+    // 旧直发路径不能先维护凭据再等待确认；缺owner时在任何写准备前拒绝。
+    require_video_delivery_owner()?;
 
     // 闸门 6：B站 buvid 指纹养护（发前自动补齐）
     if ch.kind == "bilibili" {
@@ -1744,7 +2495,13 @@ async fn tool_act(
     }
 
     // 执行
-    post_comment(ch, &item, &text, target.as_deref()).await?;
+    let latest = live_act_channel(core, ch, trigger, target.is_some())?;
+    let current = Settings::from_channel(&latest);
+    anyhow::ensure!(
+        !current.dry_run && current.approval != "always",
+        "互动安全配置已变化，已取消本次发送"
+    );
+    post_comment(&latest, &item, &text, target.as_deref()).await?;
     gate.actions_today
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     sync_ondemand_quota(core, ch, session, &gate);
@@ -1763,8 +2520,24 @@ async fn tool_act(
     ))
 }
 
+fn live_act_channel(
+    core: &Core,
+    ch: &Channel,
+    trigger: WatchTrigger,
+    reply: bool,
+) -> anyhow::Result<Channel> {
+    let ch = live_channel(core, ch, trigger)?;
+    let s = Settings::from_channel(&ch);
+    anyhow::ensure!(
+        if reply { s.reply } else { s.comment },
+        "已拒绝：本通道未开启{}",
+        if reply { "回复" } else { "评论" }
+    );
+    Ok(ch)
+}
+
 /// 审批分流的代发执行入口（Core::approval_decide 的 [video] 回调）：
-/// 载荷 = { channelId, videoId, text, replyTo }；buvid 养护后直接发。
+/// 旧载荷没有完整任务/材料/连接器指纹；通过旧校验后仍须拒绝代发。
 pub(crate) async fn execute_act_payload(core: &Arc<Core>, payload: &str) -> anyhow::Result<String> {
     let v: Value =
         serde_json::from_str(payload).map_err(|e| anyhow::anyhow!("视频审批载荷解析失败：{e}"))?;
@@ -1781,6 +2554,12 @@ pub(crate) async fn execute_act_payload(core: &Arc<Core>, payload: &str) -> anyh
         .and_then(|x| x.as_str())
         .unwrap_or_default()
         .to_string();
+    if let Some(expected) = requested_platform("video__act", &v)? {
+        anyhow::ensure!(
+            expected.kind() == ch.kind,
+            "视频审批的平台与当前通道冲突，已拒绝代发"
+        );
+    }
     let text = v
         .get("text")
         .and_then(|x| x.as_str())
@@ -1790,6 +2569,14 @@ pub(crate) async fn execute_act_payload(core: &Arc<Core>, payload: &str) -> anyh
         .get("replyTo")
         .and_then(|x| x.as_str())
         .map(str::to_string);
+    let trigger = approval_trigger(core, ch, payload, &v)?;
+    let ch = live_act_channel(core, ch, trigger, reply_to.is_some())?;
+    anyhow::ensure!(
+        !Settings::from_channel(&ch).dry_run,
+        "演练模式已开启，已取消审批代发"
+    );
+    require_video_delivery_owner()?;
+    let ch = &ch;
     let mut item = VideoItem {
         platform: ch.kind.clone(),
         id: video_id.clone(),
@@ -1807,13 +2594,53 @@ pub(crate) async fn execute_act_payload(core: &Arc<Core>, payload: &str) -> anyh
         .await?;
         api_ok(&view)?;
         item.aid = view.pointer("/data/aid").and_then(as_u64);
+        live_act_channel(core, ch, trigger, reply_to.is_some())?;
         bili_prime_buvid(ch).await;
     }
-    post_comment(ch, &item, &text, reply_to.as_deref()).await?;
+    let latest = live_act_channel(core, ch, trigger, reply_to.is_some())?;
+    anyhow::ensure!(
+        !Settings::from_channel(&latest).dry_run,
+        "演练模式已开启，已取消审批代发"
+    );
+    post_comment(&latest, &item, &text, reply_to.as_deref()).await?;
     Ok(format!(
         "已代发（审批通过）：{}",
         text.chars().take(60).collect::<String>()
     ))
+}
+
+fn approval_trigger(
+    core: &Core,
+    ch: &Channel,
+    payload: &str,
+    value: &Value,
+) -> anyhow::Result<WatchTrigger> {
+    if let Some(automatic) = value.get("automatic").and_then(Value::as_bool) {
+        return Ok(if automatic {
+            WatchTrigger::Automatic
+        } else {
+            WatchTrigger::OnDemand
+        });
+    }
+    // 升级前的审批载荷没有来源字段；从原审批单会话识别，不能把滞留的自动动作
+    // 默认当成点播绕过 watch。无法确认来源则保守沿用自动闸门，不重放未知任务。
+    let watch_title = format!("channel:{}:video", ch.id);
+    let mut manual = false;
+    for request in core.approval_list(Some("pending"), usize::MAX)? {
+        if request.command.strip_prefix("[video]").map(str::trim) == Some(payload.trim()) {
+            if let Some(session) = core.store.get_session(&request.session_id)? {
+                if session.title == watch_title {
+                    return Ok(WatchTrigger::Automatic);
+                }
+                manual = true;
+            }
+        }
+    }
+    Ok(if manual {
+        WatchTrigger::OnDemand
+    } else {
+        WatchTrigger::Automatic
+    })
 }
 
 /// 产审批单并等待裁决（approval=always 分流）：
@@ -1830,12 +2657,16 @@ async fn create_act_approval(
     target: Option<&String>,
     item: &VideoItem,
     video_id: &str,
+    trigger: WatchTrigger,
 ) -> anyhow::Result<String> {
+    live_act_channel(core, ch, trigger, target.is_some())?;
     let payload = serde_json::json!({
         "channelId": ch.id,
+        "platform": ch.kind,
         "videoId": video_id,
         "text": text,
         "replyTo": target,
+        "automatic": trigger == WatchTrigger::Automatic,
     });
     let req = exm_core::types::ApprovalRequest {
         id: format!("apr{}", &exm_core::types::new_id()[..14]),
@@ -1852,20 +2683,23 @@ async fn create_act_approval(
         meta_json: None,
     };
     core.store.add_approval(&req)?;
-    let _ = core.events.send(exm_core::types::CoreEvent {
-        kind: "approval.required".into(),
-        session_id: session.to_string(),
-        payload: serde_json::json!({
-            "approvalId": req.id,
-            "agentId": "video",
-            "command": format!("[video] 拟{kind}《{}》：{}", item.title, text),
-        }),
-    });
+    exm_core::types::broadcast_core_event(
+        &core.events,
+        exm_core::types::CoreEvent {
+            kind: "approval.required".into(),
+            session_id: session.to_string(),
+            payload: serde_json::json!({
+                "approvalId": req.id,
+                "agentId": "video",
+                "command": format!("[video] 拟{kind}《{}》：{}", item.title, text),
+            }),
+        },
+    );
     // 轮询裁决（与命令审批闸门同口径：等待窗口 = 全局 approval_wait_secs）
     let wait = core.config().security.approval_wait_secs;
     if wait == 0 {
         return Ok(format!(
-            "{kind}已进入人工审批（审批单 {}；拟发：{}）。继续你的观看，无需等待裁决",
+            "{kind}已进入人工审批（审批单 {}；拟发：{}）。继续你的观看，无需等待裁决；旧审批仅留存草案，缺统一确认及独立外发owner时即使批准也不会发布",
             req.id, text
         ));
     }
@@ -1980,9 +2814,9 @@ mod tests {
                 token: None,
                 config: std::collections::BTreeMap::new(),
                 group_gate: None,
-            proactive_reply: None,
-            proactive_rate: None,
-            mention_reply: None,
+                proactive_reply: None,
+                proactive_rate: None,
+                mention_reply: None,
                 capability: "computer".into(),
                 memory_isolation: false,
                 created_at: String::new(),
@@ -2137,6 +2971,7 @@ mod tests {
         };
         let settings = Settings::from_channel(&ch);
         assert!(settings.comment && settings.dry_run);
+        platform::save_channels(&core, std::slice::from_ref(&ch)).unwrap();
         // 配额测试需要 limit=1：显式注入（默认 6 不够严格）
         let mut gate = ActGate::from_settings(&settings, 0);
         gate.daily_limit = 1;
@@ -2150,6 +2985,7 @@ mod tests {
             &ch,
             "s1",
             &st,
+            WatchTrigger::Automatic,
             json!({ "videoId": "vid1", "replyText": "你好", "replyTo": "ghost-id" }),
         )
         .await
@@ -2164,6 +3000,7 @@ mod tests {
             &ch,
             "s1",
             &st,
+            WatchTrigger::Automatic,
             json!({ "videoId": "vid1", "comment": "测试评论内容" }),
         )
         .await
@@ -2179,6 +3016,7 @@ mod tests {
             &ch,
             "s1",
             &st,
+            WatchTrigger::Automatic,
             json!({ "videoId": "vid1", "comment": "再来一条" }),
         )
         .await
@@ -2220,12 +3058,15 @@ mod tests {
         let settings = Settings::from_channel(&ch);
         register_act_gate("s2", ActGate::from_settings(&settings, 0));
         let st = session_state("s2");
+        let core = test_core("off");
+        platform::save_channels(&core, std::slice::from_ref(&ch)).unwrap();
         let r = dispatch_tool(
-            &test_core("off"),
+            &core,
             "video__act",
             &ch,
             "s2",
             &st,
+            WatchTrigger::Automatic,
             json!({ "videoId": "v", "comment": "hi" }),
         )
         .await
@@ -2249,6 +3090,7 @@ mod act_approval_tests {
         let mut cfg = ExmConfig::load(&dir);
         cfg.use_mock = true;
         cfg.memory_enabled = false;
+        cfg.security.approval_wait_secs = 0;
         Arc::new(Core::with_config(cfg).expect("Core 创建失败"))
     }
 
@@ -2289,6 +3131,7 @@ mod act_approval_tests {
         let s = Settings::from_channel(&ch);
         assert_eq!(s.approval, "always");
         assert!(!s.dry_run);
+        platform::save_channels(&core, std::slice::from_ref(&ch)).unwrap();
         register_act_gate("s-apr", ActGate::from_settings(&s, 0));
         let st = session_state("s-apr");
         let r = dispatch_tool(
@@ -2297,6 +3140,7 @@ mod act_approval_tests {
             &ch,
             "s-apr",
             &st,
+            WatchTrigger::Automatic,
             json!({ "videoId": "vid1", "comment": "审批模式下的拟发评论" }),
         )
         .await
@@ -2324,3 +3168,7 @@ mod act_approval_tests {
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
 }
+
+#[cfg(test)]
+#[path = "tools_ondemand_tests.rs"]
+mod ondemand_tests;

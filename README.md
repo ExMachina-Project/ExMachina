@@ -6,10 +6,7 @@
 
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/logo-animated-tagline-dark.svg">
-  <img src="./docs/logo-animated-tagline.svg" alt="EXMACHINA —— 让我们摒弃拟人表达，让AI回归绝对理性" width="660">
-</picture>
+![EXMACHINA —— 让我们摒弃拟人表达，让 AI 回归绝对理性](assets/branding/logo-animated-tagline.svg)
 
 </div>
 
@@ -55,20 +52,31 @@ install.bat
 ```bash
 git clone https://github.com/ExMachina-Project/ExMachina.git && cd ExMachina
 npm install && npm run build:webui
-cargo run -p exm-gateway --release        # http://127.0.0.1:4173
+cargo run --locked -p exm-gateway --release  # http://127.0.0.1:4173
 ```
+
+模型协议和执行引擎随本仓源码提供。首次构建需下载常规依赖，无需额外克隆项目或配置 Git 凭据。
+核心模块的职责与单独测试方法见 [开发规范](docs/开发规范.md#共享-rust-依赖)。
 
 终端对话与编成查看：
 
 ```bash
-cargo run -p exm-cli --release --bin exm -- chat "分析当前项目的架构风险"
-cargo run -p exm-cli --release --bin exm -- agents
+cargo run --locked -p exm-cli --release --bin exm -- chat "分析当前项目的架构风险"
+cargo run --locked -p exm-cli --release --bin exm -- agents
 ```
 
 > Docker：`docker compose up --build`（编成与状态卷持久化，详见 [docker-compose.yml](./docker-compose.yml)）。
 
 > **桌面端**（Tauri 壳，自带本地网关 / `--remote` 远程直连）：对话与全部管理均为原生界面，零 webui 依赖——见 [desktop/README.md](./desktop/README.md)。
-> **移动端**：无需单独 App——手机浏览器 / PWA 打开网关地址（服务器部署的网关同端口托管 WebUI / API / WS）即为同源客户端。
+> **客户端边界**：浏览器访问网关地址进入当前实例的 WebUI 管理台；桌面和移动应用使用独立界面，通过 IP/域名与访问密钥连接实例后端。独立移动应用仍在开发中，WebUI/PWA 不等同于移动客户端。
+
+> **实验性物理设备**：默认关闭，非稳定 API。WebUI → 智能连结 → 智能接入中，设备与远程 Agent 分开管理。只按需发现，配对和授权须确认。蓝牙 / 系统音频仅播放原会话登记的音频；Wi-Fi 摄像头仅访问用户批准的 HTTP/JPEG 或 ONVIF 快照地址，逐次确认一帧，不后台采集。
+>
+> 能力取决于**网关主机**。受控媒体读写目前限 POSIX，Windows 网关暂不开放播放或采集；缺少音频后端时返回 `unsupported`。取消或断线不能证明设备已停止，结果未知时不重发。参见[无硬件示例](docs/设备连接.md#无硬件示例)和[离线核验](docs/设备连接.md#耐久未知离线核验与重开)。真实硬件未验证。
+
+> **统一连接**：在 WebUI 的 Nexus → 连接目录查看实例快照和展示关系。新操作默认关闭，目录不授予执行权。[连接器支持矩阵](docs/连接器参考协议.md#连接器支持矩阵-v1)列明每条路径的证据；[安全接入示例](docs/连接器参考协议.md#安全接入示例)只在 loopback 模拟文档读写、事件签发和脚本 AI 任务。真实产品与硬件未验证；通用 GUI、新厂商和额外设备协议属后续范围。
+
+> **开发中能力**：[平级组](docs/平级组.md)不设固定主智能体，成员自主协作、任务级汇报；它不同于下述默认层级组，也不会转换旧组或改变群聊显式收件语义。[指令记忆](docs/会话临时指令.md)与[片段投影](docs/上下文片段投影.md)默认关闭。新增源码、跨端入口和回归尚未统一编译/运行；缺独立owner的外部任务、媒体发送、图自动抽取及隔离后端仍不开放，不能据文档宣称已验收。
 
 ## 人设自由：理性或感性，都只是一份 SOUL
 
@@ -88,7 +96,7 @@ computer use / MCP 的完整工具面、分层记忆、多厂商模型、人设�
 **智能体组**——当任务重到一个人顾不过来。单个助手的天花板很清楚：
 **一个上下文、一串思维链、一次回答**，任务越大越容易丢约束、丢证据、
 自己跟自己妥协——你无法知道结论是怎么来的，也无法在它跑偏时介入。
-组模式把"完成一件复杂事"拆成一个**可被审计的组织行为**：
+默认层级组把"完成一件复杂事"拆成一个**可被审计的组织行为**：
 
 - **有分工**——指挥体只做一件事：锁边界、拆任务、派活、裁决、收束；
   39 个子个体各守一域（研究、架构、实作、校验、决策、运维、安全、文档…），
@@ -249,7 +257,7 @@ flowchart LR
 | `worker --url <ws://hub:4173/worker>` | 以本机算力接入中心网关（边缘执行节点） |
 | `model list/add/use/remove/test` | 提供商档案（`use` 设全局默认，热生效） |
 | `group list/create/switch/info/delete/export/import` | 智能体组：组建、切换、导入导出组包 |
-| `agent create/remove` | 组内个体管理（首个个体自动成为主智能体，主智能体由系统固定不可更换） |
+| `agent create/remove` | 组内个体管理（层级组首个个体自动成为主智能体；平级组无固定主智能体） |
 | `agent optimize/adaptation/reset-adaptation` | 经验优化：教训提炼为个体行为改进要点 |
 | `persona get/set/reset` | SOUL（灵魂·人格层）编辑：智能体位于 `entities/agents/<id>/SOUL.md`，默认智械人格开箱即用 |
 | `skill list/add/remove` | 技能包（任务目标命中触发词即随派发携带） |
@@ -310,7 +318,7 @@ flowchart LR
 | `/checkpoints` `/restore` `/doctor` | 文件检查点与回滚 / 体检 |
 | `/clear` `/status` `/quiet` `/theme` | 重绘横幅 / **完整运行状态面板（按需调出，不常驻）** / 静默模式 / 强调色（五套主题） |
 
-**交互目标**分两类：`组`（集群协作，经指挥体调度）与`智能体`（不经调度直接服务），
+**交互目标**分两类：`组`（按组类型协作；默认层级组经指挥体调度）与`智能体`（不经调度直接服务），
 用 `/target group <id>` / `/target single <id>` 互切；输入框下方小字行的 `TARGET` 芯片
 始终反映当前口径。`/quiet` 与 `/theme` 会落盘，下次进入面板自动沿用。
 
@@ -336,7 +344,8 @@ exm model test deepseek     # 连通测试（真实发一条极短请求）
 
 - **逐级默认模型**：个体 `modelHint` → 所属组 `model` → 全局生效档案；提示格式 `档案ID` 或 `档案ID/模型名`。
 - **多 Key 池**：档案内多把 Key 粘性负载，仅限额类失败时切换；**失败回退链**由 `fallback` 声明。
-- **未配置模型时**：系统不会用任何"模拟输出"顶上——CLI 与 WebUI 会明确说明"模型通道未配置"并指向「提供商」页。
+- **未配置本地模型时**，需要本地模型的请求会明确提示配置提供商。
+- **让 CLI 直接处理对话**时，在 WebUI 的“智能连结 → 智能接入 → 列表”添加网关主机上的 Codex、Claude Code 或 OpenCode，选择模型与提供商。再到“配置智能体”将连结用途设为“直接后台”。[智能连结使用指南](docs/智能体模型分配.md#智能连结与原生-cli)说明三种用途、密钥切换、版本验证和使用限制。
 
 ## 智能体组
 
@@ -362,7 +371,28 @@ exm memory add --kind fact "构建入口" "cargo build --release" --pin         
 exm memory add --kind fact "常用探针" "curl /api/health" --agent machina     # 某个体私有
 exm memory stats                                                  # 群体/个体统计 + 个体可靠性
 exm memory decay && exm memory reindex                            # 衰减整理 + 重建索引
+exm memory versions <id>                                          # 版本史（变更类型/时间/该版正文）
+exm memory rollback <id> --to 2                                    # 回滚=以旧内容写新版本（版本号继续 +1）
+exm memory restore <id>                                            # 撤销遗忘（恢复同样 +1）
+exm skill versions <id> && exm skill rollback <id> --to 2          # 技能走同构版本链
 ```
+
+遗忘不是硬删：forget 版本 +1 并追加 `forgotten` 行，历史可读、可 `restore`；更新/回滚/恢复都
+只追加新版本，格式错误或越界的更新不改变旧版本。面板 `/memory versions|rollback|restore`、
+`/skills versions|rollback` 与 CLI 共用同一函数。
+
+## 学习候选（学到的经验先过人工闸）
+
+```bash
+exm learn list --status pending                    # 候选清单：证据/置信度/转正落点
+exm learn approve <id>                             # 批准 → 转正进既有技能/记忆版本链
+exm learn reject <id> "证据不足"                    # 拒绝并留原因
+```
+
+批准 ≠ 生效：回执带 `promotion{ok, commitUnconfirmed, refId, version, error}`。写前校验拒绝不改旧版本；
+提交待核验可能已有写入，裁决保留，禁止重复提交或核验前人工重写。候选只有在**真实证据**（本会话文件/测试/工具回执）支持下
+才能进入；模型自述成功与敏感内容默认被拒。
+技能归档、替换或删除提交未知时关闭同根进程内读写；回执账本与通道交付分别确认，交付失败不证明裁决或载体未写入。
 
 每次任务自动写入：会话摘要、边界决策、A/B 级证据（群体）、受阻教训（归属个体）。
 `memory.md` 是人读的基础记忆视图；`memory.enabled=false` 时切换为**文件记忆模式**——
@@ -379,7 +409,7 @@ exm agent adaptation <identifier>                    # 查看该个体的行为�
 exm agent reset-adaptation <identifier>              # 重置
 ```
 
-人设只影响说话风格、不影响职责，保存在 `agents/personas/<identifier>.md`，下一次派发即生效。
+人设只影响说话风格、不影响职责，保存在 `entities/agents/<identifier>/SOUL.md`，下一次派发即生效。
 行为改进要点由受阻教训提炼而来（版本化、可回退），注入后续派发——**只调优，不创建**。
 
 ## WebUI 控制台
@@ -390,7 +420,7 @@ exm agent reset-adaptation <identifier>              # 重置
 |------|------|
 | 对话 [CHAT] | 主交互面：切换交互目标（组 / 智能体）、实时流式输出、思维链折叠、工具执行卡、任务时间线、图片输入与朗读 |
 | 智能体 [AGENTS] / 智能体组 [GROUPS] | 智能体与组的管理：编成、主智能体、组工作区、默认模型、人设与经验优化 |
-| 智能连结 [NEXUS] | 实验性：把远程网关或本机 CLI 智能体接入编成 |
+| 智能连结 [NEXUS] | 实验性功能。支持远程网关外派和[本机 CLI 外派、子代理及直接后台](./docs/智能体模型分配.md#智能连结与原生-cli)。[物理设备连接](./docs/设备连接.md)独立管理，默认关闭。 |
 | 任务图 [DAG] / 三账 [LEDGER] | 任务 DAG 可视化 / 任务账·证据账·风险账 |
 | 模型 [MODELS] | 端点与密钥唯一下发处：多档案、Key 池、连通测试、全局默认、能力模型 |
 | 记忆 [MEMORY] / 事件 [EVENTS] | 记忆检索与治理 / 事件溯源与工具审计回放 |
@@ -400,20 +430,23 @@ exm agent reset-adaptation <identifier>              # 重置
 ## 验证
 
 ```bash
-cargo check --workspace                 # 编译检查
-cargo test --workspace                  # 单测 + 端到端冒烟（编成契约 / 建组切换 / 全链路 / 默认模型 / 审批）
+cargo check --workspace --locked        # 编译检查
+cargo install cargo-nextest --version 0.9.96 --locked --no-default-features --features default-no-update
+npm test                               # 逐用例隔离 Rust 单测/冒烟 + 独立 doc tests
 cargo run -p exm-gateway --example e2e  # 网关端到端验收（REST 全端点 / 事件流 / 三账 / 记忆 / 组）
 npm run build:webui                     # WebUI 构建（tsc + vite）
 ```
 
 测试使用确定性测试替身（`EXM_LLM_MOCK=1`），不依赖真实模型与网络；真实端点联调用 `exm model test`。
+全量 Rust 用例按独立进程串行执行，避免临时根累计突破宿主来源协调容量；用例内的容量、关闩、故障和
+重开链不拆进程，生产限额不放宽。仅将普通 `cargo test` 改成单线程不能提供这种隔离。
 
 ## 文档
 
 | 文档 | 内容 |
 |------|------|
-| [docs/安装指南.md](./docs/安装指南.md) | 环境要求、安装步骤、提供商与密钥配置、访问密钥、Docker |
-| [docs/使用指南.md](./docs/使用指南.md) | CLI 全命令与 WebUI 全面板手册、典型工作流 |
+| [docs/README.md](./docs/README.md) | 开发与设计文档索引、文档收录边界 |
+| [docs/安装指南.md](./docs/安装指南.md) | 开发环境、源码构建、隔离 Docker 栈与配置 |
 | [docs/架构与设计.md](./docs/架构与设计.md) | 设计理念、分层架构、核心机制（调度 / 契约回流 / 三账 / 记忆 / 模型解析） |
 | [docs/协议与契约.md](./docs/协议与契约.md) | 语言规范、核心实体 schema、编排契约、REST/WS API、存储布局、扩展点 |
 

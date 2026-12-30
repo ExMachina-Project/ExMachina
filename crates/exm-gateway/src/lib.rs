@@ -2,12 +2,13 @@
 //!
 //! 边界：本层只做「协议翻译 + 事件转发」，不含任何调度/提示词逻辑。
 //! 所有渠道（WebUI、桌面端、第三方 IM bot）共用同一 REST/WS 契约。
+#![recursion_limit = "512"]
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::{get, post, put};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use exm_core::config::{ExmConfig, LlmConfig};
 use exm_core::types::CoreEvent;
@@ -19,57 +20,87 @@ use std::sync::Arc;
 pub mod ambient_media;
 pub mod channel_test;
 pub mod channel_util;
+pub mod connections_api;
+mod context_pruning_api;
+mod device_api;
 pub mod discord;
 pub mod identity;
+mod instruction_memory_api;
 pub mod limits;
 pub mod llm_admin;
 pub mod matrix;
+mod media_api;
+mod memory_graph_api;
+mod memory_graph_migration;
+mod model_routing;
 pub mod napcat;
 pub mod napcat_tools;
 pub mod nexus_api;
 pub mod openapi;
+mod peer_api;
 pub mod plan_mode_tools;
 pub mod platform;
 pub mod plugin_admin;
-pub mod task_queue_tools;
 pub mod plugins;
 pub mod qqbot;
-pub mod singles;
 pub mod sanitize;
+pub mod singles;
 pub mod slack;
+pub mod task_queue_tools;
 pub mod telegram;
 pub mod triggers;
 pub mod worker_hub;
 // 资源域 handlers（自本文件拆出；build_router 经此引入）
+use agents_admin::{
+    create_agent, list_agents, remove_agent, remove_agent_from_group, set_agent_model, update_agent,
+};
 use assets::{download_asset, get_asset, health};
-use openapi::serve_openapi;
-use auth_setup::{verify_auth, auth_status, auth_snooze, auth_dismiss, inbound_channel_id};
-use config_admin::{get_config, put_config, get_config_schema, get_sanitize_stats};
-use sessions::{get_effort, put_effort, get_workspace, put_workspace, create_session, list_sessions, delete_session, get_session, list_messages, export_session, export_trajectory, steer_session, chat, get_graph, rename_session, pin_session, list_audit, stop_session, get_evidence, session_undo, session_edit, session_fork, session_archive, session_snapshots, session_tokens, session_batch, session_flow_archive, search_sessions};
-use agents_admin::{list_agents, create_agent, remove_agent_from_group, remove_agent, set_agent_model, update_agent};
-use groups_admin::{list_groups, create_group, active_group, switch_group, activate_group, delete_group, update_group, set_group_self_optimize, list_templates};
-use version::{version_info, version_check, version_apply, version_apply_status};
-use persona::{get_agent, get_agent_prompt, put_agent_prompt, get_persona, put_persona, reset_persona};
-use playbooks::list_playbooks;
-use mcp_admin::{mcp_servers, mcp_refresh, mcp_mount};
-use voice::{voice_transcribe, voice_speak};
+use auth_setup::{auth_dismiss, auth_snooze, auth_status, inbound_channel_id, verify_auth};
 use checkpoints::{list_checkpoints, restore_checkpoint};
-use memory_admin::{list_memory, add_memory, search_memory, memory_stats, memory_reindex, memory_decay, get_memory_md, put_memory_md, memory_render, forget_memory, pin_memory, update_memory, export_memory};
-use ws::{ws_handler, ws_auth_guard};
+use config_admin::{get_config, get_config_schema, get_sanitize_stats, put_config};
+use groups_admin::{
+    activate_group, active_group, create_group, delete_group, list_groups, list_templates,
+    set_group_self_optimize, switch_group, update_group,
+};
+use mcp_admin::{mcp_mount, mcp_refresh, mcp_servers};
+use memory_admin::{
+    add_memory, export_memory, forget_memory, get_memory_md, list_memory, memory_decay,
+    memory_reindex, memory_render, memory_stats, pin_memory, put_memory_md, search_memory,
+    update_memory,
+};
+use openapi::serve_openapi;
+use persona::{
+    get_agent, get_agent_prompt, get_persona, put_agent_prompt, put_persona, reset_persona,
+};
+use playbooks::list_playbooks;
+use sessions::{
+    chat, create_session, delete_session, export_session, export_trajectory, get_effort,
+    get_evidence, get_graph, get_session, get_workspace, list_audit, list_messages, list_sessions,
+    pin_session, put_effort, put_workspace, queue_add, queue_clear, queue_edit, queue_list,
+    queue_move, queue_remove, queue_run, queue_stop, rename_session, search_sessions,
+    session_archive, session_batch, session_edit, session_flow_archive, session_fork,
+    session_snapshots, session_tokens, session_undo, steer_session, stop_session,
+};
+use version::{version_apply, version_apply_status, version_check, version_info};
+use voice::{voice_speak, voice_transcribe};
+use ws::{ws_auth_guard, ws_handler};
 
+pub mod agents_admin;
 pub mod assets;
+mod auth;
 pub mod auth_setup;
 pub mod checkpoints;
 pub mod config_admin;
+pub mod editor;
 pub mod groups_admin;
+pub mod knowledge_admin;
 pub mod mcp_admin;
 pub mod memory_admin;
-pub mod knowledge_admin;
+mod operation_scope;
 pub mod persona;
 pub mod playbooks;
-pub mod sessions;
-pub mod agents_admin;
 pub mod selfcheck;
+pub mod sessions;
 pub mod version;
 pub mod voice;
 pub mod ws;
@@ -130,7 +161,6 @@ fn serde_hint(text: &str) -> String {
         .trim()
         .to_string()
 }
-
 
 #[derive(Clone)]
 pub struct AppState {
@@ -203,8 +233,8 @@ async fn auth_middleware(
         // /api/asset*（内联预览与下载两个端点），其余 API 维持「仅头部」
         // 口径不降级。
         .or_else(|| {
-            let is_asset_get =
-                req.method() == axum::http::Method::GET && path.starts_with("/api/asset");
+            let is_asset_get = req.method() == axum::http::Method::GET
+                && matches!(path, "/api/asset" | "/api/asset/download");
             if !is_asset_get {
                 return None;
             }
@@ -216,7 +246,7 @@ async fn auth_middleware(
             })
         });
     match provided {
-        Some(k) if k == st.core.config().security.auth_key => {
+        Some(k) if auth::constant_time_eq(&k, &st.core.config().security.auth_key) => {
             // 用量治理：API 维度滑动窗口限流（仅外部入口；组内派发不经 HTTP）
             let limits = st.core.config().limits.clone();
             if limits.enabled && limits.max_requests > 0 {
@@ -236,6 +266,9 @@ async fn auth_middleware(
             }
             next.run(req).await
         }
+        _ if path == "/api/nexus/devices" || path.starts_with("/api/nexus/devices/") => {
+            device_api::auth_required()
+        }
         _ => (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "需要访问密钥" })),
@@ -244,6 +277,9 @@ async fn auth_middleware(
     }
 }
 
+mod collaborations;
+mod command_directory;
+mod project_scope;
 
 pub fn build_router(core: Arc<Core>) -> Router {
     let state = AppState { core: core.clone() };
@@ -251,6 +287,11 @@ pub fn build_router(core: Arc<Core>) -> Router {
         .route("/api/health", get(health))
         // OpenAPI 契约文档（2.3）：静态清单生成，公共面（发现性优先，鉴权豁免见 auth_middleware）
         .route("/api/openapi.json", get(serve_openapi))
+        .route("/api/commands", get(command_directory::get_commands))
+        .route(
+            "/api/capabilities",
+            get(command_directory::get_capabilities),
+        )
         .route("/api/selfcheck", get(selfcheck::selfcheck))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/search", get(search_sessions))
@@ -259,6 +300,17 @@ pub fn build_router(core: Arc<Core>) -> Router {
         .route("/api/sessions/:id/export", get(export_session))
         .route("/api/sessions/:id/trajectory", get(export_trajectory))
         .route("/api/sessions/:id/steer", post(steer_session))
+        .route(
+            "/api/sessions/:id/queue",
+            post(queue_add).get(queue_list).delete(queue_clear),
+        )
+        .route("/api/sessions/:id/queue/run", post(queue_run))
+        .route("/api/sessions/:id/queue/stop", post(queue_stop))
+        .route(
+            "/api/sessions/:id/queue/:qid",
+            patch(queue_edit).delete(queue_remove),
+        )
+        .route("/api/sessions/:id/queue/:qid/move", post(queue_move))
         .route("/api/sessions/:id/chat", post(chat))
         .route("/api/sessions/:id/graph", get(get_graph))
         .route("/api/sessions/:id/evidence", get(get_evidence))
@@ -268,7 +320,10 @@ pub fn build_router(core: Arc<Core>) -> Router {
         )
         .route("/api/sessions/:id/pin", axum::routing::put(pin_session))
         .route("/api/sessions/batch", axum::routing::post(session_batch))
-        .route("/api/sessions/flow-archive", axum::routing::post(session_flow_archive))
+        .route(
+            "/api/sessions/flow-archive",
+            axum::routing::post(session_flow_archive),
+        )
         // 会话历史管控（组 9）：撤销 / 编辑重发 / 分支派生 / 归档与快照视图
         .route("/api/sessions/:id/undo", post(session_undo))
         .route("/api/sessions/:id/edit", post(session_edit))
@@ -295,16 +350,29 @@ pub fn build_router(core: Arc<Core>) -> Router {
         .route("/api/version/apply", post(version_apply))
         .route("/api/version/apply/status", get(version_apply_status))
         .route("/api/groups/active", get(active_group).put(switch_group))
-        .route("/api/groups/:id", axum::routing::put(update_group).delete(delete_group))
+        .route(
+            "/api/groups/:id",
+            axum::routing::put(update_group).delete(delete_group),
+        )
         .route("/api/groups/:id/activate", post(activate_group))
-        .route("/api/groups/:id/self-optimize", put(set_group_self_optimize))
+        .route(
+            "/api/groups/:id/type",
+            put(groups_admin::convert_group_type),
+        )
+        .route(
+            "/api/groups/:id/self-optimize",
+            put(set_group_self_optimize),
+        )
         .route("/api/playbooks", get(list_playbooks))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/config/schema", get(get_config_schema))
         .route("/api/config/sanitize-stats", get(get_sanitize_stats))
         .route("/api/mcp", get(mcp_servers))
         .route("/api/mcp/refresh", post(mcp_refresh))
-        .route("/api/voice/transcribe", post(voice_transcribe).layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)))
+        .route(
+            "/api/voice/transcribe",
+            post(voice_transcribe).layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
         .route("/api/voice/speak", post(voice_speak))
         .route("/api/sessions/:id/tokens", get(session_tokens))
         // 文件检查点（写工具落笔前的自动快照）：回看与回滚
@@ -315,17 +383,44 @@ pub fn build_router(core: Arc<Core>) -> Router {
         .route("/api/memory/export", get(export_memory))
         .route("/api/memory/search", post(search_memory))
         .route("/api/memory/stats", get(memory_stats))
+        .route("/api/memory/graph", get(memory_admin::memory_graph))
+        .merge(memory_graph_api::routes())
+        .merge(peer_api::routes())
+        .merge(context_pruning_api::routes())
+        .merge(instruction_memory_api::routes())
+        .merge(memory_graph_migration::routes())
         .route("/api/memory/reindex", post(memory_reindex))
         .route("/api/memory/decay", post(memory_decay))
         .route("/api/memory/render", post(memory_render))
-        .route("/api/memory/:id", axum::routing::delete(forget_memory).put(update_memory))
+        // 已遗忘清单（capability-parity 6.6）：撤销遗忘的入口数据源
+        .route("/api/memory/forgotten", get(memory_admin::memory_forgotten))
+        .route(
+            "/api/memory/:id",
+            axum::routing::delete(forget_memory).put(update_memory),
+        )
         .route("/api/memory/:id/pin", post(pin_memory))
+        // 记忆版本链（capability-parity 6.5）：历史 / 回滚 / 撤销遗忘
+        .route(
+            "/api/memory/:id/versions",
+            get(memory_admin::memory_versions),
+        )
+        .route(
+            "/api/memory/:id/rollback",
+            post(memory_admin::memory_rollback),
+        )
+        .route(
+            "/api/memory/:id/restore",
+            post(memory_admin::memory_restore),
+        )
         // 知识库（knowledge-base）：全局共享知识层管理面
         .route(
             "/api/knowledge",
             get(knowledge_admin::list_knowledge).post(knowledge_admin::add_knowledge),
         )
-        .route("/api/knowledge/:id", axum::routing::delete(knowledge_admin::delete_knowledge))
+        .route(
+            "/api/knowledge/:id",
+            axum::routing::delete(knowledge_admin::delete_knowledge),
+        )
         .route("/api/memory/md", get(get_memory_md).put(put_memory_md))
         .route(
             "/ws",
@@ -335,7 +430,10 @@ pub fn build_router(core: Arc<Core>) -> Router {
             )),
         )
         .merge(platform::routes())
+        .merge(editor::routes())
+        .merge(collaborations::routes())
         .merge(llm_admin::routes())
+        .merge(model_routing::routes())
         .merge(plugin_admin::routes())
         .merge(identity::routes())
         .merge(limits::routes())
@@ -343,6 +441,9 @@ pub fn build_router(core: Arc<Core>) -> Router {
         .merge(worker_hub::routes())
         .merge(triggers::routes())
         .merge(nexus_api::routes())
+        .merge(device_api::routes())
+        .merge(media_api::routes())
+        .merge(connections_api::routes())
         .route(
             "/api/groups/:gid/agents/:identifier",
             axum::routing::delete(remove_agent_from_group),
@@ -374,6 +475,10 @@ pub fn build_router(core: Arc<Core>) -> Router {
         // 工作区资产（截图 / 工具输出落盘）：沙箱内只读，聊天工具卡内联预览
         .route("/api/asset", get(get_asset))
         .route("/api/asset/download", get(download_asset))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            project_scope::scope,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -423,25 +528,6 @@ pub fn build_router(core: Arc<Core>) -> Router {
     router
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 // ---------------------------------------------------------------- 启动
 
 /// 启动网关并阻塞运行。
@@ -449,6 +535,16 @@ pub fn build_router(core: Arc<Core>) -> Router {
 /// `host`：默认 `0.0.0.0`（公网可访问，方便本地开发用 `127.0.0.1` 收紧）。
 ///   可通过 `EXM_HOST` 环境变量覆盖；显式传 `None` 时读取环境变量，传 `Some(s)` 时强制使用 `s`。
 pub async fn serve(core: Arc<Core>, port: u16, host: Option<&str>) -> anyhow::Result<()> {
+    serve_with_graph_copy(core, port, host, None).await
+}
+
+/// 副本只能由本地宿主显式传入；默认serve不登记、不复制、不迁移。
+pub async fn serve_with_graph_copy(
+    core: Arc<Core>,
+    port: u16,
+    host: Option<&str>,
+    migration_copy: Option<Arc<exm_core::memory::graph::GraphMigrationCopy>>,
+) -> anyhow::Result<()> {
     core.attach_session_send_executor();
     platform::spawn_cron_scheduler(core.clone());
     // 回收站周期清理（spec: trash-retention；1h 间隔 + 启动错峰，supervisor 同款模式）
@@ -498,21 +594,17 @@ pub async fn serve(core: Arc<Core>, port: u16, host: Option<&str>) -> anyhow::Re
     plugins::spawn_all(core.clone());
     // 会话任务队列工具（task__queue）：全局动态工具——智能体执行中收到新任务时
     // 自主决定并行（spawn 派生）或排队（收束钩子串行执行），机制见 task_queue_tools。
-    core.orchestrator()
-        .tools
-        .register_dynamic_tool(
-            crate::task_queue_tools::tool_spec(),
-            crate::task_queue_tools::build_exec(core.clone()),
-        );
+    core.register_dynamic_tool(
+        crate::task_queue_tools::tool_spec(),
+        crate::task_queue_tools::build_exec(core.clone()),
+    );
     // 计划模式工具（plan__mode）：智能体自主决定「先计划再执行」节奏——
     // 用户对话中要求先计划、或 agent 判断任务复杂/高风险时自行进入计划模式；
     // WebUI 不再提供硬开关（plan-mode-tools：模式决定权归 agent）
-    core.orchestrator()
-        .tools
-        .register_dynamic_tool(
-            crate::plan_mode_tools::tool_spec(),
-            crate::plan_mode_tools::build_exec(core.clone()),
-        );
+    core.register_dynamic_tool(
+        crate::plan_mode_tools::tool_spec(),
+        crate::plan_mode_tools::build_exec(core.clone()),
+    );
     // 视频互动审批代发执行器（video__act approval=always 批准后的 [video] 回调）
     {
         let core_for_act = core.clone();
@@ -539,6 +631,41 @@ pub async fn serve(core: Arc<Core>, port: u16, host: Option<&str>) -> anyhow::Re
             if n > 0 {
                 println!("[gateway] 断点续跑：已恢复 {n} 个中断会话（后台）");
             }
+            // 队列重启再物化（capability-parity 3.6）：队列注册表是内存态，
+            // 重启清零；但落库快照事件会让刷新回放出永远不执行的虚假条目。
+            // 从事件尾把未终态项装回为 pending_recovery（不自动执行），
+            // 并发新快照事件让已连接的 WebUI 立即收敛到真实状态。
+            let mut recovered_sessions = 0usize;
+            let mut recovered_items = 0usize;
+            if let Ok(sessions) = core.list_sessions() {
+                for s in &sessions {
+                    let before = exm_core::task_queue::list(&s.id).len();
+                    if exm_core::task_queue::rematerialize_from_events(&s.id, &core.store) > 0 {
+                        let items = exm_core::task_queue::list(&s.id);
+                        recovered_sessions += 1;
+                        recovered_items += items.len() - before;
+                        let queued = items.iter().filter(|t| t.status == "queued").count();
+                        let running = items.iter().filter(|t| t.status == "running").count();
+                        core.emit_session_event(
+                            &s.id,
+                            "task_queue.updated",
+                            serde_json::json!({
+                                "action": "pending_recovery",
+                                "reason": "服务重启",
+                                "items": items,
+                                "batch": exm_core::task_queue::batch(&s.id),
+                                "running": running,
+                                "queued": queued,
+                            }),
+                        );
+                    }
+                }
+            }
+            if recovered_items > 0 {
+                println!(
+                    "[gateway] 队列重启恢复：{recovered_sessions} 个会话共 {recovered_items} 条转入待恢复（pending_recovery，不自动执行）"
+                );
+            }
         });
     }
     // MCP 工具清单后台刷新（懒连接，失败仅记录；首次调用会重试）
@@ -554,7 +681,10 @@ pub async fn serve(core: Arc<Core>, port: u16, host: Option<&str>) -> anyhow::Re
             }
         });
     }
-    let router = build_router(core.clone());
+    let mut router = build_router(core.clone());
+    if let Some(copy) = migration_copy {
+        router = router.layer(axum::Extension(copy));
+    }
     // 默认监听 0.0.0.0，公网可访问（避免「能跑起来」但远程访问不到的尴尬）。
     // 本地严格隔离可设环境变量 EXM_HOST=127.0.0.1 或显式传 Some("127.0.0.1")。
     let host_str: String = match host {
@@ -632,10 +762,169 @@ pub async fn serve(core: Arc<Core>, port: u16, host: Option<&str>) -> anyhow::Re
             println!("[gateway]   通道  {}", lines.join("｜"));
         }
     }
+    let shutdown_core = core.clone();
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        wait_for_shutdown_signal().await;
+        if let Err(error) = shutdown_core.mcp().shutdown().await {
+            eprintln!("[gateway] MCP 进程清理未确认: {error}");
+        }
+        if let Err(error) = shutdown_core
+            .orchestrator()
+            .tools
+            .shutdown_background()
+            .await
+        {
+            eprintln!("[gateway] 后台终端清理未确认: {error}");
+        }
+    })
     .await?;
     Ok(())
 }
+
+async fn wait_for_shutdown_signal() {
+    let interrupt = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            eprintln!("[gateway] 无法监听退出信号: {error}");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                eprintln!("[gateway] 无法监听 SIGTERM: {error}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! { _ = interrupt => {}, _ = terminate => {} }
+}
+
+#[cfg(test)]
+mod dynamic_tool_registration_tests {
+    use super::*;
+    use exm_core::config::ExmConfig;
+    use exm_core::tools::dynamic_exec;
+    use std::sync::Arc;
+
+    struct NoopRemote;
+    #[async_trait::async_trait]
+    impl exm_core::remote::RemoteExecutor for NoopRemote {
+        fn accepts(&self, _def: &exm_core::types::AgentDefinition) -> bool {
+            false
+        }
+
+        async fn execute(
+            &self,
+            _session_id: &str,
+            _def: &exm_core::types::AgentDefinition,
+            _order: &exm_core::types::DispatchOrder,
+            _attach_images: bool,
+            _on_delta: &(dyn Fn(exm_core::provider::StreamDelta) + Send + Sync),
+        ) -> anyhow::Result<exm_core::types::SyncReport> {
+            anyhow::bail!("fixture remote is not used")
+        }
+    }
+
+    #[test]
+    fn gateway_owned_tools_survive_core_rebuild_without_duplicates() {
+        let root =
+            std::env::temp_dir().join(format!("exm-gateway-dynamic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = ExmConfig::load(&root);
+        cfg.use_mock = true;
+        cfg.workspace_root = root.clone();
+        let core = Arc::new(Core::with_config(cfg).unwrap());
+        let exec = dynamic_exec(|_, _, _| async { Ok("fixture".to_string()) });
+
+        for spec in [
+            task_queue_tools::tool_spec(),
+            plan_mode_tools::tool_spec(),
+            exm_core::config::CustomTool {
+                name: "video__summary".into(),
+                description: "fixture".into(),
+                ..Default::default()
+            },
+        ] {
+            core.register_dynamic_tool(spec, exec.clone());
+        }
+        let before = core.orchestrator().tools.dynamic_tool_names();
+        assert_eq!(
+            before.iter().filter(|name| *name == "task__queue").count(),
+            1
+        );
+        assert_eq!(
+            before.iter().filter(|name| *name == "plan__mode").count(),
+            1
+        );
+        assert_eq!(
+            before
+                .iter()
+                .filter(|name| *name == "video__summary")
+                .count(),
+            1
+        );
+
+        core.set_remote(Arc::new(NoopRemote)).unwrap();
+        let after_remote = core.orchestrator().tools.dynamic_tool_names();
+        assert_eq!(
+            after_remote
+                .iter()
+                .filter(|name| *name == "task__queue")
+                .count(),
+            1
+        );
+        assert_eq!(
+            after_remote
+                .iter()
+                .filter(|name| *name == "plan__mode")
+                .count(),
+            1
+        );
+        assert_eq!(
+            after_remote
+                .iter()
+                .filter(|name| *name == "video__summary")
+                .count(),
+            1
+        );
+
+        let replacement = (*core.config()).clone();
+        core.apply_config(replacement).unwrap();
+        let after = core.orchestrator().tools.dynamic_tool_names();
+        assert_eq!(
+            after.iter().filter(|name| *name == "task__queue").count(),
+            1
+        );
+        assert_eq!(after.iter().filter(|name| *name == "plan__mode").count(), 1);
+        assert_eq!(
+            after
+                .iter()
+                .filter(|name| *name == "video__summary")
+                .count(),
+            1
+        );
+
+        core.unregister_dynamic_tool("video__summary");
+        assert!(!core
+            .orchestrator()
+            .tools
+            .dynamic_tool_names()
+            .iter()
+            .any(|name| name == "video__summary"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../exm-core/tests/common/registry_fixture.rs"]
+pub(crate) mod test_support;

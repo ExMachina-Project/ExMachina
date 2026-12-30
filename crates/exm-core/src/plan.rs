@@ -31,7 +31,13 @@ pub struct PlanItem {
 /// 判定工具调用在 plan 模式下是否拦截（写类）
 pub fn is_write_tool(tool: ToolName, args: &serde_json::Value) -> bool {
     match tool {
-        ToolName::Edit | ToolName::Patch => true,
+        ToolName::Edit
+        | ToolName::Patch
+        | ToolName::DeviceAudioPlay
+        | ToolName::DeviceCameraCapture => true,
+        // programmatic 子步骤可能含写：计划模式下整体拦截（子步骤展开发生在
+        // 批准后的回放执行期——回放时计划模式已退出，子调用各自走闸门）
+        ToolName::Programmatic => true,
         ToolName::Filesystem => {
             args.get("op").and_then(|v| v.as_str()).unwrap_or("write") != "list"
         }
@@ -52,6 +58,19 @@ pub fn is_write_tool(tool: ToolName, args: &serde_json::Value) -> bool {
                 args.get("action").and_then(|v| v.as_str()).unwrap_or(""),
                 "add" | "commit" | "restore" | "stash-push" | "stash-pop" | "checkout-b"
             )
+        }
+        ToolName::Browser => {
+            let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("open");
+            match op {
+                // Observation and bounded reads do not mutate the page or
+                // publish a file. Everything else is conservatively treated
+                // as an effectful browser action, including eval.
+                "text" | "observe" | "locate" | "tabs" | "wait" | "screenshot" => false,
+                "download" => args.get("action").and_then(|v| v.as_str()) != Some("list"),
+                "dialog" => args.get("action").and_then(|v| v.as_str()) != Some("list"),
+                "stop" => false,
+                _ => true,
+            }
         }
         ToolName::Spawn => true, // 派生子智能体也属执行动作，规划期拦截
         _ => false,
@@ -92,6 +111,29 @@ pub fn to_plan_item(tool: ToolName, args: &serde_json::Value) -> PlanItem {
             .chars()
             .take(80)
             .collect(),
+        // programmatic：清单摘要（步数 + 工具序列，供计划清单呈现）
+        ToolName::Programmatic => {
+            let steps = args
+                .get("steps")
+                .and_then(|v| v.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|s| s.get("tool").and_then(|t| t.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(" → ")
+                })
+                .unwrap_or_default();
+            steps.chars().take(80).collect()
+        }
+        ToolName::Browser => {
+            let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("open");
+            let target = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .or_else(|| args.get("ref").and_then(|v| v.as_str()))
+                .unwrap_or("");
+            format!("browser {op} {target}").chars().take(120).collect()
+        }
         _ => String::new(),
     };
     let action = match tool {
@@ -102,6 +144,8 @@ pub fn to_plan_item(tool: ToolName, args: &serde_json::Value) -> PlanItem {
         ToolName::Computer => "input",
         ToolName::Git => "git",
         ToolName::Spawn => "spawn",
+        ToolName::Programmatic => "batch",
+        ToolName::Browser => "browser",
         _ => "other",
     }
     .to_string();
@@ -232,6 +276,18 @@ mod tests {
         assert!(!is_write_tool(
             ToolName::Git,
             &serde_json::json!({ "action": "status" })
+        ));
+        assert!(!is_write_tool(
+            ToolName::Browser,
+            &serde_json::json!({ "op": "observe" })
+        ));
+        assert!(is_write_tool(
+            ToolName::Browser,
+            &serde_json::json!({ "op": "eval", "expression": "document.title" })
+        ));
+        assert!(is_write_tool(
+            ToolName::Browser,
+            &serde_json::json!({ "op": "click", "ref": "current" })
         ));
         assert!(!is_write_tool(ToolName::Read, &serde_json::json!({})));
         assert!(!is_write_tool(ToolName::Grep, &serde_json::json!({})));

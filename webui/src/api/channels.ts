@@ -1,17 +1,22 @@
-//! api/channels.ts —— 通道域：通道配置、状态、流、B 站/QQ 官方配对（codebase-refactor 7.1 拆分）。纯搬移。
+//! Channel configuration, status, flows, and platform pairing APIs.
 
 import { req } from "./core";
 import type { Channel, ChannelFlow, ChannelStatus } from "./core";
+import { operationBinding, targetQuery } from "../operationState";
 export const apiChannels = {
   channelTest: (id: string) =>
     req<{ ok: boolean; category?: string; identity?: string; message?: string; error?: string }>(`/channels/${id}/test`, { method: "POST", body: JSON.stringify({}) }),
 
   listChannels: () => req<Channel[]>("/channels"),
 
-  channelStatus: () => req<Record<string, ChannelStatus>>("/channels/status"),
+  channelStatus: (signal?: AbortSignal) => req<Record<string, ChannelStatus>>("/channels/status", { signal }),
   /** 聊天流列表（按最后活跃倒序；?channel= 过滤单通道） */
 
-  listChannelFlows: () => req<ChannelFlow[]>("/channels/flows"),
+   listChannelFlows: (target?: string | null) => {
+     const binding = target === undefined ? operationBinding() : target;
+     if (target === undefined && binding == null) return Promise.resolve([] as ChannelFlow[]);
+     return req<ChannelFlow[]>(binding ? targetQuery("/channels/flows", binding) : "/channels/flows");
+   },
 
   readChannelFlow: (id: string) => req<{ ok: boolean }>(`/channels/flows/${encodeURIComponent(id)}/read`, { method: "POST" }),
   /** B 站扫码登录：出码（返回二维码内容 URL）→ 前端渲染二维码 → 轮询到 confirmed 拿登录 Cookie */

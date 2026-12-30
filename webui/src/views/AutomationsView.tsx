@@ -1,12 +1,19 @@
 /** 自动化管理：定时任务（cron / 一次性）的创建、启停、手动执行与运行记录 */
-import React, { useCallback, useEffect, useState } from "react";
-import { Segmented, Collapse, Button, Drawer, Form, Input, Modal, Popconfirm, Select, Space, Spin, Switch, Table, Tag, message } from "antd";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Alert, Segmented, Collapse, Button, Drawer, Form, Input, Modal, Popconfirm, Select, Space, Spin, Switch, Table, Tag, message } from "antd";
 import { BrandEmpty } from "../components/BrandEmpty";
 import { CaretRightOutlined, PlusOutlined, ReloadOutlined } from "@ant-design/icons";
-import { api, type Channel, type CronJob, type CronRun } from "../api";
+import { api, type CronJob, type CronRun } from "../api";
 import { PageHeader } from "../components/PageHeader";
 import { useExm } from "../store";
 import { useT } from "../i18n/core";
+import { operationContext, useOperationContext } from "../operationContext";
+import { beginOperationTargetDraft, overrideOperationTargetDraft, resetOperationTargetDraft, type OperationTargetDraft } from "../operationTargetDraft";
+import { confirmDiscard, useUnsavedChanges } from "../settingsNavigation";
+import { PageToolbar, ReadState, ScopeBadge } from "../components/PageState";
+import { OperationFilter, useOperationFilter } from "../components/OperationFilter";
+import { useReadResource } from "../hooks/useReadResource";
+import { useIsNarrow } from "../useIsNarrow";
 
 /** 常用 cron 模板（4.4）：一键填入表达式 */
 const CRON_TEMPLATES: { expr: string; labelKey: "cron.tpl.daily" | "cron.tpl.weekday" | "cron.tpl.hourly" | "cron.tpl.weekly" | "cron.tpl.monthly" }[] = [
@@ -19,39 +26,86 @@ const CRON_TEMPLATES: { expr: string; labelKey: "cron.tpl.daily" | "cron.tpl.wee
 
 export function AutomationsView(): React.ReactElement {
   const t = useT();
-  const { groups, activeGroup, sessions } = useExm();
+  const { groups } = useExm();
+  const operationTarget = useOperationContext((state) => state.target);
   const requestNav = useExm((st) => st.requestNav);
-  const [jobs, setJobs] = useState<CronJob[]>([]);
-  const [channels, setChannels] = useState<Channel[]>([]);
-  const [loading, setLoading] = useState(false);
   const [modal, setModal] = useState(false);
   const [saving, setSaving] = useState(false);
   const [runsFor, setRunsFor] = useState<CronJob | null>(null);
+  const runsJob = useRef<string | null>(null);
   const [runs, setRuns] = useState<CronRun[]>([]);
+  const [runsHasSnapshot, setRunsHasSnapshot] = useState(false);
+  const [targetDraft, setTargetDraft] = useState<OperationTargetDraft>(() => beginOperationTargetDraft(null));
+  const [formEdited, setFormEdited] = useState(false);
   const [form] = Form.useForm();
+  const [search, setSearch] = useState("");
+  const [runsError, setRunsError] = useState<string | null>(null);
+  const [runsLoading, setRunsLoading] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [runBusyId, setRunBusyId] = useState<string | null>(null);
+  const runPending = useRef<string | null>(null);
+  const [runResult, setRunResult] = useState<{ id: string; status?: string; session?: string; detail: string } | null>(null);
+  const filter = useOperationFilter();
+  const narrow = useIsNarrow();
+  const runsSequence = useRef(0);
+  const submitPending = useRef(false);
+  const resource = useReadResource(`cron:${filter.queryKey}`, () => api.listCron(filter.binding), filter.enabled);
+  // 通知通道是实例目录；筛选执行对象既不重读此目录，也不重置表单所选通道。
+  const channelCatalog = useReadResource("cron:channels", api.listChannels);
+  const jobs = resource.data ?? [];
+  const channels = channelCatalog.data ?? [];
+  const { loading, error, refresh: load } = resource;
+  const draftGroup = targetDraft.target?.kind === "group" ? targetDraft.target.id : "";
+  const sessionCandidates = useReadResource(`cron-draft:${JSON.stringify([targetDraft.target?.kind ?? null, targetDraft.target?.id ?? null])}`,
+    () => api.listAllSessions(draftGroup), modal && Boolean(draftGroup));
+  const sessions = sessionCandidates.data ?? [];
+  useUnsavedChanges(modal && formEdited);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [jobs, chs] = await Promise.all([api.listCron(), api.listChannels()]);
-      setJobs(jobs);
-      setChannels(chs);
-    } finally {
-      setLoading(false);
-    }
+  const currentDefaultTarget = useCallback(() => {
+    const current = operationContext.getState();
+    return current.status === "ready" && current.target?.kind === "group" && current.directory.some((item) => item.kind === "group" && item.id === current.target!.id)
+      ? current.target : null;
   }, []);
 
-  useEffect(() => {
-    void load();
-  }, [load]);
+  const openCreate = () => {
+    form.resetFields();
+    const nextDraft = beginOperationTargetDraft(currentDefaultTarget());
+    setTargetDraft(nextDraft);
+    setFormEdited(false);
+    form.setFieldsValue({ group: nextDraft.target?.kind === "group" ? nextDraft.target.id : undefined });
+    setModal(true);
+  };
+
+  const cancelCreate = () => { if (!saving) confirmDiscard(formEdited, () => {
+    setModal(false);
+    setFormEdited(false);
+    form.resetFields();
+  }); };
+
+  const resetTargetToDefault = () => confirmDiscard(formEdited, () => {
+    const nextDraft = resetOperationTargetDraft(targetDraft, currentDefaultTarget());
+    setTargetDraft(nextDraft);
+    setFormEdited(true);
+    form.setFieldsValue({ group: nextDraft.target?.kind === "group" ? nextDraft.target.id : undefined, targetSession: undefined });
+  });
+
+  useEffect(() => () => { ++runsSequence.current; }, []);
 
   const submit = async () => {
-    const v = await form.validateFields();
+    if (submitPending.current) return;
+    submitPending.current = true;
+    let v;
+    try { v = await form.validateFields(); } catch { submitPending.current = false; return; }
     setSaving(true);
     try {
       const mode = (v.mode ?? "cron") as string;
       const oneOff = mode === "at";
       const queue = mode === "queue";
+      if (!v.group || !groups.some((group) => group.id === v.group)) throw new Error(t("cron.groupOnly"));
+      if (oneOff && v.targetSession) {
+        const fixed = await api.getSession(v.targetSession);
+        if (fixed.groupId !== v.group) throw new Error(t("operation.scopeMismatch"));
+      }
       await api.createCron({
         name: v.name,
         prompt: v.prompt,
@@ -70,58 +124,82 @@ export function AutomationsView(): React.ReactElement {
       });
       message.success(t("cron.created"));
       setModal(false);
+      setFormEdited(false);
       form.resetFields();
       await load();
     } catch (e) {
       message.error(t("cron.createFailed", { err: String(e) }));
     } finally {
+      submitPending.current = false;
       setSaving(false);
     }
   };
 
   const toggle = async (job: CronJob, enabled: boolean) => {
-    await api.updateCron(job.id, { enabled });
-    await load();
+    setBusyId(job.id);
+    try { await api.updateCron(job.id, { enabled }); await load(); }
+    catch (failure) { message.error(String(failure)); }
+    finally { setBusyId(null); }
   };
 
   const runNow = async (job: CronJob) => {
+    if (runPending.current) return;
+    runPending.current = job.id; setRunBusyId(job.id);
     try {
       const run = await api.runCron(job.id);
-      message.success(t("cron.ran", { status: run.status, id: run.sessionId.slice(0, 8) }));
+      setRunResult({ id: job.id, status: run.status, session: run.sessionId, detail: run.summary });
     } catch (e) {
-      message.error(t("cron.runFailed", { err: String(e) }));
-    }
+      setRunResult({ id: job.id, detail: t("cron.runUnconfirmed", { job: job.id, err: String(e) }) });
+    } finally { runPending.current = null; setRunBusyId(null); }
   };
 
   const openRuns = async (job: CronJob) => {
+    const request = ++runsSequence.current;
     setRunsFor(job);
-    setRuns(await api.cronRuns(job.id, 30));
+    if (runsJob.current !== job.id) { setRuns([]); setRunsHasSnapshot(false); }
+    runsJob.current = job.id;
+    setRunsError(null); setRunsLoading(true);
+    try {
+      const next = await api.cronRuns(job.id, 30);
+      if (request === runsSequence.current) { setRuns(next); setRunsHasSnapshot(true); }
+    }
+    catch (failure) { if (request === runsSequence.current) setRunsError(String(failure)); }
+    finally { if (request === runsSequence.current) setRunsLoading(false); }
   };
 
   return (
-    <div className="pane-wrap">
+    <div className="pane-wrap scope-managed-page automations-pane">
       <PageHeader
         en="CRON"
         title={t("nav.cron")}
         desc={t("cron.desc")}
+        scope={<ScopeBadge source={filter.source} value={filter.binding ?? t(filter.enabled ? "scope.all" : "operation.none")} />}
         actions={
           <>
-            <Button type="primary" icon={<PlusOutlined />} onClick={() => setModal(true)}>
+            <Button aria-label={t("cron.new")} type="primary" icon={<PlusOutlined />} onClick={openCreate}>
               {t("cron.new")}
             </Button>
-            <Button icon={<ReloadOutlined />} onClick={() => void load()}>
+            <Button aria-label={t("common.refresh")} icon={<ReloadOutlined />} onClick={() => { void load(); void channelCatalog.refresh(); }}>
               {t("common.refresh")}
             </Button>
           </>
         }
       />
+      <PageToolbar><OperationFilter filter={filter} /><Input allowClear aria-label={t("common.search")} placeholder={t("common.search")} value={search} onChange={(event) => setSearch(event.target.value)} /></PageToolbar>
+      <ReadState loading={loading} hasData={resource.hasData} error={error} onRetry={() => void load()} />
+      {runResult && <Alert className="cron-run-result" showIcon
+        type={runResult.status === "done" ? "success" : runResult.status === "failed" || !runResult.status ? "error" : "info"}
+        title={runResult.status ? t("cron.runResult", { job: runResult.id, status: runResult.status, session: runResult.session ?? "" }) : runResult.detail}
+        description={runResult.status ? <div className="page-full-text">{runResult.detail}</div> : undefined} />}
       <Spin spinning={loading}>
         <Table<CronJob>
           size="small"
           rowKey="id"
-          pagination={false}
-          dataSource={jobs}
-          locale={{ emptyText: <BrandEmpty description={t("cron.empty")} className="pane-empty" /> }}
+          pagination={{ pageSize: 20, hideOnSinglePage: true }}
+          scroll={{ x: 780 }}
+          dataSource={jobs.filter((job) => `${job.name} ${job.id} ${job.group ?? ""}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()))}
+          locale={{ emptyText: !filter.enabled ? filter.error ?? t("operation.loading") : error ? t("read.failed") : loading ? t("read.loading")
+            : <BrandEmpty description={t(search.trim() || filter.selection !== "all" ? "ux.noResults" : "cron.empty")} /> }}
           columns={[
             {
               title: t("cron.colJob"),
@@ -178,7 +256,7 @@ export function AutomationsView(): React.ReactElement {
             },
             {
               title: t("cron.colEnabled"),
-              render: (_, j) => <Switch size="small" checked={j.enabled} onChange={(v) => void toggle(j, v)} />,
+              render: (_, j) => <Switch size="small" aria-label={`${t("cron.colEnabled")} · ${j.name}`} loading={busyId === j.id} checked={j.enabled} onChange={(v) => void toggle(j, v)} />,
             },
             {
               title: t("cron.colLastRun"),
@@ -193,13 +271,13 @@ export function AutomationsView(): React.ReactElement {
               title: t("cron.colOps"),
               render: (_, j) => (
                 <Space>
-                  <Button size="small" icon={<CaretRightOutlined />} onClick={() => void runNow(j)}>
+                  <Button aria-label={t("cron.run")} size="small" icon={<CaretRightOutlined />} loading={runBusyId === j.id} disabled={Boolean(runBusyId && runBusyId !== j.id)} onClick={() => void runNow(j)}>
                     {t("cron.run")}
                   </Button>
                   <Button size="small" onClick={() => void openRuns(j)}>
                     {t("cron.runs")}
                   </Button>
-                  <Popconfirm title={t("cron.deleteConfirm")} onConfirm={() => void api.deleteCron(j.id).then(load)}>
+                  <Popconfirm title={t("cron.deleteConfirm")} description={j.id} onConfirm={() => api.deleteCron(j.id).then(load).catch((failure) => message.error(String(failure)))}>
                     <Button size="small" danger>
                       {t("common.delete")}
                     </Button>
@@ -211,15 +289,17 @@ export function AutomationsView(): React.ReactElement {
         />
       </Spin>
 
-      <Drawer title={t("cron.runsTitle", { name: runsFor?.name ?? "" })} open={runsFor !== null} onClose={() => setRunsFor(null)} size={520}>
-        {runs.length === 0 && <BrandEmpty description={t("cron.noRuns")} />}
+      <Drawer title={t("cron.runsTitle", { name: runsFor?.name ?? "" })} open={runsFor !== null} onClose={() => { ++runsSequence.current; setRunsFor(null); }} size={narrow ? "100%" : 520}>
+        <ScopeBadge source="bound" value={runsFor ? `${runsFor.id} · ${runsFor.group ?? ""}` : null} />
+        <ReadState loading={runsLoading} hasData={runsHasSnapshot} error={runsError} onRetry={runsFor ? () => void openRuns(runsFor) : undefined} />
+        {runsHasSnapshot && !runsLoading && !runsError && runs.length === 0 && <BrandEmpty description={t("cron.noRuns")} />}
         {runs.map((r) => (
           <div key={r.id} className="run-row">
             <div>
               <Tag color={r.status === "done" ? "success" : "error"}>{r.status}</Tag>
               <span className="mono dim">{r.startedAt}</span>
             </div>
-            <div className="dim">
+            <div className="dim page-full-text">
               {t("cron.sessionLabel")}{" "}
               <button
                 className="link-btn mono dim"
@@ -237,13 +317,20 @@ export function AutomationsView(): React.ReactElement {
       <Modal
         open={modal}
         title={t("cron.modalNew")}
-        onCancel={() => setModal(false)}
+        onCancel={cancelCreate}
         onOk={() => void submit()}
         confirmLoading={saving}
         okText={t("cron.create")}
         destroyOnHidden
       >
-        <Form form={form} layout="vertical" onFinish={() => void submit()} initialValues={{ mode: "cron" }}>
+        <Form form={form} layout="vertical" disabled={saving} onFinish={() => void submit()} initialValues={{ mode: "cron" }} onValuesChange={(changed) => {
+          if (Object.prototype.hasOwnProperty.call(changed, "group")) {
+            const group = groups.find((item) => item.id === changed.group);
+            setTargetDraft((draft) => overrideOperationTargetDraft(draft, group ? { kind: "group", id: group.id, name: group.name } : null));
+            form.setFieldsValue({ targetSession: undefined });
+          }
+          setFormEdited(true);
+        }}>
           <Form.Item name="name" label={t("cron.f.name")} rules={[{ required: true }]}>
             <Input placeholder={t("cron.f.namePh")} />
           </Form.Item>
@@ -264,12 +351,14 @@ export function AutomationsView(): React.ReactElement {
               getFieldValue("mode") === "at" ? (
                 <>
                   <Form.Item name="at" label={t("cron.f.at")} rules={[{ required: true }]}>
-                    <Input placeholder="2026-09-13T09:00:00Z" />
+                    <Input placeholder="2030-01-01T09:00:00Z" />
                   </Form.Item>
                   <Form.Item name="targetSession" label={t("cron.f.targetSession")} extra={t("cron.f.targetSessionExtra")}>
                     <Select
                       allowClear
                       showSearch
+                      optionFilterProp="label"
+                      loading={sessionCandidates.loading}
                       placeholder={t("cron.f.targetSessionPh")}
                       options={sessions.map((s) => ({ value: s.id, label: `${s.title}（${s.id.slice(0, 8)}…）` }))}
                     />
@@ -305,7 +394,7 @@ export function AutomationsView(): React.ReactElement {
                         <Button
                           key={tpl.expr}
                           size="small"
-                          onClick={() => form.setFieldsValue({ cron: tpl.expr })}
+                           onClick={() => { form.setFieldsValue({ cron: tpl.expr }); setFormEdited(true); }}
                           title={tpl.expr}
                         >
                           {t(tpl.labelKey)}
@@ -324,13 +413,23 @@ export function AutomationsView(): React.ReactElement {
               )
             }
           </Form.Item>
-          <Form.Item name="group" label={t("cron.f.group")} initialValue={activeGroup}>
+          <Form.Item name="group" label={t("cron.f.group")} rules={[{ required: true, message: t("cron.groupOnly") }]}>
             <Select
               allowClear
               placeholder={t("cron.f.groupPh")}
               options={groups.map((g) => ({ value: g.id, label: `${g.name}（${g.id}）` }))}
             />
           </Form.Item>
+          {operationTarget?.kind === "single" && !draftGroup && <Alert type="warning" showIcon title={t("cron.groupOnly")} />}
+          <ReadState loading={sessionCandidates.loading} hasData={sessionCandidates.hasData} error={sessionCandidates.error} onRetry={() => void sessionCandidates.refresh()} />
+          <div className="settings-context-note" role="status" aria-live="polite">
+            <span>
+              {targetDraft.source === "default" ? "默认对象快照" : "手动覆盖"}
+              {targetDraft.target ? ` · ${targetDraft.target.kind === "group" ? t("operation.group") : t("operation.single")} ${targetDraft.target.name}（${targetDraft.target.id}）` : " · 未选择执行组"}
+              {operationTarget && targetDraft.source === "default" && (operationTarget.kind !== targetDraft.target?.kind || operationTarget.id !== targetDraft.target?.id) ? " · 侧栏默认已变化；此草稿保持原目标" : ""}
+            </span>
+            <Button size="small" type="link" onClick={resetTargetToDefault}>重置为当前默认</Button>
+          </div>
 
           <Collapse
             ghost
@@ -356,6 +455,7 @@ export function AutomationsView(): React.ReactElement {
                       <Select
                         mode="multiple"
                         allowClear
+                        loading={channelCatalog.loading}
                         placeholder={t("cron.f.notifyChannelsPh")}
                         options={channels.map((c) => ({
                           value: c.id,
@@ -363,6 +463,7 @@ export function AutomationsView(): React.ReactElement {
                         }))}
                       />
                     </Form.Item>
+                    <ReadState loading={channelCatalog.loading} hasData={channelCatalog.hasData} error={channelCatalog.error} onRetry={() => void channelCatalog.refresh()} />
                   </>
                 ),
               },

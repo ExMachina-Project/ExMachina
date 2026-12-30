@@ -4,16 +4,15 @@
 //! 模型工具面只有通用 read/terminal，够不到 QQ 群文件（需 NapCat 扩展 API）；
 //! 也没有「发文件」入口。本工具组补齐三段：
 //! ① napcat__group_files：列群文件（根目录 / 指定文件夹）
-//! ② napcat__group_file：经 get_group_file_url 取直链下载到工作区 downloads/
+//! ② napcat__group_file：经 get_group_file_url 取直链，有界保存到原会话冻结项目的 inbox
 //!   （read/terminal 可后续加工：解压、转格式、抽取内容……）
 //! ③ napcat__send_file：把工作区文件登记进会话发件箱（outbox），
-//!   轮次收束时 spawn_reply → upload_group/private_file 真发（napcat 发文件
-//!   走 base64:// 段，跨容器无需共享文件系统）
+//!   仅登记待核对产物，不从 run.finished 事件自动读取或上传；真实交付须独立owner。
 //!
 //! 注入口径：napcat 通道会话经 inject_session_tools 绑定（会话级来源收窄），
 //! 与 video__* 观看工具组同一机制；API 回包经 napcat::api_call（echo 等待表）。
 
-use crate::napcat::api_call;
+use crate::napcat::api_call_checked;
 use crate::platform::Channel;
 use exm_core::config::CustomTool;
 use exm_core::tools::{dynamic_exec, DynamicToolExec};
@@ -36,7 +35,7 @@ pub(crate) fn tool_specs() -> Vec<CustomTool> {
         },
         CustomTool {
             name: "napcat__group_file".into(),
-            description: "下载 QQ 群文件到工作区 downloads/ 目录，返回保存路径（可用 read/terminal 加工：解压、转格式、读取内容）。先用 napcat__group_files 拿 fileId。".into(),
+            description: "有界下载 QQ 群文件到原会话冻结项目的 inbox，返回项目内相对路径（可用获准的 read/terminal 加工）。先用 napcat__group_files 拿 fileId；原流换绑或缺少冻结项目时拒绝，不使用全局工作区。".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -50,7 +49,7 @@ pub(crate) fn tool_specs() -> Vec<CustomTool> {
         },
         CustomTool {
             name: "napcat__send_file".into(),
-            description: "把工作区文件发送给用户（群内直发；私聊场景发给对话者）。文件须已在工作区（如 downloads/ 下的加工产物）。返回即已投递，无需在回复里复述文件内容。".into(),
+            description: "把原会话冻结项目内的文件登记为待确认产物；返回不代表已发送。请在原会话媒体面板核对真实字节、目标及本任务确认；缺少独立外发owner时保持阻塞，不自动上传。".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -103,8 +102,8 @@ async fn dispatch(
     args: serde_json::Value,
 ) -> anyhow::Result<String> {
     match name {
-        "napcat__group_files" => group_files(ch, group_id, args).await,
-        "napcat__group_file" => group_file(core, ch, group_id, args).await,
+        "napcat__group_files" => group_files(core, ch, session, group_id, args).await,
+        "napcat__group_file" => group_file(core, ch, session, group_id, args).await,
         "napcat__send_file" => send_file(core, session, args),
         _ => anyhow::bail!("未知 napcat 工具: {name}"),
     }
@@ -113,13 +112,21 @@ async fn dispatch(
 /// 列群文件：根目录 get_group_root_files / 文件夹 get_group_files_by_folder。
 /// 输出精简清单（文件名 + 可读大小 + file_id），模型可直接引用。
 async fn group_files(
+    core: &Core,
     ch: &Channel,
+    session: &str,
     group_id: Option<i64>,
     args: serde_json::Value,
 ) -> anyhow::Result<String> {
     let Some(gid) = group_id else {
         anyhow::bail!("私聊会话无群文件；请在群聊中使用该工具");
     };
+    let destination =
+        crate::platform::freeze_session_inbound_media(core, ch, &gid.to_string(), session)
+            .ok_or_else(|| anyhow::anyhow!("原群聊绑定已失效；未读取群文件列表"))?;
+    let guard = destination
+        .control_reply_send_guard(core, "", "")
+        .ok_or_else(|| anyhow::anyhow!("原群聊读取作用域不可核验"))?;
     let folder = args
         .get("folderId")
         .and_then(|v| v.as_str())
@@ -130,9 +137,12 @@ async fn group_files(
             "get_group_files_by_folder",
             serde_json::json!({ "group_id": gid, "folder_id": fid }),
         ),
-        None => ("get_group_root_files", serde_json::json!({ "group_id": gid })),
+        None => (
+            "get_group_root_files",
+            serde_json::json!({ "group_id": gid }),
+        ),
     };
-    let resp = api_call(&ch.id, action, params)
+    let resp = api_call_checked(&ch.id, action, params, guard)
         .await
         .ok_or_else(|| anyhow::anyhow!("群文件列表失败：NapCat 无响应或不支持该 API"))?;
     let data = resp.get("data").cloned().unwrap_or(serde_json::Value::Null);
@@ -175,24 +185,26 @@ async fn group_files(
     if lines.is_empty() {
         return Ok("群文件为空（或该目录无文件）。".into());
     }
-    Ok(format!(
-        "群文件 {} 条：\n{}",
-        lines.len(),
-        lines.join("\n")
-    ))
+    Ok(format!("群文件 {} 条：\n{}", lines.len(), lines.join("\n")))
 }
 
-/// 下载群文件：get_group_file_url 取直链 → reqwest 下载 → 工作区 downloads/ 落盘。
+/// 下载群文件：原流/会话冻结 → get_group_file_url → 有界下载/会话inbox保存。
 /// 返回相对路径（模型用相对路径接 read/terminal）。
 async fn group_file(
     core: &Core,
     ch: &Channel,
+    session: &str,
     group_id: Option<i64>,
     args: serde_json::Value,
 ) -> anyhow::Result<String> {
     let Some(gid) = group_id else {
         anyhow::bail!("私聊会话无群文件；请在群聊中使用该工具");
     };
+    let destination =
+        crate::platform::freeze_session_inbound_media(core, ch, &gid.to_string(), session)
+            .ok_or_else(|| {
+                anyhow::anyhow!("原群聊流已换绑、会话不可用或没有冻结项目；未请求直链或下载文件")
+            })?;
     let fid = args
         .get("fileId")
         .and_then(|v| v.as_str())
@@ -200,10 +212,14 @@ async fn group_file(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("缺少 fileId（先用 napcat__group_files 查询）"))?;
     let busid = args.get("busid").and_then(|x| x.as_i64()).unwrap_or(102);
-    let resp = api_call(
+    let guard = destination
+        .control_reply_send_guard(core, "", "")
+        .ok_or_else(|| anyhow::anyhow!("原群聊读取作用域不可核验"))?;
+    let resp = api_call_checked(
         &ch.id,
         "get_group_file_url",
         serde_json::json!({ "group_id": gid, "file_id": fid, "busid": busid }),
+        guard,
     )
     .await
     .ok_or_else(|| anyhow::anyhow!("获取下载直链失败：NapCat 无响应"))?;
@@ -211,9 +227,9 @@ async fn group_file(
         .pointer("/data/url")
         .and_then(|x| x.as_str())
         .ok_or_else(|| anyhow::anyhow!("直链为空（文件可能过期或已删除）"))?;
-    let bytes = crate::platform::download_bytes(url)
+    let bytes = crate::platform::download_bound_inbound(core, Some(&destination), url, None)
         .await
-        .ok_or_else(|| anyhow::anyhow!("下载失败（直链可能已过期，请重试）"))?;
+        .ok_or_else(|| anyhow::anyhow!("原会话有界下载未确认；不改绑、自动重试或回退全局目录"))?;
     if bytes.is_empty() {
         anyhow::bail!("下载内容为空");
     }
@@ -226,23 +242,36 @@ async fn group_file(
         .map(str::to_string)
         .unwrap_or_else(|| format!("qqfile-{}.bin", exm_core::types::now_ms()));
     let safe: String = sanitize_name(&name);
-    let dir = core.config().workspace_root.join("downloads");
-    tokio::fs::create_dir_all(&dir)
+    let size = bytes.len();
+    let path = crate::platform::save_inbound_media(core, Some(&destination), &safe, bytes)
         .await
-        .map_err(|e| anyhow::anyhow!("创建 downloads/ 失败：{e}"))?;
-    let path = dir.join(&safe);
-    tokio::fs::write(&path, &bytes)
-        .await
-        .map_err(|e| anyhow::anyhow!("写入失败：{e}"))?;
-    let rel = format!("downloads/{safe}");
+        .ok_or_else(|| anyhow::anyhow!("原会话保存未确认；未向新会话交付路径，不自动重试"))?;
+    let original = core
+        .store
+        .get_session(session)?
+        .ok_or_else(|| anyhow::anyhow!("原会话已删除，未交付文件引用"))?;
+    core.check_channel_session(&original)?;
+    anyhow::ensure!(
+        core.flow_active_session(&ch.id, &gid.to_string())
+            .as_deref()
+            == Some(session),
+        "原群聊流已换绑；不交付旧下载引用"
+    );
+    let root = original
+        .workspace
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("原会话冻结项目已丢失"))?;
+    let rel = std::path::Path::new(&path)
+        .strip_prefix(root)?
+        .to_string_lossy()
+        .to_string();
     Ok(format!(
-        "已下载 {} → {rel}（工作区相对路径，可用 read/terminal 加工；发回给用户用 napcat__send_file）",
-        human_size(bytes.len() as i64)
+        "已下载 {} → {rel}（原会话项目内相对路径；仅供获准的 read/terminal 加工，未上传、外发或确认验收）",
+        human_size(size as i64)
     ))
 }
 
-/// 发送工作区文件：登记会话发件箱（kind=file），spawn_reply 在收束时投递。
-/// 同步返回——outbox 是落库即生效，真正投递随本轮 run.finished artifacts。
+/// 登记原会话待核对产物；outbox与事件都不是读取、外发或完成授权。
 fn send_file(core: &Core, session: &str, args: serde_json::Value) -> anyhow::Result<String> {
     let rel = args
         .get("path")
@@ -261,7 +290,15 @@ fn send_file(core: &Core, session: &str, args: serde_json::Value) -> anyhow::Res
         );
     }
     let norm = norm_path.to_string_lossy().replace('\\', "/");
-    let abs = core.config().workspace_root.join(&norm);
+    let original = core
+        .store
+        .get_session(session)?
+        .ok_or_else(|| anyhow::anyhow!("原会话不存在"))?;
+    let root = original
+        .workspace
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("原会话没有冻结项目；不使用全局工作区补归属"))?;
+    let abs = std::path::Path::new(root).join(&norm);
     let meta = std::fs::metadata(&abs).map_err(|_| anyhow::anyhow!("文件不存在：{norm}"))?;
     if meta.is_dir() {
         anyhow::bail!("{norm} 是目录，只支持发送文件");
@@ -275,7 +312,7 @@ fn send_file(core: &Core, session: &str, args: serde_json::Value) -> anyhow::Res
         .outbox_push(session, "file", &norm, &caption)
         .map_err(|e| anyhow::anyhow!("发件箱登记失败：{e}"))?;
     Ok(format!(
-        "已投递 {norm}（{}）——文件将随本轮结束自动发送。",
+        "已登记原会话产物 {norm}（{}）；未上传或发送。请在原会话核对真实字节、目标及本任务确认；缺少独立外发owner时保持阻塞。",
         human_size(meta.len() as i64)
     ))
 }
@@ -336,12 +373,21 @@ mod tests {
     fn 文件名清洗_路径符替换() {
         assert_eq!(sanitize_name("a/b.txt"), "a_b.txt");
         assert_eq!(sanitize_name("../../etc/passwd"), ".._.._etc_passwd");
-        assert!(!sanitize_name("小爱人格提示词.docx").is_empty(), "中文名保留");
-        assert_eq!(
-            sanitize_name(".."),
-            format!("qqfile-{}.bin", exm_core::types::now_ms()),
-            "裸点号换兜底名"
+        assert!(
+            !sanitize_name("小爱人格提示词.docx").is_empty(),
+            "中文名保留"
         );
+        for unsafe_name in ["", " ", ".", ".."] {
+            let before = exm_core::types::now_ms();
+            let name = sanitize_name(unsafe_name);
+            let after = exm_core::types::now_ms();
+            let timestamp = name
+                .strip_prefix("qqfile-")
+                .and_then(|name| name.strip_suffix(".bin"))
+                .and_then(|timestamp| timestamp.parse::<u64>().ok())
+                .expect("空名或裸点号必须换为带时间戳的安全兜底名");
+            assert!((before..=after).contains(&timestamp));
+        }
     }
 
     #[test]

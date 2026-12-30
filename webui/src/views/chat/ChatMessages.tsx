@@ -1,6 +1,6 @@
-//! views/chat/ChatMessages.tsx —— 消息流渲染（codebase-refactor 7.2 拆分）：
+//! Chat message stream rendering:
 //! 空态目标捕获盘、消息气泡、流式卡（指挥体/子个体/加载兜底）、轮次轨迹卡、
-//! 内联审批卡、回底按钮。纯搬移：渲染结构与状态流转零改动。
+//! inline approval cards, and scroll-to-bottom control.
 
 import { Button, Card, Space, Spin, Tag } from "antd";
 import { CheckOutlined, RobotOutlined } from "@ant-design/icons";
@@ -12,8 +12,10 @@ import { UsageBar } from "../../components/UsageBar";
 import { OrbitRings } from "../../components/OrbitRings";
 import { Emblem } from "../../components/Emblem";
 import { ProcessSteps } from "../../components/ProcessSteps";
-import type { ChatMessage, ToolCallItem } from "../../types";
+import { RunActivityPanel } from "../../components/RunActivityPanel";
+import type { ChatMessage, RunProgress, TerminalJobSnapshot, ToolCallItem } from "../../types";
 import type { TimelineItem } from "../../store";
+import type { SpawnBgItem } from "../../api";
 
 import { MessageBubble } from "../ChatView";
 
@@ -31,6 +33,10 @@ export interface ChatMessagesProps {
   timeline: TimelineItem[];
   timelineSession: string | null;
   runToolCalls: ToolCallItem[];
+  runProgress: RunProgress | null;
+  terminalJobs: TerminalJobSnapshot[];
+  spawns: SpawnBgItem[];
+  onClearSpawns: () => void;
   approvals: {
     approvalId: string;
     agentId: string;
@@ -54,14 +60,15 @@ export interface ChatMessagesProps {
 export function ChatMessages(p: ChatMessagesProps): React.ReactElement {
   const {
     renderMessages, running, target, orchLabel, activeMeta, activeGroup, wsConnected,
-    liveOrch, liveThinking, liveUnitEntries, timeline, timelineSession, runToolCalls,
+    liveOrch, liveThinking, liveUnitEntries, timeline, timelineSession, runToolCalls, runProgress, terminalJobs, spawns, onClearSpawns,
     approvals, sessionId, showBottomBtn, bottomRef, onScrollBottom,
     onOpenEdit, onUndo, onFork, onDecideApproval, onOpenSubSession, t, TurnOps, TimelineRows,
   } = p;
+  const sessionApprovals = approvals.filter((item) => sessionId && item.sessionId === sessionId);
   return (
     <div className="chat-scroll">
-      {/* 空态：当前会话尚无消息且未在运行 —— 目标捕获盘（与桌面端空态同源母题） */}
-      {renderMessages.length === 0 && !running && (
+      {/* 空态：目标捕获盘、指令提示与控制台读数 */}
+      {renderMessages.length === 0 && !running && sessionApprovals.length === 0 && (
         <div className="chat-acquire">
           <span className="capture-frame chat-acquire-figure">
             <OrbitRings />
@@ -176,19 +183,16 @@ export function ChatMessages(p: ChatMessagesProps): React.ReactElement {
           <pre className="live-pre">{liveOrch}</pre>
         </Card>
       )}
+      <RunActivityPanel running={running} progress={runProgress} terminalJobs={terminalJobs} spawns={spawns} onClearSpawns={onClearSpawns} />
       {/* 内联审批：渲染在消息流内（live 区之后、贴底锚之前）——
           审批到达时随消息流滚动进视线；原先渲染在 chat-scroll 外的静态区，
           流式输出期间用户盯着底部，上方的卡根本看不到（审批交互不可见 bug）。
-          只渲染本会话单（approval-session-scope）：跨会话单不再在别的会话里
-          弹卡（曾导致任何会话都挂着子会话的审批卡、批准入口错位）——
-          跨会话单走侧栏审批页（带「跳转子会话」导航）。 */}
-      {approvals
-        .filter((a) => !a.sessionId || a.sessionId === sessionId)
-        .map((a) => (
-        <Card key={a.approvalId} size="small" className="approval-card">
+          仅在审批所属会话呈现；批量处理也在当前会话右上角，不混入其他会话或无归属的单。 */}
+      {sessionApprovals.map((a) => (
+        <Card key={a.approvalId} size="small" className="approval-card" data-inline-approval={a.approvalId}>
           <div className="approval-head">
             <span className="approval-title">⏸ {t("chat.approvalTitle")}</span>
-            <span className="approval-agent mono">{a.agentId}</span>
+            <span className="approval-agent mono">{a.agentId} · {a.approvalId}</span>
           </div>
           {a.command.startsWith("[root] ") && (
             <div className="approval-root-flag" role="alert">
@@ -201,6 +205,7 @@ export function ChatMessages(p: ChatMessagesProps): React.ReactElement {
               type="primary"
               size="small"
               icon={<CheckOutlined />}
+              aria-label={t("chat.approvalApprove")}
               onClick={() => onDecideApproval(a.approvalId, true)}
             >
               {t("chat.approvalApprove")}
@@ -223,7 +228,7 @@ export function ChatMessages(p: ChatMessagesProps): React.ReactElement {
                 </Button>
               </>
             )}
-            <Button size="small" danger onClick={() => onDecideApproval(a.approvalId, false)}>
+            <Button size="small" danger aria-label={t("chat.approvalDeny")} onClick={() => onDecideApproval(a.approvalId, false)}>
               {t("chat.approvalDeny")}
             </Button>
             {a.sessionId && a.sessionId !== sessionId && (

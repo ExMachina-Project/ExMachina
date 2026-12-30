@@ -7,10 +7,11 @@
 
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/logo-animated-dark.svg">
-  <img src="./docs/logo-animated.svg" alt="EXMACHINA" width="660">
-</picture>
+![EXMACHINA](assets/branding/logo-animated.svg)
+
+</div>
+
+<div align="center">
 
 ![Stage](https://img.shields.io/badge/stage-pre--alpha-orange)
 ![Rust](https://img.shields.io/badge/Rust-stable-dea584?logo=rust&logoColor=white)
@@ -52,10 +53,21 @@ Opens http://127.0.0.1:4173 — configure your API key on the Providers page.
 ```bash
 git clone https://github.com/ExMachina-Project/ExMachina.git && cd ExMachina
 npm install && npm run build:webui
-cargo run -p exm-gateway --release        # http://127.0.0.1:4173
+cargo run --locked -p exm-gateway --release  # http://127.0.0.1:4173
 ```
 
+The model protocol and execution engine ship in this workspace. The first build downloads ordinary registry dependencies.
+No additional repository or Git credentials are required. See the [development guide](docs/开发规范.md#共享-rust-依赖).
+
 **Terminal workbench** (`exm` with no subcommand): a fullscreen ratatui TUI (message stream / input / status bar) with Chat, Approvals and plan pages — native coding on the terminal. `exm chat` keeps the classic readline panel.
+
+**In development:** [Peer groups](docs/平级组.md) have no fixed primary; members collaborate with a task-scoped reporter. They do not convert existing hierarchical groups or change explicit collaboration recipients. [Instruction memory](docs/会话临时指令.md) and [context pruning](docs/上下文片段投影.md) default to off. New code and regressions have not yet undergone unified compilation or execution; external tasks, media dispatch, automatic graph extraction and isolated backends remain unavailable without their independent authorization owners. Documentation is not acceptance evidence.
+
+**Unified connections:** Nexus → Connection directory shows instance snapshots and display relationships. New operations default to off. The directory grants no execution permission. See the [connector support matrix](docs/连接器参考协议.md#连接器支持矩阵-v1) and [loopback examples](docs/连接器参考协议.md#安全接入示例) for document reads and writes, signed events and scripted AI tasks. Real products and hardware are unverified. Generic GUI automation, new vendors and additional device protocols are future work.
+
+**Experimental physical devices:** Off by default; the API is unstable. In WebUI → Nexus, discovery is on demand. Confirm pairing and grant access to a specific agent and session. Bluetooth / system audio plays only registered session audio. Wi-Fi cameras use one approved HTTP/JPEG or ONVIF snapshot URL, with separate confirmation for each frame. No background capture.
+
+Support depends on the **gateway host**. Controlled media I/O requires POSIX; Windows gateways do not yet offer playback or capture. A missing audio backend reports `unsupported`. A cancellation request or disconnect does not confirm a stop. Do not repeat an action with an unknown outcome. See the [hardware-free examples](docs/设备连接.md#无硬件示例). Real hardware is unverified.
 
 ## Persona Freedom: Rational or Emotional, It's All Just a SOUL
 
@@ -69,7 +81,7 @@ EXMACHINA gives you two interaction targets, chosen by task weight — both shar
 
 **A single agent** — direct conversation, direct work. No orchestration overhead: system prompt + history + tool loop, and the answer. The full tool surface (terminal / files / patch / browser / computer use / MCP), layered memory, multi-provider models, persona and experience optimization — one agent is enough for daily tasks.
 
-**An agent group** — for tasks too heavy for one. A single assistant's ceiling is clear: **one context, one chain of thought, one answer** — the larger the task, the more constraints and evidence get lost mid-chain, and you can't trace how a conclusion was reached or intervene when it goes off track. Group mode turns "accomplish something complex" into an **auditable organizational behavior**:
+**A default hierarchical group** — for tasks too heavy for one. A single assistant's ceiling is clear: **one context, one chain of thought, one answer** — the larger the task, the more constraints and evidence get lost mid-chain, and you can't trace how a conclusion was reached or intervene when it goes off track. Hierarchical mode turns "accomplish something complex" into an **auditable organizational behavior**:
 
 - **Division of labor** — The orchestrator does one thing: lock boundaries, decompose tasks, dispatch, arbitrate, converge. 39 sub-agents each hold a domain (research, architecture, implementation, verification, decision-making, operations, security, documentation…), producing in parallel.
 - **Contract-driven** — Every sub-agent's output must pass SyncReport structural + business validation. Failures auto-rewrite (max 2 attempts), then escalate to the orchestrator.
@@ -137,17 +149,20 @@ EXMACHINA gives you two interaction targets, chosen by task weight — both shar
 
 ## WebUI Console
 
-14 panels, 2 theme presets × 5 accents: Chat (target switching, streaming, images, TTS), Agents (roster, persona, adaptation), Groups (roster + default model), Nexus (experimental links), Task Graph (session-labeled DAG), Three Ledgers, Models (providers, key pools, capability models), Memory (deep db or memory.md file mode), Skills, Automations (cron / one-off / queue), Approvals, Channels, Events (timeline + tool audit), Settings (backend-schema driven).
+14 panels, 3 theme presets × 5 accents: Chat (target switching, streaming, images, TTS), Agents (roster, persona, adaptation), Groups (roster + default model), Nexus (experimental links), Task Graph (session-labeled DAG), Three Ledgers, Models (providers, key pools, capability models), Memory (deep db or memory.md file mode), Skills, Automations (cron / one-off / queue), Approvals, Channels, Events (timeline + tool audit), Settings (backend-schema driven).
 
 ## Documentation
 
 | Doc | Content |
 |-----|---------|
-| [docs/Installation](./docs/安装指南.md) | Setup, provider config, Docker |
-| [docs/Usage](./docs/使用指南.md) | Full CLI + WebUI handbook |
+| [Documentation index](./docs/README.md) | Maintained development and design documentation |
+| [docs/Development setup](./docs/安装指南.md) | Source builds, isolated Docker stack, configuration |
 | [docs/Architecture](./docs/架构与设计.md) | Design principles, core mechanisms |
 | [docs/Protocol](./docs/协议与契约.md) | Entity schemas, REST/WS API, extension points |
-| [PROGRESS](./PROGRESS.md) | Development log |
+| [docs/Security model](./docs/安全模型.md) | Execution identity, approvals, and defense layers |
+| [docs/Plugin guide](./docs/插件开发指南.md) | Plugin protocol and extension points |
+| [docs/Agent model routing](./docs/智能体模型分配.md) | Model routing configuration and API |
+| [docs/Device connectivity](./docs/设备连接.md) | Experimental physical-device permissions and privacy boundaries |
 
 ## Contributing
 

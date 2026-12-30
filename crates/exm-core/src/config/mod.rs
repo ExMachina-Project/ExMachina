@@ -10,11 +10,14 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// 配置结构版本（新增字段时 +1，并在 `migrate_file` 中补默认值）
-pub const CONFIG_VERSION: u32 = 2;
+pub const CONFIG_VERSION: u32 = 4;
 
 // ---------------------------------------------------------------- 域分文件
 
 mod automation;
+mod client_identity;
+mod compaction_trigger;
+mod connection_fabric;
 mod exec_identity;
 mod llm;
 mod misc;
@@ -22,6 +25,9 @@ mod plugins;
 mod security;
 
 pub use automation::*;
+pub use client_identity::*;
+pub use compaction_trigger::*;
+pub use connection_fabric::*;
 pub use exec_identity::*;
 pub use llm::*;
 pub use misc::*;
@@ -31,6 +37,10 @@ pub use security::*;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod context_policy_tests;
+#[cfg(test)]
+mod profile_revision_tests;
 
 fn default_true() -> bool {
     true
@@ -192,7 +202,10 @@ struct ConfigFile {
     computer: Option<ComputerUseConfig>,
     #[serde(default)]
     automation: Option<AutomationFile>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "compaction_trigger::deserialize_stored_profiles"
+    )]
     llm_profiles: Option<Vec<LlmProfileFile>>,
     #[serde(default)]
     active_profile: Option<String>,
@@ -224,7 +237,7 @@ struct ConfigFile {
     notify: Option<NotifyConfig>,
     #[serde(default)]
     nexus: Option<NexusConfig>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "misc::deserialize_stored_experiments")]
     experiments: Option<ExperimentsConfig>,
     compaction: Option<CompactionConfig>,
     #[serde(default)]
@@ -263,6 +276,8 @@ struct LlmProfileFile {
     api_keys: Vec<String>,
     #[serde(default)]
     api_format: String,
+    #[serde(default, skip_serializing_if = "ClientIdentity::is_default")]
+    client_identity: ClientIdentity,
     /// 现役：该提供商的默认模型名
     #[serde(default)]
     model: String,
@@ -275,7 +290,10 @@ struct LlmProfileFile {
     #[serde(default)]
     fallback: Option<String>,
     /// 模型清单（模型名 + 视觉/语音能力开关）
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "compaction_trigger::deserialize_stored_models"
+    )]
     models: Option<Vec<ModelEntry>>,
     /// 历史遗留：档案级嵌入模型（现由「记忆」页的语义检索设置管理）
     #[serde(default)]
@@ -306,17 +324,19 @@ impl LlmProfileFile {
         };
         LlmProfile {
             id: self.id,
+            revision: String::new(),
             name: self.name,
             base_url: self.base_url,
             api_key: self.api_key,
             api_keys: self.api_keys,
             api_format: self.api_format,
+            client_identity: self.client_identity,
             model,
             models: self
                 .models
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|m| !m.model.trim().is_empty())
+                .filter(|m| !m.model.trim().is_empty() || m.compaction_trigger.is_some())
                 .collect(),
             fallback: self.fallback,
         }
@@ -365,6 +385,7 @@ impl LlmConfigFile {
             api_key: self.api_key,
             api_keys: Vec::new(),
             api_format: String::new(),
+            client_identity: ClientIdentity::default(),
             model,
         }
     }
@@ -430,6 +451,14 @@ struct AutomationFile {
     memory_digest_min_turns: Option<usize>,
     #[serde(default)]
     timezone: Option<String>,
+    #[serde(default)]
+    goal_continue_interval_minutes: Option<u32>,
+    #[serde(default)]
+    goal_continue_max_steps: Option<usize>,
+    #[serde(default)]
+    goal_continue_max_rounds: Option<usize>,
+    #[serde(default)]
+    goal_continue_round_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -516,13 +545,27 @@ impl ExmConfig {
     }
 
     pub fn load(workspace_root: impl AsRef<Path>) -> Self {
+        Self::load_internal(workspace_root, true)
+    }
+
+    /// Read configuration without creating `.exmachina`, migrating the file, or
+    /// writing any default. Diagnostics (`doctor`/`selfcheck`) must use this
+    /// path so an inspection cannot mutate a new or partially mounted project.
+    pub fn load_readonly(workspace_root: impl AsRef<Path>) -> Self {
+        Self::load_internal(workspace_root, false)
+    }
+
+    fn load_internal(workspace_root: impl AsRef<Path>, migrate: bool) -> Self {
         let root = workspace_root.as_ref().to_path_buf();
         let dir = Self::state_dir(&root);
-        let _ = std::fs::create_dir_all(&dir);
         let config_path = dir.join("config.json");
 
         let file = read_config_file(&config_path);
-        let file = migrate_file(file, &config_path);
+        let file = if migrate {
+            migrate_file(file, &config_path)
+        } else {
+            file
+        };
 
         let file_llm = file.llm.clone().unwrap_or_default().into_config();
         let file_mem = file.memory.clone().unwrap_or_default();
@@ -608,6 +651,18 @@ impl ExmConfig {
                 .timezone
                 .clone()
                 .unwrap_or_else(|| AutomationConfig::default().timezone),
+            goal_continue_interval_minutes: file_auto
+                .goal_continue_interval_minutes
+                .unwrap_or_else(|| AutomationConfig::default().goal_continue_interval_minutes),
+            goal_continue_max_steps: file_auto
+                .goal_continue_max_steps
+                .unwrap_or_else(|| AutomationConfig::default().goal_continue_max_steps),
+            goal_continue_max_rounds: file_auto
+                .goal_continue_max_rounds
+                .unwrap_or_else(|| AutomationConfig::default().goal_continue_max_rounds),
+            goal_continue_round_timeout_secs: file_auto
+                .goal_continue_round_timeout_secs
+                .unwrap_or_else(|| AutomationConfig::default().goal_continue_round_timeout_secs),
         };
 
         let mut llm = LlmConfig {
@@ -619,6 +674,7 @@ impl ExmConfig {
             api_key: env_or("EXM_LLM_API_KEY", &file_llm.api_key, ""),
             api_keys: Vec::new(),
             api_format: String::new(),
+            client_identity: ClientIdentity::default(),
             model: env_or("EXM_LLM_MODEL", &file_llm.model, ""),
         };
 
@@ -637,11 +693,13 @@ impl ExmConfig {
         if llm_profiles.is_empty() {
             llm_profiles.push(LlmProfile {
                 id: "default".into(),
+                revision: String::new(),
                 name: "默认".into(),
                 base_url: llm.base_url.clone(),
                 api_key: llm.api_key.clone(),
                 api_keys: Vec::new(),
                 api_format: String::new(),
+                client_identity: llm.client_identity.clone(),
                 model: llm.model.clone(),
                 models: Vec::new(),
                 fallback: None,
@@ -658,6 +716,7 @@ impl ExmConfig {
                     api_key: env_or("EXM_LLM_API_KEY", &first.api_key, ""),
                     api_keys: Vec::new(),
                     api_format: String::new(),
+                    client_identity: first.client_identity.clone(),
                     model: env_or("EXM_LLM_MODEL", &first.model, ""),
                 };
             }
@@ -676,6 +735,7 @@ impl ExmConfig {
                 api_key: env_or("EXM_LLM_API_KEY", &p.api_key, ""),
                 api_keys: keys,
                 api_format: p.api_format.clone(),
+                client_identity: p.client_identity.clone(),
                 model: env_or("EXM_LLM_MODEL", &p.model, ""),
             };
         }
@@ -714,7 +774,9 @@ impl ExmConfig {
             memory_semantic_model: file_mem.semantic_model.clone().unwrap_or_default(),
             knowledge_inject_top_k: file_knowledge.inject_top_k.unwrap_or(0),
             knowledge_inject_max_chars: file_knowledge.inject_max_chars.unwrap_or(500),
-            chart_endpoint: file_chart.endpoint.unwrap_or_else(|| "https://kroki.io".into()),
+            chart_endpoint: file_chart
+                .endpoint
+                .unwrap_or_else(|| "https://kroki.io".into()),
             speech_model: file_cap.speech.unwrap_or_default(),
             stt_model: file_cap.transcribe.unwrap_or_default(),
             vision_relay_model: file_cap.vision_relay.unwrap_or_default(),
@@ -755,13 +817,34 @@ impl ExmConfig {
             mcp_serve: file.mcp_serve.clone().unwrap_or_default(),
             notify: file.notify.clone().unwrap_or_default(),
             nexus: file.nexus.clone().unwrap_or_default(),
-            experiments: file.experiments.clone().unwrap_or_default(),
+            experiments: file
+                .experiments
+                .clone()
+                .unwrap_or_default()
+                .bounded_device_connectivity(),
             compaction: file.compaction.clone().unwrap_or_default(),
             plugins: file.plugins.clone().unwrap_or_default(),
         }
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
+        self.save_with_durability(false)
+    }
+
+    /// 设备等不可重放提交使用；普通配置保存行为保持不变。
+    pub(crate) fn save_durable(&self) -> anyhow::Result<()> {
+        self.save_with_durability(true)
+    }
+
+    fn save_with_durability(&self, durable: bool) -> anyhow::Result<()> {
+        // CLI 等直接保存入口也不能将未接线策略写入下一次无法启动的配置。
+        self.require_model_compaction_runtime()?;
+        self.experiments.validate_context_policy()?;
+        self.experiments.connection_fabric.validate()?;
+        self.llm.client_identity.request_headers()?;
+        for profile in &self.llm_profiles {
+            profile.client_identity.request_headers()?;
+        }
         let file = ConfigFile {
             config_version: Some(CONFIG_VERSION),
             llm: Some(LlmConfigFile {
@@ -798,6 +881,7 @@ impl ExmConfig {
                         api_key: p.api_key.clone(),
                         api_keys: p.api_keys.clone(),
                         api_format: p.api_format.clone(),
+                        client_identity: p.client_identity.clone(),
                         model: p.model.clone(),
                         models: Some(p.models.clone()),
                         orch_model: None,
@@ -845,6 +929,14 @@ impl ExmConfig {
                 flow_idle_days: Some(self.automation.flow_idle_days),
                 memory_digest_min_turns: Some(self.automation.memory_digest_min_turns),
                 timezone: Some(self.automation.timezone.clone()),
+                goal_continue_interval_minutes: Some(
+                    self.automation.goal_continue_interval_minutes,
+                ),
+                goal_continue_max_steps: Some(self.automation.goal_continue_max_steps),
+                goal_continue_max_rounds: Some(self.automation.goal_continue_max_rounds),
+                goal_continue_round_timeout_secs: Some(
+                    self.automation.goal_continue_round_timeout_secs,
+                ),
             }),
             search: Some(self.search.clone()),
             hooks: Some(self.hooks.clone()),
@@ -865,7 +957,42 @@ impl ExmConfig {
         if let Some(parent) = self.config_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&self.config_path, serde_json::to_string_pretty(&file)?)?;
+        let serialized = serde_json::to_string_pretty(&file)?;
+        if durable {
+            use std::io::Write;
+            let parent = self
+                .config_path
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("配置目录缺失"))?;
+            if let Ok(metadata) = std::fs::symlink_metadata(&self.config_path) {
+                anyhow::ensure!(
+                    metadata.is_file() && !metadata.file_type().is_symlink(),
+                    "设备配置不可为链接或特殊文件"
+                );
+            }
+            let temporary = parent.join(format!(".device-config-{}.tmp", uuid::Uuid::new_v4()));
+            let result = (|| -> anyhow::Result<()> {
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut handle = options.open(&temporary)?;
+                handle.write_all(serialized.as_bytes())?;
+                handle.sync_all()?;
+                std::fs::rename(&temporary, &self.config_path)?;
+                std::fs::File::open(parent)?.sync_all()?;
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = std::fs::remove_file(&temporary);
+            }
+            result?;
+        } else {
+            std::fs::write(&self.config_path, serialized)?;
+        }
         Ok(())
     }
 
@@ -894,8 +1021,57 @@ fn read_config_file(path: &Path) -> ConfigFile {
 
 /// 版本迁移：低版本文件补齐新字段默认值后回写
 fn migrate_file(mut file: ConfigFile, path: &Path) -> ConfigFile {
+    if file.llm_profiles.as_ref().is_some_and(|profiles| {
+        let mut ids = std::collections::HashSet::new();
+        profiles.iter().any(|profile| {
+            !ids.insert(&profile.id)
+                || profile.models.as_deref().is_some_and(|models| {
+                    validate_compaction_models(models).is_err()
+                        || models.iter().any(|model| {
+                            model
+                                .compaction_trigger
+                                .is_some_and(|trigger| !trigger.is_inherit())
+                        })
+                })
+        })
+    }) {
+        return file;
+    }
+    // Retain invalid new configuration for an explicit startup error; never
+    // serialize the loader's safe placeholders back over a user's input.
+    if file.experiments.as_ref().is_some_and(|experiments| {
+        experiments.validate_context_policy().is_err()
+            || experiments.connection_fabric.validate().is_err()
+    }) {
+        return file;
+    }
     let version = file.config_version.unwrap_or(0);
     if version >= CONFIG_VERSION {
+        return file;
+    }
+    if version == 3 {
+        // 本次迁移只增加一个独立配置段。保留来源的原始JSON（包括未知字段和
+        // 省略的默认字段），不因新版本触发旧来源的结构归一化或凭据重写。
+        if let Ok(raw) = std::fs::read(path) {
+            if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("configVersion".into(), serde_json::json!(CONFIG_VERSION));
+                    let experiments = object
+                        .entry("experiments")
+                        .or_insert_with(|| serde_json::json!({}));
+                    if let Some(experiments) = experiments.as_object_mut() {
+                        experiments.entry("connectionFabric").or_insert_with(|| {
+                            serde_json::to_value(ConnectionFabricConfig::default()).unwrap()
+                        });
+                        if let Ok(serialized) = serde_json::to_vec_pretty(&value) {
+                            let _ = std::fs::write(path, serialized);
+                        }
+                    }
+                }
+            }
+        }
+        file.config_version = Some(CONFIG_VERSION);
+        file.experiments = Some(file.experiments.take().unwrap_or_default());
         return file;
     }
     if file.llm.is_none() {
@@ -944,9 +1120,30 @@ fn migrate_file(mut file: ConfigFile, path: &Path) -> ConfigFile {
             file.notify = Some(NotifyConfig::default());
         }
     }
+    // v<3：设备能力的实验配置单独迁移，旧实验字段保持原值；新增开关默认关闭。
+    if version < 3 {
+        file.experiments = Some(file.experiments.take().unwrap_or_default());
+    }
+    // v<4：只补新的默认关闭配置，不登记来源、不迁移授权或活动任务。
+    if version < 4 {
+        file.experiments = Some(file.experiments.take().unwrap_or_default());
+    }
     file.config_version = Some(CONFIG_VERSION);
-    if let Ok(s) = serde_json::to_string_pretty(&file) {
-        let _ = std::fs::write(path, s);
+    if let Ok(mut migrated) = serde_json::to_value(&file) {
+        // 较早版本仍执行既有默认字段迁移，但来源记录也保持原始结构，
+        // 不因本次新增连接配置而重写省略字段、扩展字段或旧凭据。
+        if let Ok(raw) = std::fs::read(path) {
+            if let Ok(original) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                for field in ["nexus", "mcpServers", "plugins"] {
+                    if let Some(value) = original.get(field) {
+                        migrated[field] = value.clone();
+                    }
+                }
+            }
+        }
+        if let Ok(s) = serde_json::to_string_pretty(&migrated) {
+            let _ = std::fs::write(path, s);
+        }
     }
     file
 }
@@ -966,7 +1163,6 @@ fn env_or(key: &str, file_value: &str, default: &str) -> String {
 
 // ---------------------------------------------------------------- 配置 Schema（UI/向导驱动）
 
-
 // ---------------------------------------------------------------- Agent 执行身份约束（Linux）
 
 /// execUser 解析结果
@@ -977,4 +1173,3 @@ pub struct ExecIdentity {
     /// 圈禁根目录（绝对路径）
     pub home: String,
 }
-

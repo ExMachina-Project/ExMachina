@@ -1,207 +1,114 @@
-/** 执行审批：被闸门拦截的命令，批准后代执行 / 拒绝 */
-import React, { useCallback, useEffect, useState } from "react";
-import { Button, Segmented, Space, Spin, Table, Tag, message } from "antd";
-import { BrandEmpty } from "../components/BrandEmpty";
-import { ArrowRightOutlined, CheckOutlined, CloseOutlined, ReloadOutlined } from "@ant-design/icons";
-import { api, type ApprovalRequest, isDestructiveCommand } from "../api";
+/** 全实例待决默认可见；筛选只读，裁决始终锚定原审批单。 */
+import { useEffect, useRef, useState } from "react";
+import { Button, Empty, Input, Modal, Pagination, Select, Tag, message } from "antd";
+import { ReloadOutlined } from "@ant-design/icons";
+import { api, isDestructiveCommand, type ApprovalRequest } from "../api";
 import { PageHeader } from "../components/PageHeader";
+import { OperationFilter, useOperationFilter } from "../components/OperationFilter";
+import { PageToolbar, ReadState, ScopeBadge } from "../components/PageState";
+import { useReadResource } from "../hooks/useReadResource";
+import { openOperationSession } from "../operationContext";
+import { canLeaveSettings } from "../settingsNavigation";
 import { useExm } from "../store";
+import { fullTime } from "../time";
 import { useT } from "../i18n/core";
-import { useIsNarrow } from "../useIsNarrow";
 
-export function ApprovalsView(): React.ReactElement {
+const onceOnlyApproval = (command: string) => command.startsWith("[") || isDestructiveCommand(command);
+const PAGE_SIZE = 25;
+const APPROVAL_SOURCE_FIELDS = ["id", "sessionId", "agentId", "command", "nodeId", "originUser", "originRole", "createdAt"] as const;
+const sameSource = (left: ApprovalRequest, right: ApprovalRequest) => APPROVAL_SOURCE_FIELDS.every((key) => left[key] === right[key]);
+
+export function ApprovalsView() {
   const t = useT();
-  const requestNav = useExm((st) => st.requestNav);
-  const narrow = useIsNarrow();
-  const [status, setStatus] = useState<string>("pending");
-  const [items, setItems] = useState<ApprovalRequest[]>([]);
-  const [loading, setLoading] = useState(false);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      setItems(await api.listApprovals(status === "all" ? undefined : status, 100));
-    } finally {
-      setLoading(false);
-    }
-  }, [status]);
-
+  const filter = useOperationFilter("all");
+  const [status, setStatus] = useState<string | undefined>("pending");
+  const [search, setSearch] = useState("");
+  const [decision, setDecision] = useState<{ item: ApprovalRequest; approve: boolean } | null>(null);
+  const [scope, setScope] = useState<"once" | "session" | "allowlist">("once");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const pending = useRef(false);
+  const active = useRef(true);
+  useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
+  const allPending = useReadResource("approvals:global-pending", () => api.listApprovals("pending", 1000));
+  const resource = useReadResource(`approvals:${status}:${filter.queryKey}`,
+    () => api.listApprovals(status, 1000, filter.binding), filter.enabled);
+  const refresh = async () => { await Promise.all([resource.refresh(), allPending.refresh(), useExm.getState().refreshPendingApprovals()]); };
   useEffect(() => {
-    void load();
-    // 审批事件驱动刷新：approval.required / 裁决动作都会广播 exm:approvals-refresh
-    // （store 侧发），列表页借同链路自刷新（WS 在线时免手动刷新）
-    const h = () => void load();
-    window.addEventListener("exm:approvals-refresh", h);
-    return () => window.removeEventListener("exm:approvals-refresh", h);
-  }, [load]);
-
-  const decide = async (id: string, approve: boolean, scope: "once" | "session" | "allowlist" = "once") => {
+    const timer = window.setInterval(() => { void resource.refresh(); void allPending.refresh(); }, 15000);
+    return () => window.clearInterval(timer);
+  }, [resource.refresh, allPending.refresh]);
+  const items = (resource.data ?? []).filter((item) => `${item.id} ${item.sessionId} ${item.agentId} ${item.command} ${item.originUser ?? ""}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
+  const pageKey = JSON.stringify([status, filter.queryKey, search]);
+  const [pagination, setPagination] = useState({ key: pageKey, page: 1 });
+  const page = Math.min(pagination.key === pageKey ? pagination.page : 1, Math.max(1, Math.ceil(items.length / PAGE_SIZE)));
+  const visible = items.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+  const decide = async () => {
+    if (!decision || pending.current || !active.current) return;
+    const snapshot = decision;
+    const decisionScope = onceOnlyApproval(snapshot.item.command) ? "once" : scope;
+    pending.current = true; setSaving(true); setError(null);
     try {
-      const r = await api.decideApproval(id, approve, scope);
-      if (r.status === "executed") {
-        message.success(t("approvals.approvedExecuted", { id }));
-      } else if (r.status === "failed") {
-        message.warning(t("approvals.approvedFailed", { id }));
-      } else {
-        message.info(t("approvals.rejected", { id }));
-      }
-      await load();
-    } catch (e) {
-      message.error(t("common.opFailed", { err: String(e) }));
-    }
+      // 弹窗期间侧栏和列表可更新；只允许裁决捕获且仍待决的原单。
+      const current = (await api.listApprovals("pending", 1000)).find((item) => item.id === snapshot.item.id);
+      // 已离开页面时不发送仍未发出的裁决；改侧栏默认不影响此原单。
+      if (!active.current) return;
+      if (!current || !sameSource(current, snapshot.item)) throw new Error(t("approvals.changed"));
+      const result = await api.decideApproval(current.id, snapshot.approve, decisionScope);
+      if (!sameSource(result, current)) throw new Error(t("operation.scopeMismatch"));
+      if (snapshot.approve ? !["failed", "approved", "executed"].includes(result.status) : result.status !== "denied") throw new Error(t("approvals.changed"));
+      if (!active.current) return;
+      setDecision(null);
+      if (result.status === "failed") message.warning(t("approvals.approvedFailed", { id: current.id }));
+      else if (result.status === "approved") message.success(t("approvals.approvedNotExecuted", { id: current.id }));
+      else if (result.status === "executed") message.success(t("approvals.approvedExecuted", { id: current.id }));
+      else if (result.status === "denied") message.success(t("approvals.rejected", { id: current.id }));
+      await refresh();
+    } catch (failure) { if (active.current) setError(String(failure)); }
+    finally { pending.current = false; if (active.current) setSaving(false); }
   };
-
-  return (
-    <div className="pane-wrap">
-      <PageHeader
-        en="APPROVALS"
-        title={t("nav.approvals")}
-        desc={t("approvals.desc")}
-        actions={
-          <>
-            <Segmented
-              value={status}
-              onChange={(v) => setStatus(v as string)}
-              options={[
-                { value: "pending", label: t("approvals.tabPending") },
-                { value: "all", label: t("approvals.tabAll") },
-              ]}
-            />
-            <Button icon={<ReloadOutlined />} onClick={() => void load()}>
-              {t("common.refresh")}
-            </Button>
-          </>
-        }
-      />
-      <Spin spinning={loading}>
-        <div className={narrow ? "tbl-fit" : undefined}>
-        <Table<ApprovalRequest>
-          size="small"
-          rowKey="id"
-          pagination={{ pageSize: 12 }}
-          scroll={{ x: narrow ? 560 : undefined }}
-          /* 固定布局：命令列的 .cmd-code（inline-block 长命令不可断行）在自动布局下
-             会把最小内容宽度撑到 infinity，表格从无宽度列（结果列）抢宽——表头被
-             压成一字宽竖排。fixed 布局按 width 均分剩余宽度，长命令在列内自行省略 */
-          tableLayout="fixed"
-          dataSource={items}
-          locale={{ emptyText: <BrandEmpty description={t("approvals.empty")} className="pane-empty" /> }}
-          columns={[
-            {
-              title: t("approvals.colStatus"),
-              width: 100,
-              render: (_, r) =>
-                r.status === "pending" ? (
-                  <Tag color="warning">{t("approvals.stPending")}</Tag>
-                ) : r.status === "executed" ? (
-                  <Tag color="success">{t("approvals.stExecuted")}</Tag>
-                ) : r.status === "approved" ? (
-                  <Tag color="success">{t("approvals.stApproved")}</Tag>
-                ) : r.status === "failed" ? (
-                  <Tag color="error">{t("approvals.stFailed")}</Tag>
-                ) : (
-                  <Tag>{t("approvals.stRejected")}</Tag>
-                ),
-            },
-            {
-              title: t("approvals.colCommand"),
-              render: (_, r) => (
-                <Space orientation="vertical" size={0} className="full-width">
-                  {r.command.startsWith("[root] ") && (
-                    <Tag color="error" style={{ marginBottom: 4 }}>
-                      🚨 {t("approval.rootElevation")}
-                    </Tag>
-                  )}
-                  {r.command.startsWith("[meta] ") && (
-                    <Tag color="purple" style={{ marginBottom: 4 }}>
-                      🧠 {t("approval.metaProposal")}
-                    </Tag>
-                  )}
-                  <code className="cmd-code">$ {r.command}</code>
-                  {/* 窄屏：会话跳转并入元信息行（原独立列已裁、操作列只留批准/拒绝
-                      ——icon 钮在 390px 仍差 10px 出视口，元信息行点击热区更大且省一列宽） */}
-                  {narrow ? (
-                    r.sessionId ? (
-                      <button
-                        className="link-btn mono dim"
-                        onClick={() => requestNav("chat", r.sessionId)}
-                        aria-label={t("approvals.jump")}
-                      >
-                        {r.agentId} · {String(r.createdAt ?? "").replace("T", " ").slice(5, 16)} ↗
-                      </button>
-                    ) : (
-                      <span className="mono dim">{r.agentId} · {String(r.createdAt ?? "").replace("T", " ").slice(5, 16)}</span>
-                    )
-                  ) : (
-                    <span className="mono dim">
-                      {r.agentId} · {String(r.createdAt ?? "").replace("T", " ").slice(5, 16)}
-                    </span>
-                  )}
-                </Space>
-              ),
-            },
-            // 窄屏降级：结果与所属会话列隐藏（详情在命令 cell 元信息与跳转里可达），
-            // 操作列（批准/拒绝）必须常驻——移动端功能不可达比信息缺失严重
-            {
-              title: t("approvals.colResult"),
-              responsive: ["md"],
-              render: (_, r) =>
-                r.result ? <span className="dim result-cell">{r.result.slice(0, 240)}</span> : <span className="dim">—</span>,
-            },
-            {
-              title: t("approvals.colSession"),
-              width: 90,
-              responsive: ["md"],
-              render: (_, r) =>
-                r.sessionId ? (
-                  <Button
-                    size="small"
-                    icon={<ArrowRightOutlined />}
-                    onClick={() => requestNav("chat", r.sessionId)}
-                    title={t("approvals.jump")}
-                  >
-                    {t("approvals.jump")}
-                  </Button>
-                ) : (
-                  <span className="dim">—</span>
-                ),
-            },
-            {
-              title: t("approvals.colOps"),
-              width: 240,
-              // 窄屏固定右侧：批准/拒绝是审批页核心操作，恒可达（不依赖横滚）
-              fixed: narrow ? "right" : undefined,
-              render: (_, r) =>
-                r.status === "pending" ? (
-                  <Space>
-                    <Button size="small" type="primary" icon={<CheckOutlined />} onClick={() => void decide(r.id, true)}>
-                      {t("approvals.approve")}
-                    </Button>
-                    {/* 三档放行（approval-ergonomics）：升档按钮仅普通命令单可见——
-                        [root] 提权单与破坏性命令后端红线降级 once,UI 直接隐藏避免误导 */}
-                    {!r.command.startsWith("[") && !isDestructiveCommand(r.command) && (
-                      <>
-                        <Button size="small" onClick={() => void decide(r.id, true, "session")}>
-                          {t("approvals.session")}
-                        </Button>
-                        <Button size="small" onClick={() => void decide(r.id, true, "allowlist")}>
-                          {t("approvals.allowlist")}
-                        </Button>
-                      </>
-                    )}
-                    <Button size="small" danger icon={<CloseOutlined />} onClick={() => void decide(r.id, false)}>
-                      {t("approvals.reject")}
-                    </Button>
-                    {/* 窄屏：跳转已并入命令列元信息行（narrow 分支），操作列只留批准/拒绝 */}
-                  </Space>
-                ) : (
-                  <span className="mono dim" title={r.decidedAt ?? ""}>{r.decidedAt ? String(r.decidedAt).replace("T", " ").slice(5, 16) : "—"}</span>
-                ),
-            },
-          ]}
-        />
-        </div>
-      </Spin>
-    </div>
-  );
+  return <div className="pane-wrap scope-managed-page approvals-pane">
+    <PageHeader en="APPROVALS" title={t("nav.approvals")} desc={t("approvals.desc")}
+      scope={<ScopeBadge source="instance">{t("approvals.globalPending", { count: allPending.data ? `${allPending.data.length}${allPending.data.length === 1000 ? "+" : ""}` : "—" })}</ScopeBadge>}
+      actions={<Button aria-label={t("common.refresh")} icon={<ReloadOutlined />} onClick={() => void refresh()}>{t("common.refresh")}</Button>} />
+    <ReadState loading={allPending.loading} hasData={allPending.hasData} error={allPending.error} onRetry={() => void allPending.refresh()} />
+    <PageToolbar><OperationFilter filter={filter} />
+      <Select aria-label={t("approvals.colStatus")} value={status ?? "all"} onChange={(value) => setStatus(value === "all" ? undefined : value)} options={[
+        { value: "pending", label: t("approvals.tabPending") }, { value: "all", label: t("approvals.tabAll") },
+        { value: "approved", label: t("approvals.stApproved") }, { value: "executed", label: t("approvals.stExecuted") },
+        { value: "denied", label: t("approvals.stRejected") }, { value: "failed", label: t("approvals.stFailed") },
+      ]} />
+      <Input allowClear aria-label={t("common.search")} placeholder={t("common.search")} value={search} onChange={(event) => setSearch(event.target.value)} />
+      {resource.hasData && <span className="dim" role="status">{t("common.total", { n: items.length })}{resource.data?.length === 1000 ? "+" : ""}</span>}
+    </PageToolbar>
+    <ScopeBadge source={filter.source} value={filter.selection === "all" ? t("scope.all") : filter.binding ?? t("operation.none")} />
+    <ReadState loading={resource.loading} hasData={resource.hasData} error={resource.error} onRetry={() => void resource.refresh()} />
+    {filter.enabled && !resource.loading && !resource.error && !items.length && <Empty description={t(search.trim() || filter.selection !== "all" ? "ux.noResults" : "approvals.empty")} />}
+    <div className="approvals-list">{visible.map((item) => <article className="approval-entry" data-approval-id={item.id} key={item.id}>
+      <div className="page-toolbar"><Tag color={item.status === "pending" ? "orange" : undefined}>{item.status}</Tag><span className="mono">{item.id}</span><time dateTime={item.createdAt}>{fullTime(item.createdAt)}</time></div>
+      <ScopeBadge source="bound" value={`${item.sessionId || "—"} · ${item.agentId}`}>
+        {item.sessionId && <Button size="small" onClick={() => {
+          if (!canLeaveSettings()) return;
+          void openOperationSession(item.sessionId).then((session) => { if (session) location.hash = "chat"; }).catch((failure) => message.error(String(failure)));
+        }}>{t("approvals.openSource")}</Button>}
+      </ScopeBadge>
+      {item.originUser && <p>{item.originUser} · {item.originRole}</p>}
+      <pre className="page-full-text" tabIndex={0}>{item.command}</pre>
+      {item.result && <details><summary>{t("approvals.colResult")}</summary><pre className="page-full-text" tabIndex={0}>{item.result}</pre></details>}
+      {item.status === "pending" && <div className="page-toolbar">{[true, false].map((approve) => <Button aria-label={t(approve ? "approvals.approve" : "approvals.reject")} key={String(approve)} danger={approve && onceOnlyApproval(item.command)} disabled={saving}
+        onClick={() => { setScope("once"); setError(null); setDecision({ item: { ...item }, approve }); }}>{t(approve ? "approvals.approve" : "approvals.reject")}</Button>)}</div>}
+    </article>)}</div>
+    <Pagination className="approvals-pagination" size="small" simple current={page} pageSize={PAGE_SIZE} total={items.length} hideOnSinglePage showSizeChanger={false}
+      onChange={(next) => setPagination({ key: pageKey, page: next })} />
+    <Modal open={Boolean(decision)} title={t(decision?.approve ? "approvals.approve" : "approvals.reject")} confirmLoading={saving}
+      onCancel={() => { if (!saving) setDecision(null); }} onOk={() => void decide()} okButtonProps={{ danger: Boolean(decision?.approve && onceOnlyApproval(decision.item.command)) }}>
+      <ScopeBadge source="bound" value={decision ? `${decision.item.id} · ${decision.item.sessionId} · ${decision.item.agentId}` : null} />
+      {decision?.item.originUser && <p>{decision.item.originUser} · {decision.item.originRole}</p>}
+      <pre className="page-full-text" tabIndex={0}>{decision?.item.command}</pre>
+      {decision?.approve && <Select disabled={saving || onceOnlyApproval(decision.item.command)} value={scope} aria-label={t("approvals.scope")} onChange={setScope} options={[
+        { value: "once", label: t("approvals.once") }, { value: "session", label: t("approvals.session") }, { value: "allowlist", label: t("approvals.allowlist") },
+      ]} />}
+      <ReadState loading={false} hasData={false} error={error} />
+    </Modal>
+  </div>;
 }

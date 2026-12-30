@@ -1,13 +1,17 @@
-//! gateway/auth_setup —— 自 lib.rs 按资源域拆出（纯搬移，零行为变更）
+//! First-run authentication setup endpoints.
 
 use super::*;
 
 /// 首启密钥设置引导的进程内状态：「下次再说」置位；网关重启自然清零 → 下次启动恢复提醒
 /// 「不再提醒」另持久化到 config.security.keySetupDismissed（跨重启）
-pub(crate) static KEY_SETUP_SNOOZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static KEY_SETUP_SNOOZED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// 通道入站端点识别：POST /api/channels/{id}/inbound → Some(通道 id)；其余 None
-pub(crate) fn inbound_channel_id<'a>(path: &'a str, method: &axum::http::Method) -> Option<&'a str> {
+pub(crate) fn inbound_channel_id<'a>(
+    path: &'a str,
+    method: &axum::http::Method,
+) -> Option<&'a str> {
     if method != axum::http::Method::POST {
         return None;
     }
@@ -16,7 +20,10 @@ pub(crate) fn inbound_channel_id<'a>(path: &'a str, method: &axum::http::Method)
         .filter(|id| !id.is_empty() && !id.contains('/'))
 }
 
-pub(crate) async fn verify_auth(State(st): State<AppState>, Json(b): Json<Value>) -> impl IntoResponse {
+pub(crate) async fn verify_auth(
+    State(st): State<AppState>,
+    Json(b): Json<Value>,
+) -> impl IntoResponse {
     let required = !st.core.config().security.auth_key.is_empty();
     if !required {
         return Json(json!({ "ok": true, "required": false })).into_response();
@@ -60,17 +67,32 @@ pub(crate) async fn auth_snooze(State(st): State<AppState>) -> impl IntoResponse
 
 /// 「不再提醒」：持久化关闭首启设置引导（config.security.keySetupDismissed）。已配置密钥时拒绝。
 pub(crate) async fn auth_dismiss(State(st): State<AppState>) -> impl IntoResponse {
-    if !st.core.config().security.auth_key.is_empty() {
+    let expected = st.core.config();
+    if !expected.security.auth_key.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": "已配置密钥" })),
         )
             .into_response();
     }
-    let mut next = (*st.core.config()).clone();
+    let mut next = (*expected).clone();
     next.security.key_setup_dismissed = true;
-    match st.core.apply_config(next) {
+    match st.core.apply_config_if_current(&expected, next) {
         Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(error) if error.downcast_ref::<exm_core::device::DeviceError>().is_some_and(|error|
+            error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"code":"device_commit_unconfirmed",
+                "requestId":error.downcast_ref::<exm_core::device::DeviceError>().and_then(|error| error.request_id.as_deref()),
+                "commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
+                "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"})),
+        ).into_response(),
+        Err(error) if error.is::<exm_core::ConfigRevisionConflict>() => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+                "replayAllowed":false,"retryAutomatically":false,
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"})),
+        ).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e.to_string() })),

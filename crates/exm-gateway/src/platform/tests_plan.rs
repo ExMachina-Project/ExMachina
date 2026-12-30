@@ -7,15 +7,25 @@ mod plan_endpoint_tests {
     use tower::ServiceExt; // oneshot
 
     fn core() -> exm_core::Core {
+        core_with_auth("")
+    }
+
+    fn core_with_auth(key: &str) -> exm_core::Core {
         let dir = std::env::temp_dir().join(format!("exm-plan-e2e-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut cfg = exm_core::config::ExmConfig::load(&dir);
         cfg.use_mock = true;
         cfg.memory_enabled = false;
+        cfg.security.auth_key = key.into();
+        crate::test_support::seed_registry(&cfg.agents_dir);
         exm_core::Core::with_config(cfg).expect("创建 Core 失败")
     }
 
     fn app(c: exm_core::Core) -> axum::Router {
+        build_router_for(c)
+    }
+
+    fn build_router_for(c: exm_core::Core) -> axum::Router {
         crate::build_router(std::sync::Arc::new(c))
     }
 
@@ -29,8 +39,11 @@ mod plan_endpoint_tests {
     /// 三动作 e2e：setMode →（拦截产生清单）→ GET 清单 → approve 落地
     #[tokio::test]
     async fn 计划端点_三动作全链路() {
-        let c1 = core();
-        let s = c1.create_session("计划e2e").unwrap();
+        let c1 = core_with_auth("plan-fixture-key");
+        let s = c1
+            .create_channel_session("计划e2e", &c1.active_group())
+            .unwrap();
+        let workspace = s.workspace.clone().unwrap();
         let app = app(c1);
         // 1) setMode 开启
         let resp = app
@@ -39,6 +52,8 @@ mod plan_endpoint_tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/api/sessions/{}/plan", s.id))
+                    .header("x-auth-key", "plan-fixture-key")
+                    .header("x-exm-workspace", &workspace)
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::json!({ "action": "setMode", "plan": true }).to_string(),
@@ -70,6 +85,8 @@ mod plan_endpoint_tests {
                 Request::builder()
                     .method("GET")
                     .uri(format!("/api/sessions/{}/plan", s.id))
+                    .header("x-auth-key", "plan-fixture-key")
+                    .header("x-exm-workspace", &workspace)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -86,6 +103,8 @@ mod plan_endpoint_tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/api/sessions/{}/plan", s.id))
+                    .header("x-auth-key", "plan-fixture-key")
+                    .header("x-exm-workspace", &workspace)
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::json!({ "action": "approve" }).to_string(),
@@ -98,14 +117,18 @@ mod plan_endpoint_tests {
         let v = body_json(resp).await;
         assert_eq!(v["okCount"], 1, "回放应成功：{v}");
         // 5) 未知动作报 400
-        let c2 = core();
-        let s2 = c2.create_session("计划e2e2").unwrap();
+        let c2 = core_with_auth("plan-fixture-key");
+        let s2 = c2
+            .create_channel_session("计划e2e2", &c2.active_group())
+            .unwrap();
         let app2 = crate::build_router(std::sync::Arc::new(c2));
         let resp = app2
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri(format!("/api/sessions/{}/plan", s2.id))
+                    .header("x-auth-key", "plan-fixture-key")
+                    .header("x-exm-workspace", s2.workspace.as_deref().unwrap())
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::json!({ "action": "bogus" }).to_string(),
@@ -215,5 +238,75 @@ mod plan_endpoint_tests {
         assert_eq!(v["kept"], 1);
         assert_eq!(v["mode"], "plan");
         assert_eq!(exm_core::plan::list_items(&s.id).len(), 1);
+    }
+
+    /// capability-parity 4.5：workflow 关联视图端点——goal/spec/plan/todo
+    /// 四层关系一次可见；不存在的会话 404；与 core workflow_relation 同口径。
+    #[tokio::test]
+    async fn workflow视图_四层关联与404() {
+        let c1 = core();
+        let s = c1.create_session("workflow-view").unwrap();
+        let goal = c1
+            .goal_update(&s.id, "start", Some("交付解析器"), None, None, None)
+            .unwrap();
+        let _ = c1
+            .spec_update(
+                &s.id,
+                "实现目标",
+                vec!["src".into()],
+                vec![],
+                vec![],
+                vec![],
+                None,
+            )
+            .unwrap();
+        c1.set_plan_mode(&s.id, true);
+        exm_core::plan::push_item(
+            &s.id,
+            exm_core::plan::to_plan_item(
+                exm_core::types::ToolName::Edit,
+                &serde_json::json!({ "path": "p.rs", "old_string": "a", "new_string": "b" }),
+            ),
+        );
+
+        let app = app(c1);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/sessions/{}/workflow", s.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["sessionId"], s.id.as_str());
+        assert_eq!(v["goal"]["id"], goal.id.as_str(), "goal 层带 id/版本");
+        assert!(v["goal"]["revision"].is_u64());
+        assert_eq!(v["spec"]["goalId"], goal.id, "spec → goal 关联可见");
+        assert_eq!(v["plan"]["mode"], "plan");
+        assert_eq!(v["plan"]["count"], 1);
+        assert_eq!(v["todoPresent"], false);
+
+        // 不存在的会话：404 如实（不虚造空关系）
+        let dir = std::env::temp_dir().join(format!("exm-plan-e2e-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = exm_core::config::ExmConfig::load(&dir);
+        cfg.use_mock = true;
+        cfg.memory_enabled = false;
+        crate::test_support::seed_registry(&cfg.agents_dir);
+        let c2 = exm_core::Core::with_config(cfg).expect("创建 Core 失败");
+        let app2 = build_router_for(c2);
+        let resp = app2
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/no-such/workflow")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

@@ -19,12 +19,18 @@ fn serial_guard() -> MutexGuard<'static, ()> {
     SERIAL.lock()
 }
 
+/// 既有测试用的配置构造（不持有目录守卫——保持原行为）。
+///
+/// 注意：不要写成 `test_config_guarded().0`——那会让守卫在表达式结束时立即
+/// drop，刚建好的编成副本当场被删，所有调用方装载到 0 个个体。
 fn test_config() -> ExmConfig {
     let root = std::env::current_dir().unwrap().join("..").join("..");
-    let mut cfg = ExmConfig::load(&root);
     // 编成隔离副本：复制 entities/（跳过运行时残留 groups/active_*），测试互不污染仓库工作区
     // 编成根临时目录:entities/ + skills/ 兄弟布局(skills_dir = 编成根父目录下的 skills/)
     let base = std::env::temp_dir().join(format!("exm-fleet-{}", uuid::Uuid::new_v4()));
+    let workspace = base.join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut cfg = ExmConfig::load(&workspace);
     let agents_copy = base.join("entities");
     copy_agents_tree(&root.join("entities"), &agents_copy);
     if root.join("skills").is_dir() {
@@ -32,6 +38,25 @@ fn test_config() -> ExmConfig {
     }
     cfg.agents_dir = agents_copy;
     cfg.data_dir = std::env::temp_dir().join(format!("exm-test-{}", uuid::Uuid::new_v4()));
+    finish_test_config(cfg)
+}
+
+/// 测试临时目录守卫：`Drop` 时整棵移除（断言 panic 也会执行）。
+///
+/// 夹具往 `std::env::temp_dir()` 建随机目录；各测试自觉清理容易漏，一轮全量
+/// 测试就留下数百个目录，`/tmp` 是 tmpfs 时累积会填满并把存储当内存吃。
+struct TestDirs(Vec<std::path::PathBuf>);
+
+impl Drop for TestDirs {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// [`test_config`] / [`test_config_guarded`] 的公共尾部：Mock 通道、密封性、并发上限。
+fn finish_test_config(mut cfg: ExmConfig) -> ExmConfig {
     cfg.use_mock = true;
     // 密封性：屏蔽开发机的真实端点/密钥，强制 Mock 通道（README：测试不依赖真实模型与网络）
     cfg.llm.api_key.clear();
@@ -43,6 +68,25 @@ fn test_config() -> ExmConfig {
     cfg.security.approval_wait_secs = 0;
     cfg.max_concurrency = 4;
     cfg
+}
+
+/// 同 [`test_config`]，但把它建的两个临时目录（编成副本 + 数据目录）交给守卫：
+/// 持有返回的 `TestDirs` 到测试结束，离开作用域即清理。新增测试一律用它。
+fn test_config_guarded() -> (ExmConfig, TestDirs) {
+    let root = std::env::current_dir().unwrap().join("..").join("..");
+    let base = std::env::temp_dir().join(format!("exm-fleet-{}", uuid::Uuid::new_v4()));
+    let workspace = base.join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut cfg = ExmConfig::load(&workspace);
+    let agents_copy = base.join("entities");
+    copy_agents_tree(&root.join("entities"), &agents_copy);
+    if root.join("skills").is_dir() {
+        copy_agents_tree(&root.join("skills"), &base.join("skills"));
+    }
+    cfg.agents_dir = agents_copy;
+    let data_dir = std::env::temp_dir().join(format!("exm-test-{}", uuid::Uuid::new_v4()));
+    cfg.data_dir = data_dir.clone();
+    (finish_test_config(cfg), TestDirs(vec![base, data_dir]))
 }
 
 /// 复制编成树到临时目录（跳过运行时状态文件；groups/ 现含默认组，一并复制）
@@ -66,7 +110,7 @@ fn copy_agents_tree(src: &std::path::Path, dst: &std::path::Path) {
 fn 装载编成_数据契约完整() {
     let _serial = serial_guard();
     let cfg = test_config();
-    let core = Core::with_config(cfg).expect("创建 Core 失败");
+    let core = Core::with_config(cfg.clone()).expect("创建 Core 失败");
     let agents = core.agents();
     assert!(agents.len() >= 10, "编成装载异常：个体数 {}", agents.len());
     let orchestrators = agents
@@ -148,10 +192,6 @@ fn 自由建组_自定义集群热切换() {
     let _serial = serial_guard();
     let cfg = test_config();
     let core = Core::with_config(cfg).expect("创建 Core 失败");
-
-    // 建组演练不依赖默认组编成：残留先清理，保证可重跑
-    let root = std::env::current_dir().unwrap().join("..").join("..");
-    let _ = std::fs::remove_dir_all(root.join("entities").join("groups").join("smoke-style"));
 
     let g = core
         .create_group(
@@ -271,7 +311,10 @@ async fn 执行审批_高危命令拦截与批准放行() {
     let pending = core.approval_list(Some("pending"), 10).unwrap();
     assert_eq!(pending.len(), 1, "应产生一张待审批单");
     // git reset 在 DENY 档（破坏性清单）→ 落 [红线] 前缀审批单（分档矩阵语义）
-    assert_eq!(pending[0].command, "[红线] git reset --hard blocked-test");
+    assert_eq!(
+        pending[0].command,
+        "[terminal] [红线] git reset --hard blocked-test"
+    );
 
     // 批准 → 系统代执行并记录结果
     let decided = core.approval_decide(&pending[0].id, true).await.unwrap();
@@ -398,7 +441,10 @@ async fn 审批决定并发互斥_命令只执行一次() {
     // 第二个：等先到者收束后返回最终单据（先到者代执行语义），不是报错
     let out2 = r2.expect("第二个决定也应返回");
     assert_eq!(out1.status, "executed");
-    assert_eq!(out2.status, "executed", "并发第二击拿到先到者结果: {out2:?}");
+    assert_eq!(
+        out2.status, "executed",
+        "并发第二击拿到先到者结果: {out2:?}"
+    );
     // 互斥生效：第二击拿到的是同一份执行结果（结果文本与决定时间戳一致），
     // 而非两次独立执行
     assert_eq!(
@@ -542,15 +588,6 @@ async fn 执行审批_等待批准_结果回灌与拒绝短路() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_agent_target_switch_and_l0_direct() {
     let cfg = test_config();
-    // 残留清理（只清演练个体与目标状态；不得动 entities/agents 全目录——默认智能体种子在此）
-    let agents_root = std::env::current_dir()
-        .unwrap()
-        .join("..")
-        .join("..")
-        .join("entities");
-    let _ = std::fs::remove_file(agents_root.join("active_single"));
-    let _ = std::fs::remove_file(agents_root.join("agents").join("lone-writer.json")); // 旧布局残留
-    let _ = std::fs::remove_dir_all(agents_root.join("agents").join("lone-writer"));
     let core = Core::with_config(cfg).expect("创建 Core 失败");
     assert!(!core.registry().single_mode(), "默认为组模式");
     let group_agents = core.registry().list().len();
@@ -591,8 +628,7 @@ async fn single_agent_target_switch_and_l0_direct() {
     // 单体模式对话：模拟通道按单体契约走 L0 直答（无派发节点）
     let session = core.create_session("单体冒烟").expect("建会话失败");
     assert!(session.group_id.starts_with("single:"), "会话归属单体范围");
-    let orch = core.orchestrator();
-    orch.handle_user_message(&session.id, "用一句话介绍你自己")
+    core.chat(&session.id, "用一句话介绍你自己")
         .await
         .expect("单体对话失败");
     // L0 直答不产生任务图；消息归属单体（本机）
@@ -657,8 +693,7 @@ async fn 单体直接循环_工具回灌与过程留痕() {
 
     // 触发直接工具循环:Mock 第一步产出文本协议工具调用,回灌后第二步收敛
     let session = core.create_session("单体工具循环").expect("建会话失败");
-    let orch = core.orchestrator();
-    orch.handle_user_message(&session.id, "触发工具循环")
+    core.chat(&session.id, "触发工具循环")
         .await
         .expect("直接循环失败");
 
@@ -773,8 +808,7 @@ async fn 端到端_对话到收束全链路() {
         seen
     });
 
-    let orch = core.orchestrator();
-    orch.handle_user_message(&session.id, "评估 EXMACHINA 项目的架构风险")
+    core.chat(&session.id, "评估 EXMACHINA 项目的架构风险")
         .await
         .expect("任务执行失败");
 
@@ -877,12 +911,14 @@ fn temp_registry(tag: &str) -> exm_core::registry::LocalRegistry {
     let dir = std::env::temp_dir().join(format!("exm-reg-test-{}-{tag}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let meta = GroupMeta {
+        group_type: Default::default(),
         id: "exmachina".into(),
         name: "测试组".into(),
         description: String::new(),
         primary: None,
         workspace: None,
         model: None,
+        model_routing: None,
         capabilities: None,
         self_optimize: None,
         builtin: true,
@@ -989,7 +1025,9 @@ fn 默认模型_组与个体解析与持久化() {
     // ---- 组改名（group-rename）：显示名可改，id/编成不动；内置组同样放行 ----
     let reg = temp_registry("group-rename");
     // temp_registry 的内置组显示名是「测试组」——改名成功即内置组放行的直接证明
-    let m = reg.rename_group("exmachina", "新组名").expect("内置组改名失败");
+    let m = reg
+        .rename_group("exmachina", "新组名")
+        .expect("内置组改名失败");
     assert_eq!(m.name, "新组名");
     assert_eq!(
         reg.group_meta("exmachina").unwrap().name,
@@ -997,10 +1035,8 @@ fn 默认模型_组与个体解析与持久化() {
         "内存态应同步"
     );
     // 落盘校验：重新读 group.json
-    let raw = std::fs::read_to_string(
-        reg.group_dir("exmachina").unwrap().join("group.json"),
-    )
-    .unwrap();
+    let raw =
+        std::fs::read_to_string(reg.group_dir("exmachina").unwrap().join("group.json")).unwrap();
     assert!(raw.contains("新组名"), "group.json 应落盘新组名");
     // 空名拒绝
     assert!(reg.rename_group("exmachina", "  ").is_err());
@@ -1032,16 +1068,15 @@ fn 默认模型_组与个体解析与持久化() {
     reg.remove_agent("exmachina", "opt-unit")
         .expect("开关开启后应放行删除个体");
     // 落盘校验：开启态已写 group.json
-    let raw = std::fs::read_to_string(
-        reg.group_dir("exmachina").unwrap().join("group.json"),
-    )
-    .unwrap();
+    let raw =
+        std::fs::read_to_string(reg.group_dir("exmachina").unwrap().join("group.json")).unwrap();
     assert!(raw.contains("selfOptimize"), "group.json 应落盘开关");
     reg.set_group_self_optimize("exmachina", false)
         .expect("关闭自我优化失败");
     assert!(!reg.group_meta("exmachina").unwrap().self_optimize_enabled());
     assert!(
-        reg.upsert_agent("exmachina", sample_def("opt-unit"), None).is_err(),
+        reg.upsert_agent("exmachina", sample_def("opt-unit"), None)
+            .is_err(),
         "关闭后应重新锁定编成"
     );
 
@@ -1058,18 +1093,16 @@ fn 默认模型_组与个体解析与持久化() {
     let m = reg.group_meta("new-grp").expect("新 id 应存在");
     assert_eq!(m.id, "new-grp");
     assert_eq!(m.name, "迁移组", "显示名不变");
-    assert_eq!(
-        reg.agents_in_group("new-grp").len(),
-        1,
-        "编成应随目录迁移"
-    );
+    assert_eq!(reg.agents_in_group("new-grp").len(), 1, "编成应随目录迁移");
     // 编成目录确实改名（prompts/agents 全部随迁）
     assert!(reg.group_dir("new-grp").is_some());
     assert!(reg.group_dir("old-grp").is_none());
     // 同 id 幂等
-    reg.change_group_id("new-grp", "new-grp").expect("同 id 应幂等");
+    reg.change_group_id("new-grp", "new-grp")
+        .expect("同 id 应幂等");
     // 目标 id 已占用
-    reg.create_group(Some("busy".into()), "占用组", "").expect("建占用组失败");
+    reg.create_group(Some("busy".into()), "占用组", "")
+        .expect("建占用组失败");
     assert!(reg.change_group_id("new-grp", "busy").is_err());
     // 非法 id
     assert!(reg.change_group_id("new-grp", "非法 id!").is_err());
@@ -1157,7 +1190,7 @@ async fn 上下文压缩与collect_多轮会话语义() {
             .unwrap();
     }
 
-    // 触发一轮对话：plan 应完成压缩（rolling_summary 生成，summary_upto=24）并成功收束
+    // 触发一轮对话，摘要覆盖六组完整问答，保留剩余六组与当前输入。
     core.chat(&s.id, "用一句话介绍你自己")
         .await
         .expect("对话失败");
@@ -1165,8 +1198,8 @@ async fn 上下文压缩与collect_多轮会话语义() {
     assert!(sess.rolling_summary.is_some(), "应生成滚动摘要");
     assert_eq!(
         sess.summary_upto,
-        Some(13),
-        "摘要应覆盖 13 条旧消息（25 总量 - 12 保留窗口）"
+        Some(12),
+        "摘要仅覆盖六组完整问答，保留窗口前的未配对问题不得被截断"
     );
 
     // collect：上一轮收束后再连发两条（未跑），第三条触发时应合并三条为一轮目标
@@ -1359,7 +1392,10 @@ async fn mcp_调用超时_僵死端点不拖死其他服务器() {
         .expect("应返回结果（失败也返回）");
     assert!(!r.ok, "僵死端点应失败：{}", r.text);
     assert!(r.text.contains("超时"), "失败原因应为超时：{}", r.text);
-    assert!(t0.elapsed() < std::time::Duration::from_secs(5), "超时应及时返回");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "超时应及时返回"
+    );
 
     // 正常服务器不被拖死：立即可用
     let r2 = reg
@@ -1412,13 +1448,19 @@ async fn 流绑定_并发同流消息只建一个会话() {
         .iter()
         .filter(|s| s.title == "channel:ch-race:chat-race")
         .collect();
-    assert_eq!(ch_sessions.len(), 1, "应只有 1 个会话，实际 {}", ch_sessions.len());
+    assert_eq!(
+        ch_sessions.len(),
+        1,
+        "应只有 1 个会话，实际 {}",
+        ch_sessions.len()
+    );
     // 绑定稳定（touch 并发不抹 active_session）
     let handles2: Vec<_> = (0..10)
         .map(|i| {
             let c = core.clone();
             tokio::task::spawn_blocking(move || {
-                c.touch_flow_message("ch-race", "chat-race", &format!("消息{i}")).unwrap();
+                c.touch_flow_message("ch-race", "chat-race", &format!("消息{i}"))
+                    .unwrap();
             })
         })
         .collect();
@@ -1503,8 +1545,15 @@ async fn web_fetch工具与图片暂存() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     // 规格注册：白名单内含 web_fetch
-    let specs =
-        exm_core::tools::ToolGateway::tool_specs(&[ToolName::WebFetch], false, false, false, false, false, false);
+    let specs = exm_core::tools::ToolGateway::tool_specs(
+        &[ToolName::WebFetch],
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
     assert!(
         specs.iter().any(|s| s.name == "web_fetch"),
         "web_fetch 应在规格中"
@@ -1534,34 +1583,69 @@ async fn web_fetch工具与图片暂存() {
         !full.iter().any(|s| s.name == "web_search"),
         "搜索未配置时不得下发 web_search（不承诺不存在的能力）"
     );
-    let with_search =
-        exm_core::tools::ToolGateway::tool_specs(&[ToolName::WebSearch], true, false, false, false, false, false);
+    let with_search = exm_core::tools::ToolGateway::tool_specs(
+        &[ToolName::WebSearch],
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
     assert!(
         with_search.iter().any(|s| s.name == "web_search"),
         "搜索就绪时应下发 web_search"
     );
     // 浏览器同理：探测不到浏览器可执行文件时不下发 browser
-    let no_browser =
-        exm_core::tools::ToolGateway::tool_specs(&[ToolName::Browser], false, false, false, false, false, false);
+    let no_browser = exm_core::tools::ToolGateway::tool_specs(
+        &[ToolName::Browser],
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
     assert!(
         !no_browser.iter().any(|s| s.name == "browser"),
         "无浏览器时不得下发 browser"
     );
-    let with_browser =
-        exm_core::tools::ToolGateway::tool_specs(&[ToolName::Browser], false, true, false, false, false, false);
+    let with_browser = exm_core::tools::ToolGateway::tool_specs(
+        &[ToolName::Browser],
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+    );
     assert!(
         with_browser.iter().any(|s| s.name == "browser"),
         "浏览器就绪时应下发 browser"
     );
     // Computer Use 同理：总开关关闭时不下发 computer（整机输入权须显式交出）
-    let no_computer =
-        exm_core::tools::ToolGateway::tool_specs(&[ToolName::Computer], false, false, false, false, false, false);
+    let no_computer = exm_core::tools::ToolGateway::tool_specs(
+        &[ToolName::Computer],
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
     assert!(
         !no_computer.iter().any(|s| s.name == "computer"),
         "未启用时不得下发 computer"
     );
-    let with_computer =
-        exm_core::tools::ToolGateway::tool_specs(&[ToolName::Computer], false, false, true, false, false, false);
+    let with_computer = exm_core::tools::ToolGateway::tool_specs(
+        &[ToolName::Computer],
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+    );
     assert!(
         with_computer.iter().any(|s| s.name == "computer"),
         "启用后应下发 computer"
@@ -1610,6 +1694,7 @@ async fn 记忆压缩_超限归档两模式() {
     let core = Core::with_config(cfg.clone()).expect("创建 Core 失败");
 
     let long_md = "记忆条目内容测试。".repeat(60); // ~480 字
+    std::fs::create_dir_all(core.config().memory_md_path.parent().unwrap()).unwrap();
     std::fs::write(&core.config().memory_md_path, &long_md).unwrap();
 
     let (before, after) = core.compact_memory_md().await.expect("压缩失败");
@@ -1632,6 +1717,7 @@ async fn 记忆压缩_超限归档两模式() {
     cfg2.memory_enabled = true;
     let core2 = Core::with_config(cfg2).expect("创建 Core 失败");
     let long2 = "深层归档验证。".repeat(60);
+    std::fs::create_dir_all(core2.config().memory_md_path.parent().unwrap()).unwrap();
     std::fs::write(&core2.config().memory_md_path, &long2).unwrap();
     core2.compact_memory_md().await.expect("压缩失败");
     let hits = core2
@@ -1794,14 +1880,23 @@ async fn 分布式执行_工作者节点全链() {
 async fn 断点续跑_中断会话自动收束() {
     let _serial = serial_guard();
     let cfg = test_config();
-    let core = Core::with_config(cfg).expect("创建 Core 失败");
+    let core = Core::with_config(cfg.clone()).expect("创建 Core 失败");
     let s = core.create_session("中断演练").unwrap();
 
     // 先跑一轮完整任务（Mock），拿到合法图
-    core.chat(&s.id, "评估当前项目的架构风险")
-        .await
-        .expect("首轮失败");
+    core.chat_scoped(
+        &s.id,
+        "评估当前项目的架构风险",
+        exm_core::types::ToolScope::Tools,
+    )
+    .await
+    .expect("首轮失败");
     let g = core.store.latest_graph(&s.id).unwrap().expect("图缺失");
+    assert_eq!(
+        g.tool_scope,
+        Some(exm_core::types::ToolScope::Tools),
+        "图应持久化原始工具权限面"
+    );
     let done = g
         .nodes
         .iter()
@@ -1809,36 +1904,137 @@ async fn 断点续跑_中断会话自动收束() {
         .count();
     assert!(done >= 3);
 
-    // 构造中断态：图改回 Executing、全部节点置为 dispatched（模拟进程被杀）
+    // 构造中断态：保留两个真实终态，其他节点置为 dispatched（模拟进程被杀）。
+    // 恢复不得因为重新建模而重跑 Failed/Cancelled 节点。
+    let protected = [g.nodes[0].id.clone(), g.nodes[1].id.clone()];
+    let uncertain_node = g.nodes[2].clone();
+    let side_effect_dir = std::env::temp_dir().join(format!(
+        "exm-interrupted-side-effect-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&side_effect_dir).unwrap();
+    let _side_effect_cleanup = TestDirs(vec![side_effect_dir.clone()]);
+    let side_effect_path = side_effect_dir.join("submitted.txt");
     {
         use exm_core::types::{GraphStatus, TaskStatus};
         let mut g2 = g.clone();
         g2.status = GraphStatus::Executing;
-        for n in g2.nodes.iter_mut() {
-            if n.status == TaskStatus::Done {
+        for (index, n) in g2.nodes.iter_mut().enumerate() {
+            if index == 0 {
+                n.status = TaskStatus::Failed;
+            } else if index == 1 {
+                n.status = TaskStatus::Cancelled;
+            } else if n.status == TaskStatus::Done {
                 n.status = TaskStatus::Dispatched;
             }
         }
         core.store.save_graph(&g2).unwrap();
     }
+    // This tool crossed its persisted action boundary but has no receipt.
+    // Reopen recovery must hold its exact graph node for verification rather
+    // than dispatching it again.
+    let action_store = exm_core::fsdb::FsDb::open(core.store.root()).unwrap();
+    let action = exm_core::execution_actions::ToolActionRecord {
+        id: format!("action-{}", exm_core::types::new_id()),
+        session_id: s.id.clone(),
+        evidence_session_id: s.id.clone(),
+        execution_id: uncertain_node.execution_id.clone().unwrap_or_default(),
+        node: Some(exm_core::execution_actions::NodeActionBinding {
+            session_id: s.id.clone(),
+            execution_id: uncertain_node.execution_id.clone().unwrap_or_default(),
+            graph_id: g.id.clone(),
+            node_id: uncertain_node.id.clone(),
+        }),
+        call_id: "fixture-write-call".into(),
+        tool: "filesystem".into(),
+        effect: exm_core::execution_actions::ActionEffect::MayWrite,
+        state: exm_core::execution_actions::ActionState::Started,
+        started_at: exm_core::types::now_iso(),
+        finished_at: None,
+        receipt_recorded_at: None,
+        result_ok: None,
+        requires_verification: false,
+        verification_action: None,
+    };
+    action_store
+        .put(
+            "execution_actions",
+            &s.id,
+            &serde_json::json!({ "session_id": s.id, "records": [action] }),
+        )
+        .unwrap();
+    // The action's started boundary is durable before the external effect.
+    // Simulate a crash after the effect but before any receipt can be written.
+    std::fs::write(&side_effect_path, "submission-count=1\n").unwrap();
 
-    let resumed = core.resume_interrupted().await;
+    // 真正重开 Core/store 后再恢复，验证恢复逻辑不依赖旧进程内状态。
+    drop(core);
+    let reopened = Core::with_config(cfg).expect("重开 Core 失败");
+    let resumed = reopened.resume_interrupted().await;
     assert_eq!(resumed, 1, "应恢复 1 个会话");
-    let g3 = core
+    let g3 = reopened
         .store
         .latest_graph(&s.id)
         .unwrap()
         .expect("续跑后图缺失");
     assert!(
         g3.nodes.iter().all(|n| n.status.is_terminal()),
-        "续跑后应全部终态"
+        "续跑后应全部终态: {:?}",
+        g3.nodes
+            .iter()
+            .map(|n| (&n.id, n.status))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        g3.nodes
+            .iter()
+            .find(|n| n.id == protected[0])
+            .map(|n| n.status),
+        Some(exm_core::types::TaskStatus::Failed),
+        "恢复不得重跑原 Failed 节点"
+    );
+    assert_eq!(
+        g3.nodes
+            .iter()
+            .find(|n| n.id == protected[1])
+            .map(|n| n.status),
+        Some(exm_core::types::TaskStatus::Cancelled),
+        "恢复不得重跑原 Cancelled 节点"
+    );
+    assert_eq!(
+        g3.nodes
+            .iter()
+            .find(|n| n.id == uncertain_node.id)
+            .map(|n| n.status),
+        Some(exm_core::types::TaskStatus::Blocked),
+        "缺少动作回执的节点必须等待核验，不自动派发"
+    );
+    let recovered_actions = reopened.store.list_tool_actions(&s.id).unwrap();
+    assert_eq!(recovered_actions.len(), 1);
+    assert_eq!(
+        recovered_actions[0].state,
+        exm_core::execution_actions::ActionState::Interrupted
+    );
+    assert!(recovered_actions[0].requires_verification);
+    assert!(recovered_actions[0]
+        .verification_action
+        .as_deref()
+        .unwrap_or_default()
+        .contains("不自动重放"));
+    assert_eq!(
+        std::fs::read_to_string(&side_effect_path).unwrap(),
+        "submission-count=1\n",
+        "reopen recovery must not repeat an already-observed external effect"
     );
     let done3 = g3
         .nodes
         .iter()
         .filter(|n| n.status == exm_core::types::TaskStatus::Done)
         .count();
-    assert!(done3 >= 3, "续跑完成节点应 >= 3，实际 {done3}");
+    assert!(
+        done3 < done,
+        "恢复不得把原图所有节点重新伪造为完成：原完成 {done}，恢复后 {done3}"
+    );
 }
 
 /// 终端超时强杀 + 会话 token 预算闸门
@@ -2334,10 +2530,17 @@ async fn 沙箱_环境净化与联网闸门_浏览器() {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
+    let browser_session = core
+        .create_session_for_target_in(
+            "Synthetic browser source",
+            &core.active_group(),
+            Some(core.config().workspace_root.to_string_lossy().into_owned()),
+        )
+        .unwrap();
     let open = tools
         .execute(
             "machina",
-            "ses",
+            &browser_session.id,
             &[ToolName::Browser],
             ToolName::Browser,
             &serde_json::json!({ "op": "open", "url": format!("http://{addr}/page") }),
@@ -2358,13 +2561,26 @@ async fn 沙箱_环境净化与联网闸门_浏览器() {
     let shot = tools
         .execute(
             "machina",
-            "ses",
+            &browser_session.id,
             &[ToolName::Browser],
             ToolName::Browser,
             &serde_json::json!({ "op": "screenshot", "name": "smoke-page" }),
         )
         .await;
     assert!(shot.ok, "截图应成功: {:?}", shot.error);
+    assert_eq!(
+        shot.images.len(),
+        1,
+        "browser screenshot must be an image artifact"
+    );
+    let screenshot_data_url = tools
+        .read_image_data_url(&shot.images[0])
+        .expect("real browser screenshot must convert to a validated data URL");
+    assert!(
+        screenshot_data_url.starts_with("data:image/png;base64,")
+            && screenshot_data_url.len() > 100,
+        "screenshot should return actual PNG bytes, not only an artifact path"
+    );
     assert!(
         tmp.join(".exmachina")
             .join("screenshots")
@@ -2659,7 +2875,12 @@ async fn 工具面声明_白名单裁剪与未声明全量() {
     // schema 下发同样只含声明工具
     let specs = exm_core::tools::ToolGateway::tool_specs(
         &[ToolName::Read],
-        false, false, false, false, false, false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
     );
     assert!(specs.iter().all(|s| s.name == "read"), "schema 只应含 read");
     assert_eq!(specs.len(), 1);
@@ -2684,8 +2905,10 @@ async fn 工具面声明_白名单裁剪与未声明全量() {
         input_schema: Default::default(),
         output_schema: Default::default(),
         link: None,
+        link_mode: Default::default(),
         max_steps: None,
         model_hint: None,
+        model_routing: None,
     };
     core.registry()
         .upsert_single(new_def, None)
@@ -2739,11 +2962,9 @@ async fn 自主行动_eval通过开会被拒时保守回落() {
         "应有至少两条 auto.eval 事件（实际 {}）",
         evals.len()
     );
-    assert!(
-        evals
-            .iter()
-            .all(|e| e["payload"]["payload"]["ok"] == true && e["payload"]["payload"]["act"] == false)
-    );
+    assert!(evals
+        .iter()
+        .all(|e| e["payload"]["payload"]["ok"] == true && e["payload"]["payload"]["act"] == false));
 }
 
 #[tokio::test]
@@ -2766,7 +2987,11 @@ async fn 自主行动_eval通过_开会执行并落act事件() {
     assert!(
         sessions.iter().any(|s| s.title.starts_with("auto-agent:")),
         "应存在 auto-agent 会话（实际标题：{:?}）",
-        sessions.iter().map(|s| s.title.as_str()).take(3).collect::<Vec<_>>()
+        sessions
+            .iter()
+            .map(|s| s.title.as_str())
+            .take(3)
+            .collect::<Vec<_>>()
     );
 
     // auto.eval(act:true) 落全局（session 空）；auto.act 落行动会话自己的事件流
@@ -2786,7 +3011,8 @@ async fn 自主行动_eval通过_开会执行并落act事件() {
     assert!(
         sess_evts
             .iter()
-            .any(|e| e["payload"]["type"] == "auto.act" && e["payload"]["payload"]["status"] == "done"),
+            .any(|e| e["payload"]["type"] == "auto.act"
+                && e["payload"]["payload"]["status"] == "done"),
         "行动会话应落 auto.act(done) 事件"
     );
 }
@@ -2809,7 +3035,10 @@ async fn 自主记忆摘要_达标归纳与去重() {
                 &a.id,
                 MessageRole::User,
                 None,
-                vec![Statement::new(SpeechTag::要求, format!("问题{k}：部署配置怎么改"))],
+                vec![Statement::new(
+                    SpeechTag::要求,
+                    format!("问题{k}：部署配置怎么改"),
+                )],
             )
             .unwrap();
         core.store
@@ -2824,7 +3053,12 @@ async fn 自主记忆摘要_达标归纳与去重() {
     // 会话 B：2 条（未达标）
     let b = core.create_session("太短不摘要").expect("建会话失败");
     core.store
-        .add_message(&b.id, MessageRole::User, None, vec![Statement::new(SpeechTag::要求, "短")])
+        .add_message(
+            &b.id,
+            MessageRole::User,
+            None,
+            vec![Statement::new(SpeechTag::要求, "短")],
+        )
         .unwrap();
 
     let none = core.memory_digest_session(&b.id).await;
@@ -2837,11 +3071,247 @@ async fn 自主记忆摘要_达标归纳与去重() {
     assert!(second.is_some());
 
     // 记忆库断言：存在 kind=digest 且 sessionId 指向会话 A 的条目；且同内容只一条
-    let entries = core.memory.list(Some(exm_core::memory::MemoryKind::Digest), 50).unwrap_or_default();
+    let entries = core
+        .memory
+        .list(Some(exm_core::memory::MemoryKind::Digest), 50)
+        .unwrap_or_default();
     let a_digests: Vec<_> = entries
         .iter()
         .filter(|e| e.session_id.as_deref() == Some(a.id.as_str()))
         .collect();
-    assert_eq!(a_digests.len(), 1, "同内容二次归纳应去重为一条（实际 {}）", a_digests.len());
+    assert_eq!(
+        a_digests.len(),
+        1,
+        "同内容二次归纳应去重为一条（实际 {}）",
+        a_digests.len()
+    );
     assert!(a_digests[0].body.contains("E2E 会话主题归纳"));
+}
+
+// ---------------- 记忆注入带版本（capability-parity 6.5） ----------------
+// spec「注入前相关性和预算」：注入结果 MUST 标注来源和版本；
+// spec「用户撤销学习」：删除状态在后续会话生效。
+// 这两点此前只有实现、没有证据——这里经真实派发链路截获 DispatchOrder 来证明。
+
+/// 截获派发单的假执行器：不跑模型，只把 order 的 inputs 存下来并回一份空报告。
+struct CapturingExecutor {
+    orders: std::sync::Mutex<Vec<DispatchOrder>>,
+}
+
+#[async_trait::async_trait]
+impl exm_core::remote::RemoteExecutor for CapturingExecutor {
+    fn accepts(&self, _def: &AgentDefinition) -> bool {
+        true
+    }
+    async fn execute(
+        &self,
+        _session_id: &str,
+        def: &AgentDefinition,
+        order: &DispatchOrder,
+        _attach_images: bool,
+        _on_delta: &(dyn Fn(exm_core::provider::StreamDelta) + Send + Sync),
+    ) -> anyhow::Result<SyncReport> {
+        self.orders.lock().unwrap().push(order.clone());
+        // 只填契约必填字段；其余走 serde default——缺字段会让这里直接失败，而非静默
+        let report = serde_json::from_value(serde_json::json!({
+            "sourceAgent": def.identifier,
+            "taskNodeId": order.task_node_id,
+            "status": "done",
+            "statements": [],
+            "summary": "captured",
+            "nextSuggestion": {},
+        }))?;
+        Ok(report)
+    }
+}
+
+/// 跑一次对话并返回所有派发单里 kind == "memory" 的 inputs。
+async fn memory_inputs_of_run(core: &Core) -> Vec<DispatchInput> {
+    let exec = std::sync::Arc::new(CapturingExecutor {
+        orders: std::sync::Mutex::new(Vec::new()),
+    });
+    core.set_remote(exec.clone()).expect("注入截获执行器失败");
+    let s = core
+        .create_session_for_target_in(
+            "记忆注入带版本",
+            &core.active_group(),
+            Some(core.config().workspace_root.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+    core.chat(&s.id, "评估当前项目的架构风险并给出建议")
+        .await
+        .expect("任务执行失败");
+    let orders = exec.orders.lock().unwrap().clone();
+    assert!(!orders.is_empty(), "应有派发发生");
+    for order in &orders {
+        let mut seen = std::collections::BTreeSet::new();
+        for reference in order
+            .inputs
+            .iter()
+            .filter(|input| input.kind == "memory")
+            .flat_map(|input| input.ref_id.split(';'))
+        {
+            assert!(
+                !reference.is_empty() && seen.insert(reference),
+                "同一派发节点的记忆来源不得重复或为空，节点 {}，引用 {reference}",
+                order.task_node_id
+            );
+        }
+    }
+    orders
+        .into_iter()
+        .flat_map(|o| o.inputs.into_iter())
+        .filter(|i| i.kind == "memory")
+        .collect()
+}
+
+#[tokio::test]
+async fn 记忆注入_标注来源与版本_且撤销后不再注入() {
+    let _serial = serial_guard();
+    let (mut cfg, _dirs) = test_config_guarded();
+    cfg.memory_enabled = true;
+    let core = Core::with_config(cfg).expect("创建 Core 失败");
+    let session = core
+        .create_session_for_target_in(
+            "播种",
+            &core.active_group(),
+            Some(core.config().workspace_root.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+    let project =
+        exm_core::memory::graph::project_key(session.workspace.as_deref().unwrap()).unwrap();
+    let namespace = core.memory_group_for_session(&session.id);
+
+    // 首个被派发的节点是 S1「背景补齐」(context-agent)；检索词取自智能体名/标识 + 节点标题，
+    // 所以记忆正文要含节点标题里的词才能稳定命中（词法倒排，不依赖 embedding）。
+    let lesson = core
+        .memory_remember(
+            MemoryDraft::new(
+                MemoryKind::Lesson,
+                "背景补齐先列依赖",
+                "背景补齐时先列出依赖与约束，再补外部资料。",
+            )
+            .importance(0.9)
+            .group(&namespace)
+            .project(&project),
+        )
+        .unwrap();
+    let v1 = lesson.version_label();
+    assert_eq!(v1, 1);
+
+    // ---- 命中：注入标注来源与版本 ----
+    // ref_id 是多次命中以「;」拼接的审计串（memory:<id>#v<N>），按段比对——
+    // 库里可能有别的测试/运行沉淀的记忆同时命中，不能假设只有一条。
+    fn refs_of(inputs: &[DispatchInput]) -> Vec<String> {
+        inputs
+            .iter()
+            .flat_map(|i| i.ref_id.split(';').map(str::to_string))
+            .collect()
+    }
+    let inputs = memory_inputs_of_run(&core).await;
+    let want = format!("memory:{}#v{v1}", lesson.id);
+    assert!(
+        refs_of(&inputs).contains(&want),
+        "记忆应被注入派发单且 ref_id 形如 memory:<id>#v<版本>，期望 {want}；实际：{:?}",
+        refs_of(&inputs)
+    );
+    let hit = inputs
+        .iter()
+        .find(|i| i.ref_id.contains(&want))
+        .unwrap_or_else(|| panic!("ref_id 含 {want} 的 input 应存在"));
+    let sources: Vec<serde_json::Value> = hit
+        .summary
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    assert!(
+        sources.iter().any(|source| source["kind"] == "source"
+            && source["id"] == lesson.id
+            && source["version"] == v1),
+        "注入文本标注来源与版本：{}",
+        hit.summary
+    );
+    assert!(
+        hit.summary.contains("背景补齐时先列出依赖与约束"),
+        "注入文本带记忆正文：{}",
+        hit.summary
+    );
+
+    // ---- 改一版：注入跟着指向新版本 ----
+    let updated = core
+        .memory_update(
+            &lesson.id,
+            None,
+            Some("背景补齐时先列依赖，再核对约束边界。"),
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("条目应存在");
+    let v2 = updated.version_label();
+    assert_eq!(v2, 2, "更新产生新版本");
+    let inputs = memory_inputs_of_run(&core).await;
+    let refs = refs_of(&inputs);
+    let mine = format!("memory:{}#", lesson.id);
+    let injected: Vec<&str> = refs
+        .iter()
+        .filter(|r| r.starts_with(&mine))
+        .map(String::as_str)
+        .collect();
+    let current = format!("memory:{}#v{v2}", lesson.id);
+    assert!(
+        !injected.is_empty() && injected.iter().all(|reference| *reference == current),
+        "每个命中该条目的派发节点都必须只读当前 v{v2}，单节点去重由截获助手核对：{refs:?}"
+    );
+
+    // ---- 撤销学习：回滚到 v1 → 注入内容是旧版 ----
+    let rolled = core.memory_rollback(&lesson.id, v1, "user-1").unwrap();
+    let v3 = rolled.version_label();
+    assert_eq!(v3, 3, "回滚产生新版本行");
+    let inputs = memory_inputs_of_run(&core).await;
+    let refs = refs_of(&inputs);
+    assert!(
+        refs.contains(&format!("memory:{}#v{v3}", lesson.id)),
+        "回滚后注入指向新版本行 v{v3}：{refs:?}"
+    );
+    let hit = inputs
+        .iter()
+        .find(|i| i.ref_id.contains(&format!("memory:{}#v{v3}", lesson.id)))
+        .unwrap_or_else(|| panic!("回滚后记忆仍应注入：{refs:?}"));
+    assert!(
+        hit.summary.contains("先列出依赖与约束，再补外部资料"),
+        "回滚后注入的是旧版内容：{}",
+        hit.summary
+    );
+
+    // ---- 删除状态在后续会话生效：遗忘后不再注入 ----
+    core.memory_forget(&lesson.id).unwrap();
+    // 对照组：同时写入一条不会被遗忘的记忆——遗忘后它仍应注入，证明召回路径是活的，
+    // 「目标条目消失」是遗忘生效，而不是这一轮恰好没有召回。
+    let control = core
+        .memory_remember(
+            MemoryDraft::new(
+                MemoryKind::Fact,
+                "背景补齐对照组",
+                "背景补齐的对照记忆：不应受别的条目遗忘影响。",
+            )
+            .group(&namespace)
+            .project(&project),
+        )
+        .unwrap();
+    let inputs = memory_inputs_of_run(&core).await;
+    let refs = refs_of(&inputs);
+    assert!(
+        refs.contains(&format!(
+            "memory:{}#v{}",
+            control.id,
+            control.version_label()
+        )),
+        "对照组记忆应正常注入：{refs:?}"
+    );
+    assert!(
+        !refs.iter().any(|r| r.starts_with(&mine)),
+        "已遗忘的记忆不得再注入：{refs:?}"
+    );
+    drop(session);
 }

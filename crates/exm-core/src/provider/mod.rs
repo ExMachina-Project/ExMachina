@@ -2,19 +2,12 @@
 //! 一套代码接所有 OpenAI 兼容端点；无密钥时使用确定性 Mock 通道。
 
 use async_trait::async_trait;
+pub use exm_agent_core::{
+    ChatMessage, ChatRequest, ChatResponse, LlmProvider, StreamDelta, ToolCall, ToolSpec,
+};
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
 use parking_lot::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
-
-/// 原生 function calling：暴露给模型的工具定义（parameters = JSON Schema 对象）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-
-pub struct ToolSpec {
-    pub name: String,
-    pub description: String,
-    pub parameters: serde_json::Value,
-}
 
 /// 内联 `<think>` 分流状态机（provider 不经手，正文增量的前置过滤）。
 /// 某些端点（MiniMax-M1 / DeepSeek R1 文本形态）把思考链以 `<think>…</think>`
@@ -198,194 +191,22 @@ impl SseLineDecoder {
     }
 }
 
-/// 模型发起的一次工具调用
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolCall {
-    pub id: String,
-    pub name: String,
-    pub arguments: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChatMessage {
-    pub role: String,
-    pub content: String,
-    /// assistant 消息携带的工具调用（回传线程用）
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tool_calls: Vec<ToolCall>,
-    /// tool 结果消息：对应的调用 id
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<String>,
-    /// tool 结果消息：工具名（gemini functionResponse 需要）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// 图片附件（多模态输入）：data URL（data:image/png;base64,…）
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub images: Vec<String>,
-}
-
-impl ChatMessage {
-    pub fn system(content: impl Into<String>) -> Self {
-        ChatMessage {
-            role: "system".into(),
-            content: content.into(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-            name: None,
-            images: Vec::new(),
-        }
-    }
-    pub fn user(content: impl Into<String>) -> Self {
-        ChatMessage {
-            role: "user".into(),
-            content: content.into(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-            name: None,
-            images: Vec::new(),
-        }
-    }
-    pub fn assistant(content: impl Into<String>) -> Self {
-        ChatMessage {
-            role: "assistant".into(),
-            content: content.into(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-            name: None,
-            images: Vec::new(),
-        }
-    }
-    /// 工具结果消息（openai 形态 role=tool；anthropic/gemini 在请求映射时转换）
-    pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
-        ChatMessage {
-            role: "tool".into(),
-            content: content.into(),
-            tool_calls: Vec::new(),
-            tool_call_id: Some(call_id.into()),
-            name: None,
-            images: Vec::new(),
-        }
-    }
-
-    /// data URL 拆解：(mime, base64)；非 data URL 返回 None
-    fn split_data_url(url: &str) -> Option<(String, String)> {
-        let rest = url.strip_prefix("data:")?;
-        let (meta, data) = rest.split_once(',')?;
-        let mime = meta.split(';').next()?.to_string();
-        Some((mime, data.to_string()))
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ChatRequest {
-    pub model: String,
-    pub messages: Vec<ChatMessage>,
-    pub temperature: f32,
-    pub max_tokens: Option<u32>,
-    /// 发起方标识（个体/指挥体）：多 Key 时按此粘性选键——同发起方不换 Key，
-    /// 仅当前 Key 限额（429/402/配额类错误）时前进到下一把并继续粘住。
-    pub key_hint: Option<String>,
-    /// 原生 function calling：非空即随请求下发
-    pub tools: Vec<ToolSpec>,
-    /// 模型思考强度（reasoning effort）：low | medium | high；None = 端点默认（不下发）。
-    /// 缺省回落进程级 `reasoning_effort()`（网关 /api/llm/effort 设置），请求级显式值优先。
-    pub reasoning: Option<String>,
-}
-
-impl ChatRequest {
-    pub fn new(model: impl Into<String>, messages: Vec<ChatMessage>) -> Self {
-        ChatRequest {
-            model: model.into(),
-            messages,
-            temperature: 0.2,
-            max_tokens: None,
-            key_hint: None,
-            tools: Vec::new(),
-            reasoning: None,
-        }
-    }
-
-    pub fn with_key_hint(mut self, hint: impl Into<String>) -> Self {
-        self.key_hint = Some(hint.into());
-        self
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ChatResponse {
-    pub content: String,
-    /// 推理内容（思维链）：DeepSeek 系 reasoning_content / Anthropic thinking / Gemini thought
-    /// —— 能取到就随响应带回，供渠道单独呈现；不可用时为空串（不承诺所有端点都分离思维链）。
-    pub reasoning: String,
-    pub prompt_tokens: u64,
-    pub completion_tokens: u64,
-    /// 模型发起的工具调用（原生 function calling）
-    pub tool_calls: Vec<ToolCall>,
-}
-
-/// 流式增量：正文与思维链分轨传输——渠道据此分别渲染「回答」与「思考」。
-#[derive(Debug, Clone)]
-pub enum StreamDelta {
-    Text(String),
-    Thinking(String),
-}
-
-impl StreamDelta {
-    pub fn text(&self) -> &str {
-        match self {
-            StreamDelta::Text(s) => s,
-            StreamDelta::Thinking(s) => s,
-        }
-    }
-}
-
-
 /// 回退候选链：按顺序尝试，失败（未发出内容前）切换下一候选并冷却失败者
 pub struct ModelChain {
     pub candidates: Vec<(String, std::sync::Arc<dyn LlmProvider>, String)>,
     pub failover: std::sync::Arc<FailoverState>,
 }
 
-#[async_trait]
-pub trait LlmProvider: Send + Sync {
-    fn name(&self) -> &'static str;
-    async fn chat(&self, req: ChatRequest) -> anyhow::Result<ChatResponse>;
-    /// 文本嵌入（混合记忆检索）；默认不支持，openai/azure 协议实现
-    async fn embed(&self, _model: &str, _texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
-        anyhow::bail!("该通道不支持嵌入")
-    }
-    /// 语音转写（音频字节 → 文本）；默认不支持，openai/azure 协议实现
-    async fn transcribe(
-        &self,
-        _model: &str,
-        _audio: &[u8],
-        _filename: &str,
-    ) -> anyhow::Result<String> {
-        anyhow::bail!("该通道不支持语音转写")
-    }
-    /// 语音合成（文本 → mp3 字节）；默认不支持，openai/azure 协议实现
-    async fn speak(&self, _model: &str, _text: &str) -> anyhow::Result<Vec<u8>> {
-        anyhow::bail!("该通道不支持语音合成")
-    }
-    /// 图像生成（prompt → 图片字节）；默认不支持，openai 协议实现。
-    /// 返回 PNG/JPEG/WebP 任一格式的原始字节（b64_json 优先，URL 回落下载）
-    async fn image_generate(&self, _model: &str, _prompt: &str, _size: &str) -> anyhow::Result<Vec<u8>> {
-        anyhow::bail!("该通道不支持图像生成")
-    }
-    /// 流式：增量通过 tx 发出，最终返回完整响应
-    async fn stream(
-        &self,
-        req: ChatRequest,
-        tx: UnboundedSender<StreamDelta>,
-    ) -> anyhow::Result<ChatResponse>;
-}
-
 // ---------------------------------------------------------------- 域分文件
 
+mod bounded;
 mod compat;
+pub(crate) use bounded::chat_single_attempt_checked;
 mod effort;
-mod mock;
+mod identity;
+pub mod mock;
 mod pool;
+mod responses;
 mod stream;
 
 pub use compat::*;

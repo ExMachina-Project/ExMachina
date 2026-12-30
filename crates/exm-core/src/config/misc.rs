@@ -20,6 +20,14 @@ pub struct BrowserConfig {
     /// API 后端给结构化结果，浏览器搜索给「真实网页所见即所得」。
     #[serde(default = "default_browser_engine")]
     pub search_engine: String,
+    /// 浏览器沙箱策略：required（默认，不能在 root 下静默降级）|
+    /// unsafe-no-sandbox（必须显式选择，仅适用于已隔离的工作台容器）。
+    #[serde(default = "default_browser_sandbox")]
+    pub sandbox: String,
+}
+
+fn default_browser_sandbox() -> String {
+    "required".into()
 }
 
 impl Default for BrowserConfig {
@@ -30,6 +38,7 @@ impl Default for BrowserConfig {
             timeout_secs: 30,
             max_chars: 8000,
             search_engine: default_browser_engine(),
+            sandbox: default_browser_sandbox(),
         }
     }
 }
@@ -43,7 +52,7 @@ impl Default for BrowserConfig {
 ///    "parameters": { "type": "object", "properties": { "city": { "type": "string" } },
 ///                    "required": ["city"] },
 ///    "headers": { "Authorization": "Bearer …" }, "agents": [] }`
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomTool {
     /// 工具名（模型可见；字母开头，仅字母/数字/下划线/连字符）
@@ -227,16 +236,142 @@ impl Default for CompactionConfig {
     }
 }
 
+/// 物理设备连接实验配置。默认关闭；关闭时不扫描、不连接、不向 Agent 暴露动作。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceConnectivityConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_device_discovery_secs")]
+    pub max_discovery_secs: u64,
+    #[serde(default = "default_device_discovery_results")]
+    pub max_discovery_results: usize,
+    #[serde(default = "default_device_audio_bytes")]
+    pub max_audio_bytes: u64,
+    #[serde(default = "default_device_audio_duration_secs")]
+    pub max_audio_duration_secs: u64,
+    #[serde(default = "default_device_image_bytes")]
+    pub max_image_bytes: u64,
+    #[serde(default = "default_device_image_edge")]
+    pub max_image_edge: u32,
+    #[serde(default = "default_device_capture_interval_secs")]
+    pub capture_interval_secs: u64,
+}
+
+impl DeviceConnectivityConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.clone().bounded() == *self,
+            "experiments.deviceConnectivity 资源上限无效"
+        );
+        Ok(())
+    }
+
+    /// 管理配置按字段合并；省略保留，null/未知字段/错误类型或超限不静默回默认。
+    pub fn patched(&self, patch: &serde_json::Value) -> anyhow::Result<Self> {
+        self.validate()?;
+        let object = patch
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("deviceConnectivity 必须为对象"))?;
+        let mut merged = serde_json::to_value(self)?;
+        for (name, value) in object {
+            anyhow::ensure!(
+                merged.get(name).is_some() && !value.is_null(),
+                "deviceConnectivity 字段无效"
+            );
+            merged[name] = value.clone();
+        }
+        let next: Self = serde_json::from_value(merged)?;
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// 对直接编辑配置文件的输入施加硬资源上限（schema 范围不是安全边界）。
+    pub fn bounded(mut self) -> Self {
+        self.max_discovery_secs = self.max_discovery_secs.clamp(1, 300);
+        self.max_discovery_results = self.max_discovery_results.clamp(1, 256);
+        self.max_audio_bytes = self.max_audio_bytes.clamp(1, 100 * 1024 * 1024);
+        self.max_audio_duration_secs = self.max_audio_duration_secs.clamp(1, 3600);
+        self.max_image_bytes = self.max_image_bytes.clamp(1, 50 * 1024 * 1024);
+        self.max_image_edge = self.max_image_edge.clamp(64, 8192);
+        self.capture_interval_secs = self.capture_interval_secs.clamp(1, 3600);
+        self
+    }
+}
+
+fn default_device_discovery_secs() -> u64 {
+    30
+}
+
+fn default_device_discovery_results() -> usize {
+    32
+}
+
+fn default_device_audio_bytes() -> u64 {
+    20 * 1024 * 1024
+}
+
+fn default_device_audio_duration_secs() -> u64 {
+    300
+}
+
+fn default_device_image_bytes() -> u64 {
+    10 * 1024 * 1024
+}
+
+fn default_device_image_edge() -> u32 {
+    4096
+}
+
+fn default_device_capture_interval_secs() -> u64 {
+    1
+}
+
+impl Default for DeviceConnectivityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_discovery_secs: default_device_discovery_secs(),
+            max_discovery_results: default_device_discovery_results(),
+            max_audio_bytes: default_device_audio_bytes(),
+            max_audio_duration_secs: default_device_audio_duration_secs(),
+            max_image_bytes: default_device_image_bytes(),
+            max_image_edge: default_device_image_edge(),
+            capture_interval_secs: default_device_capture_interval_secs(),
+        }
+    }
+}
+
 /// 实验性功能开关（未稳定的行为面；默认全关，开启即自担体验波动）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[derive(Default)]
 pub struct ExperimentsConfig {
+    // Kept only by the infallible file loader. Invalid input must never become
+    // a successful default configuration or be serialized over the original.
+    #[serde(skip)]
+    pub(crate) stored_input_invalid: bool,
+    /// 统一连接层的新操作；与设备及其他实验完全独立。
+    #[serde(default)]
+    pub connection_fabric: super::ConnectionFabricConfig,
+    /// 物理设备接入实验；资源限制位于嵌套配置中，避免污染既有实验开关语义。
+    #[serde(default)]
+    pub device_connectivity: DeviceConnectivityConfig,
     /// 动态上下文压缩：模型获得 context_compact 工具，自行判断压缩时机
     /// （判断依据：上下文变得冗长 / 早期细节已不再关键 / 即将进入长任务阶段），
     /// 主动把指定范围历史压成滚动摘要。关闭时仍用条数阈值的自动压缩。
     #[serde(default)]
     pub dynamic_compaction: bool,
+    /// 片段投影实验；只改变模型视图，不删除原始历史。
+    #[serde(default)]
+    pub context_pruning: bool,
+    #[serde(default, deserialize_with = "deserialize_object")]
+    pub context_pruning_limits: ContextPruningLimits,
+    /// 会话临时指令账本，独立于长期记忆和上下文投影；默认不维护、不注入。
+    #[serde(default)]
+    pub instruction_memory: bool,
+    #[serde(default, deserialize_with = "deserialize_object")]
+    pub instruction_memory_limits: InstructionMemoryLimits,
     /// 智能体组共享上下文：派发子个体时携带组主会话的滚动摘要与最近对话窗口，
     /// 子个体不再只有 objective 孤岛视角。会放大每轮派发的 token 开销。
     #[serde(default)]
@@ -270,6 +405,133 @@ pub struct ExperimentsConfig {
     /// automation.memoryDigestMinTurns。默认关——关闭态零任务零 token 消耗。
     #[serde(default)]
     pub auto_memory_digest: bool,
+}
+
+impl ExperimentsConfig {
+    pub fn validate_context_policy(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.stored_input_invalid,
+            "实验配置含无效字段或类型，请修正原配置后重新加载，原文件未修改"
+        );
+        anyhow::ensure!(
+            !self.context_pruning || (!self.dynamic_compaction && !self.sliding_context_window),
+            "contextPruning 与 dynamicCompaction/slidingContextWindow 互斥；原配置未修改"
+        );
+        self.context_pruning_limits.validate()?;
+        self.instruction_memory_limits.validate()
+    }
+    pub(super) fn bounded_device_connectivity(mut self) -> Self {
+        self.device_connectivity = self.device_connectivity.bounded();
+        self
+    }
+}
+
+// RawValue retains duplicate keys and out-of-range numbers for strict parsing.
+// Only file loading retains a rejection marker. Direct/API parsing returns an error.
+pub(super) fn deserialize_stored_experiments<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ExperimentsConfig>, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    if raw.get() == "null" {
+        return Ok(None);
+    }
+    let parsed = raw
+        .get()
+        .starts_with('{')
+        .then(|| serde_json::from_str::<ExperimentsConfig>(raw.get()).ok())
+        .flatten();
+    Ok(Some(parsed.unwrap_or_else(|| ExperimentsConfig {
+        stored_input_invalid: true,
+        ..Default::default()
+    })))
+}
+
+fn deserialize_object<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    if !raw.get().starts_with('{') {
+        return Err(serde::de::Error::custom("维护限额必须为对象"));
+    }
+    serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContextPruningLimits {
+    pub max_candidates: usize,
+    pub max_calls: u32,
+    pub timeout_ms: u64,
+    pub max_input_chars: usize,
+    pub max_output_tokens: u32,
+    pub cooldown_ms: u64,
+}
+impl Default for ContextPruningLimits {
+    fn default() -> Self {
+        Self {
+            max_candidates: 32,
+            max_calls: 2,
+            timeout_ms: 15_000,
+            max_input_chars: 32_768,
+            max_output_tokens: 2048,
+            cooldown_ms: 30_000,
+        }
+    }
+}
+impl ContextPruningLimits {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=32).contains(&self.max_candidates)
+                && (1..=2).contains(&self.max_calls)
+                && (1..=15_000).contains(&self.timeout_ms)
+                && (256..=32_768).contains(&self.max_input_chars)
+                && (64..=2048).contains(&self.max_output_tokens)
+                && (1000..=300_000).contains(&self.cooldown_ms),
+            "contextPruningLimits 超过治理硬上限"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct InstructionMemoryLimits {
+    pub max_entries: usize,
+    pub max_entry_chars: usize,
+    pub max_total_chars: usize,
+    pub max_input_chars: usize,
+    pub max_calls: u32,
+    pub timeout_ms: u64,
+    pub max_output_tokens: u32,
+}
+impl Default for InstructionMemoryLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 64,
+            max_entry_chars: 1000,
+            max_total_chars: 8000,
+            max_input_chars: 16_384,
+            max_calls: 2,
+            timeout_ms: 10_000,
+            max_output_tokens: 2048,
+        }
+    }
+}
+impl InstructionMemoryLimits {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=64).contains(&self.max_entries)
+                && (1..=1000).contains(&self.max_entry_chars)
+                && (1..=8000).contains(&self.max_total_chars)
+                && self.max_entry_chars <= self.max_total_chars
+                && (256..=16_384).contains(&self.max_input_chars)
+                && (1..=2).contains(&self.max_calls)
+                && (1..=10_000).contains(&self.timeout_ms)
+                && (64..=2048).contains(&self.max_output_tokens),
+            "instructionMemoryLimits 超过维护硬上限"
+        );
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------- 插件系统（plugins/ 目录）
@@ -307,7 +569,7 @@ impl Default for McpServeConfig {
 /// - exmachina：另一台机器/进程的 EXMACHINA 网关（REST 调用）
 /// - opencode / codex / claude：本机 CLI 智能体（命令行调用，其子代理即子个体）
 /// - custom：完全自定义命令（提示词作为最后一个参数追加）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkTarget {
     pub id: String,
@@ -317,12 +579,24 @@ pub struct LinkTarget {
     /// exmachina：网关基址（http://host:4173）；custom：完整命令行
     #[serde(default)]
     pub endpoint: String,
-    /// exmachina：对端 authKey
+    /// 远端网关 authKey 或本连结显式配置的 CLI 提供商密钥。管理 API 只返回存在性。
     #[serde(default)]
     pub api_key: String,
     /// CLI 覆盖：完整命令行（提示词追加为末参数）
     #[serde(default)]
     pub command: String,
+    /// CLI 的原生模型、配置档及推理强度。留空沿用命令行智能体自身的设置。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cli_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cli_profile: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cli_effort: String,
+    /// 仅用于启动连结体子进程，不写入 CLI 的用户配置或 ExMachina 模型档案。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cli_provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cli_base_url: String,
     #[serde(default = "link_enabled")]
     pub enabled: bool,
 }
@@ -336,6 +610,11 @@ impl Default for LinkTarget {
             endpoint: String::new(),
             api_key: String::new(),
             command: String::new(),
+            cli_model: String::new(),
+            cli_profile: String::new(),
+            cli_effort: String::new(),
+            cli_provider: String::new(),
+            cli_base_url: String::new(),
             enabled: true,
         }
     }
@@ -347,6 +626,9 @@ impl Default for LinkTarget {
 pub struct NexusConfig {
     #[serde(default)]
     pub links: Vec<LinkTarget>,
+    /// 与远程 Agent 连结体分开保存；空列表不写入以保持旧配置兼容。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<crate::device::DeviceRecord>,
 }
 
 /// 推送（定时任务结果通道订阅的全局口径）
@@ -419,4 +701,3 @@ impl Default for InstallManifest {
         }
     }
 }
-

@@ -20,7 +20,9 @@
     "spawn",
     "patch",
     "web_search",
-    "web_fetch"
+    "web_fetch",
+    "browser",
+    "skill_read"
   ],
   "whenToCall": "用户直接与智能体对话时",
   "dependencies": [],

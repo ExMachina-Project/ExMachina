@@ -1,0 +1,21 @@
+.memory-graph-panel { min-width: 0; }
+.memory-graph-panel .ant-card-head-title { white-space: normal; overflow-wrap: anywhere; }
+.memory-graph-panel .ant-list-item { align-items: flex-start; }
+.memory-graph-panel .ant-btn-link { max-width: 100%; height: auto; white-space: normal; text-align: start; overflow-wrap: anywhere; }
+.memory-graph-panel .ant-space-item { max-width: 100%; min-width: 0; }
+.memory-graph-canvas { max-width: 100%; height: 300px; margin-block: 12px; overflow: auto; border: 1px solid var(--border, #59626f); }
+.memory-graph-canvas svg { display: block; }
+.memory-graph-edge { stroke: var(--muted, #7c8695); stroke-width: 1.5; }
+.memory-graph-node { fill: var(--surface, #171b23); stroke: var(--muted, #7c8695); }
+.memory-graph-canvas text { fill: var(--text, #f2f5f9); font-size: 12px; font-family: inherit; }
+.memory-graph-canvas g[role="button"] { cursor: pointer; }
+.memory-graph-canvas g:focus-visible .memory-graph-node { stroke: var(--accent, #7c8cff); stroke-width: 3; }
+.memory-graph-detail, .memory-graph-detail blockquote { overflow-wrap: anywhere; white-space: pre-wrap; }
+.memory-graph-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
+.memory-graph-migration { min-width: 0; margin-block: 12px; overflow-wrap: anywhere; }
+.memory-graph-detail blockquote { margin-inline: 0; padding-inline-start: 12px; border-inline-start: 2px solid var(--border, #59626f); }
+.memory-graph-drawer .ant-drawer-content-wrapper { max-width: 100vw; }
+.memory-graph-edit .ant-modal-content, .memory-graph-edit .ant-modal-body, .memory-graph-edit .ant-select-selection-item { overflow-wrap: anywhere; }
+.memory-graph-edit .ant-modal-body > * + * { margin-top: 12px; }
+.memory-graph-edit .ant-select-selection-item { white-space: normal; }
+@media (max-width: 600px) { .memory-graph-canvas { display: none; } }

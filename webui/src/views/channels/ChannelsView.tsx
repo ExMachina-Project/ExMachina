@@ -2,7 +2,7 @@
  *  账号通道（IM/平台多账号接入，绑定智能体组）/ 智能连结（外部智能体连结体：
  *  远程网关与 CLI 智能体接入编成）/ 身份与配对。通道与连结体心智一致：
  *  都是把 EXMACHINA 与外部世界连起来——连平台（聊天入口）、连智能体（干活编成）。 */
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Button, Collapse, Form, Input, Modal, Popconfirm, Segmented, Select, Slider, Space, Spin, Switch, Table, Tag, Tooltip, message,
 } from "antd";
@@ -18,18 +18,27 @@ import { useExm } from "../../store";
 import { useT, type TKey } from "../../i18n/core";
 import { useIsNarrow } from "../../useIsNarrow";
 import { fullTime, relativeTime } from "../../time";
+import { ReadState, ScopeBadge } from "../../components/PageState";
+import { pollWhileVisible } from "../../hooks/pollWhileVisible";
+import { operationBinding } from "../../operationState";
+import { confirmDiscard, hasUnsavedChanges, useUnsavedChanges } from "../../settingsNavigation";
 
 import { PLATFORMS, BRIDGE_TYPES, platformDefaults, type ChanPlat, type ChanField } from "./catalog";
 import { NexusPanel } from "./NexusPanel";
 
-export function ChannelsView(): React.ReactElement {
+export function ChannelsView({ openDirectory = false }: { openDirectory?: boolean }): React.ReactElement {
   const t = useT();
   // 窄屏降级（移动端查漏）：次要列 md+ 才显示，主列收窄
   const narrow = useIsNarrow();
+  const [tab, setTab] = useState(openDirectory ? "nexus" : "accounts");
   // 插件清单动态并入平台目录：插件声明的 channel kinds（凭据字段按清单渲染）
   const [extraPlats, setExtraPlats] = useState<ChanPlat[]>([]);
   useEffect(() => {
+    if (tab !== "accounts") return;
+    let active = true;
     void (async () => {
+      await Promise.resolve();
+      if (!active) return;
       try {
         const r = await api.plugins();
         const plugs = r.plugins ?? [];
@@ -51,69 +60,81 @@ export function ChannelsView(): React.ReactElement {
             });
           }
         }
-        setExtraPlats(extra);
+        if (active) setExtraPlats(extra);
       } catch {
         /* 插件面不可用时不阻塞静态目录 */
       }
     })();
-  }, []);
+    return () => { active = false; };
+  }, [tab]);
   const catalog = React.useMemo<ChanPlat[]>(
     () => [...PLATFORMS, ...extraPlats],
     [extraPlats],
   );
-  const { groups } = useExm();
+  const groups = useExm((state) => state.groups);
   const [channels, setChannels] = useState<Channel[]>([]);
-  const [tab, setTab] = useState("accounts");
   const [singles, setSingles] = useState<{ identifier: string; name: string }[]>([]);
   const [status, setStatus] = useState<Record<string, ChannelStatus>>({});
   const [testing, setTesting] = useState<string>("");
   const [testResult, setTestResult] = useState<Record<string, { ok: boolean; category?: string; identity?: string; message?: string; error?: string }>>({});
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [hasSnapshot, setHasSnapshot] = useState(false);
+  const [hasStatusSnapshot, setHasStatusSnapshot] = useState(false);
   const [modal, setModal] = useState(false);
   const [saving, setSaving] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
   const [qqBindOpen, setQqBindOpen] = useState(false);
   const [editing, setEditing] = useState<Channel | null>(null);
   const [form] = Form.useForm();
+  const [dirty, setDirty] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [bindingSource, setBindingSource] = useState<"default" | "override">("default");
+  const selectedBinding = Form.useWatch("group", form);
+  const sequence = useRef(0);
+  const submitPending = useRef(false);
+  useUnsavedChanges(modal && dirty, saving);
 
   const load = useCallback(async () => {
+    const request = ++sequence.current;
     setLoading(true);
     try {
-      setChannels(await api.listChannels());
+      const [next, directory] = await Promise.all([api.listChannels(), api.listSingles()]);
+      if (request !== sequence.current) return;
+      setChannels(next); setSingles(directory.singles ?? []); setHasSnapshot(true); setError(null);
       // 绑定目标可选项：单智能体（默认形态，在前）+ 智能体组（次要）
-      api.listSingles().then((r) => setSingles(r.singles ?? [])).catch(() => {});
+    } catch (failure) {
+      if (request === sequence.current) setError(String(failure));
     } finally {
-      setLoading(false);
+      if (request === sequence.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    if (tab !== "accounts") return;
+    let active = true;
+    queueMicrotask(() => { if (active) void load(); });
+    return () => { active = false; ++sequence.current; };
+  }, [load, tab]);
 
-  // 运行状态轮询：适配器对账周期 5s，这里同步 5s 拉一次总览
+  // 仅账号页可见时读取；慢请求收束后再计5秒，隐藏页签不继续轮询。
   useEffect(() => {
-    let alive = true;
-    const pull = () =>
-      api
-        .channelStatus()
-        .then((s) => {
-          if (alive) setStatus(s);
-        })
-        .catch(() => {});
-    pull();
-    const timer = setInterval(pull, 5000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, []);
+    if (tab !== "accounts") return;
+    return pollWhileVisible({
+      read: api.channelStatus,
+      intervalMs: 5000,
+      onData: (next) => { setStatus(next); setHasStatusSnapshot(true); setStatusError(null); },
+      onError: (failure) => setStatusError(String(failure)),
+    });
+  }, [tab]);
 
   const openCreate = () => {
     setEditing(null);
+    setDirty(false); setBindingSource("default");
     form.resetFields();
     form.setFieldsValue({
       platform: "qqbot",
+      group: operationBinding() ?? undefined,
       capability: "computer",
       memoryIsolation: false,
       proactiveReply: false,
@@ -124,6 +145,7 @@ export function ChannelsView(): React.ReactElement {
 
   const openEdit = (c: Channel) => {
     setEditing(c);
+    setDirty(false); form.resetFields();
     const plat = catalog.find((p) => p.key === c.type);
     // 扩展 config（目录之外键）反序列化为 JSON 预填，保存时随 config 一并回传
     const catalogKeys = new Set((plat?.fields ?? []).map((f) => f.key));
@@ -182,7 +204,10 @@ export function ChannelsView(): React.ReactElement {
   };
 
   const submit = async () => {
-    const v = await form.validateFields();
+    if (submitPending.current) return;
+    submitPending.current = true;
+    let v;
+    try { v = await form.validateFields(); } catch { submitPending.current = false; return; }
     setSaving(true);
     const plat = catalog.find((p) => p.key === v.platform) ?? catalog[0];
     // config 扩展 JSON：面板未展开时字段未注册，从 form store 直读并手动校验（合法才允许保存）
@@ -190,6 +215,7 @@ export function ChannelsView(): React.ReactElement {
     if (parsedJson.error) {
       message.error(parsedJson.error);
       setSaving(false);
+      submitPending.current = false;
       return;
     }
     // 目录字段优先：剔除扩展 JSON 里的同名键，避免「清空目录字段却被扩展 JSON 复活」
@@ -235,17 +261,19 @@ export function ChannelsView(): React.ReactElement {
         message.success(t("channels.created", { id: v.id }));
       }
       setModal(false);
+      setDirty(false);
       await load();
     } catch (e) {
       message.error(t("common.saveFailed", { err: String(e) }));
     } finally {
+      submitPending.current = false;
       setSaving(false);
     }
   };
 
   const toggle = async (c: Channel, enabled: boolean) => {
-    await api.updateChannel(c.id, { enabled });
-    await load();
+    try { await api.updateChannel(c.id, { enabled }); await load(); }
+    catch (failure) { message.error(String(failure)); }
   };
 
   const remove = async (id: string) => {
@@ -296,27 +324,23 @@ export function ChannelsView(): React.ReactElement {
             {st.state === "ok" ? t("channels.stOk") : t("channels.stErr")}
           </Tag>
         </Tooltip>
-        <span
-          className="mono dim"
-          style={{ display: "block", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-        >
-          {st.detail}
-        </span>
+        <details><summary>{t("read.details")}</summary><div className="page-full-text">{st.detail}<br />{st.at}</div></details>
       </Space>
     );
   };
 
   return (
-    <div className="pane-wrap">
+    <div className="pane-wrap scope-managed-page channels-pane">
       <PageHeader
         en="NEXUS"
         title={t("nav.nexus")}
         desc={t("nexus.mergedDesc")}
+        scope={<ScopeBadge source="instance">{t("scope.instanceHint")}</ScopeBadge>}
         actions={
           <>
             <Segmented
               value={tab}
-              onChange={(v) => setTab(v as string)}
+              onChange={(v) => confirmDiscard(hasUnsavedChanges(), () => setTab(v as string))}
               options={[
                 { value: "accounts", label: t("channels.tabAccounts") },
                 { value: "nexus", label: t("channels.tabNexus") },
@@ -328,18 +352,22 @@ export function ChannelsView(): React.ReactElement {
                 {t("channels.add")}
               </Button>
             ) : null}
-            <Button icon={<ReloadOutlined />} onClick={() => void load()}>
+            {tab === "accounts" && <Button aria-label={t("common.refresh")} icon={<ReloadOutlined />} disabled={loading} onClick={() => void load()}>
               {t("common.refresh")}
-            </Button>
+            </Button>}
           </>
         }
       />
 
-      <Spin spinning={loading}>
+      {tab === "accounts" && <>
+        <ReadState loading={loading} hasData={hasSnapshot} error={error} onRetry={() => void load()} />
+        <ReadState loading={false} hasData={hasStatusSnapshot} error={statusError} />
+      </>}
+      <Spin spinning={tab === "accounts" && loading}>
         {tab === "identity" ? (
           <IdentityPanel expanded />
         ) : tab === "nexus" ? (
-          <NexusPanel />
+          <NexusPanel openDirectory={openDirectory} />
         ) : (
           <div className={narrow ? "tbl-fit" : undefined}>
           <Table<Channel>
@@ -489,7 +517,7 @@ export function ChannelsView(): React.ReactElement {
         )}
       </Spin>
 
-      {channels.some((c) => BRIDGE_TYPES.includes(c.type)) && (
+      {tab === "accounts" && channels.some((c) => BRIDGE_TYPES.includes(c.type)) && (
         <div className="inbound-hint hud">
           <div className="rail-label">{t("channels.webhookTitle")}</div>
           <pre className="live-pre">{t("channels.inboundSample", { origin })}</pre>
@@ -500,7 +528,7 @@ export function ChannelsView(): React.ReactElement {
       <Modal
         open={modal}
         title={editing ? t("channels.editTitle", { id: editing.id }) : t("channels.add")}
-        onCancel={() => setModal(false)}
+        onCancel={() => { if (!saving) confirmDiscard(dirty, () => { setModal(false); setDirty(false); }); }}
         onOk={() => void submit()}
         confirmLoading={saving}
         okText={t("common.save")}
@@ -508,7 +536,9 @@ export function ChannelsView(): React.ReactElement {
         destroyOnHidden
         width={640}
       >
-        <Form form={form} layout="vertical" onFinish={() => void submit()}>
+        <ScopeBadge source={editing ? "bound" : bindingSource} value={editing ? `${editing.id} · ${selectedBinding ?? editing.group ?? ""}` : selectedBinding} />
+        {!editing && <Button size="small" onClick={() => confirmDiscard(dirty, () => { form.setFieldsValue({ group: operationBinding() ?? undefined }); setBindingSource("default"); setDirty(true); })}>{t("scope.useDefault")}</Button>}
+        <Form form={form} layout="vertical" disabled={saving} onFinish={() => void submit()} onValuesChange={(changed) => { setDirty(true); if ("group" in changed) setBindingSource("override"); }}>
           <Form.Item noStyle shouldUpdate={(a, b) => a.platform !== b.platform}>
             {({ getFieldValue }) => {
               const plat = catalog.find((p) => p.key === getFieldValue("platform")) ?? catalog[0];

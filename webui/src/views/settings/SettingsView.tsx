@@ -4,21 +4,23 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Alert, Button, Input, InputNumber, message, Select, Switch, Card, Tag } from "antd";
-import { BgColorsOutlined, CloudServerOutlined, DatabaseOutlined, DeleteOutlined, DesktopOutlined, FieldTimeOutlined, GlobalOutlined, IdcardOutlined, NotificationOutlined, PieChartOutlined, RadarChartOutlined, ReloadOutlined, RobotOutlined, SafetyCertificateOutlined, SafetyOutlined, SettingOutlined, ThunderboltOutlined, ToolOutlined, CloudDownloadOutlined } from "@ant-design/icons";
+import { Alert, Button, Input, InputNumber, message, Select, Switch } from "antd";
+import { ReloadOutlined, SearchOutlined, SettingOutlined } from "@ant-design/icons";
 import { useExm } from "../../store";
 import { useTheme } from "../../theme";
-import { useT, type TKey } from "../../i18n/core";
+import { useT } from "../../i18n/core";
 import { LANGS, useLang } from "../../i18n/core";
 import { PageHeader } from "../../components/PageHeader";
 import { MaskedPasswordInput } from "../../components/MaskedInput";
-import { api, limitsStats, sanitizeStats, type ConfigSchema, type ConfigSchemaField, type GatewayConfig, type LimitsStats } from "../../api";
-import { loadNotifyPrefs, saveNotifyPrefs, type NotifyPrefs } from "../../store";
+import { api, type ConfigSchema } from "../../api";
 import { useSubbarSlot } from "../../components/Subbar";
 import { useIsNarrow } from "../../useIsNarrow";
+import { SettingsSaveBar } from "../../components/SettingsDialog";
+import { useUnsavedChanges } from "../../settingsNavigation";
+import { ScopeBadge } from "../../components/PageState";
 
 /** 分组元数据。ui 是本地偏好分区，不属于后端 config schema */
-import { SECTIONS, FIELD_I18N, ENUM_OVERRIDES, listToText, readCurrent } from "./schema";
+import { SECTIONS, FIELD_I18N, ENUM_OVERRIDES, readCurrent } from "./schema";
 import { SanitizeStatsCard, LimitsStatsCard, NotifyPrefsCard, VersionPanel, ExperimentRunsCard } from "./cards";
 
 export function SettingsView(): React.ReactElement {
@@ -33,6 +35,9 @@ export function SettingsView(): React.ReactElement {
   const narrow = useIsNarrow();
   const [schema, setSchema] = useState<ConfigSchema | null>(null);
   const [values, setValues] = useState<Record<string, unknown>>({});
+  const [baseline, setBaseline] = useState<Record<string, unknown>>({});
+  const [query, setQuery] = useState("");
+  const [focusField, setFocusField] = useState("");
   const [selected, setSelected] = useState<string>("ui");
   const [saving, setSaving] = useState(false);
   /** schema 载入态：未就绪时分类导航只剩「界面/版本更新」，面板空白，
@@ -41,6 +46,9 @@ export function SettingsView(): React.ReactElement {
   const [schemaLoading, setSchemaLoading] = useState(true);
   /** 有未保存改动时，config 变化不再回填表单（避免把用户正在编辑的值冲掉） */
   const dirtyRef = useRef(false);
+  const submitPending = useRef(false);
+  const dirty = Object.keys(values).some((key) => JSON.stringify(values[key]) !== JSON.stringify(baseline[key]));
+  useUnsavedChanges(dirty);
 
   /** 只拉一次 schema（配置项清单是静态元数据，不必随 config 重取） */
   const reloadSchema = useCallback(async () => {
@@ -50,7 +58,7 @@ export function SettingsView(): React.ReactElement {
       setSchemaErr(null);
       setSchema({ ...s, groups: s.groups.filter((g) => g.key !== "llm") });
     } catch (e) {
-      setSchemaErr(String(e).slice(0, 160));
+      setSchemaErr(String(e));
     } finally {
       setSchemaLoading(false);
     }
@@ -68,6 +76,7 @@ export function SettingsView(): React.ReactElement {
       for (const f of g.fields) init[f.key] = readCurrent(config ?? null, f.key);
     }
     setValues(init);
+    setBaseline(init);
   }, [schema, config]);
 
   const groups = useMemo(() => schema?.groups ?? [], [schema]);
@@ -75,57 +84,67 @@ export function SettingsView(): React.ReactElement {
   const meta = current ? SECTIONS[current.key] : undefined;
 
   const setField = (key: string, v: unknown) => {
-    dirtyRef.current = true;
-    setValues((p) => ({ ...p, [key]: v }));
+    const next = { ...values, [key]: v };
+    dirtyRef.current = Object.keys(next).some((field) => JSON.stringify(next[field]) !== JSON.stringify(baseline[field]));
+    setValues(next);
   };
+  useEffect(() => {
+    if (focusField) document.querySelector(`[data-config-field="${focusField}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [focusField, selected]);
+  const searchResults = query.trim() ? groups.flatMap((group) => group.fields.flatMap((field) => {
+    const label = FIELD_I18N[field.key];
+    const name = label ? t(label.label) : field.label;
+    const help = label?.help ? t(label.help) : field.help;
+    return `${name} ${help} ${field.key}`.toLowerCase().includes(query.trim().toLowerCase()) ? [{ group, field, name }] : [];
+  })) : [];
 
   const save = async () => {
+    if (submitPending.current || !dirty) return;
+    submitPending.current = true;
     setSaving(true);
     try {
       const body: Record<string, unknown> = {};
-      const nested = ["memory", "security", "automation", "computer", "search", "sandbox", "browser", "hooks", "tools", "trash", "experiments", "identity", "limits", "triggers", "mcpServe", "notify"];
+      const changedRoots = new Set(Object.keys(values).filter((key) => JSON.stringify(values[key]) !== JSON.stringify(baseline[key])).map((key) => key.split(".")[0]));
       for (const [k, v] of Object.entries(values)) {
-        if (v === undefined) continue;
-        const dot = k.indexOf(".");
-        if (dot < 0) {
-          if (v !== "") body[k] = v;
-          continue;
+        const root = k.split(".")[0];
+        if (v === undefined || !changedRoots.has(root) || (JSON.stringify(v) === JSON.stringify(baseline[k]) && !["search", "sandbox", "browser"].includes(root))) continue;
+        const parts = k.split(".");
+        let target = body;
+        for (const part of parts.slice(0, -1)) {
+          target[part] ??= {};
+          target = target[part] as Record<string, unknown>;
         }
-        const g = k.slice(0, dot);
-        const f = k.slice(dot + 1);
-        if (!nested.includes(g)) {
-          if (v !== "") body[k] = v;
-          continue;
-        }
-        // triggers 两层嵌套（triggers.fileWatch.enabled → { triggers: { fileWatch: { enabled } } }）
-        if (g === "triggers") {
-          const sub = f.slice(0, f.indexOf(".") > 0 ? f.indexOf(".") : undefined);
-          const leaf = f.slice(f.indexOf(".") + 1);
-          const trig = (body.triggers as Record<string, unknown>) ?? {};
-          if (["fileWatch", "eventWebhook"].includes(sub) && leaf) {
-            trig[sub] = { ...((trig[sub] as Record<string, unknown>) ?? {}), [leaf]: v };
-          } else {
-            trig[f] = v;
-          }
-          body.triggers = trig;
-          continue;
-        }
-        // 空串表示「清除该项」（hooks 用空串清列表）；搜索凭据留空 = 沿用旧值，由后端判定
-        body[g] = { ...((body[g] as Record<string, unknown>) ?? {}), [f]: v };
+        target[parts[parts.length - 1]] = v;
+      }
+      // These three endpoints replace a whole section. Preserve fields outside the schema;
+      // search backend credentials stay server-side by omitting the masked backend array.
+      for (const root of ["search", "sandbox", "browser"] as const) if (changedRoots.has(root)) {
+        const complete: Record<string, unknown> = { ...config?.[root], ...body[root] as Record<string, unknown> };
+        if (root === "search") delete complete.backends;
+        body[root] = complete;
       }
       await saveConfig(body);
       dirtyRef.current = false;
+      const latest: Record<string, unknown> = {};
+      for (const group of groups) for (const field of group.fields) latest[field.key] = readCurrent(useExm.getState().config, field.key);
+      setValues(latest); setBaseline(latest);
       message.success(t("settings.savedToast"));
     } catch (e) {
       message.error(t("common.saveFailed", { err: String(e) }));
     } finally {
+      submitPending.current = false;
       setSaving(false);
     }
   };
 
   return (
-    <div className="pane-wrap">
-      <PageHeader en="CONFIG" title={t("settings.title")} />
+    <div className="pane-wrap settings-page general-settings-page">
+      <PageHeader en="CONFIG" title={t("settings.title")} desc={t("ux.settingsDescription")} scope={<ScopeBadge source="instance">{t("scope.settingsHint")}</ScopeBadge>} />
+      <div className="settings-directory-toolbar"><Input prefix={<SearchOutlined />} aria-label={t("ux.searchSettings")} placeholder={t("ux.searchSettings")} value={query} onChange={(event) => setQuery(event.target.value)} allowClear /></div>
+      {query.trim() && <div className="settings-search-results">
+        {searchResults.map(({ group, field, name }) => <button type="button" className="settings-search-result" key={field.key} onClick={() => { setSelected(group.key); setQuery(""); setFocusField(field.key); }}><strong>{name}</strong><small>{SECTIONS[group.key] ? t(SECTIONS[group.key]!.titleKey) : group.label}</small></button>)}
+        {!searchResults.length && <p className="settings-list-empty">{t("ux.noResults")}</p>}
+      </div>}
       <div className="settings2">
         {/* 分类导航：桌面端 portal 到右栏（subbar-rail，与对话/聊天/任务页同机制）；
             窄屏回落页内顶部（settings2 变纵排）。「界面」本地偏好置顶 + 后端
@@ -223,7 +242,7 @@ export function SettingsView(): React.ReactElement {
             {current.key === "limits" && <LimitsStatsCard />}
             {current.key === "security" && <SanitizeStatsCard />}
             {current.key === "experiments" && <ExperimentRunsCard />}
-            <div className="cfg-list">
+            <fieldset className="settings-edit-fields" disabled={saving}><div className="cfg-list">
               {current.fields.filter((f) => {
                 // 条件显示（showIf）：依赖字段当前值不匹配则整行隐藏。
                 // 值取表单态（用户开了开关、未保存也立即显示配套参数——所见即所编）
@@ -236,8 +255,10 @@ export function SettingsView(): React.ReactElement {
               }).map((f) => {
                 const value = values[f.key];
                 const fi = FIELD_I18N[f.key];
+                const label = fi ? t(fi.label) : f.label;
                 const ctrl = ENUM_OVERRIDES[f.key] ? (
                   <Select
+                    aria-label={label}
                     style={{ width: 220 }}
                     value={String(value ?? f.default)}
                     options={ENUM_OVERRIDES[f.key].map((o) => ({ value: o.value, label: t(o.labelKey) }))}
@@ -245,11 +266,13 @@ export function SettingsView(): React.ReactElement {
                   />
                 ) : f.kind === "boolean" ? (
                   <Switch
+                    aria-label={label}
                     checked={value === undefined ? f.default === "true" : Boolean(value)}
                     onChange={(v) => setField(f.key, v)}
                   />
                 ) : f.kind === "number" ? (
                   <InputNumber
+                    aria-label={label}
                     style={{ width: 180 }}
                     min={f.min}
                     max={f.max}
@@ -258,22 +281,24 @@ export function SettingsView(): React.ReactElement {
                   />
                 ) : f.kind === "password" ? (
                   <MaskedPasswordInput
+                    aria-label={label}
                     style={{ width: 320 }}
                     value={String(value ?? f.default)}
                     onChange={(e) => setField(f.key, e.target.value)}
                   />
                 ) : f.key === "automation.heartbeatPrompt" || f.key === "security.execAllowlist" || f.key === "tools.custom" ? (
                   <Input.TextArea
+                    aria-label={label}
                     style={{ width: 320 }}
                     rows={2}
                     value={String(value ?? f.default)}
                     onChange={(e) => setField(f.key, e.target.value)}
                   />
                 ) : (
-                  <Input style={{ width: 320 }} value={String(value ?? f.default)} onChange={(e) => setField(f.key, e.target.value)} />
+                  <Input aria-label={label} style={{ width: 320 }} value={String(value ?? f.default)} onChange={(e) => setField(f.key, e.target.value)} />
                 );
                 return (
-                  <div className="cfg2-row" key={f.key}>
+                  <div className="cfg2-row" data-config-field={f.key} key={f.key}>
                     <div className="cfg2-label">
                       <div className="cfg2-name">{fi ? t(fi.label) : f.label}</div>
                       <div className="cfg2-help">{fi?.help ? t(fi.help) : f.help}</div>
@@ -282,18 +307,14 @@ export function SettingsView(): React.ReactElement {
                   </div>
                 );
               })}
-            </div>
-            <div className="cfg2-foot">
-              <Button type="primary" loading={saving} onClick={save}>
-                {t("settings.save")}
-              </Button>
-            </div>
+            </div></fieldset>
           </>
         ) : (
           <div className="pane-loading"><i /></div>
         )}
         </section>
       </div>
+      {dirty && <div className="settings-savebar-global"><SettingsSaveBar dirty={dirty} saving={saving} label={t("settings.save")} onSave={() => void save()} onReset={() => { setValues({ ...baseline }); dirtyRef.current = false; }} scope={t("ux.changedFields", { n: Object.keys(values).filter((key) => JSON.stringify(values[key]) !== JSON.stringify(baseline[key])).length })} /></div>}
       {/* 分类导航的右栏 portal 版：与页内 .cfg-nav 完全同构（200px 卡片原样），仅位置不同 */}
       {!narrow && subbarSlot && createPortal(
         <nav className="cfg-nav">

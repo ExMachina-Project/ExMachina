@@ -1,7 +1,6 @@
-//! gateway/platform/channels —— 自 platform.rs 按资源域拆出（纯搬移，零行为变更）
+//! Channel configuration, routing, and shared state.
 
 // ---------------------------------------------------------------- 通道网关（webhook 通道）
-
 
 use super::*;
 /// 支持的平台清单：
@@ -272,9 +271,7 @@ async fn bind_post_json(url: &str, body: &Value) -> anyhow::Result<Value> {
 /// 出绑定任务（POST /api/channels/qqbot-bind）：返回 taskId + 连接 URL（前端渲染二维码）。
 /// key 由网关生成并随 taskId 一起返回前端（轮询确认时回传用于解密）——网关无状态，
 /// 不持久化绑定会话；key 只在本轮HTTP响应中存在，落到前端表单内存。
-pub async fn qqbot_bind_start(
-    Json(b): Json<QQBotBindBody>,
-) -> impl IntoResponse {
+pub async fn qqbot_bind_start(Json(b): Json<QQBotBindBody>) -> impl IntoResponse {
     let host = if b.env.as_deref() == Some("test") {
         "test.q.qq.com"
     } else {
@@ -544,18 +541,33 @@ pub async fn list_channels(State(st): State<AppState>) -> impl IntoResponse {
 
 /// GET /api/channels/flows：全部聊天流（控制台「外部对话」视图数据源）。
 /// 按最后活跃倒序；`?channel=<id>` 过滤单通道。
+#[derive(Deserialize)]
+pub struct ChannelFlowsQuery {
+    channel: Option<String>,
+    target: Option<String>,
+}
+
 pub async fn list_channel_flows(
     State(st): State<AppState>,
-    axum::extract::RawQuery(q): axum::extract::RawQuery,
+    Query(q): Query<ChannelFlowsQuery>,
 ) -> impl IntoResponse {
-    let filter = q
-        .as_deref()
-        .and_then(|s| s.split_once("channel="))
-        .map(|(_, v)| v.split('&').next().unwrap_or("").to_string());
+    if let Some(target) = q.target.as_deref() {
+        if let Err(error) = crate::operation_scope::validate(&st.core, target) {
+            return error.into_response();
+        }
+    }
+    let channels = load_channels(&st.core);
     let flows: Vec<Value> = st
         .core
-        .channel_flows(filter.as_deref().map(|s| s.to_string()).as_deref())
+        .channel_flows(q.channel.as_deref())
         .iter()
+        .filter(|flow| q.target.as_deref().is_none_or(|target| {
+            if let Some(id) = &flow.active_session {
+                return st.core.store.get_session(id).ok().flatten().is_some_and(|s| s.group_id == target);
+            }
+            channels.iter().find(|c| c.id == flow.channel_id).is_some_and(|channel|
+                channel.group.as_deref().unwrap_or(&st.core.registry().active_scope()) == target)
+        }))
         .map(|f| {
             json!({
                 "id": f.id,
@@ -1036,60 +1048,33 @@ pub async fn channel_inbound(
         )
             .into_response();
     }
-    // 账号绑定目标（单智能体或组）：入站消息在绑定的上下文执行（会话也归属该 scope）
-    let prev_group = st.core.active_group();
-    let prev_single = st.core.registry().active_single();
-    let target = channel
-        .group
-        .clone()
-        .unwrap_or_else(|| format!("{SINGLE_PREFIX}{}", default_single_id(&st.core)));
-    let switched = switch_context_to(&st.core, &target);
-    // 会话复用（聊天流模型）：流绑定优先——不主动切换固定复用同一会话；
-    // 流无有效绑定时回落旧 title 寻址（升级迁移），再没有就开新会话并绑定流
+    // 桥接入站与六个平台共用冻结会话链；配置只决定未来默认，不切换侧栏全局目标。
     let key = b
         .session_key
         .clone()
         .or_else(|| b.sender_id.clone())
         .unwrap_or_else(|| "default".into());
-    let title = format!("channel:{}:{}", channel.id, key);
-    let scope_id = st.core.registry().active_scope();
-    let session = match st
-        .core
-        .flow_active_session(&channel.id, &key)
-        .and_then(|sid| st.core.store.get_session(&sid).ok().flatten())
-        .filter(|s| s.group_id == scope_id)
-        .or_else(|| {
-            // 旧数据：按 title 寻址的存量会话自动认领到流上
-            let legacy = st
-                .core
-                .list_sessions_in_group(&scope_id)
-                .ok()
-                .and_then(|list| list.into_iter().find(|s| s.title == title));
-            if let Some(s) = &legacy {
-                let _ = st.core.bind_flow_session(&channel.id, &key, &s.id);
-            }
-            legacy
-        })
-        .or_else(|| match st.core.create_session(&title) {
-            Ok(s) => {
-                let _ = st.core.bind_flow_session(&channel.id, &key, &s.id);
-                Some(s)
-            }
-            Err(_) => None,
-        })
+    if !channel.allowed_chats.is_empty()
+        && !channel.allowed_chats.iter().any(|allowed| allowed == &key)
     {
-        Some(s) => s,
-        None => {
-            if switched {
-                restore_context(&st.core, &prev_group, &prev_single);
-            }
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "会话建立失败" })),
-            )
-                .into_response();
-        }
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"本会话键不在通道白名单"})),
+        )
+            .into_response();
+    }
+    let Some((run, rx)) = ChannelRun::begin(&st.core, &channel, &key).await else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"原流/会话不可用；未改绑或回退其他对象"})),
+        )
+            .into_response();
     };
+    let session_id = run.session_id.clone();
+    let scope_id = run
+        .frozen_session
+        .as_ref()
+        .map(|session| session.group_id.clone());
     // 流预览回写（入站消毒后文本 → 列表展示；失败不影响执行）
     // 消毒审计：webhook 路径此处已有会话，落库挂在会话事件流（事件页可查）
     let (clean_text, findings) = crate::sanitize::sanitize_with(
@@ -1099,7 +1084,7 @@ pub async fn channel_inbound(
     if !findings.is_empty() {
         crate::sanitize::note_findings(&findings);
         st.core.orchestrator().emit(
-            &session.id,
+            &session_id,
             "sanitize.finding",
             json!({
                 "channel": channel.id,
@@ -1110,65 +1095,54 @@ pub async fn channel_inbound(
         );
     }
     let _ = st.core.touch_flow_message(&channel.id, &key, &clean_text);
-    // 能力边界 + 记忆隔离：webhook 与内置适配器走同一套通道配置语义
-    let tool_scope = channel.tool_scope();
-    let partition = channel.memory_partition(&scope_id);
-    let _ = st
-        .core
-        .store
-        .set_session_memory_partition(&session.id, partition.as_deref());
-    // 出站回调：通道级 replyWebhook 或请求级覆盖；运行结束后推送最终事件载荷
+    // 回调只发本流已裁剪文本；事件中的路径、产物、日志和私域绑定不是外发许可。
     let reply_url = b
         .reply_webhook
         .clone()
         .or_else(|| channel.reply_webhook.clone());
     if let Some(url) = reply_url {
-        let core = st.core.clone();
-        let sid = session.id.clone();
-        let channel_id = channel.id.clone();
-        let flow_key = key.clone();
-        let mut rx = core.subscribe();
-        tokio::spawn(async move {
-            while let Ok(evt) = rx.recv().await {
-                if evt.session_id != sid {
-                    continue;
-                }
-                if evt.kind == "run.finished" || evt.kind == "run.error" {
-                    let _ = reqwest::Client::new()
+        let bound = run.clone();
+        let _reply = spawn_reply(
+            &run,
+            rx,
+            4000,
+            move |text| {
+                let url = url.clone();
+                let bound = bound.clone();
+                async move {
+                    if bound.check_binding().is_err() {
+                        return;
+                    }
+                    let Ok(client) = reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                    else {
+                        return;
+                    };
+                    let _ = client
                         .post(&url)
-                        .json(&evt.payload)
+                        .timeout(std::time::Duration::from_secs(15))
+                        .json(&webhook_reply_payload(text))
                         .send()
                         .await;
-                    // 流未读 +1（与 spawn_reply 同语义）：智能体回复送达 = 用户有未读
-                    core.bump_flow_unread(&channel_id, &flow_key);
-                    break;
                 }
-            }
-        });
+            },
+            |_| async { false },
+        );
     }
-    // 202 受理，运行过程经 WS 推流；运行结束后恢复交互上下文
-    // 注：消毒在上文流预览回写处完成（clean_text 复用），此处仅收束所有权
-    let core = st.core.clone();
-    let text = clean_text;
-    let sid = session.id.clone();
+    // senderId是桥接载荷，不能伪装成宿主核验过的管理员身份或指令记忆控制权。
     tokio::spawn(async move {
-        let r = core.chat_scoped(&sid, &text, tool_scope).await;
-        if switched {
-            restore_context(&core, &prev_group, &prev_single);
-        }
-        if let Err(e) = r {
-            let _ = core.events.send(CoreEvent {
-                kind: "run.error".into(),
-                session_id: sid,
-                payload: json!({ "message": e.to_string() }),
-            });
-        }
+        run.run(&clean_text).await;
     });
     (
         StatusCode::ACCEPTED,
-        Json(json!({ "accepted": true, "sessionId": session.id, "group": st.core.active_group() })),
+        Json(json!({ "accepted": true, "sessionId": session_id, "group": scope_id })),
     )
         .into_response()
+}
+
+fn webhook_reply_payload(text: String) -> serde_json::Value {
+    json!({"statements":[exm_core::types::Statement::report(text)],"artifacts":[],"mediaDeliveryStatus":"not_dispatched"})
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
@@ -102,8 +102,23 @@ impl PluginProcess {
     fn start_reader(&self, stdout: tokio::process::ChildStdout) {
         let pending = self.pending.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(stdout);
+            let mut failure = "插件进程已退出";
+            loop {
+                let mut line = String::new();
+                let limit = crate::mcp::MAX_MCP_RESPONSE_BYTES;
+                match (&mut reader)
+                    .take((limit + 1) as u64)
+                    .read_line(&mut line)
+                    .await
+                {
+                    Ok(0) | Err(_) => break,
+                    Ok(length) if length > limit => {
+                        failure = "插件响应超过 12 MiB 上限";
+                        break;
+                    }
+                    Ok(_) => {}
+                }
                 let Ok(v) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
@@ -117,8 +132,7 @@ impl PluginProcess {
             // 流结束：唤醒所有等待者（发错误响应）
             let mut ps = pending.lock().await;
             for tx in std::mem::take(&mut *ps).into_values() {
-                let _ =
-                    tx.send(json!({ "error": { "code": -32000, "message": "插件进程已退出" } }));
+                let _ = tx.send(json!({ "error": { "code": -32000, "message": failure } }));
             }
         });
     }
@@ -869,6 +883,10 @@ impl ProcessPluginProvider {
 }
 
 impl crate::plugin::ToolProvider for ProcessPluginProvider {
+    fn ready(&self) -> bool {
+        self.supervisor.state() == PluginState::Running
+    }
+
     fn tool_specs(&self) -> Vec<crate::config::CustomTool> {
         self.snapshot
             .iter()
@@ -881,22 +899,17 @@ impl crate::plugin::ToolProvider for ProcessPluginProvider {
     }
 
     fn call_tool(&self, name: &str, args: &Value) -> anyhow::Result<String> {
-        // 同步接口包异步执行（ToolProvider 契约同步；进程调用在 supervisor 内部超时控制）
-        let (tool, sup) = (name.to_string(), self.supervisor.clone());
-        let args = args.clone();
-        let rt = tokio::runtime::Handle::try_current()
-            .map_err(|_| anyhow::anyhow!("进程插件调用需在异步上下文（tokio runtime）内"))?;
-        // block_in_place：worker 线程让位 blocking 再等（直接 block_on 必 panic）
-        tokio::task::block_in_place(|| {
-            rt.block_on(async move {
-                // 名字剥命名空间前缀（进程侧注册的是裸名）
-                let bare = crate::plugin::parse_namespaced(&tool)
-                    .map(|(_, t)| t)
-                    .unwrap_or(tool.clone());
-                let r = sup.call_tool(&bare, args).await?;
-                Ok(r.text())
-            })
-        })
+        let result = self.call_tool_output(name, args)?;
+        anyhow::ensure!(result.ok, "{}", result.text);
+        Ok(result.text)
+    }
+
+    fn call_tool_output(
+        &self,
+        name: &str,
+        args: &Value,
+    ) -> anyhow::Result<crate::mcp::McpToolResult> {
+        blocking_plugin_result(&self.supervisor, name, args)
     }
 }
 
@@ -922,6 +935,10 @@ struct ProcessToolsView {
 }
 
 impl crate::plugin::ToolProvider for ProcessToolsView {
+    fn ready(&self) -> bool {
+        self.supervisor.state() == PluginState::Running
+    }
+
     fn tool_specs(&self) -> Vec<crate::config::CustomTool> {
         self.snapshot
             .iter()
@@ -934,23 +951,40 @@ impl crate::plugin::ToolProvider for ProcessToolsView {
     }
 
     fn call_tool(&self, name: &str, args: &Value) -> anyhow::Result<String> {
-        let (tool, sup) = (name.to_string(), self.supervisor.clone());
-        let args = args.clone();
-        let rt = tokio::runtime::Handle::try_current()
-            .map_err(|_| anyhow::anyhow!("进程插件调用需在异步上下文（tokio runtime）内"))?;
-        // block_in_place：把当前 worker 线程让出为 blocking 位再等 future——
-        // 直接 block_on 会因「runtime 内起 runtime」panic（多线程 rt worker 上必现）
-        tokio::task::block_in_place(|| {
-            rt.block_on(async move {
-                // 名字剥命名空间前缀（进程侧注册的是裸名）
-                let bare = crate::plugin::parse_namespaced(&tool)
-                    .map(|(_, t)| t)
-                    .unwrap_or(tool.clone());
-                let r = sup.call_tool(&bare, args).await?;
-                Ok(r.text())
-            })
-        })
+        let result = self.call_tool_output(name, args)?;
+        anyhow::ensure!(result.ok, "{}", result.text);
+        Ok(result.text)
     }
+
+    fn call_tool_output(
+        &self,
+        name: &str,
+        args: &Value,
+    ) -> anyhow::Result<crate::mcp::McpToolResult> {
+        blocking_plugin_result(&self.supervisor, name, args)
+    }
+}
+
+fn blocking_plugin_result(
+    supervisor: &std::sync::Arc<PluginSupervisor>,
+    name: &str,
+    args: &Value,
+) -> anyhow::Result<crate::mcp::McpToolResult> {
+    let (tool, supervisor, args) = (name.to_string(), supervisor.clone(), args.clone());
+    let runtime = tokio::runtime::Handle::try_current()
+        .map_err(|_| anyhow::anyhow!("进程插件调用需在异步上下文（tokio runtime）内"))?;
+    tokio::task::block_in_place(|| {
+        runtime.block_on(async move {
+            let bare = crate::plugin::parse_namespaced(&tool)
+                .map(|(_, tool)| tool)
+                .unwrap_or(tool);
+            let result = supervisor.call_tool(&bare, args).await?;
+            Ok(crate::mcp::parse_tool_result(json!({
+                "content": result.content,
+                "isError": result.is_error,
+            })))
+        })
+    })
 }
 
 /// 拉起已启用的 process 插件并注册进 PluginManager（网关 spawn 阶段 / 安装热装载用）。
