@@ -193,6 +193,15 @@ fn graph_backup_roundtrip_preserves_explicit_conflicts_times_and_record_versions
     );
     draft.scope = "global".into();
     let entry = memory.remember(&draft).unwrap();
+    let mut rebuttal_draft = MemoryDraft::new(
+        MemoryKind::Fact,
+        "数据库迁移异议",
+        "项目A未使用数据库B，而是使用设备C。",
+    );
+    rebuttal_draft.scope = "global".into();
+    let rebuttal_entry = memory.remember(&rebuttal_draft).unwrap();
+    let mut rebuttal = source(&rebuttal_entry.id, domain());
+    rebuttal.entry = rebuttal_entry;
     let mut source = source(&entry.id, domain());
     source.entry = entry;
     let mut first = fact("uses-b", "project-a", "database-b", &source);
@@ -201,6 +210,9 @@ fn graph_backup_roundtrip_preserves_explicit_conflicts_times_and_record_versions
         until_ms: Some(20),
     });
     first.meta.status = GraphStatus::Disputed;
+    let mut refutation = evidence(&rebuttal, &rebuttal.entry.body);
+    refutation.stance = EvidenceStance::Refutes;
+    first.evidence.push(refutation);
     let second = fact("uses-c", "project-a", "device-c", &source);
     let conflict = GraphRelation {
         meta: meta("database-conflict", domain()),
@@ -215,6 +227,7 @@ fn graph_backup_roundtrip_preserves_explicit_conflicts_times_and_record_versions
         0,
         vec![
             GraphRecord::Source(source.clone()),
+            GraphRecord::Source(rebuttal.clone()),
             GraphRecord::Entity(entity("project-a", "项目A", &source)),
             GraphRecord::Entity(entity("database-b", "数据库B", &source)),
             GraphRecord::Entity(entity("device-c", "设备C", &source)),
@@ -267,4 +280,10 @@ fn graph_backup_roundtrip_preserves_explicit_conflicts_times_and_record_versions
         Some(20)
     );
     assert_eq!(state.snapshot.assertions.len(), 2);
+    assert!(state.snapshot.assertions["uses-b"]
+        .evidence
+        .iter()
+        .any(
+            |proof| proof.source_id == rebuttal.meta.id && proof.stance == EvidenceStance::Refutes
+        ));
 }

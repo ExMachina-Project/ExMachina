@@ -4,7 +4,7 @@
 //! 使用相同的请求/结果结构。身份字段是上下文声明，不是授权凭据；服务端必须
 //! 从已认证连接重新确认 actor、会话和项目归属。
 
-use crate::tools::{redact_json, redact_str};
+use crate::tools::{redact_json, redact_observation, redact_str};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
@@ -1697,6 +1697,17 @@ impl Serialize for RedactedJson<'_> {
     }
 }
 
+struct RedactedObservation<'a>(&'a Value);
+
+impl Serialize for RedactedObservation<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        redact_observation(self.0).serialize(serializer)
+    }
+}
+
 struct CommandErrorRef<'a>(&'a CommandError);
 
 impl Serialize for CommandErrorRef<'_> {
@@ -1768,7 +1779,14 @@ impl Serialize for CommandResult {
         state.serialize_field("command", &RedactedString(&self.command))?;
         state.serialize_field("status", &self.status)?;
         state.serialize_field("ok", &self.ok)?;
-        state.serialize_field("data", &RedactedJson(&self.data))?;
+        if matches!(
+            self.command.as_str(),
+            "context.prune.list" | "context.prune.show" | "context.prune.control"
+        ) {
+            state.serialize_field("data", &RedactedObservation(&self.data))?;
+        } else {
+            state.serialize_field("data", &RedactedJson(&self.data))?;
+        }
         if let Some(error) = &self.error {
             state.serialize_field("error", &CommandErrorRef(error))?;
         }
@@ -2020,6 +2038,52 @@ mod tests {
         assert_eq!(decoded.events[0].data["token"], "***");
         assert_eq!(
             decoded.next_action.as_ref().unwrap().args["password"],
+            "***"
+        );
+    }
+
+    #[test]
+    fn projection_result_wire_preserves_host_references_and_redacts_source_secrets() {
+        let request = request("context.prune.list", CommandEntry::Chat, json!({}));
+        let hash = "a".repeat(64);
+        let fragment = format!("h-{hash}");
+        let wire_fragment = format!("w-{hash}-0");
+        let response = result(
+            &request,
+            json!({
+                "sessionId":"session-fixture", "revision":7,
+                "fragments":[{"source":{"fragmentId":fragment,"sourceRef":wire_fragment,
+                    "sourceVersion":hash,"protectionVersion":hash,"supersededBy":wire_fragment}}],
+                "history":[{"changes":[{"fragmentId":fragment}]}],
+                "messages":[{"content":"api_key=fixture-private-secret"}],
+                "args":{"fragmentId":fragment,"sourceVersion":hash},
+                "api_key":"fixture-private-secret",
+            }),
+        );
+        let wire = serde_json::to_value(&response).unwrap();
+        let source = &wire["data"]["fragments"][0]["source"];
+        assert_eq!(source["fragmentId"], fragment);
+        assert_eq!(source["sourceRef"], wire_fragment);
+        assert_eq!(source["sourceVersion"], hash);
+        assert_eq!(source["protectionVersion"], hash);
+        assert_eq!(source["supersededBy"], wire_fragment);
+        assert_eq!(
+            wire["data"]["history"][0]["changes"][0]["fragmentId"],
+            fragment
+        );
+        assert_eq!(wire["data"]["args"]["fragmentId"], "h-***");
+        assert_eq!(wire["data"]["args"]["sourceVersion"], "***");
+        assert!(!wire.to_string().contains("fixture-private-secret"));
+        assert_eq!(wire["data"]["api_key"], "***");
+        let mut unrelated = response.clone();
+        unrelated.command = "config.show".into();
+        let strict = serde_json::to_value(&unrelated).unwrap();
+        assert_eq!(
+            strict["data"]["fragments"][0]["source"]["fragmentId"],
+            "h-***"
+        );
+        assert_eq!(
+            strict["data"]["fragments"][0]["source"]["sourceVersion"],
             "***"
         );
     }

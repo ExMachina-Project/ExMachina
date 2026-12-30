@@ -109,6 +109,14 @@ async fn ordinary_count_and_token_triggers_send_only_approved_candidates_and_kee
                 .store
                 .context_source_messages(&rig.session.id)
                 .unwrap();
+            let duplicate_wire =
+                crate::context_pruning::Catalog::history(&rig.session.id, &originals, None)
+                    .unwrap()
+                    .fragments[1]
+                    .messages[0]
+                    .content
+                    .clone();
+            assert!(duplicate_wire.ends_with(&duplicate));
             let script = Arc::new(PruningScript {
                 requests: Mutex::new(Vec::new()),
                 reply,
@@ -159,7 +167,7 @@ async fn ordinary_count_and_token_triggers_send_only_approved_candidates_and_kee
                     request
                         .messages
                         .iter()
-                        .filter(|message| message.content == duplicate)
+                        .filter(|message| message.content == duplicate_wire)
                         .count(),
                     if matches!(reply, PruneReply::Exclude) {
                         1
@@ -204,18 +212,18 @@ async fn ordinary_count_and_token_triggers_send_only_approved_candidates_and_kee
                 rig.core.store.usage_total_checked(&rig.session.id).unwrap(),
                 (16, 8, 4)
             );
-            let events = rig.core.store.list_events(&rig.session.id).unwrap();
+            let events = rig.events();
             let checked: Vec<_> = events
                 .iter()
-                .filter(|event| event["kind"] == "context.prune.checked")
+                .filter(|event| event.kind == "context.prune.checked")
                 .collect();
             assert_eq!(checked.len(), 1);
-            assert_eq!(checked[0]["payload"]["trigger"], trigger);
-            assert_eq!(checked[0]["payload"]["candidateCount"], 1);
-            assert!(!checked[0].to_string().contains(&duplicate));
-            assert!(!events
-                .iter()
-                .any(|event| event["kind"] == "context.compact"));
+            assert_eq!(checked[0].payload["trigger"], trigger);
+            assert_eq!(checked[0].payload["candidateCount"], 1);
+            assert!(!serde_json::to_string(checked[0])
+                .unwrap()
+                .contains(&duplicate));
+            assert!(!events.iter().any(|event| event.kind == "context.compact"));
         }
     }
 }
@@ -290,14 +298,14 @@ async fn ordinary_history_without_candidates_or_without_fixed_summary_never_call
         } else {
             "summary_not_fixed"
         };
-        assert!(rig
-            .core
-            .store
-            .list_events(&rig.session.id)
-            .unwrap()
-            .iter()
-            .any(|event| event["kind"] == "context.prune.deferred"
-                && event["payload"]["reason"] == expected));
+        let events = rig.events();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == "context.prune.deferred"
+                    && event.payload["reason"] == expected),
+            "{events:?}"
+        );
     }
 }
 
@@ -345,6 +353,14 @@ async fn ordinary_failed_and_no_progress_governance_preserves_sources_and_never_
             .store
             .context_source_messages(&rig.session.id)
             .unwrap();
+        let duplicate_wire =
+            crate::context_pruning::Catalog::history(&rig.session.id, &originals, None)
+                .unwrap()
+                .fragments[1]
+                .messages[0]
+                .content
+                .clone();
+        assert!(duplicate_wire.ends_with(&duplicate));
         let script = Arc::new(PruningScript {
             requests: Mutex::new(Vec::new()),
             reply,
@@ -395,7 +411,7 @@ async fn ordinary_failed_and_no_progress_governance_preserves_sources_and_never_
                 request
                     .messages
                     .iter()
-                    .filter(|message| message.content == duplicate)
+                    .filter(|message| message.content == duplicate_wire)
                     .count(),
                 2
             );
@@ -448,22 +464,18 @@ async fn ordinary_failed_and_no_progress_governance_preserves_sources_and_never_
             digest(&&after[..originals.len()]).unwrap(),
             digest(&originals).unwrap()
         );
-        let events = rig.core.store.list_events(&rig.session.id).unwrap();
-        assert!(!events
-            .iter()
-            .any(|event| event["kind"] == "context.compact"));
+        let events = rig.events();
+        assert!(!events.iter().any(|event| event.kind == "context.compact"));
         assert_eq!(
             events
                 .iter()
-                .filter(|event| event["kind"] == "context.prune.checked")
+                .filter(|event| event.kind == "context.prune.checked")
                 .count(),
             1
         );
         assert!(events
             .iter()
-            .filter(|event| event["kind"]
-                .as_str()
-                .is_some_and(|kind| kind.starts_with("context.prune.")))
-            .all(|event| !event["payload"].to_string().contains(constraint)));
+            .filter(|event| event.kind.starts_with("context.prune."))
+            .all(|event| !event.payload.to_string().contains(constraint)));
     }
 }

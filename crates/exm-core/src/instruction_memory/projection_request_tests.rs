@@ -42,6 +42,7 @@ async fn manual_restore_keeps_originals_and_blocks_the_next_over_budget_request_
     let rows = rig.core.store.context_source_messages(session).unwrap();
     let catalog = Catalog::history(session, &rows, None).unwrap();
     let source = &catalog.fragments[0].info;
+    let repeated_wire = &catalog.fragments[0].messages[0].content;
     let messages: Vec<_> = catalog
         .fragments
         .iter()
@@ -118,7 +119,7 @@ async fn manual_restore_keeps_originals_and_blocks_the_next_over_budget_request_
                 assert_eq!(
                     sent.messages
                         .iter()
-                        .filter(|message| message.content == repeated)
+                        .filter(|message| message.content == *repeated_wire)
                         .count(),
                     1
                 );

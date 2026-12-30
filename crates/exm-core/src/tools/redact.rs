@@ -106,6 +106,30 @@ pub fn redact_core_event(mut event: crate::types::CoreEvent) -> crate::types::Co
     event
 }
 
+fn is_sha256_reference(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_projection_reference(text: &str) -> bool {
+    if let Some(hash) = text
+        .strip_prefix("h-")
+        .or_else(|| text.strip_prefix("legacy-"))
+    {
+        return is_sha256_reference(hash);
+    }
+    text.strip_prefix("w-")
+        .and_then(|body| body.split_once('-'))
+        .is_some_and(|(hash, occurrence)| {
+            is_sha256_reference(hash)
+                && !occurrence.is_empty()
+                && occurrence.bytes().all(|byte| byte.is_ascii_digit())
+                && occurrence.parse::<usize>().is_ok()
+        })
+}
+
 /// Observations contain typed IDs and token counters, not just tool arguments. Keep
 /// those protocol fields intact; arbitrary tool arguments still use the stricter rule.
 pub fn redact_observation(value: &Value) -> Value {
@@ -116,6 +140,18 @@ pub fn redact_observation(value: &Value) -> Value {
                 .map(|(key, value)| {
                     let safe = match key.as_str() {
                         "args" | "arguments" | "parameters" => redact_json(value),
+                        // Host-generated projection references are public protocol metadata.
+                        // Source text and nested tool arguments retain strict redaction.
+                        "fragmentId" | "supersededBy" | "sourceRef"
+                            if value.as_str().is_some_and(is_projection_reference) =>
+                        {
+                            value.clone()
+                        }
+                        "sourceVersion" | "protectionVersion"
+                            if value.as_str().is_some_and(is_sha256_reference) =>
+                        {
+                            value.clone()
+                        }
                         "sessionId"
                         | "session_id"
                         | "childSessionId"
@@ -347,6 +383,54 @@ mod tests {
             assert_eq!(safe["args"][key], "***");
             assert_eq!(safe[key], "***");
         }
+    }
+
+    #[test]
+    fn projection_observations_preserve_only_valid_host_reference_shapes() {
+        let hash = "b".repeat(64);
+        for id in [
+            format!("h-{hash}"),
+            format!("legacy-{hash}"),
+            format!("w-{hash}-17"),
+        ] {
+            let value = json!({
+                "fragmentId":id,"sourceRef":id,"supersededBy":id,
+                "sourceVersion":hash,"protectionVersion":hash,
+                "content":hash,"reason":hash,
+                "args":{"fragmentId":id,"sourceVersion":hash},
+                "parameters":{"protectionVersion":hash},
+            });
+            let safe = redact_observation(&value);
+            for key in [
+                "fragmentId",
+                "sourceRef",
+                "supersededBy",
+                "sourceVersion",
+                "protectionVersion",
+            ] {
+                assert_eq!(safe[key], value[key]);
+            }
+            assert_eq!(safe["content"], "***");
+            assert_eq!(safe["reason"], "***");
+            assert_eq!(safe["args"]["sourceVersion"], "***");
+            assert_ne!(safe["args"]["fragmentId"], id);
+            assert_eq!(safe["parameters"]["protectionVersion"], "***");
+        }
+        for invalid in [
+            format!("h-{hash}-extra"),
+            format!("w-{hash}-secret"),
+            format!("w-{hash}-{}", "9".repeat(100)),
+            "sk-abcdefgh12345678".into(),
+        ] {
+            let safe = redact_observation(&json!({"fragmentId":invalid,"sourceVersion":invalid}));
+            assert_ne!(safe["fragmentId"], invalid);
+            assert_ne!(safe["sourceVersion"], invalid);
+        }
+        let safe =
+            redact_observation(&json!({"fragmentId":null,"sourceVersion":null,"api_key":hash}));
+        assert!(safe["fragmentId"].is_null());
+        assert!(safe["sourceVersion"].is_null());
+        assert_eq!(safe["api_key"], "***");
     }
 
     #[test]

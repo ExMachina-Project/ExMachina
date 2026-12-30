@@ -298,6 +298,15 @@ impl Rig {
         .unwrap()
         .unwrap();
     }
+    fn events(&self) -> Vec<crate::types::CoreEvent> {
+        self.core
+            .store
+            .list_events(&self.session.id)
+            .unwrap()
+            .into_iter()
+            .map(|envelope| serde_json::from_value(envelope["payload"].clone()).unwrap())
+            .collect()
+    }
     async fn send(&self, messages: &[ChatMessage]) -> Result<()> {
         self.orchestrator
             .unit_runtime

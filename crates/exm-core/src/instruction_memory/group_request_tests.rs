@@ -327,6 +327,10 @@ async fn group_planning_dispatch_and_convergence_keep_current_constraints_withou
     crate::round_trace::end(&rig.session.id);
     crate::round_trace::begin(&rig.session.id);
     let before = script.requests.lock().len();
+    let before_run = service::snapshot(&rig.core.store, &rig.session.id)
+        .unwrap()
+        .0;
+    assert_eq!(before_run.entries.len(), 3);
     let task = "Inspect both isolated fixtures.";
     authority::with_input_authority(
         &rig.core.store,
@@ -349,12 +353,9 @@ async fn group_planning_dispatch_and_convergence_keep_current_constraints_withou
         })
         .collect();
     let rejected: Vec<_> = rig
-        .core
-        .store
-        .list_events(&rig.session.id)
-        .unwrap()
+        .events()
         .into_iter()
-        .filter(|event| event["kind"] == "report.rejected")
+        .filter(|event| event.kind == "report.rejected")
         .collect();
     assert!(
         rejected.is_empty(),
@@ -433,13 +434,13 @@ async fn group_planning_dispatch_and_convergence_keep_current_constraints_withou
         .unwrap()
         .0;
     assert_eq!(state.task_ref, "current-task");
-    assert_eq!(
-        state
-            .entries
-            .values()
-            .filter(|entry| entry.status == InstructionStatus::Active)
-            .count(),
-        4,
-        "运行完成不能冒充用户验收并归档任务要求"
-    );
+    for (id, original_entry) in &before_run.entries {
+        assert_eq!(original_entry.status, InstructionStatus::Active);
+        assert_eq!(
+            serde_json::to_value(&state.entries[id]).unwrap(),
+            serde_json::to_value(original_entry).unwrap(),
+            "运行完成不能冒充用户验收并归档或改写既有任务要求"
+        );
+    }
+    assert!(state.inputs.values().any(|input| input.text == task));
 }
