@@ -259,3 +259,7 @@ impl LocalRegistry {
         Ok(meta)
     }
 }
+
+#[cfg(test)]
+#[path = "peer_type_tests.rs"]
+mod type_tests;
