@@ -5,3 +5,4 @@ webui/node_modules/
 .exmachina/
 *.db
 docs/
+.cargo/local.toml

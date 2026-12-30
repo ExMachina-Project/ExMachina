@@ -18,8 +18,28 @@ impl Core {
     /// 会话的有效记忆命名空间：有分区用分区，否则用当前组。
     /// 注意：这里返回的是**记忆维度**的组键，不改变 registry 的激活组。
     pub fn memory_group_for_session(&self, session_id: &str) -> String {
-        self.memory_partition_for_session(session_id)
+        self.store
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .map(|session| session.memory_partition.unwrap_or(session.group_id))
             .unwrap_or_else(|| self.active_group())
+    }
+    /// 原写入/版本治理成功后登记单条pending来源，不自动选模型或扩大来源范围。
+    /// 图失败不伪装原写入回滚；治理事件单独报告未确认，不建议重放原写入。
+    pub fn memory_graph_source_accepted(&self, entry: &MemoryEntry) {
+        if !self.config().memory_enabled || entry.kind == MemoryKind::Digest {
+            return;
+        }
+        let now = chrono::Utc::now().timestamp_millis().max(1) as u64;
+        let state = match self.memory.graph_stage_accepted_source(entry, now) {
+            Ok(Some(_)) => "pending_independent_egress",
+            Ok(None) => return,
+            Err(_) => "registration_not_confirmed",
+        };
+        self.emit_session_event(Self::GOVERNANCE_EVENTS, "memory.graph.source", serde_json::json!({
+            "id":entry.id,"version":entry.version_label(),"state":state,"modelCalled":false,"replayAllowed":false,
+        }));
     }
     pub fn memory_recall(
         &self,
@@ -60,17 +80,36 @@ impl Core {
         limit: Option<usize>,
         agent: Option<&str>,
     ) -> anyhow::Result<Vec<RecallHit>> {
-        let qe = self
-            .orchestrator()
-            .memory_query_embedding(query)
-            .await;
         let gid = self.registry.active_group();
+        self.memory_recall_debug_in(query, limit, agent, &gid).await
+    }
+
+    pub async fn memory_recall_debug_in(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+        agent: Option<&str>,
+        group: &str,
+    ) -> anyhow::Result<Vec<RecallHit>> {
+        let caller = crate::model_routing::ModelCaller {
+            agent_id: agent
+                .map(str::to_string)
+                .unwrap_or_else(|| self.orchestrator().orch_id()),
+            session_id: String::new(),
+        };
+        let router = self.orchestrator();
+        let qe = crate::model_routing::MODEL_CALLER
+            .scope(caller, router.memory_query_model_embedding(query))
+            .await;
         let cfg = self.config();
         let limit = limit.unwrap_or(cfg.memory_recall_limit);
-        match agent {
-            Some(id) => self.memory.recall_for_agent(id, query, limit, Some(&gid), qe.as_deref()),
-            None => self.memory.recall(query, limit, None, Some(&gid), qe.as_deref()),
-        }
+        self.memory.recall_with_model(
+            agent,
+            query,
+            limit,
+            Some(group),
+            qe.as_ref().map(|(m, v)| (m.as_str(), v.as_slice())),
+        )
     }
     /// 个体检索：该智能体私有 + 群体共享（范围 = 激活组 + 全局条目）
     pub fn memory_recall_for_agent(
@@ -95,6 +134,7 @@ impl Core {
             draft.group_id = Some(self.registry.active_group());
         }
         let entry = self.memory.remember(&draft)?;
+        self.memory_graph_source_accepted(&entry);
         self.render_memory_md()?;
         Ok(entry)
     }
@@ -103,6 +143,7 @@ impl Core {
         let mut draft = draft;
         draft.group_id = None;
         let entry = self.memory.remember(&draft)?;
+        self.memory_graph_source_accepted(&entry);
         self.render_memory_md()?;
         Ok(entry)
     }
@@ -131,12 +172,95 @@ impl Core {
         self.render_memory_md()?;
         Ok(())
     }
+
+    /// 记忆版本历史（capability-parity 6.5）。条目已被遗忘时历史仍在——
+    /// 遗忘是可审计、可撤销的状态，不是抹除。
+    pub fn memory_history(&self, id: &str) -> anyhow::Result<Vec<crate::memory::MemoryHistoryRow>> {
+        self.memory.history(id)
+    }
+
+    pub fn memory_history_snapshot(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<crate::memory::MemoryHistorySnapshot> {
+        self.memory.history_snapshot(id)
+    }
+
+    /// 按 id 读取条目（None = 不存在或已遗忘）。
+    pub fn memory_get_entry(&self, id: &str) -> anyhow::Result<Option<crate::memory::MemoryEntry>> {
+        self.memory.get_entry_public(id)
+    }
+
+    /// 条目是否「已遗忘且可撤销」。
+    pub fn memory_is_forgotten(&self, id: &str) -> anyhow::Result<bool> {
+        self.memory.is_forgotten(id)
+    }
+
+    /// 已遗忘（可撤销）的条目清单，最近遗忘的在前——治理面「撤销遗忘」入口的数据源。
+    pub fn memory_list_forgotten(&self) -> anyhow::Result<Vec<crate::memory::MemoryEntry>> {
+        self.memory.list_forgotten()
+    }
+
+    /// 撤销遗忘：以被遗忘时的内容重建条目（版本号接着走，不倒退）。
+    /// 事件归治理流——与 CLI/面板/通道的记忆写操作同一版本事实源。
+    pub fn memory_restore(&self, id: &str, by: &str) -> anyhow::Result<crate::memory::MemoryEntry> {
+        let e = self.memory.restore(id)?;
+        self.memory_graph_source_accepted(&e);
+        self.render_memory_md()?;
+        self.emit_session_event(
+            Self::GOVERNANCE_EVENTS,
+            "memory.restored",
+            serde_json::json!({
+                "id": e.id, "version": e.version_label(), "title": e.title, "by": by,
+            }),
+        );
+        Ok(e)
+    }
+
+    /// 回滚到历史版本：该版本的内容经同一校验后成为新版本行（单调递增）。
+    pub fn memory_rollback(
+        &self,
+        id: &str,
+        to_version: u64,
+        by: &str,
+    ) -> anyhow::Result<crate::memory::MemoryEntry> {
+        let rolled = self.memory.rollback(id, to_version)?;
+        self.memory_graph_source_accepted(&rolled);
+        self.render_memory_md()?;
+        self.emit_session_event(
+            Self::GOVERNANCE_EVENTS,
+            "memory.rolled_back",
+            serde_json::json!({
+                "id": rolled.id, "toVersion": to_version,
+                "newVersion": rolled.version_label(), "by": by,
+            }),
+        );
+        Ok(rolled)
+    }
+
+    /// 遗忘一条记忆：条目立即从召回/列表/注入消失；历史与归属留在墓碑里，
+    /// [`Self::memory_restore`] 可撤销。事件带被遗忘时的版本号。
     pub fn memory_forget(&self, id: &str) -> anyhow::Result<()> {
+        let version = self
+            .memory
+            .get_entry_public(id)
+            .ok()
+            .flatten()
+            .map(|e| e.version_label());
         self.memory.forget(id)?;
         self.render_memory_md()?;
+        if let Some(v) = version {
+            self.emit_session_event(
+                Self::GOVERNANCE_EVENTS,
+                "memory.forgotten",
+                serde_json::json!({ "id": id, "version": v }),
+            );
+        }
         Ok(())
     }
-    /// 条目编辑（assistant-parity T3）：改后同步刷 memory.md（面板与文件记忆同源）
+    /// 条目编辑（assistant-parity T3）：改后同步刷 memory.md（面板与文件记忆同源）。
+    /// capability-parity 6.5 起是版本化写入：校验通过才升版并记一行历史，校验失败
+    /// 旧版本不变；回执带新版本号，事件归治理流。
     pub fn memory_update(
         &self,
         id: &str,
@@ -146,8 +270,14 @@ impl Core {
         kind: Option<&str>,
     ) -> anyhow::Result<Option<crate::memory::MemoryEntry>> {
         let entry = self.memory.update(id, title, body, tags, kind)?;
-        if entry.is_some() {
+        if let Some(e) = &entry {
+            self.memory_graph_source_accepted(e);
             self.render_memory_md()?;
+            self.emit_session_event(
+                Self::GOVERNANCE_EVENTS,
+                "memory.updated",
+                serde_json::json!({ "id": e.id, "version": e.version_label(), "title": e.title }),
+            );
         }
         Ok(entry)
     }
@@ -203,6 +333,23 @@ impl Core {
     pub async fn transcribe(&self, audio: &[u8], filename: &str) -> anyhow::Result<String> {
         let orch = self.orchestrator();
         orch.transcribe_audio(audio, filename).await
+    }
+
+    pub async fn transcribe_for_target(
+        &self,
+        target: Option<&str>,
+        audio: &[u8],
+        filename: &str,
+    ) -> anyhow::Result<String> {
+        let (provider, model) = self
+            .orchestrator()
+            .target_model(
+                target,
+                crate::model_routing::ModelPurpose::Transcribe,
+                filename,
+            )
+            .await?;
+        provider.transcribe(&model, audio, filename).await
     }
     /// 语音合成（全局生效档案，tts 系模型；文本 → mp3 字节）
     pub async fn speak(&self, text: &str) -> anyhow::Result<Vec<u8>> {
@@ -262,8 +409,17 @@ impl Core {
             .join("\n");
 
         let orch = self.orchestrator();
+        let session = self.store.get_session(session_id).ok().flatten()?;
+        let (provider, model) = orch
+            .target_model(
+                Some(&session.group_id),
+                crate::model_routing::ModelPurpose::Summary,
+                "总结会话中的长期事实与经验",
+            )
+            .await
+            .ok()?;
         let req = crate::provider::ChatRequest::new(
-            orch.orch_model.clone(),
+            model,
             vec![
                 crate::provider::ChatMessage::system(DIGEST_SYSTEM_PROMPT),
                 crate::provider::ChatMessage::user(format!(
@@ -271,7 +427,7 @@ impl Core {
                 )),
             ],
         );
-        let output = match orch.orch_provider.chat(req).await {
+        let output = match provider.chat(req).await {
             Ok(r) => r.content,
             Err(e) => {
                 orch.emit(
@@ -314,5 +470,4 @@ impl Core {
             }
         }
     }
-
 }

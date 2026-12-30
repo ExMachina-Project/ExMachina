@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Browser interaction fixture</title>
+<main id="task-root">
+  <label for="name">Name</label>
+  <input id="name" name="name" type="text" required maxlength="80">
+  <label for="choice">Choice</label>
+  <select id="choice" name="choice" required>
+    <option value="">Choose one</option>
+    <option value="alpha">Alpha</option>
+    <option value="beta">Beta</option>
+  </select>
+  <label><input id="consent" type="checkbox" required>Consent</label>
+  <fieldset disabled>
+    <label for="fieldset-disabled">Unavailable</label>
+    <input id="fieldset-disabled" name="unavailable" type="text">
+  </fieldset>
+  <button id="submit" type="button">Submit once</button>
+  <button id="disabled" type="button" disabled>Disabled</button>
+  <button id="covered" type="button">Covered</button>
+  <div id="cover" aria-hidden="true"></div>
+  <output id="result" aria-live="polite"></output>
+  <form id="validation-form">
+    <label for="validated-name">Validated name</label>
+    <input id="validated-name" name="validatedName" required>
+    <button id="validation-submit" type="submit">Validate</button>
+  </form>
+  <div id="scroll-box" tabindex="0"><div id="scroll-content"></div></div>
+</main>
+<style>
+  #cover { position: fixed; z-index: 2; }
+  #scroll-box { width: 300px; height: 80px; overflow: auto; border: 1px solid #999; }
+  #scroll-content { height: 1000px; width: 900px; background: linear-gradient(#fff, #ddd); }
+</style>
+<script>
+  const value = document.querySelector('#name');
+  const covered = document.querySelector('#covered').getBoundingClientRect();
+  const cover = document.querySelector('#cover');
+  Object.assign(cover.style, {
+    left: `${covered.left}px`, top: `${covered.top}px`,
+    width: `${covered.width}px`, height: `${covered.height}px`
+  });
+  for (const type of ['input', 'change']) {
+    value.addEventListener(type, async () => {
+      await fetch('/interaction-events', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ event: type })
+      });
+    });
+  }
+  document.querySelector('#submit').addEventListener('click', async () => {
+    const body = new URLSearchParams({ name: value.value });
+    const response = await fetch('/interaction-submit', { method: 'POST', body });
+    document.querySelector('#result').textContent = JSON.stringify(await response.json());
+  });
+  document.querySelector('#validation-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const response = await fetch('/interaction-validation', {
+      method: 'POST', body: new URLSearchParams(new FormData(event.target))
+    });
+    document.querySelector('#validation-form').dataset.result = JSON.stringify(await response.json());
+  });
+</script>
+</html>

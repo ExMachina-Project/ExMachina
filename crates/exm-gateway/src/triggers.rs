@@ -1,4 +1,4 @@
-//! 事件触发器 —— 文件监听（7.1）与通用事件 webhook（7.2）（docs/10，design D6）
+//! File-watch and generic webhook event triggers.
 //!
 //! 边界：本层只做「事件采集 → 去抖/过滤 → 映射」，注入会话复用 Core 的事件通路
 //! （`run_event_prompt`：组切换 + 会话复用 + prompt 注入），不新建执行模型。
@@ -246,11 +246,14 @@ pub(crate) async fn dispatch_fs_events(core: &exm_core::Core, events: &[FsEvent]
                     &format!("注入会话 {sid}"),
                     0,
                 );
-                let _ = core.events.send(exm_core::types::CoreEvent {
-                    kind: "event.fired".into(),
-                    session_id: sid,
-                    payload: json!({ "triggerId": t.id, "kind": "file_watch", "summary": summary }),
-                });
+                exm_core::types::broadcast_core_event(
+                    &core.events,
+                    exm_core::types::CoreEvent {
+                        kind: "event.fired".into(),
+                        session_id: sid,
+                        payload: json!({ "triggerId": t.id, "kind": "file_watch", "summary": summary }),
+                    },
+                );
             }
             Err(e) => {
                 eprintln!("[triggers] 事件注入失败（trigger {}）：{e}", t.id);
@@ -559,12 +562,14 @@ mod tests {
             tools: vec![],
             when_to_call: String::new(),
             link: None,
+            link_mode: Default::default(),
             dependencies: vec![],
             composable_with: vec![],
             input_schema: Default::default(),
             output_schema: Default::default(),
             prompt_file: String::new(),
             model_hint: None,
+            model_routing: None,
             max_steps: None,
         }
     }

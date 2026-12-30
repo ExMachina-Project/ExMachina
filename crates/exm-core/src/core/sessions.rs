@@ -8,8 +8,7 @@ use crate::registry::LocalRegistry;
 use crate::types::*;
 
 /// 会话归属键 → 轮次作用域元组：`"single:<id>"` → (单智能体原组回落, Some(id))；
-/// 组名 → (组名, None)。归属目标已被删除时返回 None（轮次回落全局激活态，
-/// 与旧 align_to_session_group 的「目标不存在保持现状」语义一致）。
+/// 组名 → (组名, None)。目标被删除时返回 None，已绑定会话必须停止执行。
 pub(crate) fn parse_session_scope(
     registry: &LocalRegistry,
     group_id: &str,
@@ -137,39 +136,58 @@ impl Core {
         let _guard = lock
             .try_lock()
             .map_err(|_| anyhow::anyhow!("会话正在处理中，请等待当前任务完成后再撤销"))?;
-        self.store
+        anyhow::ensure!(
+            !crate::round_trace::is_running(session_id),
+            "会话正在处理中，请等待当前任务完成后再撤销"
+        );
+        let session = self
+            .store
             .get_session(session_id)?
             .ok_or_else(|| anyhow::anyhow!("会话不存在: {session_id}"))?;
-        let cursor = self.cursor_at_turn(session_id, upto_turn)?;
-
-        // 游标回退 + 归档（spec：被截断内容保留归档视图）
-        let archived = self.store.truncate_messages(session_id, cursor)?;
-
-        // 上下文重建：截断后滚动摘要失效（摘要覆盖越过游标即重置，按截断后历史重建）
-        // P2-8：上一行存在性校验与此处重查之间会话可被并发删除——不再 unwrap，
-        // 查不到按「无摘要」处理（截断已成功，摘要重建跳过不致命）
-        if let Some(session) = self.store.get_session(session_id)? {
-            if session.summary_upto.map(|u| u > cursor).unwrap_or(false) {
-                let _ = self.store.update_compaction(session_id, "", 0);
-            }
-        }
+        anyhow::ensure!(
+            session.collaboration_id.is_none(),
+            "协作成员会话不能单独撤销"
+        );
+        let root = if restore_files {
+            session
+                .workspace
+                .as_deref()
+                .map(crate::workspace::pinned)
+                .transpose()?
+        } else {
+            None
+        };
+        anyhow::ensure!(session.id == session_id, "原会话身份不符");
+        let history = self.store.restore_turn(&session, upto_turn, None)?;
+        let (cursor, archived) = (history.cursor, history.archived);
 
         // 检查点联动回滚：该轮之后各快照登记的文件变更，按轮次倒序恢复
         let mut restored: Vec<String> = Vec::new();
         if restore_files {
-            let mut later: Vec<TurnSnapshot> = self
-                .store
-                .list_turn_snapshots(session_id)?
-                .into_iter()
-                .filter(|s| s.turn > upto_turn && !s.checkpoint_ids.is_empty())
-                .collect();
-            later.sort_by_key(|s| std::cmp::Reverse(s.turn)); // 后轮先回滚（后者覆盖前者的场景）
-            for snap in later {
+            for snap in history.later {
                 for cp in snap.checkpoint_ids.iter().rev() {
                     let Some((date, rel)) = cp.split_once('/') else {
                         continue;
                     };
-                    match self.restore_checkpoint(Some(date), rel) {
+                    let outcome = if let Some(root) = &root {
+                        (|| {
+                            let source = crate::workspace::checkpoint(
+                                root,
+                                date,
+                                std::path::Path::new(rel),
+                            )?;
+                            anyhow::ensure!(source.is_file(), "检查点不存在");
+                            let target = self.orchestrator().tools.editor_path_in(root, rel)?;
+                            if let Some(parent) = target.parent() {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                            std::fs::copy(source, target)?;
+                            Ok(String::new())
+                        })()
+                    } else {
+                        self.restore_checkpoint(Some(date), rel)
+                    };
+                    match outcome {
                         Ok(_) => restored.push(cp.clone()),
                         Err(e) => eprintln!("[undo] 检查点恢复失败 {cp}: {e}"),
                     }
@@ -177,8 +195,7 @@ impl Core {
             }
         }
 
-        // 孤儿快照清理 + 审计 + 事件
-        let _ = self.store.prune_turn_snapshots_after(session_id, upto_turn);
+        // 只在历史、派生状态和快照裁剪全部确认之后发布。
         self.store.audit_tool_best_effort(
             "webui",
             "session_undo",
@@ -190,11 +207,14 @@ impl Core {
             "session": session_id, "uptoTurn": upto_turn, "cursor": cursor,
             "archived": archived, "restored": restored,
         });
-        let _ = self.events.send(CoreEvent {
-            kind: "session.undo".into(),
-            session_id: session_id.to_string(),
-            payload: payload.clone(),
-        });
+        crate::types::broadcast_core_event(
+            &self.events,
+            CoreEvent {
+                kind: "session.undo".into(),
+                session_id: session_id.to_string(),
+                payload: payload.clone(),
+            },
+        );
         Ok(payload)
     }
     /// 编辑重发（9.3）：撤销至该轮之前（原内容归档可查）后以新内容触发新一轮处理。
@@ -217,37 +237,51 @@ impl Core {
     /// 会话分支派生（9.4）：新会话携带截至该轮的完整历史副本与派生来源标注；
     /// 组归属（= 权限与成员上下文）继承，原会话不变。返回新会话。
     pub fn fork_session(&self, session_id: &str, upto_turn: usize) -> anyhow::Result<Session> {
+        let lock = self.run_lock(session_id);
+        let _guard = lock
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("会话正在处理中，请等待当前任务完成后再分叉"))?;
+        anyhow::ensure!(
+            !crate::round_trace::is_running(session_id),
+            "会话正在处理中，请等待当前任务完成后再分叉"
+        );
         let src = self
             .store
             .get_session(session_id)?
             .ok_or_else(|| anyhow::anyhow!("会话不存在: {session_id}"))?;
-        let cursor = self.cursor_at_turn(session_id, upto_turn)?;
+        anyhow::ensure!(src.collaboration_id.is_none(), "协作成员会话不能单独分叉");
+        anyhow::ensure!(src.id == session_id, "原会话身份不符");
         let now = now_iso();
-        let fork = Session {
+        let mut fork = Session {
+            group_type: src.group_type,
+            group_snapshot: src.group_snapshot.clone(),
             id: new_id(),
             title: format!("{}（分支·至第 {upto_turn} 轮）", src.title),
             status: "active".into(),
             origin: None,
             origin_label: None,
             group_id: src.group_id.clone(), // 权限与组继承
+            workspace: src.workspace.clone(),
+            collaboration_id: None,
             memory_partition: src.memory_partition.clone(), // 记忆分区随会话继承
-            rolling_summary: None,          // 摘要按副本历史重建
+            rolling_summary: None,                          // 仅可由同代检查点填充
             summary_upto: None,
+            summary_cursor: None,
             parent_session: Some(src.id.clone()),
             parent_upto: Some(upto_turn),
             last_message_preview: None,
             last_active_at: None,
-            pinned: false, // 置顶不继承分支
+            pinned: false,     // 置顶不继承分支
             archived_at: None, // 归档态不继承分支（分支从活跃态开始）
             message_count: None,
-            ledger: src.ledger.clone(),
+            ledger: SessionLedger::default(),
             created_at: now.clone(),
             updated_at: now,
         };
-        self.store.insert_session(&fork)?;
         let copied = self
             .store
-            .copy_messages_prefix(session_id, &fork.id, cursor)?;
+            .restore_turn(&src, upto_turn, Some(&mut fork))?
+            .cursor;
         self.store.audit_tool_best_effort(
             "webui",
             "session_fork",
@@ -255,44 +289,177 @@ impl Core {
             &format!("派生分支会话 {}（复制 {copied} 条消息）", fork.id),
             0,
         );
-        let _ = self.events.send(CoreEvent {
-            kind: "session.fork".into(),
-            session_id: fork.id.clone(),
-            payload: serde_json::json!({ "source": session_id, "uptoTurn": upto_turn, "fork": fork.id, "copied": copied }),
-        });
+        crate::types::broadcast_core_event(
+            &self.events,
+            CoreEvent {
+                kind: "session.fork".into(),
+                session_id: fork.id.clone(),
+                payload: serde_json::json!({ "source": session_id, "uptoTurn": upto_turn, "fork": fork.id, "copied": copied }),
+            },
+        );
         Ok(fork)
     }
     /// 停止会话运行中的轮次：置位取消令牌（工具循环检查点终止），返回已执行的工具次数。
     /// 空闲会话（无运行中轮次）返回错误。
     pub fn stop_session(&self, session_id: &str) -> anyhow::Result<usize> {
+        self.media_delivery.stop_session(session_id);
+        self.devices().end_session(session_id);
         if !crate::round_trace::is_running(session_id) {
             anyhow::bail!("该会话当前没有运行中的任务");
         }
+        let stopped_peer_sessions = if let Some(session) = self
+            .store
+            .get_session(session_id)?
+            .filter(|session| session.group_type == GroupType::Peer)
+        {
+            crate::peer::PeerStore::open(self.store.clone())?.stop_bound_session(&session)?
+        } else {
+            Vec::new()
+        };
         crate::round_trace::request_cancel(session_id);
+        let connection_stop =
+            crate::connections::operation_ledger::ConnectionOperationLedger::open_existing(
+                &self.config().data_dir,
+            )
+            .and_then(|ledger| {
+                ledger
+                    .map(|ledger| ledger.close_session(session_id))
+                    .transpose()
+            });
+        let tools = self.orchestrator().tools.clone();
+        for child in stopped_peer_sessions {
+            self.devices().end_session(&child);
+            self.media_delivery.stop_session(&child);
+            tools.cancel_background_session(&child);
+            tools.cancel_spawn_children(&child);
+            self.cancel_pending_approvals(&child);
+            self.mcp.close_session(&child);
+        }
+        tools.cancel_background_session(session_id);
+        self.mcp.close_session(session_id);
+        let cancelled_spawns = tools.cancel_spawn_children(session_id);
+        let cancelled_approvals = self.cancel_pending_approvals(session_id);
         let n = crate::round_trace::tool_count(session_id);
         self.store.audit_tool_best_effort(
             "system",
             "session_stop",
             &serde_json::json!({ "session": session_id }),
-            &format!("用户请求停止（当时已执行 {n} 次工具调用）"),
+            &format!(
+                "用户请求停止（当时已执行 {n} 次工具调用，取消 {cancelled_spawns} 个子任务及 {cancelled_approvals} 条本会话待审批动作）"
+            ),
             0,
         );
+        connection_stop?;
         Ok(n)
+    }
+
+    /// 非中断 steering admission：运行中只暂存并落库，不获取会话运行锁，
+    /// 也绝不设置取消令牌。输入由运行时在下一处安全检查点消费。
+    ///
+    /// 返回 `Idle` 时不写入消息；调用方应把原文交给普通 `chat`，以保持空闲
+    /// 会话没有虚假的 steering/中断状态。
+    pub fn admit_steering(
+        &self,
+        session_id: &str,
+        text: &str,
+        source: Option<&str>,
+    ) -> anyhow::Result<crate::SteeringAdmission> {
+        let text = text.trim();
+        anyhow::ensure!(!text.is_empty(), "steering 文本不能为空");
+        anyhow::ensure!(
+            text.chars().count() <= 20_000,
+            "steering 文本超过 20000 字符限制"
+        );
+        let session = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow::anyhow!("会话不存在: {session_id}"))?;
+        anyhow::ensure!(
+            session.collaboration_id.is_none(),
+            "协作成员会话不能单独 steering"
+        );
+        anyhow::ensure!(session.group_type != GroupType::Peer || !crate::round_trace::is_running(session_id),
+            "平级根的本次用户约束已冻结；请先停止再发起新任务，或用/peer查看及裁决，不将迟到steering隐式广播给成员");
+
+        let source = source.unwrap_or("unknown");
+        let marker = format!("steer:{source}");
+        let input = match crate::round_trace::admit_steering(session_id, text, || {
+            self.store.add_message(
+                session_id,
+                MessageRole::User,
+                Some(&marker),
+                vec![Statement::new(SpeechTag::要求, text)],
+            )?;
+            Ok(())
+        }) {
+            Ok(input) => input,
+            Err(crate::round_trace::SteeringAdmissionError::NotRunning)
+            | Err(crate::round_trace::SteeringAdmissionError::Closed) => {
+                return Ok(crate::SteeringAdmission::Idle);
+            }
+            Err(crate::round_trace::SteeringAdmissionError::QueueFull) => {
+                anyhow::bail!("当前轮次 steering 已达上限，请等待安全检查点")
+            }
+            Err(crate::round_trace::SteeringAdmissionError::Persistence(error)) => {
+                return Err(error);
+            }
+        };
+
+        self.emit_session_event(
+            session_id,
+            "steering.accepted",
+            serde_json::json!({
+                "status": "steering_accepted",
+                "steeringId": &input.id,
+                "sequence": input.sequence,
+                "receivedAt": &input.received_at,
+                "source": source,
+                "running": true,
+            }),
+        );
+        self.store.audit_tool_best_effort(
+            source,
+            "session_steer",
+            &serde_json::json!({ "session": session_id, "steeringId": &input.id, "sequence": input.sequence }),
+            "已接收非中断 steering，将在安全检查点生效",
+            0,
+        );
+        Ok(crate::SteeringAdmission::Running)
     }
     pub fn list_sessions_in_group(&self, gid: &str) -> anyhow::Result<Vec<Session>> {
         self.store.list_sessions_in_group(gid)
     }
     /// 当前交互范围（组或智能体）的会话列表
     pub fn list_sessions_in_scope(&self) -> anyhow::Result<Vec<Session>> {
-        self.store
-            .list_sessions_in_group(&self.registry.active_scope())
+        let mut sessions = self
+            .store
+            .list_sessions_in_group(&self.registry.active_scope())?;
+        sessions.retain(|s| s.workspace.is_none());
+        Ok(sessions)
     }
     pub fn delete_session(&self, id: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.store
+                .get_session(id)?
+                .is_none_or(|s| s.id == id && s.collaboration_id.is_none()),
+            "会话身份不符或协作成员会话不能单独删除"
+        );
+        self.devices().end_session(id);
+        self.media_delivery.stop_session(id);
+        let _ = crate::image_stash::take(id);
         crate::orchestrator::unmark_im_session(id);
+        crate::round_trace::request_cancel(id);
+        crate::round_trace::clear_steering(id);
+        self.cancel_pending_approvals(id);
         // 会话删除连带清理审批授权与工具预算计数（生命周期 = 会话生命周期）
         self.session_grants.lock().remove(id);
-        self.orchestrator().tools.clear_tool_budget(id);
-        self.store.delete_session(id)
+        let orch = self.orchestrator();
+        orch.tools.clear_tool_budget(id);
+        orch.tools.close_browser_session(id)?;
+        self.mcp.close_session(id);
+        orch.tools.delete_session_with_background(id)?;
+        crate::task_queue::clear(id);
+        Ok(())
     }
     /// 会话置顶切换（列表置顶分组数据源）
     pub fn toggle_session_pin(&self, id: &str, pinned: bool) -> anyhow::Result<()> {
@@ -300,6 +467,12 @@ impl Core {
     }
     /// 会话归档 / 恢复（可逆状态：归档移出主列表，恢复回原分组）
     pub fn set_session_archived(&self, id: &str, archived: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.store
+                .get_session(id)?
+                .is_none_or(|s| s.collaboration_id.is_none()),
+            "协作成员会话不能单独归档"
+        );
         self.store.set_session_archived(id, archived)
     }
     /// 归档区列表（只含归档态，按归档时间倒序；预览口径与主列表一致）
@@ -322,9 +495,66 @@ impl Core {
         self.attach_session_origins(&mut list);
         Ok(list)
     }
+    pub fn list_sessions_admin_in_workspace(
+        &self,
+        workspace: &str,
+    ) -> anyhow::Result<Vec<Session>> {
+        let mut list = self.store.list_sessions_in_workspace(workspace)?;
+        for session in &mut list {
+            session.message_count = Some(self.store.message_count(&session.id));
+        }
+        self.attach_session_origins(&mut list);
+        Ok(list)
+    }
     pub fn create_session(&self, title: &str) -> anyhow::Result<Session> {
         let gid = self.registry.active_scope();
-        self.store.create_session(title, &gid)
+        self.create_session_for_target_in(title, &gid, None)
+    }
+    pub fn create_session_for_target_in(
+        &self,
+        title: &str,
+        target: &str,
+        workspace: Option<String>,
+    ) -> anyhow::Result<Session> {
+        self.create_bound_target_session(title, target, workspace, None)
+    }
+    pub(crate) fn create_bound_target_session(
+        &self,
+        title: &str,
+        target: &str,
+        workspace: Option<String>,
+        collaboration_id: Option<String>,
+    ) -> anyhow::Result<Session> {
+        self.registry.with_group_type(target, |snapshot| {
+            let workspace = if let Some(meta) = snapshot
+                .as_ref()
+                .filter(|meta| meta.group_type == GroupType::Peer)
+            {
+                // 新会话才取已配置对象/宿主根；旧会话执行从不重读侧栏或cwd补归属。
+                let configured = meta
+                    .workspace
+                    .as_ref()
+                    .map(std::path::PathBuf::from)
+                    .map(|path| {
+                        if path.is_absolute() {
+                            path
+                        } else {
+                            self.config().workspace_root.join(path)
+                        }
+                    })
+                    .unwrap_or_else(|| self.config().workspace_root.clone());
+                let path = workspace.unwrap_or_else(|| configured.to_string_lossy().into_owned());
+                Some(
+                    crate::workspace::pinned(&path)?
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            } else {
+                workspace
+            };
+            self.store
+                .create_typed_session(title, target, workspace, collaboration_id, snapshot)
+        })
     }
     pub fn list_sessions(&self) -> anyhow::Result<Vec<Session>> {
         let mut list = self.store.list_sessions()?;
@@ -337,7 +567,11 @@ impl Core {
     }
     /// 会话内容检索（标题 + 最近 200 条消息）：REST / 速查共用，
     /// 范围与消息读取窗口一致（命中片段可被聊天页加载并定位）。
-    pub fn search_sessions(&self, query: &str, limit: usize) -> anyhow::Result<Vec<SessionSearchHit>> {
+    pub fn search_sessions(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<SessionSearchHit>> {
         self.store.search_sessions(query, limit)
     }
     /// 登记会话的外部来源（闸门放行时由适配器调用；审批单创建时据此打升级标）
@@ -368,17 +602,16 @@ impl Core {
             if s.archived_at.is_some() {
                 continue;
             }
-            let crate::session_origin::SessionOrigin::Channel { channel_id, chat_key, .. } =
-                crate::session_origin::parse_session_origin(&s.title)
+            let crate::session_origin::SessionOrigin::Channel {
+                channel_id,
+                chat_key,
+                ..
+            } = crate::session_origin::parse_session_origin(&s.title)
             else {
                 continue;
             };
             // 活跃绑定豁免：下条消息将继续复用该会话
-            if self
-                .flow_active_session(&channel_id, &chat_key)
-                .as_deref()
-                == Some(s.id.as_str())
-            {
+            if self.flow_active_session(&channel_id, &chat_key).as_deref() == Some(s.id.as_str()) {
                 skipped += 1;
                 continue;
             }
@@ -390,11 +623,14 @@ impl Core {
             self.set_session_archived(id, true)?;
         }
         if !targets.is_empty() {
-            let _ = self.events.send(CoreEvent {
-                kind: "session.idle_archived".into(),
-                session_id: String::new(),
-                payload: serde_json::json!({ "count": targets.len(), "idleDays": idle_days }),
-            });
+            crate::types::broadcast_core_event(
+                &self.events,
+                CoreEvent {
+                    kind: "session.idle_archived".into(),
+                    session_id: String::new(),
+                    payload: serde_json::json!({ "count": targets.len(), "idleDays": idle_days }),
+                },
+            );
         }
         Ok((targets.len(), skipped))
     }
@@ -415,13 +651,13 @@ impl Core {
             if !scope.matches(&origin) {
                 continue;
             }
-            if let crate::session_origin::SessionOrigin::Channel { channel_id, chat_key, .. } =
-                &origin
+            if let crate::session_origin::SessionOrigin::Channel {
+                channel_id,
+                chat_key,
+                ..
+            } = &origin
             {
-                if self
-                    .flow_active_session(channel_id, chat_key)
-                    .as_deref()
-                    == Some(s.id.as_str())
+                if self.flow_active_session(channel_id, chat_key).as_deref() == Some(s.id.as_str())
                 {
                     skipped += 1;
                     continue;

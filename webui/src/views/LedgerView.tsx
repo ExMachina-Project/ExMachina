@@ -1,10 +1,11 @@
 /** 三账面板：任务账 / 证据账 / 风险账 */
 import React from "react";
-import { Card, Col, List, Row, Tag } from "antd";
+import { Button, Card, Col, List, Row, Tag, message } from "antd";
 import { BrandEmpty } from "../components/BrandEmpty";
 import { PageHeader } from "../components/PageHeader";
 import { useExm } from "../store";
 import { useT } from "../i18n/core";
+import { ReadState, SessionConnectionState, SessionScope } from "../components/PageState";
 
 const LEVEL_COLORS: Record<string, string> = { A: "red", B: "orange", C: "blue", D: "default" };
 
@@ -17,18 +18,23 @@ function dedupe(items: string[] | undefined): string[] {
 
 export function LedgerView(): React.ReactElement {
   const t = useT();
-  const { ledger } = useExm();
+  const { ledger, sessionId, selectSession, sessionLoading, sessionError } = useExm();
+  const refresh = () => { if (sessionId) void selectSession(sessionId).catch((error) => message.error(String(error))); };
 
   return (
-    <div className="pane-wrap">
+    <div className="pane-wrap ledger-pane">
       <PageHeader
         en="LEDGER"
         title={t("nav.ledger")}
         desc={t("ledger.desc")}
+        scope={<SessionScope />}
+        actions={<Button size="small" disabled={!sessionId} loading={sessionLoading} onClick={refresh}>{t("common.refresh")}</Button>}
       />
-      {!ledger ? (
+      <SessionConnectionState sessionId={sessionId} />
+      <ReadState loading={sessionLoading} hasData={Boolean(ledger)} error={sessionError} onRetry={refresh} />
+      {!ledger && !sessionLoading && !sessionError ? (
         <BrandEmpty description={t("ledger.empty")} className="pane-empty" />
-      ) : (
+      ) : ledger ? (
         <Row gutter={[16, 16]} className="ledger-wrap">
           <Col xs={24} xl={8}>
             <Card title={t("ledger.taskCard")} size="small" className="hud">
@@ -52,7 +58,7 @@ export function LedgerView(): React.ReactElement {
                   <List.Item className="ledger-evidence-row">
                     <Tag color={LEVEL_COLORS[e.level]}>{e.level}</Tag>
                     <span className="ledger-evidence">{e.text}</span>
-                    <Tag className="ledger-evidence-src">{e.source}</Tag>
+                    <details className="ledger-evidence-source"><summary>{t("ledger.source")}</summary><pre tabIndex={0}>{e.source}</pre></details>
                   </List.Item>
                 )}
               />
@@ -69,7 +75,7 @@ export function LedgerView(): React.ReactElement {
             </Card>
           </Col>
         </Row>
-      )}
+      ) : null}
     </div>
   );
 }

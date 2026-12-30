@@ -150,10 +150,17 @@ pub enum ToolName {
     /// 仅组主智能体与独立指挥体默认获得（子个体需在编成 tools 中显式声明）。
     #[serde(rename = "skill_manage")]
     SkillManage,
+    /// 技能只读目录：按适用任务搜索并读取技能摘要/正文，不修改技能目录或权限。
+    #[serde(rename = "skill_read")]
+    SkillRead,
     /// 动态上下文压缩（实验性，experiments.dynamicCompaction 开启才下发）：
     /// 模型自行判断时机，把窗口外旧历史主动压成滚动摘要
     #[serde(rename = "context_compact")]
     ContextCompact,
+    #[serde(rename = "context_view")]
+    ContextView,
+    #[serde(rename = "context_prune")]
+    ContextPrune,
     /// 会话级任务清单（spec: agent-todo）：长任务自组织——全量重写条目（内容+状态），
     /// 清单非空时每轮注入系统提示（✅/🔄/⬜ 渲染），模型随时看到进度全景
     Todo,
@@ -191,9 +198,62 @@ pub enum ToolName {
     /// 结构化 Markdown 报告（四节 + 内联引用 + 来源清单）。
     #[serde(rename = "research_report")]
     ResearchReport,
+    /// 有界程序化工具组合（capability-parity 5.2）：JSON 步骤清单串行组合
+    /// 当前已授权工具，中间结果不回灌模型，只返回逐步状态与最终摘要。
+    /// 子调用走 execute_named 全链（授权/审批/沙箱/脱敏/审计原样生效）。
+    #[serde(rename = "programmatic")]
+    Programmatic,
+    #[serde(rename = "device.audio.play")]
+    DeviceAudioPlay,
+    #[serde(rename = "device.camera.capture")]
+    DeviceCameraCapture,
 }
 
 impl ToolName {
+    /// 全枚举（能力快照逐项判定用；与 key()/下发链一一对应）
+    pub fn all() -> &'static [ToolName] {
+        use ToolName::*;
+        &[
+            Read,
+            Filesystem,
+            Terminal,
+            Edit,
+            Patch,
+            Grep,
+            Glob,
+            WebSearch,
+            WebFetch,
+            AgentManage,
+            Schedule,
+            Browser,
+            Computer,
+            MemoryRead,
+            MemoryWrite,
+            MemoryLink,
+            Git,
+            Spawn,
+            Sessions,
+            SkillManage,
+            SkillRead,
+            ContextCompact,
+            ContextView,
+            ContextPrune,
+            Todo,
+            MetaObserve,
+            MetaPropose,
+            MetaBuild,
+            Speech,
+            KnowledgeWrite,
+            KnowledgeRead,
+            ImageGen,
+            RenderChart,
+            ResearchReport,
+            Programmatic,
+            DeviceAudioPlay,
+            DeviceCameraCapture,
+        ]
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             ToolName::Read => "read",
@@ -216,7 +276,10 @@ impl ToolName {
             ToolName::Spawn => "spawn",
             ToolName::Sessions => "sessions",
             ToolName::SkillManage => "skill_manage",
+            ToolName::SkillRead => "skill_read",
             ToolName::ContextCompact => "context_compact",
+            ToolName::ContextView => "context_view",
+            ToolName::ContextPrune => "context_prune",
             ToolName::Todo => "todo",
             ToolName::MetaObserve => "meta_observe",
             ToolName::MetaPropose => "meta_propose",
@@ -227,6 +290,9 @@ impl ToolName {
             ToolName::ImageGen => "image_gen",
             ToolName::RenderChart => "render_chart",
             ToolName::ResearchReport => "research_report",
+            ToolName::Programmatic => "programmatic",
+            ToolName::DeviceAudioPlay => "device.audio.play",
+            ToolName::DeviceCameraCapture => "device.camera.capture",
         }
     }
 
@@ -243,6 +309,8 @@ impl ToolName {
                 | ToolName::Todo
                 | ToolName::MetaObserve
                 | ToolName::KnowledgeRead
+                | ToolName::SkillRead
+                | ToolName::ContextView
         )
     }
 
@@ -268,7 +336,10 @@ impl ToolName {
             "spawn" => Some(ToolName::Spawn),
             "sessions" => Some(ToolName::Sessions),
             "skill_manage" => Some(ToolName::SkillManage),
+            "skill_read" => Some(ToolName::SkillRead),
             "context_compact" => Some(ToolName::ContextCompact),
+            "context_view" => Some(ToolName::ContextView),
+            "context_prune" => Some(ToolName::ContextPrune),
             "meta_observe" => Some(ToolName::MetaObserve),
             "meta_propose" => Some(ToolName::MetaPropose),
             "meta_build" => Some(ToolName::MetaBuild),
@@ -279,6 +350,9 @@ impl ToolName {
             "image_gen" => Some(ToolName::ImageGen),
             "render_chart" => Some(ToolName::RenderChart),
             "research_report" => Some(ToolName::ResearchReport),
+            "programmatic" => Some(ToolName::Programmatic),
+            "device.audio.play" => Some(ToolName::DeviceAudioPlay),
+            "device.camera.capture" => Some(ToolName::DeviceCameraCapture),
             _ => None,
         }
     }
@@ -309,7 +383,10 @@ impl ToolName {
             ToolName::Spawn,
             ToolName::Sessions,
             ToolName::SkillManage,
+            ToolName::SkillRead,
             ToolName::ContextCompact,
+            ToolName::ContextView,
+            ToolName::ContextPrune,
             ToolName::Todo,
             ToolName::MetaObserve,
             ToolName::MetaPropose,
@@ -320,6 +397,7 @@ impl ToolName {
             ToolName::ImageGen,
             ToolName::RenderChart,
             ToolName::ResearchReport,
+            ToolName::Programmatic,
         ]
     }
 }
@@ -470,6 +548,34 @@ pub enum SyncStatus {
     NeedArbitration,
 }
 
+/// Explicit terminal meaning of an execution, separate from whether its async
+/// future returned successfully.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionReason {
+    Completed,
+    InProgress,
+    Blocked,
+    AwaitingDecision,
+    Cancelled,
+    TimedOut,
+    Failed,
+}
+
+impl CompletionReason {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::InProgress => "in_progress",
+            Self::Blocked => "blocked",
+            Self::AwaitingDecision => "awaiting_decision",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 impl SyncStatus {
     pub fn label(self) -> &'static str {
         match self {
@@ -582,10 +688,21 @@ pub struct TemplateInfo {
     pub kind: String,
 }
 
+/// 缺省只兼容旧层级组；未知类型必须反序列化失败，不能降格执行。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupType {
+    #[default]
+    Hierarchical,
+    Peer,
+}
+
 /// 智能体组元数据：组是隔离与切换的基本单位（docs/09）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupMeta {
+    #[serde(default)]
+    pub group_type: GroupType,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -600,6 +717,8 @@ pub struct GroupMeta {
     /// 组内未显式指定模型的个体随组）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_routing: Option<crate::model_routing::ModelRouting>,
     /// 组级能力模型覆盖：每组可用不同模型栈；缺省字段跟随全局槽位
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<GroupCapabilities>,
@@ -614,6 +733,31 @@ pub struct GroupMeta {
 }
 
 impl GroupMeta {
+    pub fn validate_members(&self, members: &[AgentDefinition]) -> anyhow::Result<()> {
+        if self.group_type == GroupType::Peer {
+            anyhow::ensure!(
+                !self.builtin && self.primary.is_none(),
+                "平级组不能是内置组或设置固定primary"
+            );
+            let ids: std::collections::BTreeSet<_> =
+                members.iter().map(|member| &member.identifier).collect();
+            anyhow::ensure!(
+                members.len() >= 2 && ids.len() == members.len(),
+                "平级组须至少两位不重复成员"
+            );
+            anyhow::ensure!(
+                !self.self_optimize_enabled(),
+                "平级协作不授予自动修改编成权"
+            );
+            anyhow::ensure!(
+                members
+                    .iter()
+                    .all(|member| member.link_mode == LinkMode::Delegate),
+                "平级协作不支持 CLI 后台或子代理"
+            );
+        }
+        Ok(())
+    }
     /// 自我优化是否生效：显式开启才生效（缺省/None = 关）
     pub fn self_optimize_enabled(&self) -> bool {
         self.self_optimize.unwrap_or(false)
@@ -633,6 +777,22 @@ pub struct AgentIoSchema {
     pub required: Vec<String>,
     #[serde(default)]
     pub optional: Vec<String>,
+}
+
+/// 同一智能连结在不同个体上的用途。旧定义的 link 只接收外派任务。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkMode {
+    #[default]
+    Delegate,
+    Subagent,
+    Backend,
+}
+
+impl LinkMode {
+    fn is_delegate(&self) -> bool {
+        *self == Self::Delegate
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -662,11 +822,13 @@ pub struct AgentDefinition {
     pub prompt_file: String,
     #[serde(default)]
     pub model_hint: Option<String>,
-    /// 连结体代理声明（智能连结网络，实验性）：该个体是外部连结体的代理——
-    /// 派发到此个体的任务节点转交连结体执行，其回报作为本节点回流。
-    /// 值 = nexus.links 中的连结体 id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_routing: Option<crate::model_routing::ModelRouting>,
+    /// 引用 nexus.links 中的连结体，配置和密钥只由智能连结持有。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "LinkMode::is_delegate")]
+    pub link_mode: LinkMode,
     /// 单智能体对话循环工具步数上限覆盖（None = 用全局默认 security.chatMaxSteps；
     /// 组派发路径不受此项影响，仍取派发约束 unitMaxSteps）
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -754,12 +916,24 @@ pub struct SessionLedger {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
+    /// 新会话由registry捕获；旧会话缺省层级语义，转换组不能改绑旧会话。
+    #[serde(default)]
+    pub group_type: GroupType,
+    /// 只冻结执行类型/primary及当时模型默认，不是当前管理权限。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_snapshot: Option<GroupMeta>,
     pub id: String,
     pub title: String,
     pub status: String,
     /// 会话归属的智能体组（组是交互对象：切组即切换会话上下文；旧数据归入 default）
     #[serde(default = "default_session_group")]
     pub group_id: String,
+    /// Immutable project root for this conversation. Legacy sessions retain gateway defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Backing session for a collaboration room (also inherited by dispatched children).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collaboration_id: Option<String>,
     /// 记忆分区覆盖（外部通道「记忆隔离」用）：None = 与同组所有会话共享记忆；
     /// Some(partition) = 该会话的读写都落在独立分区，不与同组其他平台会话互通。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -770,6 +944,9 @@ pub struct Session {
     /// 摘要已覆盖到的消息条数（增量压缩从此续起）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_upto: Option<usize>,
+    /// 稳定压缩游标：摘要最后覆盖的消息 ID。优先于兼容计数使用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_cursor: Option<String>,
     /// 派生来源（fork 分支）：原会话 id 与截至轮次；非派生会话为空
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session: Option<String>,
@@ -845,6 +1022,7 @@ pub struct ChatMessage {
 
 /// 入站附件条目（im-inbound-attach）：随 user 消息落库的媒体元数据
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct InboundAttachment {
     /// image | voice | file
     pub kind: String,
@@ -852,6 +1030,10 @@ pub struct InboundAttachment {
     pub path: String,
     /// 原始文件名（展示层 caption / 下载名）
     pub name: String,
+    /// Original receiving session, assigned by the host before persistence.
+    /// Fork/copy preserves this value; a parent relation is not a read grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session: Option<String>,
 }
 
 // ---------------------------------------------------------------- 会话检索（session-search）
@@ -902,6 +1084,8 @@ pub struct TaskNode {
     pub agent_identifier: String,
     pub title: String,
     pub objective: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<crate::model_routing::ModelSelection>,
     pub acceptance: Vec<String>,
     pub priority: Priority,
     pub depends_on: Vec<String>,
@@ -910,6 +1094,10 @@ pub struct TaskNode {
     pub input_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_report_id: Option<String>,
+    /// Exact execution round that produced this node.  Legacy graphs omit it
+    /// and are never matched to a scoped report by inference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
     pub retry_count: u32,
     pub idempotency_key: String,
     pub created_at: String,
@@ -926,6 +1114,10 @@ pub struct TaskGraph {
     pub session_id: String,
     pub nodes: Vec<TaskNode>,
     pub status: GraphStatus,
+    /// Capability scope used by this graph.  Legacy graphs omit it and must
+    /// recover with a restricted scope rather than silently gaining Computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_scope: Option<ToolScope>,
     pub created_at: String,
 }
 
@@ -964,6 +1156,8 @@ pub struct DispatchOrder {
     pub tool_allowlist: Vec<ToolName>,
     pub constraints: DispatchConstraints,
     pub report_format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<crate::model_routing::ModelSelection>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -976,6 +1170,16 @@ pub struct EvidenceItem {
     /// 结构校验只应拦「字段类型错」，不该因可选括注字段把整份报告打回（重写预算 2 次，打回即节点失败）
     #[serde(default)]
     pub note: String,
+}
+
+/// A deliverable registered by a real tool in this execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactItem {
+    pub kind: String,
+    pub reference: String,
+    #[serde(default)]
+    pub caption: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1029,6 +1233,9 @@ pub struct SyncReport {
     pub summary: String,
     #[serde(default)]
     pub evidence: Vec<EvidenceItem>,
+    /// Real deliverables collected from the execution outbox; old reports omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<ArtifactItem>,
     #[serde(default)]
     pub risks: Vec<RiskItem>,
     #[serde(default)]
@@ -1046,6 +1253,18 @@ pub struct SyncReport {
     pub repaired: Option<bool>,
 }
 
+impl SyncReport {
+    /// A Done status with unresolved blockers is not a completed execution.
+    pub fn completion_reason(&self) -> CompletionReason {
+        match self.status {
+            SyncStatus::Done if self.blockers.is_empty() => CompletionReason::Completed,
+            SyncStatus::Done | SyncStatus::Blocked => CompletionReason::Blocked,
+            SyncStatus::InProgress => CompletionReason::InProgress,
+            SyncStatus::NeedArbitration => CompletionReason::AwaitingDecision,
+        }
+    }
+}
+
 // ---------------------------------------------------------------- 指挥体计划
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1060,6 +1279,8 @@ pub struct PlanNode {
     #[serde(default)]
     pub depends_on: Vec<String>,
     pub priority: Priority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<crate::model_routing::ModelSelection>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1158,6 +1379,12 @@ pub struct CoreEvent {
     pub payload: serde_json::Value,
 }
 
+/// Broadcast only a sanitized event payload. Persistence applies the same sanitizer
+/// independently so alternate stores and live subscribers share one safety boundary.
+pub fn broadcast_core_event(sender: &tokio::sync::broadcast::Sender<CoreEvent>, event: CoreEvent) {
+    let _ = sender.send(crate::tools::redact_core_event(event));
+}
+
 /// 领域标签规范化：默认组旧枚举值 → 中文标签（自定义组可用任意文本）
 pub fn normalize_domain(raw: &str) -> String {
     match raw {
@@ -1191,6 +1418,54 @@ pub fn new_id() -> String {
 
 // ---------------------------------------------------------------- 技能包（SKILL.md 通用格式）
 
+/// 学习来源的冻结私域；摘要不含消息正文，也不是可脱离当前Store使用的授权票据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LearningSourceScope {
+    pub version: u32,
+    pub source_session: String,
+    pub source_created_at: String,
+    /// 宿主在来源写入时签发的耐久代际；旧缺证明记录只可治理，读取不得补签。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_generation: Option<String>,
+    pub domain: String,
+    /// 缺项目、派生或协作会话不能被猜测扩散到同名组的其他会话。
+    pub session_only: bool,
+    /// 个体候选在提交时冻结登记定义与组代际；摘要本身不是当前登记或执行授权。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<LearningAgentScope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LearningAgentScope {
+    pub version: u32,
+    pub identifier: String,
+    pub definition: String,
+    /// 由宿主耐久登记签发；旧摘要缺此字段可被读取治理，但不能补作当前授权。
+    #[serde(default)]
+    pub registration: String,
+    /// 组的登记代际；独立个体没有组登记，不能拿侧栏补值。
+    pub group_created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "binding",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Preserve the public owned-payload API without adding an allocation to every record."
+)]
+pub enum SkillVisibility {
+    /// 仅显式全局治理批准的学习候选使用；不是由空agents推断。
+    Global,
+    Scoped(LearningSourceScope),
+}
+
 /// 技能包：任务目标命中触发词时，把指令注入相关个体的派发指令。
 /// 存储格式 = SKILL.md（YAML frontmatter + Markdown 正文=instructions，跨工具通用标准）；
 /// 旧 `*.json` 单文件仍可读（热转换，迁移零成本）。热装载，扩编不写代码。
@@ -1209,6 +1484,12 @@ pub struct SkillDef {
     /// 适用的个体 identifier；空 = 全体适用
     #[serde(default)]
     pub agents: Vec<String>,
+    /// 可选工具要求；旧技能缺省为空，表示依赖未知而不是全部就绪。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_tools: Vec<String>,
+    /// 可选运行依赖（命令名、包名或能力标识），仅作诊断元数据。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<String>,
     #[serde(default)]
     pub created_at: String,
     /// 运行期使用统计（由技能目录侧车 `.usage.jsonl` 聚合，不写入 SKILL.md）
@@ -1220,9 +1501,19 @@ pub struct SkillDef {
     /// 最近一次使用时间（ISO）
     #[serde(default)]
     pub last_used_at: String,
-    /// 来源：manual（手工）/ agent（智能体沉淀）/ import（外部导入）
+    /// 来源：manual / agent / import / learning；标签本身不授予读取或发布权。
     #[serde(default)]
     pub source: String,
+    /// 单调递增版本号（capability-parity 6.5 受控写入）：每次成功更新 +1，
+    /// 新版本未生效前旧版本保持可注入；回滚 = 恢复历史版本行。
+    #[serde(default)]
+    pub version: u64,
+    /// 最近一次版本变更时间（ISO）
+    #[serde(default)]
+    pub updated_at: String,
+    /// 缺字段的手工/导入技能保留兼容；旧learning技能缺范围时拒绝自动/模型读取。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<SkillVisibility>,
 }
 
 impl SkillDef {
@@ -1231,10 +1522,23 @@ impl SkillDef {
     }
 
     pub fn matches(&self, text: &str) -> bool {
-        self.triggers
-            .iter()
-            .any(|t| !t.trim().is_empty() && text.contains(t.trim()))
+        crate::skill_selection::skill_match_score(self, text) > 0
     }
+}
+
+/// 管理面内容编辑：不可通过编辑请求替换source、冻结visibility或创建身份。
+/// 可选字段缺席时保留原值；expectedVersion在同一技能写锁内比较，删除后不能隐式新建。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SkillContentUpdate {
+    pub expected_version: u64,
+    pub name: String,
+    pub instructions: String,
+    pub description: Option<String>,
+    pub triggers: Option<Vec<String>>,
+    pub agents: Option<Vec<String>>,
+    pub required_tools: Option<Vec<String>>,
+    pub dependencies: Option<Vec<String>>,
 }
 
 /// 协议文档（`<组目录>/protocol/*.md`）：frontmatter 元数据 + 正文。
@@ -1366,7 +1670,7 @@ pub struct CronRun {
     pub session_id: String,
     pub started_at: String,
     pub finished_at: String,
-    /// done | failed
+    /// done | in_progress | blocked | awaiting_decision | cancelled | timed_out | failed
     pub status: String,
     pub summary: String,
 }
@@ -1399,7 +1703,9 @@ impl ApprovalScope {
     pub fn is_approve(&self) -> bool {
         matches!(
             self,
-            ApprovalScope::Once { approve: true } | ApprovalScope::Session | ApprovalScope::Allowlist
+            ApprovalScope::Once { approve: true }
+                | ApprovalScope::Session
+                | ApprovalScope::Allowlist
         )
     }
 }
@@ -1537,7 +1843,7 @@ pub struct EventTrigger {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnSnapshot {
-    /// `{sessionId}:{turn}`
+    /// 旧记录为 `{sessionId}:{turn}`；撤销后轮号可复用，新记录追加本次快照的唯一代号。
     pub id: String,
     pub session_id: String,
     /// 轮次序号（从 1 递增）
@@ -1620,5 +1926,47 @@ mod tool_scope_tests {
         assert_eq!(ToolScope::Computer.filter_allowlist(&all), all);
         assert!(!ToolScope::Tools.system_note().is_empty());
         assert!(ToolScope::Computer.system_note().is_empty());
+    }
+
+    #[test]
+    fn 回流状态_完成原因不会把进行中或阻塞标成完成() {
+        let report = |status, blockers| SyncReport {
+            source_agent: "agent".into(),
+            task_node_id: "T1".into(),
+            status,
+            statements: vec![Statement::report("summary")],
+            summary: "summary".into(),
+            evidence: vec![],
+            artifacts: vec![],
+            risks: vec![],
+            blockers,
+            conflicts: None,
+            next_suggestion: NextSuggestion::default(),
+            confidence: 0.5,
+            repaired: None,
+        };
+        assert_eq!(
+            report(SyncStatus::Done, vec![]).completion_reason(),
+            CompletionReason::Completed
+        );
+        assert_eq!(
+            report(
+                SyncStatus::Done,
+                vec![BlockerItem {
+                    reason: "not verified".into(),
+                    unblock_condition: "run tests".into(),
+                }]
+            )
+            .completion_reason(),
+            CompletionReason::Blocked
+        );
+        assert_eq!(
+            report(SyncStatus::InProgress, vec![]).completion_reason(),
+            CompletionReason::InProgress
+        );
+        assert_eq!(
+            report(SyncStatus::NeedArbitration, vec![]).completion_reason(),
+            CompletionReason::AwaitingDecision
+        );
     }
 }

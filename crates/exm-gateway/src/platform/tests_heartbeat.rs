@@ -29,12 +29,14 @@ mod heartbeat_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 dependencies: vec![],
                 composable_with: vec![],
                 input_schema: Default::default(),
                 output_schema: Default::default(),
                 prompt_file: String::new(),
                 model_hint: None,
+                model_routing: None,
                 max_steps: None,
             }
         };

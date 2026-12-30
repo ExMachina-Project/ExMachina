@@ -14,10 +14,10 @@ impl AgentRuntime {
         calls: &[ToolCall],
         attach_images: bool,
         scope: ToolScope,
-    ) -> Vec<ToolFeedback> {
+    ) -> anyhow::Result<Vec<ToolFeedback>> {
         // 仅聊天档：即使模型绕过 schema 硬造 tool call，也在执行层全部拒绝。
         if !scope.allows_tools() {
-            return calls
+            return Ok(calls
                 .iter()
                 .map(|c| {
                     (
@@ -28,7 +28,7 @@ impl AgentRuntime {
                         None,
                     )
                 })
-                .collect();
+                .collect());
         }
         let mut out: Vec<Option<ToolFeedback>> = vec![None; calls.len()];
         let mut readonly: Vec<usize> = Vec::new();
@@ -52,9 +52,17 @@ impl AgentRuntime {
                     let tool = ToolName::parse(&c.name).unwrap_or(ToolName::Read);
                     let r = self
                         .tools
-                        .execute(agent_id, trace, allowlist, tool, &c.arguments)
+                        .execute_with_call_id(
+                            agent_id,
+                            trace,
+                            allowlist,
+                            tool,
+                            &c.arguments,
+                            Some(&c.id),
+                        )
                         .await;
-                    (tool_feedback(&c.name, &r), None)
+                    let images = self.image_feedback(trace, &c.name, &r.images, attach_images);
+                    (tool_feedback(&c.name, &r, &c.id), images)
                 }
             });
             let results = futures_util::future::join_all(futs).await;
@@ -65,6 +73,16 @@ impl AgentRuntime {
         // 写 / MCP / 自定义 / 未知：串行
         for i in serial {
             let c = &calls[i];
+            // Cancellation is checked immediately before every serial action.
+            // A previous action may have requested stop; do not let the
+            // remaining model batch perform a second side effect.
+            if crate::round_trace::is_cancelled(trace) {
+                out[i] = Some((
+                    "【警告】本轮已被用户停止，阻止该串行工具调用。".to_string(),
+                    None,
+                ));
+                continue;
+            }
             let (r, name) = if ToolName::parse(&c.name) == Some(ToolName::Computer)
                 && !scope.allows_computer()
             {
@@ -89,19 +107,21 @@ impl AgentRuntime {
                 // 统一入口：内置按白名单放行，声明式自定义按 agents 可见性放行
                 (
                     self.tools
-                        .execute_named(agent_id, trace, allowlist, &c.name, &c.arguments)
-                        .await,
+                        .execute_named_checked(
+                            agent_id,
+                            trace,
+                            allowlist,
+                            &c.name,
+                            &c.arguments,
+                            Some(&c.id),
+                        )
+                        .await?,
                     c.name.clone(),
                 )
             };
-            let images = if attach_images {
-                self.image_note(&name, &r.images)
-            } else {
-                None
-            };
-            out[i] = Some((tool_feedback(&name, &r), images));
+            let images = self.image_feedback(trace, &name, &r.images, attach_images);
+            out[i] = Some((tool_feedback(&name, &r, &c.id), images));
         }
-        out.into_iter().map(|x| x.unwrap_or_default()).collect()
+        Ok(out.into_iter().map(|x| x.unwrap_or_default()).collect())
     }
-
 }

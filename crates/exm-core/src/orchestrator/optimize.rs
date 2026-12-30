@@ -202,12 +202,12 @@ impl Orchestrator {
             .agent_stats(1000)?
             .into_iter()
             .find(|s| s.agent_id == identifier);
-        let lessons = self.memory.list_filtered(
-            Some(MemoryKind::Lesson),
-            Some(identifier),
-            20,
-            Some(&gid),
-        )?;
+        let lessons = self
+            .memory
+            .list_filtered(Some(MemoryKind::Lesson), Some(identifier), 20, Some(&gid))?
+            .into_iter()
+            .filter(|entry| !entry.is_learning())
+            .collect::<Vec<_>>();
 
         let stat_line = stats
             .as_ref()
@@ -259,7 +259,15 @@ impl Orchestrator {
 {}",
             def.name, def.identifier, def.description, stat_line, lessons_block
         );
-        let (provider, model) = self.resolve_orch_model();
+        let (_, provider, model) = self
+            .resolve_agent_model(
+                &def,
+                crate::model_routing::ModelPurpose::Summary,
+                "根据历史教训提炼智能体改进要点",
+                "",
+                None,
+            )
+            .await?;
         let req = ChatRequest::new(
             model,
             vec![ChatMessage::system(system), ChatMessage::user(user)],

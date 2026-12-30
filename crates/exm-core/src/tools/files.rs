@@ -1,4 +1,4 @@
-//! tools/files.rs —— 自 tools.rs 按领域拆出（纯搬移，零行为变更）
+//! Workspace-scoped file and search tools.
 
 use super::*;
 
@@ -161,6 +161,42 @@ fn build_walker(root: &Path, glob: &str) -> ignore::Walk {
 }
 
 impl ToolGateway {
+    /// Editor paths are relative to the selected workspace. Symlinks are deliberately
+    /// excluded so reading and saving always refer to the same workspace file.
+    pub fn editor_path(&self, raw: &str) -> anyhow::Result<PathBuf> {
+        self.editor_path_in(&self.effective_root(), raw)
+    }
+
+    /// Resolve against a captured root so an in-flight editor operation cannot change projects.
+    pub fn editor_path_in(&self, root: &Path, raw: &str) -> anyhow::Result<PathBuf> {
+        let normalized = raw.replace('\\', "/");
+        if normalized.is_empty()
+            || normalized.starts_with('/')
+            || normalized.contains(':')
+            || normalized
+                .split('/')
+                .any(|part| matches!(part, ".." | ".git" | ".exmachina"))
+        {
+            bail!("路径越界（仅允许工作区内的相对路径）");
+        }
+        let root = root.canonicalize()?;
+        let mut path = root.clone();
+        for part in Path::new(&normalized).components() {
+            if let std::path::Component::Normal(part) = part {
+                path.push(part);
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    bail!("编辑器不读取或写入符号链接");
+                }
+            }
+        }
+        let canonical = canonicalize_best(&path);
+        if !canonical.starts_with(strip_verbatim(root)) {
+            bail!("路径越界");
+        }
+        self.check_exec_home(&canonical)?;
+        Ok(path)
+    }
+
     /// 路径安全解析：规范化后必须落在「组工作区」或「全局工作区」之内。
     /// 不存在的路径按「最近存在的父目录」规范化后再判定 —— 否则 `..` 拼接可绕过越界检查。
     pub(crate) fn resolve_safe(&self, raw: &str) -> anyhow::Result<PathBuf> {
@@ -177,23 +213,30 @@ impl ToolGateway {
         let group_canon = canonicalize_best(&group_root);
         let ws_canon = canonicalize_best(&self.workspace_root);
         let cand_canon = canonicalize_best(&candidate);
-        if !cand_canon.starts_with(&group_canon) && !cand_canon.starts_with(&ws_canon) {
+        if !cand_canon.starts_with(&group_canon)
+            && (crate::workspace::current().is_some() || !cand_canon.starts_with(&ws_canon))
+        {
             bail!("路径越界（仅允许工作区内的路径）: {raw}");
         }
+        self.check_exec_home(&cand_canon)?;
+        Ok(candidate)
+    }
+
+    pub(crate) fn check_exec_home(&self, candidate: &Path) -> anyhow::Result<()> {
         // 执行身份约束第二道防线（agent-exec-confinement）：约束开启时 fs 目标
         // 必须落在 execHome 内——即使 workspace 校验通过,越过身份边界的读写也拒绝。
         // 终端子进程有内核级 uid 圈禁,这里是 fs 工具的显式路径校验双保险。
         if !self.security.exec_user.trim().is_empty() {
             if let Some(home) = self.exec_confine_home() {
                 let home_canon = canonicalize_best(&PathBuf::from(&home));
-                if !cand_canon.starts_with(&home_canon) {
+                if !candidate.starts_with(&home_canon) {
                     bail!(
-                        "路径越界（执行身份约束: 仅允许 {home} 内的路径;系统级操作请走 root 提权审批）: {raw}"
+                        "路径越界（执行身份约束: 仅允许 {home} 内的路径;系统级操作请走 root 提权审批）: {}", candidate.display()
                     );
                 }
             }
         }
-        Ok(candidate)
+        Ok(())
     }
 
     /// 身份约束圈禁根目录（缓存解析结果；解析失败 = None → 由终端侧报错,这里只做边界）
@@ -220,13 +263,21 @@ impl ToolGateway {
         let Ok(rel) = target.strip_prefix(&root) else {
             return Ok(()); // 组工作区在工作区外：不做快照（无回滚能力，但也不阻断写入）
         };
-        let day: String = crate::types::now_iso().chars().take(10).collect();
-        let dst = self
-            .workspace_root
-            .join(".exmachina")
-            .join("checkpoints")
-            .join(&day)
-            .join(rel);
+        let scoped = crate::workspace::current().is_some();
+        let id: String = if scoped {
+            // Distinct writes to the same relative path must not reuse another round's backup.
+            crate::types::new_id()
+        } else {
+            crate::types::now_iso().chars().take(10).collect()
+        };
+        let dst = if scoped {
+            crate::workspace::checkpoint(&root, &id, rel)?
+        } else {
+            self.workspace_root
+                .join(".exmachina/checkpoints")
+                .join(&id)
+                .join(rel)
+        };
         let fresh = !dst.exists();
         if fresh {
             if let Some(parent) = dst.parent() {
@@ -237,7 +288,49 @@ impl ToolGateway {
         // 轮次检查点链：仅登记当日首次快照（重复跳过的文件其既有检查点已可回滚）
         if fresh && !session_id.is_empty() {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let _ = self.store.record_checkpoint_ref(session_id, &day, &rel_str);
+            self.store
+                .record_checkpoint_ref(session_id, &id, &rel_str)?;
+        }
+        Ok(())
+    }
+
+    /// 为由会话明确绑定的项目根创建写前检查点。与默认 `effective_root` 不同，
+    /// spec 导出等项目级操作可能运行在 task-local/pinned workspace 中，必须以
+    /// 实际目标项目为检查点根，不能把相对路径记到另一个项目。
+    pub(crate) fn checkpoint_at_root(
+        &self,
+        root: &Path,
+        target: &Path,
+        session_id: &str,
+    ) -> anyhow::Result<()> {
+        if !target.is_file() {
+            return Ok(());
+        }
+        let root = root.canonicalize()?;
+        let target = target.canonicalize()?;
+        anyhow::ensure!(target.starts_with(&root), "检查点目标不属于会话项目");
+        let relative = target
+            .strip_prefix(&root)
+            .map_err(|_| anyhow::anyhow!("检查点目标不属于会话项目"))?;
+        let id = if crate::workspace::current().is_some() {
+            crate::types::new_id()
+        } else {
+            crate::types::now_iso().chars().take(10).collect()
+        };
+        let destination = crate::workspace::checkpoint(&root, &id, relative)?;
+        let fresh = !destination.exists();
+        if fresh {
+            if let Some(parent) = destination.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(&target, &destination).context("写检查点失败")?;
+        }
+        if fresh && !session_id.is_empty() {
+            self.store.record_checkpoint_ref(
+                session_id,
+                &id,
+                &relative.to_string_lossy().replace('\\', "/"),
+            )?;
         }
         Ok(())
     }
@@ -288,7 +381,7 @@ impl ToolGateway {
                 .map(|x| x.display().to_string())
                 .unwrap_or_else(|_| p.display().to_string());
             return ToolResult::ok(format!(
-                "图像文件：{path}（{ext}，{} 字节）—— 已作为图像输入回灌，具备视觉能力的模型可直接查看",
+                "图像文件：{path}（{ext}，{} 字节）—— 可作为图像输入回灌；具备视觉能力的模型可直接查看",
                 meta.len()
             ))
             .with_images(vec![abs]);
@@ -820,12 +913,18 @@ impl ToolGateway {
                 match std::fs::write(&target, content).context("写入失败") {
                     Ok(_) => {
                         // 产物登记（D12）：写入投递目录 `.exmachina/outbox/` 的文件 → 会话 outbox
+                        let artifact_root = crate::workspace::current()
+                            .unwrap_or_else(|| self.workspace_root.clone());
                         let norm = target
-                            .strip_prefix(&self.workspace_root)
+                            .strip_prefix(&artifact_root)
                             .map(|p| p.display().to_string().replace('\\', "/"))
                             .unwrap_or_default();
                         if norm.starts_with(".exmachina/outbox/") {
-                            let _ = self.store.outbox_push(session_id, "file", &norm, "");
+                            if let Err(error) =
+                                self.store.outbox_push(session_id, "file", &norm, "")
+                            {
+                                return ToolResult::err(format!("文件已写入，但媒体登记失败：{error}；未进入交付清单或外发，不自动重写文件"));
+                            }
                         }
                         ToolResult::ok(format!(
                             "written: {}（{} 行 / {} 字符）",
@@ -841,8 +940,7 @@ impl ToolGateway {
                 Ok(_) => ToolResult::ok(format!("mkdir: {}", target.display())),
                 Err(e) => ToolResult::err(e.to_string()),
             },
-            // 发送文件给用户（send-file 能力）：把工作区内任意文件登记为本轮
-            // 产物——轮次收束时经通道媒体链直发（IM）或控制台附件卡（WebUI）。
+            // 兼容 send_file 名称：登记本轮产物，不执行平台上传或发送。
             // 与 write→outbox 约定互补：write 只覆盖文本新建；本 op 可投递
             // 任意已有文件（含工具产物/下载物/二进制），路径不必在 outbox 目录。
             "send_file" => {
@@ -850,10 +948,9 @@ impl ToolGateway {
                     return ToolResult::err(format!("不是文件: {path}"));
                 }
                 let size = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
-                // 超大文件护栏：>200MB 拒绝（IM 平台上限普遍 50~100MB，登记了也发不出）
-                if size > 200 * 1024 * 1024 {
+                if size > crate::media_delivery::MAX_MEDIA_BYTES {
                     return ToolResult::err(format!(
-                        "文件过大（{} MB）：IM 平台普遍上限 50~100MB，请压缩或改用网盘链接",
+                        "文件过大（{} MB）：媒体登记上限64MiB；未登记或外发",
                         size / 1024 / 1024
                     ));
                 }
@@ -868,10 +965,11 @@ impl ToolGateway {
                     .chars()
                     .take(200)
                     .collect();
-                // 登记口径与 write→outbox 一致：工作区相对路径（spawn_reply 的
-                // workspace_root.join(rel) 与 WebUI /api/asset/download 都按此解析）
+                // 相对路径须由登记服务再次按原会话冻结项目读取校验。
+                let artifact_root =
+                    crate::workspace::current().unwrap_or_else(|| self.workspace_root.clone());
                 let rel = target
-                    .strip_prefix(&self.workspace_root)
+                    .strip_prefix(&artifact_root)
                     .map(|p| p.display().to_string().replace('\\', "/"))
                     .unwrap_or_else(|_| target.display().to_string());
                 // kind 按扩展名分类：IM 平台对图片有原生内嵌展示（qqbot files
@@ -886,9 +984,11 @@ impl ToolGateway {
                     "png" | "jpg" | "jpeg" | "gif" | "webp" => "image",
                     _ => "file",
                 };
-                let _ = self.store.outbox_push(session_id, kind, &rel, &caption);
+                if let Err(error) = self.store.outbox_push(session_id, kind, &rel, &caption) {
+                    return ToolResult::err(format!("媒体登记失败；未进入发送队列：{error}"));
+                }
                 ToolResult::ok(format!(
-                    "已登记投递：{name}（{} KB）——本轮收束时发送给用户",
+                    "已登记原会话产物：{name}（{} KB）；未上传或发送。用户须核对真实字节、目标和本任务确认；缺少独立外发owner时保持阻塞",
                     size / 1024
                 ))
             }
@@ -907,8 +1007,15 @@ impl ToolGateway {
                 if target == root {
                     return ToolResult::err("拒绝删除：工作区根目录不可删除");
                 }
-                let sys = self.workspace_root.join(".exmachina");
-                if target.starts_with(&sys) {
+                let storage_root =
+                    crate::workspace::current().unwrap_or_else(|| self.workspace_root.clone());
+                let sys = storage_root.join(".exmachina");
+                if crate::workspace::current().is_some()
+                    && std::fs::symlink_metadata(&sys).is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    return ToolResult::err("项目 .exmachina 目录不能是符号链接");
+                }
+                if canonicalize_best(&target).starts_with(canonicalize_best(&sys)) {
                     return ToolResult::err(
                         "拒绝删除：.exmachina 系统区（检查点/回收站/沙箱等）不可经此删除；确需清理请用终端并过审批",
                     );
@@ -939,7 +1046,7 @@ impl ToolGateway {
                     }
                 }
                 let rel_disp = dst
-                    .strip_prefix(&self.workspace_root)
+                    .strip_prefix(&storage_root)
                     .map(|p| p.display().to_string().replace('\\', "/"))
                     .unwrap_or_else(|_| dst.display().to_string());
                 // fs::rename 跨设备（EXDEV：回收站常为独立挂载卷）时 fallback copy+删源。

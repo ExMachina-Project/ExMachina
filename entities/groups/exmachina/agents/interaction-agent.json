@@ -13,7 +13,8 @@
   "tools": [
     "read",
     "filesystem",
-    "terminal"
+    "terminal",
+    "browser"
   ],
   "whenToCall": "执行网页与应用可视化页面的界面交互：导航点击、表单填写、上传下载与截图核验。",
   "dependencies": [],

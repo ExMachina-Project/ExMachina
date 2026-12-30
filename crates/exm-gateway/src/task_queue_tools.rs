@@ -38,10 +38,11 @@ pub(crate) fn tool_spec() -> CustomTool {
 
 /// 执行闭包（dynamic_exec：Result<String> → DynamicToolOutput）
 pub(crate) fn build_exec(core: Arc<Core>) -> DynamicToolExec {
-    dynamic_exec(move |_agent, session, args| {
+    dynamic_exec(move |agent, session, args| {
         let core = core.clone();
+        let agent = agent.to_string();
         let session = session.to_string();
-        async move { dispatch(&core, &session, args).await }
+        async move { dispatch(&core, &agent, &session, args).await }
     })
 }
 
@@ -54,19 +55,36 @@ pub(crate) fn build_injections(core: &Arc<Core>) -> Vec<(CustomTool, DynamicTool
 }
 
 /// 工具分发
-async fn dispatch(core: &Arc<Core>, session_id: &str, args: serde_json::Value) -> anyhow::Result<String> {
+async fn dispatch(
+    core: &Arc<Core>,
+    agent_id: &str,
+    session_id: &str,
+    args: serde_json::Value,
+) -> anyhow::Result<String> {
     let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("");
     match op {
-        "add" => op_add(core, session_id, &args).await,
-        "list" => Ok(op_list(session_id)),
+        "add" => op_add(core, agent_id, session_id, &args).await,
+        "list" => {
+            task_queue::reconcile_parallel(session_id, &core.store, &core.events)?;
+            Ok(op_list(core, session_id))
+        }
         "cancel" => Ok(op_cancel(core, session_id, &args)),
         _ => Ok("op 必须是 add / list / cancel".into()),
     }
 }
 
 /// op=add：parallel 立即派生 / queued 进队
-async fn op_add(core: &Arc<Core>, session_id: &str, args: &serde_json::Value) -> anyhow::Result<String> {
-    let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("").trim();
+async fn op_add(
+    core: &Arc<Core>,
+    agent_id: &str,
+    session_id: &str,
+    args: &serde_json::Value,
+) -> anyhow::Result<String> {
+    let task = args
+        .get("task")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
     if task.is_empty() {
         return Ok("task 不能为空：请提供自包含任务书（目标、范围、期望产出）。".into());
     }
@@ -75,50 +93,90 @@ async fn op_add(core: &Arc<Core>, session_id: &str, args: &serde_json::Value) ->
         .and_then(|v| v.as_str())
         .unwrap_or("queued");
     match mode {
-        // 并行：直接走 spawn 工具（独立上下文/白名单/并发闸/后台注册表全套现成），
-        // 任务登记进队列（关联 spawnId）后转发 spawn 结果文本
+        // 先保存占位，再按当前实际调用者的权限派发；关联写入先于执行器启动。
         "parallel" => {
             let gw = core.orchestrator().tools.clone();
-            let spawn_args = serde_json::json!({
-                "task": task,
-                "background": true,
-            });
-            // spawn 走内置面（execute_named 白名单传空即可——Spawn 在内置枚举内，
-            // allowlist 空表 = 不经白名单过滤的内置直派发路径，与工具循环内调用同权）
-            let agent = core.orchestrator().orch_id();
+            let allowlist = gw
+                .invocation_allowlist(agent_id, session_id)
+                .ok_or_else(|| anyhow::anyhow!("缺少当前调用者授权上下文，拒绝队列派发"))?;
+            anyhow::ensure!(
+                allowlist.contains(&exm_core::types::ToolName::Spawn),
+                "当前调用者未获 spawn 授权；不派发，也不转为自动排队"
+            );
+            let session = core
+                .store
+                .get_session(session_id)?
+                .ok_or_else(|| anyhow::anyhow!("当前会话不存在"))?;
+            let tid = task_queue::reserve_parallel(
+                session_id,
+                task,
+                session.workspace.as_deref(),
+                &core.store,
+                &core.events,
+            )?;
             let result = gw
-                .execute_named(&agent, session_id, &[], "spawn", &spawn_args)
+                .spawn_reserved_queue_task(agent_id, session_id, &tid)
                 .await;
-            // spawn 拒绝（并发满/执行器未装配）→ 回落排队（任务不丢，等收束后跑）
-            let spawn_ok = result.ok;
-            let spawn_id = extract_spawn_id(&result.output);
-            let tid = task_queue::enqueue(session_id, task, "parallel", &spawn_id)
-                .map_err(|e| anyhow::anyhow!(e))?;
-            emit_updated(core, session_id);
-            if spawn_ok {
+            if result.ok {
+                let item = task_queue::get(session_id, &tid)
+                    .ok_or_else(|| anyhow::anyhow!("队列关联不存在；禁止自动重试"))?;
+                anyhow::ensure!(
+                    !item.spawn_id.is_empty(),
+                    "缺少持久 spawn 关联；禁止自动重试"
+                );
+                let spawn_id = item.spawn_id;
                 Ok(format!("已并行派生（taskId={tid}, {spawn_id}）：子智能体后台执行中，本轮继续当前任务；用 task__queue op=list 查看进度，spawn op=status spawnId={spawn_id} 回收结果。"))
             } else {
-                Ok(format!("并行派生暂不可用（{}），已转为排队（taskId={tid}）：当前任务收束后自动执行，不丢失。", result.error.unwrap_or_else(|| "原因未知".into())))
+                let reason = result.error.unwrap_or_else(|| "原因未知".into());
+                task_queue::fail_parallel_reservation(
+                    session_id,
+                    &tid,
+                    &reason,
+                    &core.store,
+                    &core.events,
+                )?;
+                anyhow::bail!(
+                    "并行派发未确认（taskId={tid}）：{reason}；未转为顺序任务，不自动重放"
+                )
             }
         }
         // 排队：轮次收束钩子出队执行
-        _ => {
+        "queued" => {
             let tid = task_queue::enqueue(session_id, task, "queued", "")
                 .map_err(|e| anyhow::anyhow!(e))?;
             emit_updated(core, session_id);
-            Ok(format!("已排队（taskId={tid}）：当前任务收束后自动执行。队列中排在它之前还有 {} 项。", queued_count(session_id, &tid)))
+            Ok(format!(
+                "已排队（taskId={tid}）：当前任务收束后自动执行。队列中排在它之前还有 {} 项。",
+                queued_count(session_id, &tid)
+            ))
         }
+        other => anyhow::bail!("不支持的 runMode：{other}；必须是 parallel 或 queued"),
     }
 }
 
 /// op=list：队列快照
-fn op_list(session_id: &str) -> String {
-    let items = task_queue::list(session_id);
+fn op_list(core: &Arc<Core>, session_id: &str) -> String {
+    let snapshot = task_queue::snapshot(session_id);
+    let items = &snapshot.items;
     if items.is_empty() {
         return "任务队列为空。".into();
     }
     let mut out = format!("任务队列（{} 项）：\n", items.len());
-    for t in &items {
+    if let Some(batch) = &snapshot.batch {
+        out.push_str(&format!(
+            "批次 {} [{}]：{} 条，授权者={}{}\n",
+            batch.batch_id,
+            batch.status,
+            batch.task_ids.len(),
+            batch.authorized_by,
+            batch
+                .reason
+                .as_deref()
+                .map(|reason| format!("，原因={reason}"))
+                .unwrap_or_default()
+        ));
+    }
+    for t in items {
         let preview: String = t.task.chars().take(60).collect();
         let spawn_tag = if t.spawn_id.is_empty() {
             String::new()
@@ -130,7 +188,13 @@ fn op_list(session_id: &str) -> String {
             t.id, t.status, t.run_mode, preview, spawn_tag
         ));
     }
-    out.push_str("\nparallel 项用 spawn op=status spawnId=… 回收结果；queued 项等当前任务收束后自动执行。");
+    out.push_str(
+        "\nparallel 项用 spawn op=status spawnId=… 回收结果；queued 项等当前任务收束后自动执行。派发中或重启待恢复项不会自动重放。",
+    );
+    out.push_str(&format!(
+        "\n预算：{}",
+        core.orchestrator().tools.tool_budget_snapshot(session_id)
+    ));
     out
 }
 
@@ -155,6 +219,11 @@ fn op_cancel(core: &Arc<Core>, session_id: &str, args: &serde_json::Value) -> St
             emit_updated(core, session_id);
             format!("已取消 {tid}：{reason}")
         }
+        "dispatching" => {
+            task_queue::set_status(session_id, tid, "cancelled", Some(reason.clone()));
+            emit_updated(core, session_id);
+            format!("已取消尚未启动的派发占位 {tid}：{reason}")
+        }
         "running" => {
             if t.spawn_id.is_empty() {
                 format!("{tid} 正在收束钩子中执行，无法取消；如需中断当前会话轮次请请求用户停止。")
@@ -168,23 +237,6 @@ fn op_cancel(core: &Arc<Core>, session_id: &str, args: &serde_json::Value) -> St
 
 // ---------------------------------------------------------------- 辅助
 
-/// 从 spawn 工具输出中提取 spawnId（sp-xxxx）：取首个 `sp-` 后跟 id 字符的片段
-fn extract_spawn_id(output: &str) -> String {
-    let bytes = output.as_bytes();
-    let id_chars = |c: u8| c.is_ascii_alphanumeric() || c == b'-';
-    let mut start = 0;
-    while let Some(pos) = output[start..].find("sp-") {
-        let abs = start + pos;
-        let end = bytes[abs..].iter().take_while(|&&c| id_chars(c)).count();
-        if end > 3 {
-            // sp- 后还有 id 字符才算有效 id（排除「sp-」悬空后缀）
-            return output[abs..abs + end].to_string();
-        }
-        start = abs + 3;
-    }
-    String::new()
-}
-
 /// 排队中计数（排除刚入队的这条——入队提示「前面还有几项」用）
 fn queued_count(session_id: &str, exclude_id: &str) -> usize {
     task_queue::list(session_id)
@@ -195,13 +247,16 @@ fn queued_count(session_id: &str, exclude_id: &str) -> usize {
 
 /// 广播队列更新事件（WebUI 实时渲染）
 fn emit_updated(core: &Core, session_id: &str) {
-    let items = task_queue::list(session_id);
-    let running = items.iter().filter(|t| t.status == "running").count();
-    let queued = items.iter().filter(|t| t.status == "queued").count();
+    let snapshot = task_queue::snapshot(session_id);
     core.emit_session_event(
         session_id,
         "task_queue.updated",
-        serde_json::json!({ "items": items, "running": running, "queued": queued }),
+        serde_json::json!({
+            "items": snapshot.items,
+            "batch": snapshot.batch,
+            "running": snapshot.running,
+            "queued": snapshot.queued,
+        }),
     );
 }
 
@@ -209,22 +264,19 @@ fn emit_updated(core: &Core, session_id: &str) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn spawn_id提取() {
-        assert_eq!(extract_spawn_id("已派生 sp-ab12cd34 后台执行"), "sp-ab12cd34");
-        assert_eq!(extract_spawn_id("拒绝：并发满"), "");
-        assert_eq!(extract_spawn_id("id=sp-xyz），请查收"), "sp-xyz");
-    }
-
     #[tokio::test]
     async fn list空队列与入队后快照() {
         let core = test_core();
         let sid = "tq-tool-ses";
         task_queue::clear(sid);
-        let out = dispatch(&core, sid, serde_json::json!({"op": "list"})).await.unwrap();
+        let out = dispatch(&core, "agent", sid, serde_json::json!({"op": "list"}))
+            .await
+            .unwrap();
         assert!(out.contains("为空"), "{out}");
         task_queue::enqueue(sid, "测试任务：检索全库", "queued", "").unwrap();
-        let out = dispatch(&core, sid, serde_json::json!({"op": "list"})).await.unwrap();
+        let out = dispatch(&core, "agent", sid, serde_json::json!({"op": "list"}))
+            .await
+            .unwrap();
         assert!(out.contains("1 项"), "{out}");
         assert!(out.contains("检索全库"), "{out}");
         task_queue::clear(sid);
@@ -236,14 +288,149 @@ mod tests {
         let sid = "tq-tool-ses2";
         task_queue::clear(sid);
         let tid = task_queue::enqueue(sid, "要取消的任务", "queued", "").unwrap();
-        let out = dispatch(&core, sid, serde_json::json!({"op": "cancel", "taskId": tid, "reason": "不需要了"})).await.unwrap();
+        let out = dispatch(
+            &core,
+            "agent",
+            sid,
+            serde_json::json!({"op": "cancel", "taskId": tid, "reason": "不需要了"}),
+        )
+        .await
+        .unwrap();
         assert!(out.contains("已取消"), "{out}");
         let listed = task_queue::list(sid);
         assert_eq!(listed[0].status, "cancelled");
         // 再取消一次：已是终态
-        let out = dispatch(&core, sid, serde_json::json!({"op": "cancel", "taskId": tid})).await.unwrap();
+        let out = dispatch(
+            &core,
+            "agent",
+            sid,
+            serde_json::json!({"op": "cancel", "taskId": tid}),
+        )
+        .await
+        .unwrap();
         assert!(out.contains("终态"), "{out}");
         task_queue::clear(sid);
+    }
+
+    #[tokio::test]
+    async fn unsupported_run_mode_is_rejected_without_enqueueing() {
+        let core = test_core();
+        let sid = core.create_session("invalid queue mode").unwrap().id;
+        task_queue::clear(&sid);
+        let result = dispatch(
+            &core,
+            "orchestrator",
+            &sid,
+            serde_json::json!({"op":"add", "runMode":"parallel-ish", "task":"do not enqueue"}),
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("不支持的 runMode"));
+        assert!(task_queue::list(&sid).is_empty());
+        task_queue::clear(&sid);
+    }
+
+    #[tokio::test]
+    async fn empty_builtin_allowlist_cannot_dispatch_or_fall_back_to_queue() {
+        let core = test_core();
+        let sid = core.create_session("empty queue auth").unwrap().id;
+        task_queue::clear(&sid);
+        core.register_dynamic_tool(tool_spec(), build_exec(core.clone()));
+        let gw = core.orchestrator().tools.clone();
+        let agent = "orchestrator";
+        let result = gw
+            .execute_named(
+                agent,
+                &sid,
+                &[],
+                "task__queue",
+                &serde_json::json!({"op":"add", "runMode":"parallel", "task":"不可派发"}),
+            )
+            .await;
+        assert!(!result.ok, "空白内建授权不能等价于全部授权");
+        assert!(result.error.unwrap_or_default().contains("未获 spawn 授权"));
+        assert!(
+            task_queue::list(&sid).is_empty(),
+            "未授权时不得遗留 queued 后备任务"
+        );
+        assert!(core.store.list_spawn_executions(&sid).unwrap().is_empty());
+        task_queue::clear(&sid);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parallel_reservation_binds_spawn_and_completes_idempotently() {
+        let core = test_core();
+        let session = core.create_session("parallel queue lifecycle").unwrap();
+        task_queue::clear(&session.id);
+        core.register_dynamic_tool(tool_spec(), build_exec(core.clone()));
+        let gateway = core.orchestrator().tools.clone();
+        gateway.set_spawn_outcome_executor(Arc::new(|_, _, _, _| {
+            Box::pin(async {
+                Ok(exm_core::runtime::SpawnExecutionOutput::completed(
+                    "parallel result",
+                ))
+            })
+        }));
+        let agent = "orchestrator";
+        let allowlist = [
+            exm_core::types::ToolName::Spawn,
+            exm_core::types::ToolName::Read,
+            exm_core::types::ToolName::Grep,
+            exm_core::types::ToolName::Glob,
+        ];
+        let result = gateway
+            .execute_named(
+                agent,
+                &session.id,
+                &allowlist,
+                "task__queue",
+                &serde_json::json!({"op":"add", "runMode":"parallel", "task":"并行执行一次"}),
+            )
+            .await;
+        assert!(result.ok, "并行派发失败：{:?}", result.error);
+        let task_id = result
+            .output
+            .split("taskId=")
+            .nth(1)
+            .and_then(|tail| {
+                tail.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-')
+                    .next()
+            })
+            .expect("返回 task id")
+            .to_string();
+        let item = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let item = task_queue::get(&session.id, &task_id).expect("reserved queue item");
+                if matches!(item.status.as_str(), "done" | "failed" | "blocked") {
+                    break item;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("spawn completion should be associated");
+        assert_eq!(
+            item.status, "done",
+            "parallel spawn did not complete: {item:?}"
+        );
+        assert!(!item.spawn_id.is_empty());
+        let spawn = core
+            .store
+            .get_spawn_execution(&item.spawn_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(spawn.queue_task_id.as_deref(), Some(task_id.as_str()));
+        assert!(
+            !task_queue::complete_parallel(&spawn, &core.store, &core.events).unwrap(),
+            "重复完成通知不得再次收束队列项"
+        );
+        assert!(
+            task_queue::dequeue_next(&session.id).is_none(),
+            "并行项不能被顺序出队重复执行"
+        );
+
+        let queued = task_queue::enqueue(&session.id, "正常顺序任务", "queued", "").unwrap();
+        assert_eq!(task_queue::dequeue_next(&session.id).unwrap().id, queued);
+        task_queue::clear(&session.id);
     }
 
     fn test_core() -> Arc<Core> {

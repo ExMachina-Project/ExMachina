@@ -12,7 +12,6 @@ webui/dist/
 .exmachina/
 
 # 激活组状态（运行时可变）
-agents/active_group
 entities/active_group
 entities/active_single
 # 工作目录（运行时可变）
@@ -25,23 +24,33 @@ entities/active_workspace
 !.dockerignore
 !.cargo/
 !.github/
+!.githooks/
 !.gitkeep
+!openspec/changes/*/.openspec.yaml
+
+# 开发者个人 Cargo 配置不纳入版本控制或公共构建。
+/.cargo/local.toml
 
 # 杂项
 *.db
 *.db-journal
 *.db-wal
 .DS_Store
-agents/dist/
-
 desktop/src-tauri/gen/
 
 # 部署密钥（不入库）
 .env
 desktop/target
-
-# OpenSpec 规划工件（本地规划过程，不入库；specs/ 主规格仍入库）
-openspec/changes/
+desktop/dist/
 
 # 私有注册表凭据（docker login 产物，只留在部署目录）
 .docker/config.json
+
+# 本地验证产物
+/out/
+/artifacts/
+/test-results/
+/playwright-report/
+*.tsbuildinfo
+__pycache__/
+*.py[cod]

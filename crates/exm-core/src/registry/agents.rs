@@ -3,6 +3,17 @@
 //! 智能连结网络绑定、智能体 SOUL。纯搬移：方法签名与实现零改动。
 
 use super::*;
+use crate::types::{GroupType, Session};
+
+#[cfg(windows)]
+mod windows_definition;
+#[cfg(not(windows))]
+use super::skills::replace_skill_file as replace_definition_file;
+#[cfg(windows)]
+use windows_definition::replace_definition_file;
+
+#[cfg(test)]
+mod definition_tests;
 
 impl LocalRegistry {
     // ---------------- 激活组内的个体访问（保持既有接口形状） ----------------
@@ -15,6 +26,15 @@ impl LocalRegistry {
     pub fn get(&self, identifier: &str) -> Option<AgentDefinition> {
         self.with_active(|g| g.defs.get(identifier).cloned())
             .flatten()
+    }
+
+    /// 会话中的标识符只在其所属目标内有效。同名的独立智能体和组成员可绑定不同的连结。
+    pub(crate) fn session_agent(&self, scope: &str, id: &str) -> Option<AgentDefinition> {
+        match scope.strip_prefix("single:") {
+            Some(single) if single == id => self.single(id),
+            Some(_) => None,
+            None => self.groups.read().get(scope)?.defs.get(id).cloned(),
+        }
     }
 
     /// 按能力检索：域、能力标签、名称或 identifier 命中（激活组）
@@ -125,6 +145,35 @@ impl LocalRegistry {
         self.singles_dir().join(id).join("agent.json")
     }
 
+    /// 旧平铺登记仅在标准定义确切不存在时读取；标准路径异常不回退。
+    fn current_single_def_path(&self, id: &str) -> anyhow::Result<PathBuf> {
+        let path = self.single_def_path(id);
+        super::skills::check_skill_file_target(&path)?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let legacy = self.singles_dir().join(format!("{id}.json"));
+                super::skills::check_skill_file_target(&legacy)?;
+                Ok(legacy)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn remove_definition_file(path: &Path) -> anyhow::Result<()> {
+        super::skills::check_skill_file_target(path)?;
+        #[cfg(windows)]
+        return windows_definition::retire_definition(path);
+        #[cfg(not(windows))]
+        match std::fs::remove_file(path) {
+            Ok(()) => std::fs::File::open(path.parent().context("登记目录不存在")?)?
+                .sync_all()
+                .map_err(Into::into),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// 读取智能体提示词（PROMPT.md 正式名；promptFile 为 AGENTS.md 时自动回落新名）
     pub fn load_single_prompt(&self, prompt_file: &str) -> anyhow::Result<String> {
         let p = self.singles_prompt_path(prompt_file);
@@ -196,6 +245,15 @@ impl LocalRegistry {
         if def.tools.is_empty() {
             def.tools = ToolName::full_set();
         }
+        let coordination = self.learning_mutation_lock()?;
+        let _mutation = coordination.lock();
+        let mut singles = self.singles.write();
+        // 同名替换也失效旧代际；失败时保留关闭状态，不让旧学习绑定跟随新登记。
+        self.retire_learning_registration_locked(
+            &format!("single:{}", def.identifier),
+            None,
+            &def.identifier,
+        )?;
         let prompt_path = self.singles_prompt_path(&def.prompt_file);
         if let Some(parent) = prompt_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -219,24 +277,43 @@ impl LocalRegistry {
                 ),
             )?;
         }
-        self.singles
-            .write()
-            .insert(def.identifier.clone(), def.clone());
         let def_path = self.single_def_path(&def.identifier);
+        super::skills::check_skill_file_target(&def_path)?;
         std::fs::create_dir_all(def_path.parent().unwrap())?;
-        std::fs::write(def_path, serde_json::to_string_pretty(&def)?)?;
+        replace_definition_file(&def_path, &serde_json::to_string_pretty(&def)?)?;
+        Self::remove_definition_file(&self.singles_dir().join(format!("{}.json", def.identifier)))?;
+        singles.insert(def.identifier.clone(), def.clone());
         Ok(def)
     }
 
     pub fn remove_single(&self, id: &str) -> anyhow::Result<bool> {
-        let removed = self.singles.write().remove(id).is_some();
+        Self::validate_identifier(id)?;
+        let coordination = self.learning_mutation_lock()?;
+        let _mutation = coordination.lock();
+        let mut singles = self.singles.write();
+        let removed = singles.contains_key(id);
+        let clear_active = removed && self.active_single().as_deref() == Some(id);
         if removed {
+            self.retire_learning_registration_locked(&format!("single:{id}"), None, id)?;
+            Self::remove_definition_file(&self.single_def_path(id))?;
+            Self::remove_definition_file(&self.singles_dir().join(format!("{id}.json")))?;
             // 整目录移除（PROMPT/SOUL/MEMORY 随个体走）
-            let _ = std::fs::remove_dir_all(self.singles_dir().join(id));
-            let _ = std::fs::remove_file(self.singles_dir().join(format!("{id}.json"))); // 旧布局清理
-            if self.active_single() == Some(id.to_string()) {
-                self.set_active_single(None)?;
+            match std::fs::remove_dir_all(self.singles_dir().join(id)) {
+                Ok(()) => {
+                    // Windows 的登记文件已经在上一步通过写穿重命名退役。
+                    #[cfg(not(windows))]
+                    std::fs::File::open(self.singles_dir())?.sync_all()?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
+            singles.remove(id);
+        }
+        // `set_active_single` 校验个体时需要获取 singles 读锁；不能在上面的写锁
+        // 仍持有时重入，否则删除当前独立个体会自死锁。
+        drop(singles);
+        if clear_active {
+            self.set_active_single(None)?;
         }
         Ok(removed)
     }
@@ -289,6 +366,117 @@ impl LocalRegistry {
         v
     }
 
+    /// 学习个体冻结一次读取组代际与成员定义，避免两次读锁之间拼接出从未登记过的组合。
+    pub(crate) fn learning_agent_snapshot(
+        &self,
+        source: &Session,
+        id: &str,
+        admit: bool,
+    ) -> anyhow::Result<(AgentDefinition, Option<GroupMeta>, String)> {
+        let coordination = self.learning_mutation_lock()?;
+        let _mutation = coordination.lock();
+        if let Some(single) = source.group_id.strip_prefix("single:") {
+            anyhow::ensure!(
+                single == id && source.group_type == GroupType::Hierarchical,
+                "学习个体不在原来源对象内"
+            );
+            let singles = self.singles.read();
+            let definition = singles.get(id).cloned().context("学习原个体登记不存在")?;
+            self.check_learning_definition_at(
+                &self.current_single_def_path(id)?,
+                &definition,
+                false,
+            )?;
+            let registration = self
+                .learning_registration_locked(&source.group_id, None, id, admit)?
+                .context("学习个体缺少当前宿主持久化登记；不按同名身份猜测")?;
+            return Ok((definition, None, registration));
+        }
+        let groups = self.groups.read();
+        let group = groups.get(&source.group_id).context("学习原组登记不存在")?;
+        anyhow::ensure!(
+            group.meta.id == source.group_id
+                && group.meta.group_type == source.group_type
+                && source
+                    .group_snapshot
+                    .as_ref()
+                    .is_none_or(|snapshot| snapshot.id == group.meta.id
+                        && snapshot.created_at == group.meta.created_at),
+            "学习原组登记代际或类型已变化"
+        );
+        let definition = group
+            .defs
+            .get(id)
+            .cloned()
+            .context("学习个体不在原来源组内")?;
+        anyhow::ensure!(definition.identifier == id, "学习个体存储身份不符");
+        let current: GroupMeta = serde_json::from_str(&super::skills::read_skill_file(
+            &group.dir.join("group.json"),
+        )?)?;
+        anyhow::ensure!(
+            current.id == group.meta.id
+                && current.created_at == group.meta.created_at
+                && current.group_type == group.meta.group_type,
+            "学习组登记缓存已过期或原登记不存在"
+        );
+        self.check_learning_definition_at(&Self::def_path_in(&group.dir, id), &definition, true)?;
+        let registration = self
+            .learning_registration_locked(
+                &source.group_id,
+                Some(&group.meta.created_at),
+                id,
+                admit,
+            )?
+            .context("学习个体缺少当前宿主持久化登记；不按同名身份猜测")?;
+        Ok((definition, Some(group.meta.clone()), registration))
+    }
+
+    fn check_learning_definition_at(
+        &self,
+        path: &Path,
+        expected: &AgentDefinition,
+        grouped: bool,
+    ) -> anyhow::Result<()> {
+        let mut current: AgentDefinition =
+            serde_json::from_str(&super::skills::read_skill_file(path)?)?;
+        if grouped {
+            current.domain = normalize_domain(&current.domain);
+        }
+        if current.tools.is_empty() {
+            current.tools = ToolName::full_set();
+        }
+        anyhow::ensure!(
+            crate::context_pruning::digest(&current)? == crate::context_pruning::digest(expected)?,
+            "学习个体登记缓存与当前耐久定义不符；不拼接旧定义与新代际"
+        );
+        Ok(())
+    }
+
+    /// 调用者持同根学习协调锁和确切登记写锁；先撤旧代际，耐久替换后才发布内存定义。
+    fn replace_learning_definition(
+        &self,
+        owner: &str,
+        created_at: Option<&str>,
+        path: &Path,
+        previous: &AgentDefinition,
+        next: &AgentDefinition,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            previous.identifier == next.identifier
+                && !next.name.trim().is_empty()
+                && !next.description.trim().is_empty(),
+            "个体身份或必填字段无效"
+        );
+        self.check_learning_definition_at(path, previous, created_at.is_some())?;
+        if crate::context_pruning::digest(previous)? == crate::context_pruning::digest(next)? {
+            return Ok(());
+        }
+        let raw = serde_json::to_string_pretty(next)?;
+        anyhow::ensure!(raw.len() <= 512 * 1024, "个体定义超过完整登记读取上限");
+        self.retire_learning_registration_locked(owner, created_at, &previous.identifier)?;
+        replace_definition_file(path, &raw)
+    }
+
     /// 个体所在组目录（激活组内成员;提示词/经验要点定位用,不存在 → None）
     pub fn group_dir_of_agent(&self, identifier: &str) -> Option<PathBuf> {
         self.with_active(|g| {
@@ -315,13 +503,16 @@ impl LocalRegistry {
     pub fn primary(&self) -> Option<AgentDefinition> {
         let (group, single) = self.effective_context();
         if let Some(id) = &single {
-            if let Some(d) = self.singles.read().get(id) {
-                return Some(d.clone());
-            }
+            // 单体在轮次内被撤下时，不能让背景激活组接管该会话。
+            return self.singles.read().get(id).cloned();
         }
+        let meta = self.active_group_meta()?;
+        if meta.group_type == crate::types::GroupType::Peer {
+            return None;
+        }
+        let pid = meta.primary?;
         let groups = self.groups.read();
         let g = groups.get(&group)?;
-        let pid = g.meta.primary.clone()?;
         g.defs.get(&pid).cloned()
     }
 
@@ -601,34 +792,8 @@ impl LocalRegistry {
     }
 
     pub fn remove_skill(&self, id: &str) -> anyhow::Result<bool> {
-        let id = id.trim();
-        // 与 write_skill 同口径校验：删除路径由 id 拼接，禁止 .. / 分隔符穿越
-        if id.is_empty()
-            || !id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            anyhow::bail!("非法技能 id: {id}（仅允许字母/数字/-/_）");
-        }
-        let Some(dir) = self.skills_dir() else {
-            anyhow::bail!("无激活组")
-        };
-        // 新格式目录 + 旧格式单文件都清（迁移期双源）
-        let skill_dir = dir.join(id);
-        let legacy = dir.join(format!("{id}.json"));
-        let mut removed = false;
-        if skill_dir.is_dir() {
-            std::fs::remove_dir_all(&skill_dir)?;
-            removed = true;
-        }
-        if legacy.exists() {
-            std::fs::remove_file(&legacy)?;
-            removed = true;
-        }
-        if removed {
-            self.remove_skill_usage(id);
-        }
-        Ok(removed)
+        // 兼容旧注册表入口，也必须保留范围历史；不能删目录后以同id接管另一私域。
+        self.remove_skill_versioned(id)
     }
 
     // ---------------- 组内个体增删改（主智能体权限 / 用户操作） ----------------
@@ -652,6 +817,9 @@ impl LocalRegistry {
         prompt: Option<String>,
     ) -> anyhow::Result<AgentDefinition> {
         Self::validate_identifier(&def.identifier)?;
+        let coordination = self.learning_mutation_lock()?;
+        let _mutation = coordination.lock();
+        let _admission = self.group_mutation_guard(gid)?;
         let mut groups = self.groups.write();
         let g = groups.get_mut(gid).context("组不存在")?;
 
@@ -668,6 +836,15 @@ impl LocalRegistry {
         }
 
         let replacing = g.defs.contains_key(&def.identifier);
+        anyhow::ensure!(
+            g.meta.group_type != GroupType::Peer
+                || def.link_mode == crate::types::LinkMode::Delegate,
+            "平级组不支持 CLI 后台或子代理"
+        );
+        anyhow::ensure!(
+            g.meta.group_type != crate::types::GroupType::Peer || replacing || g.defs.len() < 64,
+            "平级组最多64位成员"
+        );
         // 编成保护（group-self-optimize）：内置组默认锁定；组开启自我优化后，
         // 主智能体可在运行中自行扩编/修改子个体——闸门随开关放宽
         if !replacing && g.meta.builtin && !g.meta.self_optimize_enabled() {
@@ -676,9 +853,14 @@ impl LocalRegistry {
         if replacing && g.meta.builtin && !g.meta.self_optimize_enabled() {
             anyhow::bail!("内置组的定义受保护，不可修改个体（可在组设置开启「自我优化」后由主智能体自行优化）");
         }
+        self.retire_learning_registration_locked(gid, Some(&g.meta.created_at), &def.identifier)?;
 
         // 提示词：显式提供则写入；否则新建时给模板。路径 = 组内 prompts/<promptFile>
-        let prompt_path = g.dir.join("prompts").join(&def.prompt_file);
+        let prompt_path = if def.prompt_file.contains('/') || def.prompt_file.contains('\\') {
+            g.dir.join(&def.prompt_file)
+        } else {
+            g.dir.join("prompts").join(&def.prompt_file)
+        };
         if let Some(text) = prompt {
             std::fs::create_dir_all(prompt_path.parent().unwrap())?;
             std::fs::write(&prompt_path, text)?;
@@ -697,20 +879,30 @@ impl LocalRegistry {
         }
 
         // 若替换的是主智能体本体，保持 primary 指向不变
-        g.defs.insert(def.identifier.clone(), def.clone());
         let meta_path = g.dir.join("group.json");
         std::fs::write(&meta_path, serde_json::to_string_pretty(&g.meta)?)?;
         // 持有写锁期间直接落盘（不可再进入二次加锁路径 → 防自锁）；定义落组内 agents/
         let def_path = Self::def_path_in(&g.dir, &def.identifier);
         std::fs::create_dir_all(def_path.parent().unwrap())?;
-        std::fs::write(&def_path, serde_json::to_string_pretty(&def)?)?;
+        replace_definition_file(&def_path, &serde_json::to_string_pretty(&def)?)?;
+        g.defs.insert(def.identifier.clone(), def.clone());
         Ok(def)
     }
 
     /// 删除个体（自定义组；主智能体不可删）
     pub fn remove_agent(&self, gid: &str, identifier: &str) -> anyhow::Result<()> {
+        Self::validate_identifier(identifier)?;
+        let coordination = self.learning_mutation_lock()?;
+        let _mutation = coordination.lock();
+        let _admission = self.group_mutation_guard(gid)?;
         let mut groups = self.groups.write();
         let g = groups.get_mut(gid).context("组不存在")?;
+        anyhow::ensure!(
+            g.meta.group_type != crate::types::GroupType::Peer
+                || !g.defs.contains_key(identifier)
+                || g.defs.len() > 2,
+            "平级组不能删至少于两位成员"
+        );
         // 编成保护随自我优化开关放宽（与 upsert_agent 同口径，group-self-optimize）
         if g.meta.builtin && !g.meta.self_optimize_enabled() {
             anyhow::bail!("内置组的定义受保护，不可删除个体（可在组设置开启「自我优化」后由主智能体自行裁编）");
@@ -718,15 +910,23 @@ impl LocalRegistry {
         if g.meta.primary.as_deref() == Some(identifier) {
             anyhow::bail!("主智能体不可删除（主智能体由系统指定，组内固定）");
         }
-        let def = g.defs.remove(identifier).context("个体不存在")?;
-        let _ = std::fs::remove_file(Self::def_path_in(&g.dir, identifier));
-        let _ = std::fs::remove_file(g.dir.join("prompts").join(&def.prompt_file));
+        let def = g.defs.get(identifier).cloned().context("个体不存在")?;
+        self.retire_learning_registration_locked(gid, Some(&g.meta.created_at), identifier)?;
+        Self::remove_definition_file(&Self::def_path_in(&g.dir, identifier))?;
+        g.defs.remove(identifier);
+        let prompt_path = if def.prompt_file.contains('/') || def.prompt_file.contains('\\') {
+            g.dir.join(&def.prompt_file)
+        } else {
+            g.dir.join("prompts").join(&def.prompt_file)
+        };
+        let _ = std::fs::remove_file(prompt_path);
         let _ = std::fs::remove_file(g.dir.join("adaptations").join(format!("{identifier}.json")));
         Ok(())
     }
 
     /// 设置组工作区（相对路径相对全局工作区根；空串清除回退全局）
     pub fn set_workspace(&self, gid: &str, workspace: &str) -> anyhow::Result<()> {
+        let _admission = self.group_mutation_guard(gid)?;
         let ws = workspace.trim();
         if ws.contains("..") {
             anyhow::bail!("工作区路径不允许包含 ..");
@@ -745,6 +945,7 @@ impl LocalRegistry {
 
     /// 设置组默认模型（"档案ID" 或 "档案ID/模型名"；空串清除 = 跟随全局生效档案）
     pub fn set_group_model(&self, gid: &str, model: &str) -> anyhow::Result<()> {
+        let _admission = self.group_mutation_guard(gid)?;
         let m = model.trim();
         let mut groups = self.groups.write();
         let g = groups.get_mut(gid).context("组不存在")?;
@@ -753,9 +954,80 @@ impl LocalRegistry {
         } else {
             Some(m.to_string())
         };
+        if let Some(routing) = &mut g.meta.model_routing {
+            routing.set_default_model(m);
+        }
         let meta_path = g.dir.join("group.json");
         std::fs::write(&meta_path, serde_json::to_string_pretty(&g.meta)?)?;
         Ok(())
+    }
+
+    pub fn set_group_model_routing(
+        &self,
+        gid: &str,
+        routing: crate::model_routing::ModelRouting,
+    ) -> anyhow::Result<()> {
+        routing.validate()?;
+        let _admission = self.group_mutation_guard(gid)?;
+        let mut groups = self.groups.write();
+        let group = groups.get_mut(gid).context("组不存在")?;
+        let mut meta = group.meta.clone();
+        meta.model_routing = Some(routing);
+        std::fs::write(
+            group.dir.join("group.json"),
+            serde_json::to_vec_pretty(&meta)?,
+        )?;
+        group.meta = meta;
+        Ok(())
+    }
+
+    /// Explicit owner prevents duplicate member identifiers in different groups from colliding.
+    pub fn set_agent_model_routing(
+        &self,
+        group: Option<&str>,
+        identifier: &str,
+        routing: crate::model_routing::ModelRouting,
+    ) -> anyhow::Result<AgentDefinition> {
+        routing.validate()?;
+        Self::validate_identifier(identifier)?;
+        let coordination = self.learning_mutation_lock()?;
+        let _mutation = coordination.lock();
+        if let Some(gid) = group {
+            let _admission = self.group_mutation_guard(gid)?;
+            let mut groups = self.groups.write();
+            let group = groups.get_mut(gid).context("组不存在")?;
+            let mut def = group
+                .defs
+                .get(identifier)
+                .context("组内智能体不存在")?
+                .clone();
+            let previous = def.clone();
+            def.model_routing = Some(routing);
+            self.replace_learning_definition(
+                gid,
+                Some(&group.meta.created_at),
+                &Self::def_path_in(&group.dir, identifier),
+                &previous,
+                &def,
+            )?;
+            group.defs.insert(identifier.to_string(), def.clone());
+            Ok(def)
+        } else {
+            let mut singles = self.singles.write();
+            let mut def = singles.get(identifier).context("独立智能体不存在")?.clone();
+            let previous = def.clone();
+            def.model_routing = Some(routing);
+            let path = self.current_single_def_path(identifier)?;
+            self.replace_learning_definition(
+                &format!("single:{identifier}"),
+                None,
+                &path,
+                &previous,
+                &def,
+            )?;
+            singles.insert(identifier.to_string(), def.clone());
+            Ok(def)
+        }
     }
 
     /// 设置组级能力模型覆盖（每项空串 = 清除该项，跟随全局槽位；全空 = 整块收回）
@@ -764,6 +1036,7 @@ impl LocalRegistry {
         gid: &str,
         caps: crate::types::GroupCapabilities,
     ) -> anyhow::Result<()> {
+        let _admission = self.group_mutation_guard(gid)?;
         let norm = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let caps = crate::types::GroupCapabilities {
             speech: norm(caps.speech),
@@ -791,6 +1064,9 @@ impl LocalRegistry {
 
     /// 设置个体默认模型（智能体优先，其次跨组查找；空串清除 = 跟随所属组/全局）
     pub fn set_agent_model(&self, identifier: &str, model: &str) -> anyhow::Result<()> {
+        Self::validate_identifier(identifier)?;
+        let coordination = self.learning_mutation_lock()?;
+        let _mutation = coordination.lock();
         let m = model.trim();
         let hint = if m.is_empty() {
             None
@@ -800,33 +1076,53 @@ impl LocalRegistry {
         // 1) 智能体
         if self.singles.read().contains_key(identifier) {
             let mut singles = self.singles.write();
-            let Some(def) = singles.get_mut(identifier) else {
+            let Some(previous) = singles.get(identifier).cloned() else {
                 anyhow::bail!("个体不存在: {identifier}");
             };
+            let mut def = previous.clone();
             def.model_hint = hint;
-            let path = self.single_def_path(identifier);
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            std::fs::write(&path, serde_json::to_string_pretty(def)?)?;
+            if let Some(routing) = &mut def.model_routing {
+                routing.set_default_model(m);
+            }
+            let path = self.current_single_def_path(identifier)?;
+            self.replace_learning_definition(
+                &format!("single:{identifier}"),
+                None,
+                &path,
+                &previous,
+                &def,
+            )?;
+            singles.insert(identifier.to_string(), def);
             return Ok(());
         }
         // 2) 组内个体（跨组查找：管理页不依赖激活组）
-        let owner: Option<(String, PathBuf, AgentDefinition)> = {
+        let owner = {
             let groups = self.groups.read();
-            groups.values().find_map(|g| {
-                g.defs.get(identifier).map(|def| {
-                    let mut d = def.clone();
-                    d.model_hint = hint.clone();
-                    (g.meta.id.clone(), Self::def_path_in(&g.dir, identifier), d)
-                })
-            })
+            groups
+                .values()
+                .find(|g| g.defs.contains_key(identifier))
+                .map(|g| g.meta.id.clone())
         };
-        let Some((gid, path, def)) = owner else {
+        let Some(gid) = owner else {
             anyhow::bail!("个体不存在: {identifier}");
         };
-        std::fs::write(&path, serde_json::to_string_pretty(&def)?)?;
-        if let Some(g) = self.groups.write().get_mut(&gid) {
-            g.defs.insert(identifier.to_string(), def);
+        let _admission = self.group_mutation_guard(&gid)?;
+        let mut groups = self.groups.write();
+        let group = groups.get_mut(&gid).context("组不存在")?;
+        let previous = group.defs.get(identifier).cloned().context("个体不存在")?;
+        let mut next = previous.clone();
+        next.model_hint = hint;
+        if let Some(routing) = &mut next.model_routing {
+            routing.set_default_model(m);
         }
+        self.replace_learning_definition(
+            &gid,
+            Some(&group.meta.created_at),
+            &Self::def_path_in(&group.dir, identifier),
+            &previous,
+            &next,
+        )?;
+        group.defs.insert(identifier.to_string(), next);
         Ok(())
     }
 
@@ -839,49 +1135,122 @@ impl LocalRegistry {
         identifier: &str,
         patch: &AgentPatch,
     ) -> anyhow::Result<AgentDefinition> {
-        // 1) 智能体（entities/agents/<id>.json）
-        if self.singles.read().contains_key(identifier) {
-            let mut d = {
-                let singles = self.singles.read();
-                singles.get(identifier).context("个体不存在")?.clone()
-            };
+        if patch.link.is_some() || patch.link_mode.is_some() {
+            return self.update_agent_checked(identifier, patch, |_, _, _| Ok(()));
+        }
+        // 保留旧版普通字段编辑的单体优先规则。连结授权绝不能依赖此规则。
+        self.update_agent_selected(None, identifier, patch, false, |_, _, _| Ok(()))
+    }
+
+    /// 在同一次定义写锁内验证实际修改前后的绑定，避免只更新用途时误用旧来源。
+    /// 校验函数不得再访问注册表。
+    pub fn update_agent_checked(
+        &self,
+        identifier: &str,
+        patch: &AgentPatch,
+        check: impl FnOnce(&AgentDefinition, &AgentDefinition, Option<&GroupMeta>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<AgentDefinition> {
+        self.update_agent_in_checked(None, identifier, patch, check)
+    }
+
+    /// 显式目标为 single:<id> 或组 id。省略目标只接受唯一匹配，不读取全局激活态。
+    /// 目标解析、授权校验和落盘使用同一把登记协调锁。校验函数不得再访问注册表。
+    pub fn update_agent_in_checked(
+        &self,
+        target: Option<&str>,
+        identifier: &str,
+        patch: &AgentPatch,
+        check: impl FnOnce(&AgentDefinition, &AgentDefinition, Option<&GroupMeta>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<AgentDefinition> {
+        self.update_agent_selected(target, identifier, patch, true, check)
+    }
+
+    fn update_agent_selected(
+        &self,
+        target: Option<&str>,
+        identifier: &str,
+        patch: &AgentPatch,
+        require_unique: bool,
+        check: impl FnOnce(&AgentDefinition, &AgentDefinition, Option<&GroupMeta>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<AgentDefinition> {
+        Self::validate_identifier(identifier)?;
+        let coordination = self.learning_mutation_lock()?;
+        let _mutation = coordination.lock();
+        let group = if let Some(target) = target {
+            if let Some(id) = target.strip_prefix("single:") {
+                anyhow::ensure!(id == identifier, "独立智能体与目标标识不一致");
+                None
+            } else {
+                anyhow::ensure!(valid_id(target), "无效的组目标");
+                Some(target.to_owned())
+            }
+        } else {
+            let single = self.singles.read().contains_key(identifier);
+            let groups = self.groups.read();
+            let mut matches = groups.values().filter(|g| g.defs.contains_key(identifier));
+            let first = matches.next();
+            if require_unique && first.is_some() && (single || matches.next().is_some()) {
+                anyhow::bail!("绑定冲突：同名个体存在于多个对象，请指定 target");
+            }
+            if single {
+                None
+            } else {
+                Some(
+                    first
+                        .with_context(|| format!("个体不存在: {identifier}"))?
+                        .meta
+                        .id
+                        .clone(),
+                )
+            }
+        };
+        let Some(gid) = group else {
+            let mut singles = self.singles.write();
+            let previous = singles.get(identifier).context("个体不存在")?.clone();
+            let mut d = previous.clone();
             patch.apply(&mut d);
+            check(&previous, &d, None)?;
+            if d.tools.is_empty() {
+                d.tools = ToolName::full_set();
+            }
             if d.name.trim().is_empty() || d.description.trim().is_empty() {
                 anyhow::bail!("name/description 不能为空");
             }
-            let path = self.single_def_path(identifier);
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            std::fs::write(&path, serde_json::to_string_pretty(&d)?)
-                .with_context(|| format!("写入个体定义失败: {}", path.display()))?;
-            self.singles
-                .write()
-                .insert(identifier.to_string(), d.clone());
+            let path = self.current_single_def_path(identifier)?;
+            self.replace_learning_definition(
+                &format!("single:{identifier}"),
+                None,
+                &path,
+                &previous,
+                &d,
+            )?;
+            singles.insert(identifier.to_string(), d.clone());
             return Ok(d);
-        }
-        // 2) 组内个体（跨组查找：管理页不依赖激活组；内置组同样放行受限编辑）
-        let owner: Option<(String, PathBuf)> = {
-            let groups = self.groups.read();
-            groups.values().find_map(|g| {
-                g.defs
-                    .contains_key(identifier)
-                    .then(|| (g.meta.id.clone(), Self::def_path_in(&g.dir, identifier)))
-            })
         };
-        let Some((gid, path)) = owner else {
-            anyhow::bail!("个体不存在: {identifier}");
-        };
+        let _admission = self.group_mutation_guard(&gid)?;
         let mut groups = self.groups.write();
         let g = groups.get_mut(&gid).context("组不存在")?;
-        let Some(def) = g.defs.get_mut(identifier) else {
+        let path = Self::def_path_in(&g.dir, identifier);
+        let Some(previous) = g.defs.get(identifier).cloned() else {
             anyhow::bail!("个体不存在: {identifier}");
         };
-        patch.apply(def);
+        let mut def = previous.clone();
+        patch.apply(&mut def);
+        anyhow::ensure!(
+            g.meta.group_type != GroupType::Peer
+                || def.link_mode == crate::types::LinkMode::Delegate,
+            "平级组不支持 CLI 后台或子代理"
+        );
+        check(&previous, &def, Some(&g.meta))?;
+        if def.tools.is_empty() {
+            def.tools = ToolName::full_set();
+        }
         if def.name.trim().is_empty() || def.description.trim().is_empty() {
             anyhow::bail!("name/description 不能为空");
         }
-        std::fs::write(&path, serde_json::to_string_pretty(def)?)
-            .with_context(|| format!("写入个体定义失败: {}", path.display()))?;
-        Ok(def.clone())
+        self.replace_learning_definition(&gid, Some(&g.meta.created_at), &path, &previous, &def)?;
+        g.defs.insert(identifier.to_string(), def.clone());
+        Ok(def)
     }
 
     // ---------------- 智能连结网络：连结体代理绑定 ----------------
@@ -911,59 +1280,80 @@ impl LocalRegistry {
             capabilities: None,
             tools: None,
             model_hint: None,
-            link: Some(link_id.map(str::to_string)),
+            link: Some(link_id.map(str::trim).map(str::to_string)),
+            link_mode: None,
         };
         self.update_agent(identifier, &patch)
     }
 
     /// 连结体被删除后清理死绑定：所有指向 removed_link 的个体 link 置空（含智能体与组内个体）
-    pub fn prune_stale_links(&self, removed_link: &str) -> usize {
+    pub fn prune_stale_links(&self, removed_link: &str) -> anyhow::Result<usize> {
+        let coordination = self.learning_mutation_lock()?;
+        let _mutation = coordination.lock();
         let mut n = 0;
         // 智能体
         {
             let mut singles = self.singles.write();
             for def in singles.values_mut() {
                 if def.link.as_deref() == Some(removed_link) {
-                    def.link = None;
+                    let mut next = def.clone();
+                    next.link = None;
+                    next.link_mode = Default::default();
+                    let path = self.current_single_def_path(&def.identifier)?;
+                    self.replace_learning_definition(
+                        &format!("single:{}", def.identifier),
+                        None,
+                        &path,
+                        def,
+                        &next,
+                    )?;
+                    *def = next;
                     n += 1;
-                    let p = self.single_def_path(def.identifier.as_str());
-                    if let Ok(text) = serde_json::to_string_pretty(def) {
-                        let _ = std::fs::write(&p, text);
-                    }
                 }
             }
         }
         // 组内个体
         {
+            let runs = self.group_runs.lock();
             let mut groups = self.groups.write();
             for g in groups.values_mut() {
-                let mut dirty = false;
                 for def in g.defs.values_mut() {
                     if def.link.as_deref() == Some(removed_link) {
-                        def.link = None;
-                        dirty = true;
+                        anyhow::ensure!(
+                            runs.get(&g.meta.id).copied().unwrap_or(0) != usize::MAX,
+                            "组存储提交待核验；不清理并覆盖原登记"
+                        );
+                        let mut next = def.clone();
+                        next.link = None;
+                        next.link_mode = Default::default();
+                        self.replace_learning_definition(
+                            &g.meta.id,
+                            Some(&g.meta.created_at),
+                            &Self::def_path_in(&g.dir, &def.identifier),
+                            def,
+                            &next,
+                        )?;
+                        *def = next;
                         n += 1;
-                    }
-                }
-                if dirty {
-                    // 落盘：组目录下每个体一个 json，逐个重写
-                    for def in g.defs.values() {
-                        let p = Self::def_path_in(&g.dir, def.identifier.as_str());
-                        if let Ok(text) = serde_json::to_string_pretty(def) {
-                            let _ = std::fs::write(&p, text);
-                        }
                     }
                 }
             }
         }
-        n
+        Ok(n)
     }
 
     /// 指定组内主智能体：**仅供系统内部调用**（建组、组的首个个体、装载修正）。
     /// 用户面不提供换主入口——主智能体一旦由系统指定即固定，不可改指他人。
     pub fn set_primary(&self, gid: &str, identifier: &str) -> anyhow::Result<()> {
+        let coordination = self.learning_mutation_lock()?;
+        let _mutation = coordination.lock();
+        let _admission = self.group_mutation_guard(gid)?;
         let mut groups = self.groups.write();
         let g = groups.get_mut(gid).context("组不存在")?;
+        anyhow::ensure!(
+            g.meta.group_type != crate::types::GroupType::Peer,
+            "平级组没有固定primary"
+        );
         if !g.defs.contains_key(identifier) {
             anyhow::bail!("个体不存在: {identifier}");
         }

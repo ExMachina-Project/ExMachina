@@ -1,0 +1,515 @@
+//! 尚未运行的最终发送边界夹具。只用内存脚本provider，不是最终真实模型验收。
+use super::*;
+use crate::{
+    command::{CommandActor, CommandActorKind, CommandEntry},
+    command_service::CommandTransportContext,
+    config::{ExmConfig, ModelEntry},
+    model_routing::{AssignmentMode, ModelAssignment, ModelPurpose, ModelRouting},
+    provider::{
+        ChatMessage, ChatRequest, ChatResponse, LlmProvider, ModelChain, ModelPool, StreamDelta,
+        ToolCall,
+    },
+    runtime::AgentRuntime,
+    types::{MessageRole, Session, SpeechTag, Statement},
+    Core,
+};
+use anyhow::Result;
+use parking_lot::Mutex;
+use serde_json::json;
+use std::{path::PathBuf, sync::Arc};
+
+#[derive(Clone, Copy)]
+enum Reply {
+    Valid,
+    Invalid,
+    MissingUsage,
+}
+struct Capture {
+    requests: Mutex<Vec<ChatRequest>>,
+    reply: Reply,
+}
+#[async_trait::async_trait]
+impl LlmProvider for Capture {
+    fn name(&self) -> &'static str {
+        "isolated-instruction-request-fixture"
+    }
+    async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
+        let maintenance = request.model == "summary-model";
+        let content = if maintenance {
+            let payload: serde_json::Value =
+                serde_json::from_str(&request.messages.last().unwrap().content)?;
+            match self.reply {
+                Reply::Valid | Reply::MissingUsage => json!([{"messageId":payload["messageId"],"sourceVersion":payload["sourceVersion"],
+                    "start":0,"end":payload["text"].as_str().unwrap().chars().count(),"kind":"prohibition"}]).to_string(),
+                Reply::Invalid => "[{\"messageId\":\"invented-source\"}]".into(),
+            }
+        } else {
+            "fixture business answer".into()
+        };
+        self.requests.lock().push(request);
+        let unknown = maintenance && matches!(self.reply, Reply::MissingUsage);
+        Ok(ChatResponse {
+            content,
+            prompt_tokens: if unknown { 0 } else { 4 },
+            completion_tokens: if unknown { 0 } else { 2 },
+            ..Default::default()
+        })
+    }
+    async fn stream(
+        &self,
+        request: ChatRequest,
+        tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+    ) -> Result<ChatResponse> {
+        let response = self.chat(request).await?;
+        let _ = tx.send(StreamDelta::Text(response.content.clone()));
+        Ok(response)
+    }
+}
+struct Rig {
+    root: PathBuf,
+    core: Core,
+    session: Session,
+    orchestrator: Arc<crate::orchestrator::Orchestrator>,
+    capture: Arc<Capture>,
+    agent: String,
+    chain: ModelChain,
+    _round: crate::round_trace::RoundGuard,
+}
+impl Rig {
+    fn new(enabled: bool, reply: Reply, summary_mode: AssignmentMode) -> Self {
+        let root = PathBuf::from("/tmp/opencode")
+            .join(format!("instruction-wire-{}", crate::types::new_id()));
+        std::fs::create_dir_all(root.join("project")).unwrap();
+        let mut cfg = ExmConfig::load_readonly(&root);
+        cfg.use_mock = true;
+        cfg.data_dir = root.join("data");
+        cfg.workspace_root = root.join("project");
+        cfg.agents_dir = root.join("registry");
+        cfg.memory_md_path = root.join("project/MEMORY.md");
+        cfg.nexus.links.clear();
+        cfg.nexus.devices.clear();
+        cfg.mcp_servers.clear();
+        cfg.memory_enabled = false;
+        cfg.llm.api_key.clear();
+        cfg.llm.api_keys.clear();
+        cfg.llm.base_url.clear();
+        cfg.llm_profiles.clear();
+        cfg.hooks = Default::default();
+        cfg.experiments = Default::default();
+        cfg.experiments.instruction_memory = enabled;
+        cfg.max_session_tokens = 1_000_000;
+        cfg.experiments.context_pruning = false;
+        let core = Core::with_config(cfg.clone()).unwrap();
+        let agent = "instruction-fixture".to_string();
+        let definition = serde_json::from_value(json!({
+            "name":"隔离请求夹具", "identifier":agent, "description":"本地请求捕获", "domain":"test", "tier":"unit"
+        })).unwrap();
+        core.registry
+            .upsert_single(definition, Some("本地请求捕获".into()))
+            .unwrap();
+        core.registry.set_active_single(Some(&agent)).unwrap();
+        let mut routing = ModelRouting::default();
+        routing.set_default_model("fixture-business/business-model");
+        routing.purposes.insert(
+            ModelPurpose::Summary,
+            ModelAssignment {
+                mode: summary_mode,
+                model: if summary_mode == AssignmentMode::Fixed {
+                    "fixture-summary/summary-model".into()
+                } else {
+                    String::new()
+                },
+                candidates: if summary_mode == AssignmentMode::Auto {
+                    vec!["fixture-summary/summary-model".into()]
+                } else {
+                    Vec::new()
+                },
+            },
+        );
+        core.registry
+            .set_agent_model_routing(None, &agent, routing)
+            .unwrap();
+        let capture = Arc::new(Capture {
+            requests: Mutex::new(Vec::new()),
+            reply,
+        });
+        let provider: Arc<dyn LlmProvider> = capture.clone();
+        let mut pool = ModelPool::new();
+        for (profile, model) in [
+            ("fixture-summary", "summary-model"),
+            ("fixture-business", "business-model"),
+        ] {
+            pool.insert(profile, provider.clone(), model);
+            pool.set_models(
+                profile,
+                vec![ModelEntry {
+                    model: model.into(),
+                    context_window: 65_536,
+                    ..Default::default()
+                }],
+            );
+        }
+        pool.set_active("fixture-business");
+        let mut orchestrator = crate::build_orchestrator(
+            &cfg,
+            &core.store,
+            &core.registry,
+            &core.events,
+            &core.memory,
+            &core.knowledge,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        orchestrator.model_pool = Arc::new(pool);
+        orchestrator.orch_provider = provider.clone();
+        orchestrator.unit_runtime = Arc::new(
+            AgentRuntime::new(
+                core.registry.clone(),
+                provider.clone(),
+                orchestrator.tools.clone(),
+                "business-model",
+            )
+            .with_experiments(cfg.experiments.clone()),
+        );
+        let orchestrator = Arc::new(orchestrator);
+        orchestrator
+            .tools
+            .set_model_router(Arc::downgrade(&orchestrator));
+        let project = cfg
+            .workspace_root
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string();
+        let session = core
+            .create_session_for_target_in(
+                "instruction final request fixture",
+                &format!("single:{agent}"),
+                Some(project),
+            )
+            .unwrap();
+        let round = crate::round_trace::RoundGuard::begin(&session.id);
+        let chain = ModelChain {
+            candidates: vec![("fixture-business".into(), provider, "business-model".into())],
+            failover: orchestrator.failover.clone(),
+        };
+        Self {
+            root,
+            core,
+            session,
+            orchestrator,
+            capture,
+            agent,
+            chain,
+            _round: round,
+        }
+    }
+    fn context(&self) -> CommandTransportContext {
+        CommandTransportContext {
+            entry: CommandEntry::Cli,
+            actor: CommandActor {
+                id: "wire-fixture-owner".into(),
+                kind: CommandActorKind::User,
+                roles: vec!["owner".into()],
+            },
+            authenticated: true,
+            session: Some(self.session.id.clone()),
+            project: self.session.workspace.clone(),
+            flow: None,
+            capabilities: Vec::new(),
+        }
+    }
+    fn input(&self, text: &str) {
+        authority::with_sync_authority(&self.core.store, &self.context(), text, || {
+            self.core.store.add_message(
+                &self.session.id,
+                MessageRole::User,
+                None,
+                vec![Statement::new(SpeechTag::要求, text)],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    }
+    async fn send(&self, messages: &[ChatMessage]) -> Result<()> {
+        self.orchestrator
+            .unit_runtime
+            .call_llm(
+                &self.session.id,
+                messages,
+                &Some(self.agent.clone()),
+                &self.chain,
+                &[],
+                None,
+                &mut |_| {},
+            )
+            .await?;
+        Ok(())
+    }
+}
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn final_wire_preserves_constraints_once_after_tool_history_steering_and_store_reopen() {
+    let rig = Rig::new(true, Reply::Valid, AssignmentMode::Fixed);
+    rig.input("Never deploy or publish without user approval.");
+    let mut history = vec![
+        ChatMessage::system("Independent host security policy."),
+        ChatMessage::assistant("Old history summary."),
+        ChatMessage::user("Continue the bounded task."),
+    ];
+    rig.send(&history).await.unwrap();
+    for index in 0..3 {
+        let call = format!("read-{index}");
+        let mut assistant = ChatMessage::assistant("Observed through a read-only tool.");
+        assistant.tool_calls = vec![ToolCall {
+            id: call.clone(),
+            name: "read".into(),
+            arguments: json!({"path":"fixture.txt"}),
+        }];
+        history.push(assistant);
+        history.push(ChatMessage::tool_result(
+            &call,
+            "bounded read-only observation".to_string(),
+        ));
+        rig.send(&history).await.unwrap();
+    }
+    let admitted = rig
+        .core
+        .admit_user_steering(&rig.context(), "Do not alter database schema.", None)
+        .unwrap();
+    assert_eq!(admitted, crate::SteeringAdmission::Running);
+    rig.send(&history).await.unwrap();
+    let reopened = crate::store::Store::open(rig.core.store.root()).unwrap();
+    let state = service::snapshot(&reopened, &rig.session.id).unwrap().0;
+    assert_eq!(state.entries.len(), 2);
+    let requests = rig.capture.requests.lock();
+    let business: Vec<_> = requests
+        .iter()
+        .filter(|request| request.model == "business-model")
+        .collect();
+    assert_eq!(business.len(), 5);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.model == "summary-model")
+            .count(),
+        2
+    );
+    for request in &business {
+        assert_eq!(request.max_tokens, Some(2048));
+        let blocks: Vec<_> = request
+            .messages
+            .iter()
+            .filter(|message| message.content.starts_with("〔会话临时指令｜"))
+            .collect();
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0]
+            .content
+            .contains("Never deploy or publish without user approval."));
+    }
+    assert!(business
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .any(|message| message.content.contains("Do not alter database schema.")));
+    assert!(!history
+        .iter()
+        .any(|message| message.content.starts_with("〔会话临时指令｜")));
+    let usage = rig.core.store.usage_recent(&rig.session.id, 0);
+    assert_eq!(
+        usage
+            .iter()
+            .filter(|entry| entry["kind"] == "instruction_memory")
+            .count(),
+        2
+    );
+    assert_eq!(
+        rig.core.store.usage_total_checked(&rig.session.id).unwrap(),
+        (28, 14, 7),
+        "两次维护和五次业务回执各结算一次"
+    );
+}
+
+#[tokio::test]
+async fn invalid_or_unknown_maintenance_keeps_raw_input_and_never_reextracts_it() {
+    for reply in [Reply::Invalid, Reply::MissingUsage] {
+        let rig = Rig::new(true, reply, AssignmentMode::Fixed);
+        rig.input("Never change production configuration.");
+        for _ in 0..3 {
+            rig.send(&[ChatMessage::user("Continue.")]).await.unwrap();
+        }
+        let state = service::snapshot(&rig.core.store, &rig.session.id)
+            .unwrap()
+            .0;
+        assert!(state.entries.is_empty());
+        assert!(state
+            .inputs
+            .values()
+            .all(|input| !input.processed && input.attempt.is_some()));
+        let requests = rig.capture.requests.lock();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.model == "summary-model")
+                .count(),
+            1
+        );
+        for request in requests
+            .iter()
+            .filter(|request| request.model == "business-model")
+        {
+            assert!(request.messages.iter().any(|message| message
+                .content
+                .contains("pending_extraction")
+                && message
+                    .content
+                    .contains("Never change production configuration.")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn disabled_is_zero_maintenance_and_auto_summary_never_selects_an_unfixed_provider() {
+    let disabled = Rig::new(false, Reply::Valid, AssignmentMode::Fixed);
+    disabled.input("Never deploy.");
+    disabled
+        .send(&[ChatMessage::user("Continue.")])
+        .await
+        .unwrap();
+    assert_eq!(disabled.capture.requests.lock().len(), 1);
+    let automatic = Rig::new(true, Reply::Valid, AssignmentMode::Auto);
+    automatic.input("Never deploy.");
+    automatic
+        .send(&[ChatMessage::user("Continue.")])
+        .await
+        .unwrap();
+    let requests = automatic.capture.requests.lock();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].model, "business-model");
+    assert!(requests[0]
+        .messages
+        .iter()
+        .any(|message| message.content.contains("pending_extraction")));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reopened_runtime_disables_projection_on_the_actual_request_and_preserves_audit() {
+    use crate::context_pruning::{digest, Catalog, ProjectionAction, ProjectionStore, Proposal};
+    let rig = Rig::new(false, Reply::Valid, AssignmentMode::Fixed);
+    let session = &rig.session.id;
+    let repeated = "bounded identical observation ".repeat(80);
+    for index in 0..=crate::compaction::COMPACT_KEEP {
+        let body = if index == 0 || index == crate::compaction::COMPACT_KEEP {
+            repeated.clone()
+        } else {
+            format!("distinct original {index}")
+        };
+        rig.core
+            .store
+            .add_message(
+                session,
+                MessageRole::Orchestrator,
+                None,
+                vec![Statement::report(body)],
+            )
+            .unwrap();
+    }
+    let rows = rig.core.store.context_source_messages(session).unwrap();
+    let catalog = Catalog::history(session, &rows, None).unwrap();
+    let source = &catalog.fragments[0].info;
+    let messages: Vec<_> = catalog
+        .fragments
+        .iter()
+        .flat_map(|fragment| fragment.messages.clone())
+        .collect();
+    let service = ProjectionStore::open(&rig.core.store).unwrap();
+    let state = service
+        .apply(
+            &catalog,
+            0,
+            &[Proposal {
+                fragment_id: source.fragment_id.clone(),
+                source_version: source.source_version.clone(),
+                reason: "identical replacement".into(),
+                action: ProjectionAction::Exclude,
+            }],
+            "automatic",
+        )
+        .unwrap();
+    for enabled in [true, false, true] {
+        let mut config = (*rig.core.config()).clone();
+        config.experiments.context_pruning = enabled;
+        let reopened = Core::with_config(config.clone()).unwrap();
+        let mut router = crate::build_orchestrator(
+            &config,
+            &reopened.store,
+            &reopened.registry,
+            &reopened.events,
+            &reopened.memory,
+            &reopened.knowledge,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        router.model_pool = rig.orchestrator.model_pool.clone();
+        router.unit_runtime = Arc::new(
+            AgentRuntime::new(
+                reopened.registry.clone(),
+                rig.capture.clone(),
+                router.tools.clone(),
+                "business-model",
+            )
+            .with_experiments(config.experiments),
+        );
+        let router = Arc::new(router);
+        router.tools.set_model_router(Arc::downgrade(&router));
+        let previous = rig.capture.requests.lock().len();
+        router
+            .unit_runtime
+            .call_llm(
+                session,
+                &messages,
+                &Some(rig.agent.clone()),
+                &rig.chain,
+                &[],
+                None,
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        let requests = rig.capture.requests.lock();
+        assert_eq!(requests.len(), previous + 1);
+        let sent = requests.last().unwrap();
+        assert_eq!(sent.model, "business-model");
+        assert_eq!(
+            sent.messages
+                .iter()
+                .filter(|message| message.content.contains(&repeated))
+                .count(),
+            if enabled { 1 } else { 2 }
+        );
+        assert_eq!(
+            digest(&reopened.store.context_source_messages(session).unwrap()).unwrap(),
+            digest(&rows).unwrap()
+        );
+        let observed = ProjectionStore::open(&reopened.store)
+            .unwrap()
+            .read(session)
+            .unwrap();
+        assert_eq!(
+            digest(&observed.history).unwrap(),
+            digest(&state.history).unwrap()
+        );
+        assert!(observed.attempts.is_empty());
+    }
+}

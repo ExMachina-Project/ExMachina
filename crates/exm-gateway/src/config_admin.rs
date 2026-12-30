@@ -24,6 +24,15 @@ pub(crate) async fn get_config(State(st): State<AppState>) -> impl IntoResponse 
             "halfLifeDays": cfg.memory_half_life_days,
             "semanticModel": cfg.memory_semantic_model,
             "mdMaxChars": cfg.memory_md_max_chars,
+            "autoDecay": cfg.memory_auto_decay,
+        },
+        "compaction": cfg.compaction,
+        "knowledge": { "injectTopK": cfg.knowledge_inject_top_k, "injectMaxChars": cfg.knowledge_inject_max_chars },
+        "computer": {
+            "enabled": cfg.computer.enabled,
+            "approval": cfg.computer.approval,
+            "maxEdge": cfg.computer.max_edge,
+            "actionIntervalMs": cfg.computer.action_interval_ms,
         },
         "security": {
             "execApproval": cfg.security.exec_approval,
@@ -36,6 +45,9 @@ pub(crate) async fn get_config(State(st): State<AppState>) -> impl IntoResponse 
             "approvalWaitSecs": cfg.security.approval_wait_secs,
             "keySetupDismissed": cfg.security.key_setup_dismissed,
             "toolCallBudget": cfg.security.tool_call_budget,
+            "sanitizeRules": cfg.security.sanitize_rules,
+            "chatMaxSteps": cfg.security.chat_max_steps,
+            "contextBudgetRatio": cfg.security.context_budget_ratio,
         },
         "automation": {
             "heartbeatEnabled": cfg.automation.heartbeat_enabled,
@@ -51,6 +63,10 @@ pub(crate) async fn get_config(State(st): State<AppState>) -> impl IntoResponse 
             "flowIdleDays": cfg.automation.flow_idle_days,
             "memoryDigestMinTurns": cfg.automation.memory_digest_min_turns,
             "timezone": cfg.automation.timezone,
+            "goalContinueIntervalMinutes": cfg.automation.goal_continue_interval_minutes,
+            "goalContinueMaxSteps": cfg.automation.goal_continue_max_steps,
+            "goalContinueMaxRounds": cfg.automation.goal_continue_max_rounds,
+            "goalContinueRoundTimeoutSecs": cfg.automation.goal_continue_round_timeout_secs,
         },
         "search": {
             "provider": cfg.search.provider,
@@ -93,7 +109,13 @@ pub(crate) async fn get_config(State(st): State<AppState>) -> impl IntoResponse 
             "maxBytes": cfg.trash.max_bytes,
         },
         "experiments": {
+            "connectionFabric": cfg.experiments.connection_fabric,
+            "deviceConnectivity": cfg.experiments.device_connectivity,
             "dynamicCompaction": cfg.experiments.dynamic_compaction,
+            "contextPruning": cfg.experiments.context_pruning,
+            "contextPruningLimits": cfg.experiments.context_pruning_limits,
+            "instructionMemory": cfg.experiments.instruction_memory,
+            "instructionMemoryLimits": cfg.experiments.instruction_memory_limits,
             "groupSharedContext": cfg.experiments.group_shared_context,
             "llmDrivenMemory": cfg.experiments.llm_driven_memory,
             "slidingContextWindow": cfg.experiments.sliding_context_window,
@@ -148,6 +170,10 @@ pub(crate) async fn get_config(State(st): State<AppState>) -> impl IntoResponse 
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ConfigBody {
     #[serde(default)]
+    compaction: Option<PartialCompaction>,
+    #[serde(default)]
+    knowledge: Option<PartialKnowledge>,
+    #[serde(default)]
     llm: Option<PartialLlm>,
     #[serde(default)]
     max_concurrency: Option<usize>,
@@ -199,6 +225,28 @@ pub(crate) struct ConfigBody {
     /// 结果推送
     #[serde(default)]
     notify: Option<PartialNotify>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PartialCompaction {
+    trigger_ratio: Option<f32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PartialKnowledge {
+    inject_top_k: Option<usize>,
+    inject_max_chars: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PartialSanitizeRules {
+    fake_system_prompt: Option<bool>,
+    hijack_directive: Option<bool>,
+    fake_tool_result: Option<bool>,
+    hidden_unicode: Option<bool>,
 }
 
 /// 通道身份（设置页）：部分更新语义——缺省字段沿用旧值
@@ -301,10 +349,73 @@ pub(crate) struct PartialTools {
     custom: Option<serde_json::Value>,
 }
 
+#[derive(Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PartialContextPruningLimits {
+    max_candidates: Option<usize>,
+    max_calls: Option<u32>,
+    timeout_ms: Option<u64>,
+    max_input_chars: Option<usize>,
+    max_output_tokens: Option<u32>,
+    cooldown_ms: Option<u64>,
+}
+impl PartialContextPruningLimits {
+    fn merge(
+        self,
+        current: &exm_core::config::ContextPruningLimits,
+    ) -> exm_core::config::ContextPruningLimits {
+        exm_core::config::ContextPruningLimits {
+            max_candidates: self.max_candidates.unwrap_or(current.max_candidates),
+            max_calls: self.max_calls.unwrap_or(current.max_calls),
+            timeout_ms: self.timeout_ms.unwrap_or(current.timeout_ms),
+            max_input_chars: self.max_input_chars.unwrap_or(current.max_input_chars),
+            max_output_tokens: self.max_output_tokens.unwrap_or(current.max_output_tokens),
+            cooldown_ms: self.cooldown_ms.unwrap_or(current.cooldown_ms),
+        }
+    }
+}
+
 /// 实验性功能开关（设置页）：部分更新语义——缺省字段沿用旧值
+#[derive(Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PartialInstructionMemoryLimits {
+    max_entries: Option<usize>,
+    max_entry_chars: Option<usize>,
+    max_total_chars: Option<usize>,
+    max_input_chars: Option<usize>,
+    max_calls: Option<u32>,
+    timeout_ms: Option<u64>,
+    max_output_tokens: Option<u32>,
+}
+impl PartialInstructionMemoryLimits {
+    fn merge(
+        self,
+        current: &exm_core::config::InstructionMemoryLimits,
+    ) -> exm_core::config::InstructionMemoryLimits {
+        exm_core::config::InstructionMemoryLimits {
+            max_entries: self.max_entries.unwrap_or(current.max_entries),
+            max_entry_chars: self.max_entry_chars.unwrap_or(current.max_entry_chars),
+            max_total_chars: self.max_total_chars.unwrap_or(current.max_total_chars),
+            max_input_chars: self.max_input_chars.unwrap_or(current.max_input_chars),
+            max_calls: self.max_calls.unwrap_or(current.max_calls),
+            timeout_ms: self.timeout_ms.unwrap_or(current.timeout_ms),
+            max_output_tokens: self.max_output_tokens.unwrap_or(current.max_output_tokens),
+        }
+    }
+}
+
+/// 实验性功能开关缺省字段沿用旧值，包括嵌套维护限额。
 #[derive(Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PartialExperiments {
+    context_pruning: Option<bool>,
+    context_pruning_limits: Option<PartialContextPruningLimits>,
+    instruction_memory: Option<bool>,
+    instruction_memory_limits: Option<PartialInstructionMemoryLimits>,
+    #[serde(default, deserialize_with = "provided_connection_fabric_patch")]
+    connection_fabric: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "provided_connection_fabric_patch")]
+    device_connectivity: Option<serde_json::Value>,
     #[serde(default)]
     dynamic_compaction: Option<bool>,
     #[serde(default)]
@@ -321,6 +432,13 @@ pub(crate) struct PartialExperiments {
     meta_agent: Option<bool>,
     #[serde(default)]
     auto_memory_digest: Option<bool>,
+}
+
+// 结构化实验配置区分省略与显式null；null不是“保持当前值”。
+fn provided_connection_fabric_patch<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 /// 回收站保留契约（部分更新：缺省沿用旧值；0 视为未提供回默认）
@@ -387,6 +505,8 @@ pub(crate) fn to_hook_list(v: Option<serde_json::Value>) -> Option<Vec<String>> 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PartialSecurity {
+    #[serde(default)]
+    sanitize_rules: Option<PartialSanitizeRules>,
     #[serde(default)]
     exec_approval: Option<String>,
     /// 命令前缀白名单：接受「逗号分隔字符串」或「字符串数组」两种形态（schema 下发 string，设置页文本框直存）
@@ -464,11 +584,21 @@ pub(crate) struct PartialAutomation {
     memory_digest_min_turns: Option<usize>,
     #[serde(default)]
     timezone: Option<String>,
+    #[serde(default)]
+    goal_continue_interval_minutes: Option<u32>,
+    #[serde(default)]
+    goal_continue_max_steps: Option<usize>,
+    #[serde(default)]
+    goal_continue_max_rounds: Option<usize>,
+    #[serde(default)]
+    goal_continue_round_timeout_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PartialMemory {
+    #[serde(default)]
+    auto_decay: Option<bool>,
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
@@ -493,8 +623,20 @@ pub(crate) struct PartialLlm {
     model: Option<String>,
 }
 
-pub(crate) async fn put_config(State(st): State<AppState>, Json(body): Json<ConfigBody>) -> impl IntoResponse {
+pub(crate) async fn put_config(
+    State(st): State<AppState>,
+    Json(body): Json<ConfigBody>,
+) -> impl IntoResponse {
     let current = st.core.config();
+    put_config_from_snapshot(st, body, current).await
+}
+
+/// 合并与提交共享原入站快照；不在锁竞争后用新配置为旧授权重新签名。
+async fn put_config_from_snapshot(
+    st: AppState,
+    body: ConfigBody,
+    current: Arc<ExmConfig>,
+) -> axum::response::Response {
     let partial = body.llm.unwrap_or(PartialLlm {
         base_url: None,
         api_key: None,
@@ -506,6 +648,7 @@ pub(crate) async fn put_config(State(st): State<AppState>, Json(body): Json<Conf
         Some(v) => v.to_string(),
     };
     let mem = body.memory.unwrap_or(PartialMemory {
+        auto_decay: None,
         enabled: None,
         recall_limit: None,
         half_life_days: None,
@@ -513,6 +656,7 @@ pub(crate) async fn put_config(State(st): State<AppState>, Json(body): Json<Conf
         md_max_chars: None,
     });
     let sec = body.security.unwrap_or(PartialSecurity {
+        sanitize_rules: None,
         exec_approval: None,
         exec_allowlist: None,
         auth_key: None,
@@ -549,6 +693,10 @@ pub(crate) async fn put_config(State(st): State<AppState>, Json(body): Json<Conf
         flow_idle_days: None,
         memory_digest_min_turns: None,
         timezone: None,
+        goal_continue_interval_minutes: None,
+        goal_continue_max_steps: None,
+        goal_continue_max_rounds: None,
+        goal_continue_round_timeout_secs: None,
     });
     let sec_search = body.search.clone();
     let sec_hooks = body.hooks.clone();
@@ -624,7 +772,25 @@ pub(crate) async fn put_config(State(st): State<AppState>, Json(body): Json<Conf
             None => current.tools.clone(),
         },
     };
+    let compaction = body.compaction.unwrap_or_default();
+    let knowledge = body.knowledge.unwrap_or_default();
+    let sanitize = sec.sanitize_rules.unwrap_or_default();
     let mut next = ExmConfig {
+        compaction: exm_core::config::CompactionConfig {
+            trigger_ratio: compaction
+                .trigger_ratio
+                .filter(|v| (0.0..=0.95).contains(v))
+                .unwrap_or(current.compaction.trigger_ratio),
+        },
+        knowledge_inject_top_k: knowledge
+            .inject_top_k
+            .unwrap_or(current.knowledge_inject_top_k)
+            .min(10),
+        knowledge_inject_max_chars: knowledge
+            .inject_max_chars
+            .unwrap_or(current.knowledge_inject_max_chars)
+            .clamp(100, 2000),
+        memory_auto_decay: mem.auto_decay.unwrap_or(current.memory_auto_decay),
         llm: LlmConfig {
             base_url: partial
                 .base_url
@@ -632,6 +798,7 @@ pub(crate) async fn put_config(State(st): State<AppState>, Json(body): Json<Conf
             api_key,
             api_keys: current.llm.api_keys.clone(),
             api_format: current.llm.api_format.clone(),
+            client_identity: current.llm.client_identity.clone(),
             model: partial.model.unwrap_or_else(|| current.llm.model.clone()),
         },
         max_concurrency: body.max_concurrency.unwrap_or(current.max_concurrency),
@@ -682,15 +849,19 @@ pub(crate) async fn put_config(State(st): State<AppState>, Json(body): Json<Conf
             sanitize_rules: exm_core::config::SanitizeRuleConfig {
                 fake_system_prompt: sec
                     .sanitize_fake_system_prompt
+                    .or(sanitize.fake_system_prompt)
                     .unwrap_or(current.security.sanitize_rules.fake_system_prompt),
                 hijack_directive: sec
                     .sanitize_hijack_directive
+                    .or(sanitize.hijack_directive)
                     .unwrap_or(current.security.sanitize_rules.hijack_directive),
                 fake_tool_result: sec
                     .sanitize_fake_tool_result
+                    .or(sanitize.fake_tool_result)
                     .unwrap_or(current.security.sanitize_rules.fake_tool_result),
                 hidden_unicode: sec
                     .sanitize_hidden_unicode
+                    .or(sanitize.hidden_unicode)
                     .unwrap_or(current.security.sanitize_rules.hidden_unicode),
             },
             // 执行身份约束（Linux）：请求未带 = 沿用现值
@@ -765,6 +936,18 @@ pub(crate) async fn put_config(State(st): State<AppState>, Json(body): Json<Conf
                 .timezone
                 .clone()
                 .unwrap_or_else(|| current.automation.timezone.clone()),
+            goal_continue_interval_minutes: auto
+                .goal_continue_interval_minutes
+                .unwrap_or(current.automation.goal_continue_interval_minutes),
+            goal_continue_max_steps: auto
+                .goal_continue_max_steps
+                .unwrap_or(current.automation.goal_continue_max_steps),
+            goal_continue_max_rounds: auto
+                .goal_continue_max_rounds
+                .unwrap_or(current.automation.goal_continue_max_rounds),
+            goal_continue_round_timeout_secs: auto
+                .goal_continue_round_timeout_secs
+                .unwrap_or(current.automation.goal_continue_round_timeout_secs),
         },
         search,
         hooks,
@@ -788,9 +971,26 @@ pub(crate) async fn put_config(State(st): State<AppState>, Json(body): Json<Conf
         experiments: {
             let e = body.experiments.clone().unwrap_or_default();
             exm_core::config::ExperimentsConfig {
+                connection_fabric: match e.connection_fabric {
+                    Some(patch) => match current.experiments.connection_fabric.patched(&patch) {
+                        Ok(config) => config,
+                        Err(_) => return (
+                            StatusCode::BAD_REQUEST,
+                            Json(
+                                json!({ "error": "connectionFabric 配置字段、类型或资源上限无效" }),
+                            ),
+                        )
+                            .into_response(),
+                    },
+                    None => current.experiments.connection_fabric.clone(),
+                },
                 dynamic_compaction: e
                     .dynamic_compaction
                     .unwrap_or(current.experiments.dynamic_compaction),
+                context_pruning: e.context_pruning.unwrap_or(current.experiments.context_pruning),
+                context_pruning_limits: e.context_pruning_limits.unwrap_or_default().merge(&current.experiments.context_pruning_limits),
+                instruction_memory: e.instruction_memory.unwrap_or(current.experiments.instruction_memory),
+                instruction_memory_limits: e.instruction_memory_limits.unwrap_or_default().merge(&current.experiments.instruction_memory_limits),
                 group_shared_context: e
                     .group_shared_context
                     .unwrap_or(current.experiments.group_shared_context),
@@ -806,6 +1006,14 @@ pub(crate) async fn put_config(State(st): State<AppState>, Json(body): Json<Conf
                 auto_memory_digest: e
                     .auto_memory_digest
                     .unwrap_or(current.experiments.auto_memory_digest),
+                device_connectivity: match e.device_connectivity {
+                    Some(patch) => match current.experiments.device_connectivity.patched(&patch) {
+                        Ok(config) => config,
+                        Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({"code":"device_config_invalid",
+                            "error":"deviceConnectivity 配置字段、类型或资源上限无效；原配置未修改"}))).into_response(),
+                    },
+                    None => current.experiments.device_connectivity.clone(),
+                },
             }
         },
         // 五组补链（此前 put 不接收：设置页保存被静默丢弃）
@@ -845,9 +1053,7 @@ pub(crate) async fn put_config(State(st): State<AppState>, Json(body): Json<Conf
                     .filter(|p| ["daily", "weekly", "monthly"].contains(&p.as_str()))
                     .unwrap_or_else(|| current.limits.quota_period.clone()),
                 quota_tokens: l.quota_tokens.unwrap_or(current.limits.quota_tokens),
-                quota_requests: l
-                    .quota_requests
-                    .unwrap_or(current.limits.quota_requests),
+                quota_requests: l.quota_requests.unwrap_or(current.limits.quota_requests),
                 quota_running_policy: l
                     .quota_running_policy
                     .filter(|p| ["finish", "interrupt"].contains(&p.as_str()))
@@ -896,7 +1102,11 @@ pub(crate) async fn put_config(State(st): State<AppState>, Json(body): Json<Conf
                 http_path: {
                     let p = m.http_path.unwrap_or_else(|| cur.http_path.clone());
                     let p = p.trim().to_string();
-                    if p.is_empty() { "/mcp".to_string() } else { p }
+                    if p.is_empty() {
+                        "/mcp".to_string()
+                    } else {
+                        p
+                    }
                 },
                 allowed_groups: to_hook_list(m.allowed_groups).unwrap_or(cur.allowed_groups),
                 allowed_sessions: cur.allowed_sessions,
@@ -917,6 +1127,14 @@ pub(crate) async fn put_config(State(st): State<AppState>, Json(body): Json<Conf
     };
     // 测试替身状态由运行期/环境决定，配置载荷不改变它（设置页的 llm 修改只在"真实通道"语义内生效）
     next.use_mock = st.core.is_mock() || exm_core::config::mock_enabled_from_env();
+    // 在修改运行期密钥池或档案前拒绝冲突，不能出现保存失败但旧有效配置已被局部改写。
+    if let Err(error) = next.experiments.validate_context_policy() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"code":"context_policy_invalid","error":error.to_string()})),
+        )
+            .into_response();
+    }
     // 设置页对 llm 的修改同步回生效档案（避免档案切换时被旧值回退）。
     // Key 池污染修复：运行时池可能是「activate 时池空补主 Key」的产物（Key 轮换需要
     // 非空池），整体回写会把主 Key 复制进档案池（曾致 pb9a743 档案主 Key == 池[0]）。
@@ -929,7 +1147,8 @@ pub(crate) async fn put_config(State(st): State<AppState>, Json(body): Json<Conf
     {
         let profile_pool_was_empty = slot.api_keys.iter().all(|k| k.trim().is_empty());
         let mut runtime_pool = next.llm.api_keys.clone();
-        if profile_pool_was_empty && runtime_pool.len() == 1 && runtime_pool[0] == next.llm.api_key {
+        if profile_pool_was_empty && runtime_pool.len() == 1 && runtime_pool[0] == next.llm.api_key
+        {
             // 运行时池只是主 Key 补位：档案池保持空（激活/加载时会再补位，不丢功能）
             runtime_pool.clear();
         }
@@ -939,8 +1158,21 @@ pub(crate) async fn put_config(State(st): State<AppState>, Json(body): Json<Conf
         slot.model = next.llm.model.clone();
     }
 
-    match st.core.apply_config(next) {
+    match st.core.apply_config_async_if_current(&current, next).await {
         Ok(_) => Json(json!({ "ok": true, "mock": st.core.is_mock() })).into_response(),
+        Err(error) if error.downcast_ref::<exm_core::device::DeviceError>().is_some_and(|error|
+            error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed) => {
+            let request = error.downcast_ref::<exm_core::device::DeviceError>().and_then(|error| error.request_id.clone());
+            (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok":false,"code":"device_commit_unconfirmed",
+                "requestId":request,"commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
+                "error":"设备配置或连接回收待核验；不重放、不以重新保存冒充关闭成功，请按离线恢复流程核验"}))).into_response()
+        }
+        Err(error) if error.is::<exm_core::ConfigRevisionConflict>() => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+                "retryAutomatically":false,"replayAllowed":false,
+                "error":"配置或设备授权已被另一个管理动作更新；本次未保存，保留草稿，显式重读后重新确认"})),
+        ).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
@@ -963,3 +1195,7 @@ pub(crate) async fn get_sanitize_stats() -> impl IntoResponse {
         .collect::<Vec<_>>();
     Json(serde_json::json!({ "stats": stats }))
 }
+
+#[cfg(test)]
+#[path = "config_admin_device_tests.rs"]
+mod device_config_tests;

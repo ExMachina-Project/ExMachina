@@ -14,6 +14,13 @@
 use crate::config::{ExmConfig, LinkTarget};
 use anyhow::{Context, Result};
 
+mod cli;
+mod leases;
+#[cfg(test)]
+pub(crate) use cli::cli_fixture;
+pub use cli::{execute_cli_agent, validate_cli_settings};
+pub(crate) use leases::LinkLeases;
+
 pub const DEFAULT_TIMEOUT_SECS: u64 = 900;
 /// probe（连通性测试）的单请求超时：探测不该等执行级超时
 const PROBE_TIMEOUT_SECS: u64 = 10;
@@ -37,6 +44,14 @@ pub async fn execute_link(
     let prompt = build_prompt(objective, acceptance);
     match link.kind.as_str() {
         "exmachina" => execute_exmachina(cfg, link, &prompt).await,
+        "opencode" | "codex" | "claude" if !cli::legacy_command(link) => {
+            let caller = crate::model_routing::caller();
+            let session = caller
+                .as_ref()
+                .map_or("", |caller| caller.session_id.as_str());
+            let text = execute_cli_agent(link, &prompt, &cfg.workspace_root, session).await?;
+            Ok((text.chars().take(400).collect(), text))
+        }
         "opencode" | "codex" | "claude" | "custom" => execute_cli(link, &prompt).await,
         other => Err(anyhow::anyhow!("未知连结体类型: {other}")),
     }
@@ -70,7 +85,11 @@ pub async fn probe_link(cfg: &ExmConfig, link_id: &str) -> Result<String> {
                 code => anyhow::bail!("对端返回 HTTP {code}"),
             }
         }
-        // CLI 连结体：探测命令在 PATH 上是否可解析（含 custom 自定义命令行）
+        "opencode" | "codex" | "claude" if !cli::legacy_command(link) => {
+            cli::probe(link)?;
+            Ok(String::new())
+        }
+        // 保留旧外派配置里的自定义命令行。
         "opencode" | "codex" | "claude" | "custom" => {
             let argv = cli_command(link);
             let program = argv.first().cloned().unwrap_or_default();
@@ -319,20 +338,7 @@ fn orchestrator_reply_since(since: &[serde_json::Value]) -> Option<String> {
 // ---------------------------------------------------------------- CLI 智能体
 
 fn cli_command(link: &LinkTarget) -> Vec<String> {
-    if !link.command.trim().is_empty() {
-        return link
-            .command
-            .split_whitespace()
-            .map(|s| s.to_string())
-            .collect();
-    }
-    match link.kind.as_str() {
-        // 交互式 CLI 的非交互形态：提示词作为位置参数
-        "opencode" => vec!["opencode".into(), "run".into()],
-        "codex" => vec!["codex".into(), "exec".into()],
-        "claude" => vec!["claude".into(), "-p".into()],
-        _ => vec![],
-    }
+    link.command.split_whitespace().map(str::to_owned).collect()
 }
 
 async fn execute_cli(link: &LinkTarget, prompt: &str) -> Result<(String, String)> {
@@ -342,27 +348,14 @@ async fn execute_cli(link: &LinkTarget, prompt: &str) -> Result<(String, String)
     }
     let program = cmd.remove(0);
     cmd.push(prompt.to_string());
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-        tokio::process::Command::new(&program)
-            .args(&cmd)
-            .stdin(std::process::Stdio::null())
-            // 超时取消 output() future 时随 drop 杀掉子进程——否则孤儿进程继续跑，超时形同虚设
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("CLI 智能体执行超时（{}s）", DEFAULT_TIMEOUT_SECS))?
-    .with_context(|| format!("启动 CLI 智能体失败: {program}"))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "CLI 智能体退出码 {:?}: {}",
-            output.status.code(),
-            err.chars().take(200).collect::<String>()
-        );
-    }
-    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    let mut command = tokio::process::Command::new(program);
+    command.args(cmd);
+    let caller = crate::model_routing::caller();
+    let session = caller
+        .as_ref()
+        .map_or("", |caller| caller.session_id.as_str());
+    let output = cli::run(command, None, session, DEFAULT_TIMEOUT_SECS).await?;
+    let text = String::from_utf8_lossy(&output).to_string();
     if text.trim().is_empty() {
         anyhow::bail!("CLI 智能体无输出");
     }

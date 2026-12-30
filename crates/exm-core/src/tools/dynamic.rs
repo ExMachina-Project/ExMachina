@@ -1,4 +1,4 @@
-//! tools/dynamic.rs —— 自 tools.rs 按领域拆出（纯搬移，零行为变更）
+//! Dynamic tool registration and dispatch.
 
 /// 动态工具输出：文本 + 可选图像（文件路径；视觉模型经 data URL 回灌）。
 /// 既有 (bool, String) 元组语义经 From 兼容升级（images 空）。
@@ -7,6 +7,57 @@ pub struct DynamicToolOutput {
     pub text: String,
     /// 图像文件路径（工作区内；read_image_data_url 白名单格式与大小上限）
     pub images: Vec<String>,
+}
+
+impl super::ToolGateway {
+    /// 扩展附件先验证再进入事件与模型反馈；失败结果只保留文本，不附成功图像。
+    pub(crate) fn dynamic_result(
+        &self,
+        session_id: &str,
+        output: DynamicToolOutput,
+    ) -> super::ToolResult {
+        let mut result = if output.ok {
+            super::ToolResult::ok_with_images(output.text, Vec::new())
+        } else {
+            super::ToolResult {
+                ok: false,
+                output: output.text.clone(),
+                error: Some(output.text),
+                images: Vec::new(),
+            }
+        };
+        if !result.ok || output.images.is_empty() {
+            return result;
+        }
+        let validate = || -> anyhow::Result<Vec<String>> {
+            anyhow::ensure!(
+                output.images.len() <= crate::mcp::MAX_MCP_IMAGES_PER_CALL,
+                "扩展图像数量超过 8 张上限"
+            );
+            let mut total = 0usize;
+            let mut paths = Vec::with_capacity(output.images.len());
+            for path in &output.images {
+                let (relative, _, bytes) = self
+                    .read_image_bytes_for_session(session_id, path)
+                    .ok_or_else(|| anyhow::anyhow!("扩展图像格式、大小或会话/项目归属无效"))?;
+                total = total.saturating_add(bytes.len());
+                anyhow::ensure!(
+                    total <= crate::mcp::MAX_MCP_TOTAL_IMAGE_BYTES,
+                    "扩展图像合计超过 8 MiB 上限"
+                );
+                paths.push(relative);
+            }
+            Ok(paths)
+        };
+        match validate() {
+            Ok(paths) => result.images = paths,
+            Err(error) => {
+                result.ok = false;
+                result.error = Some(format!("扩展图像结果被拒绝：{error}\n{}", result.output));
+            }
+        }
+        result
+    }
 }
 
 impl From<(bool, String)> for DynamicToolOutput {

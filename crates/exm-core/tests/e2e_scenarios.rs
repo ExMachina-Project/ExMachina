@@ -92,12 +92,14 @@ async fn 场景2_工作台改代码与回滚() {
         tools: vec![],
         when_to_call: String::new(),
         link: None,
+        link_mode: Default::default(),
         dependencies: vec![],
         composable_with: vec![],
         input_schema: Default::default(),
         output_schema: Default::default(),
         prompt_file: String::new(),
         model_hint: None,
+        model_routing: None,
         max_steps: None,
     };
     core.registry().upsert_agent("t", orch_def, None).unwrap();
@@ -139,6 +141,13 @@ async fn 场景2_工作台改代码与回滚() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 场景3_spawn派生检索子任务() {
     let core = core();
+    let caller = serde_json::from_value(serde_json::json!({
+        "identifier": "a1", "name": "检索主智能体", "description": "派生检索测试",
+        "domain": "测试", "tier": "unit"
+    }))
+    .unwrap();
+    core.registry().upsert_single(caller, None).unwrap();
+    core.registry().set_active_single(Some("a1")).unwrap();
     let s = core.create_session("派生").unwrap();
     // 准备检索目标文件
     std::fs::write(
@@ -153,7 +162,11 @@ async fn 场景3_spawn派生检索子任务() {
         .execute(
             "a1",
             &s.id,
-            &[exm_core::types::ToolName::Spawn],
+            &[
+                exm_core::types::ToolName::Spawn,
+                exm_core::types::ToolName::Grep,
+                exm_core::types::ToolName::Read,
+            ],
             exm_core::types::ToolName::Spawn,
             &serde_json::json!({
                 "task": "在工作区检索关键字 ALPHA-X9 并报告所在文件与行",

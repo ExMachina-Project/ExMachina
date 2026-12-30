@@ -77,7 +77,8 @@ pub async fn put_credentials(
         )
             .into_response();
     };
-    let mut cfg = (*st.core.config()).clone();
+    let expected = st.core.config();
+    let mut cfg = (*expected).clone();
     let slot = cfg.plugins.credentials.entry(id.clone()).or_default();
     for (k, v) in incoming {
         let Some(val) = v.as_str() else {
@@ -95,7 +96,28 @@ pub async fn put_credentials(
     if slot.is_empty() {
         cfg.plugins.credentials.remove(&id);
     }
-    if let Err(e) = st.core.apply_config(cfg) {
+    if let Err(e) = st.core.apply_config_if_current(&expected, cfg) {
+        if let Some(device) = e
+            .downcast_ref::<exm_core::device::DeviceError>()
+            .filter(|error| {
+                error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed
+            })
+        {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok":false,"code":"device_commit_unconfirmed",
+                "requestId":device.request_id,"commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
+                "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"}))).into_response();
+        }
+        if e.is::<exm_core::ConfigRevisionConflict>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(
+                    json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+                "replayAllowed":false,"retryAutomatically":false,
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"}),
+                ),
+            )
+                .into_response();
+        }
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("保存插件凭据失败：{e}") })),
@@ -216,6 +238,7 @@ pub async fn put_enabled(
         )
             .into_response();
     };
+    let expected = st.core.config();
     let pm = st.core.plugins();
     if pm.get(&id).is_none() {
         return err_not_found(&id).into_response();
@@ -228,9 +251,30 @@ pub async fn put_enabled(
             .into_response();
     }
     // 持久化：写回 config.plugins.state
-    let mut cfg = (*st.core.config()).clone();
+    let mut cfg = (*expected).clone();
     cfg.plugins.state.insert(id.clone(), enabled);
-    if let Err(e) = st.core.apply_config(cfg) {
+    if let Err(e) = st.core.apply_config_if_current(&expected, cfg) {
+        if let Some(device) = e
+            .downcast_ref::<exm_core::device::DeviceError>()
+            .filter(|error| {
+                error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed
+            })
+        {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok":false,"code":"device_commit_unconfirmed",
+                "requestId":device.request_id,"commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
+                "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"}))).into_response();
+        }
+        if e.is::<exm_core::ConfigRevisionConflict>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(
+                    json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+                "replayAllowed":false,"retryAutomatically":false,
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"}),
+                ),
+            )
+                .into_response();
+        }
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("保存插件状态失败：{e}") })),
@@ -270,7 +314,8 @@ pub async fn delete_plugin(
             .into_response();
     };
     // 安全闸门：目录必须在 plugins/ 根下（防路径逃逸）
-    let plugins_root = st.core.config().workspace_root.join("plugins");
+    let expected = st.core.config();
+    let plugins_root = expected.workspace_root.join("plugins");
     if !dir.starts_with(&plugins_root) || dir == plugins_root {
         return (
             StatusCode::FORBIDDEN,
@@ -291,9 +336,24 @@ pub async fn delete_plugin(
     };
     // 状态面清理：摘除 entry + 移除启停覆盖
     pm.remove_entry(&id);
-    let mut cfg = (*st.core.config()).clone();
+    let mut cfg = (*expected).clone();
     cfg.plugins.state.remove(&id);
-    if let Err(err) = st.core.apply_config(cfg) {
+    if let Err(err) = st.core.apply_config_if_current(&expected, cfg) {
+        if let Some(device) = err
+            .downcast_ref::<exm_core::device::DeviceError>()
+            .filter(|error| {
+                error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed
+            })
+        {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok":false,"code":"device_commit_unconfirmed",
+                "requestId":device.request_id,"removed":removed,"commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
+                "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"}))).into_response();
+        }
+        if err.is::<exm_core::ConfigRevisionConflict>() {
+            return (StatusCode::CONFLICT, Json(json!({"ok":false,"code":"config_revision_conflict","removed":removed,"commitUnconfirmed":false,
+                "replayAllowed":false,"retryAutomatically":false,
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"}))).into_response();
+        }
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("清理插件状态失败：{err}"), "removed": removed })),
@@ -377,6 +437,29 @@ pub async fn post_install(
     // process 插件：安装后立即拉起（与网关启动面同口径）
     let out = match st.core.plugin_install(&src, overwrite).await {
         Ok(o) => o,
+        Err(error)
+            if error
+                .downcast_ref::<exm_core::device::DeviceError>()
+                .is_some_and(|error| {
+                    error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed
+                }) =>
+        {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok":false,"code":"device_commit_unconfirmed",
+                "requestId":error.downcast_ref::<exm_core::device::DeviceError>().and_then(|error| error.request_id.as_deref()),
+                "commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
+                "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"}))).into_response();
+        }
+        Err(error) if error.is::<exm_core::ConfigRevisionConflict>() => {
+            return (
+                StatusCode::CONFLICT,
+                Json(
+                    json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+                "replayAllowed":false,"retryAutomatically":false,
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"}),
+                ),
+            )
+                .into_response();
+        }
         Err(e) => {
             let msg = e.to_string();
             return (install_error_status(&msg), Json(json!({ "error": msg }))).into_response();
@@ -419,6 +502,20 @@ pub async fn post_update(
             }
             Json(json!({ "id": id, "updated": updated, "message": msg })).into_response()
         }
+        Err(error) if error.downcast_ref::<exm_core::device::DeviceError>().is_some_and(|error|
+            error.category == exm_core::device::DeviceErrorCategory::CommitUnconfirmed) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"code":"device_commit_unconfirmed",
+                "requestId":error.downcast_ref::<exm_core::device::DeviceError>().and_then(|error| error.request_id.as_deref()),
+                "commitUnconfirmed":true,"replayAllowed":false,"retryAutomatically":false,
+                "error":"设备配置或连接回收待核验；禁止自动重试，请离线核验"})),
+        ).into_response(),
+        Err(error) if error.is::<exm_core::ConfigRevisionConflict>() => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok":false,"code":"config_revision_conflict","commitUnconfirmed":false,
+                "replayAllowed":false,"retryAutomatically":false,
+                "error":"配置或设备授权已变化；未覆盖新配置，请显式重读后重新确认"})),
+        ).into_response(),
         Err(e) => {
             let msg = e.to_string();
             (install_error_status(&msg), Json(json!({ "error": msg }))).into_response()

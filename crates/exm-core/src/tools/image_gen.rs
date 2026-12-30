@@ -20,7 +20,10 @@ fn sniff_format(bytes: &[u8]) -> Option<&'static str> {
         Some("png")
     } else if bytes.len() >= 2 && bytes[..2] == [0xFF, 0xD8] {
         Some("jpg")
-    } else if bytes.len() >= 12 && bytes[..4] == [0x52, 0x49, 0x46, 0x46] && bytes[8..12] == [0x57, 0x45, 0x42, 0x50] {
+    } else if bytes.len() >= 12
+        && bytes[..4] == [0x52, 0x49, 0x46, 0x46]
+        && bytes[8..12] == [0x57, 0x45, 0x42, 0x50]
+    {
         Some("webp")
     } else {
         None
@@ -28,7 +31,11 @@ fn sniff_format(bytes: &[u8]) -> Option<&'static str> {
 }
 
 impl ToolGateway {
-    pub(crate) async fn tool_image_gen(&self, session_id: &str, args: &serde_json::Value) -> ToolResult {
+    pub(crate) async fn tool_image_gen(
+        &self,
+        session_id: &str,
+        args: &serde_json::Value,
+    ) -> ToolResult {
         let prompt = args
             .get("prompt")
             .and_then(|v| v.as_str())
@@ -67,7 +74,9 @@ impl ToolGateway {
             Ok(Ok(b)) => b,
             Ok(Err(e)) => return ToolResult::err(format!("图像生成失败：{e}")),
             Err(_) => {
-                return ToolResult::err("图像生成超时（120 秒）：请精炼 prompt 后重试，或改用文字描述")
+                return ToolResult::err(
+                    "图像生成超时（120 秒）：请精炼 prompt 后重试，或改用文字描述",
+                )
             }
         };
         if bytes.is_empty() {
@@ -87,7 +96,7 @@ impl ToolGateway {
             ));
         };
         // 落盘 + outbox 登记（与 speech/filesystem 写 outbox 同口径）
-        let dir = self.workspace_root.join(".exmachina/outbox");
+        let dir = self.effective_root().join(".exmachina/outbox");
         if let Err(e) = std::fs::create_dir_all(&dir) {
             return ToolResult::err(format!("创建发件箱目录失败：{e}"));
         }
@@ -100,13 +109,17 @@ impl ToolGateway {
         let preview: String = prompt.chars().take(30).collect();
         let caption = format!(
             "生成图片：{preview}{}（{size}）",
-            if prompt.chars().count() > 30 { "…" } else { "" }
+            if prompt.chars().count() > 30 {
+                "…"
+            } else {
+                ""
+            }
         );
         if let Err(e) = self.store.outbox_push(session_id, "image", &rel, &caption) {
             return ToolResult::err(format!("发件箱登记失败：{e}"));
         }
         ToolResult::ok(format!(
-            "图片已生成并登记投递（{fmt}，{}×{}，{kib:.0} KB，收束时随回复送达）",
+            "图片已生成并登记原会话预览（{fmt}，请求尺寸{}×{}，{kib:.0} KB）；未上传、发送或确认验收，须用户显式核对并具备独立外发授权",
             size.split_once('x').map(|(w, _)| w).unwrap_or("?"),
             size.split_once('x').map(|(_, h)| h).unwrap_or("?"),
             kib = bytes.len() as f64 / 1024.0

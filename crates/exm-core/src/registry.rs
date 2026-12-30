@@ -19,8 +19,10 @@ use std::path::{Path, PathBuf};
 /// lib.rs 的轮次入口在此设值；registry 读口（active_group / active_single 等）
 /// 先查本值再回落全局激活态。
 pub(crate) mod round_scope_decl {
+    use super::GroupMeta;
     tokio::task_local! {
         pub(crate) static ROUND_SCOPE: Option<(String, Option<String>)>;
+        pub(crate) static ROUND_GROUP_META: Option<GroupMeta>;
     }
 }
 
@@ -43,6 +45,7 @@ pub struct AgentPatch {
     /// 连结体代理绑定（智能连结网络）：None = 不动；Some(None) = 解绑；
     /// Some(Some(link_id)) = 绑定（校验由调用面承担——gateway 持有 config）
     pub link: Option<Option<String>>,
+    pub link_mode: Option<crate::types::LinkMode>,
 }
 
 impl AgentPatch {
@@ -75,6 +78,9 @@ impl AgentPatch {
         }
         if let Some(v) = self.model_hint.as_deref() {
             let t = v.trim();
+            if let Some(routing) = &mut def.model_routing {
+                routing.set_default_model(t);
+            }
             def.model_hint = if t.is_empty() {
                 None
             } else {
@@ -82,12 +88,76 @@ impl AgentPatch {
             };
         }
         if let Some(v) = &self.link {
+            // 旧客户端更新同一来源不会意外停用后台；换绑不沿用旧来源的授权用途。
+            if v.is_none() || def.link != *v {
+                def.link_mode = Default::default();
+            }
             def.link = v.clone();
+        }
+        if let Some(mode) = self.link_mode.filter(|_| def.link.is_some()) {
+            def.link_mode = mode;
         }
     }
 }
 
+/// 技能版本历史里的一行（`LocalRegistry::skill_history_detailed`）。
+/// 归档 `v{v}.md` 是完整的 SKILL.md，所以这里能给出该版本的完整定义；
+/// 归档损坏/解析失败时整次读取拒绝，不把局部有效行当作完整审计链。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillHistoryRow {
+    pub version: u64,
+    pub name: String,
+    pub description: String,
+    pub instructions: String,
+    pub source: String,
+    pub visibility: Option<crate::types::SkillVisibility>,
+    pub agents: Vec<String>,
+    pub triggers: Vec<String>,
+    pub required_tools: Vec<String>,
+    pub dependencies: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl From<crate::types::SkillDef> for SkillHistoryRow {
+    fn from(skill: crate::types::SkillDef) -> Self {
+        Self {
+            version: skill.version,
+            name: skill.name,
+            description: skill.description,
+            instructions: skill.instructions,
+            source: skill.source,
+            visibility: skill.visibility,
+            agents: skill.agents,
+            triggers: skill.triggers,
+            required_tools: skill.required_tools,
+            dependencies: skill.dependencies,
+            created_at: skill.created_at,
+            updated_at: skill.updated_at,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct SkillVersionConflict;
+impl std::fmt::Display for SkillVersionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("技能版本已变化或已删除；请刷新后显式重新编辑，不自动重试")
+    }
+}
+impl std::error::Error for SkillVersionConflict {}
+
+/// 已删除（历史保留、可回滚恢复）的技能（`LocalRegistry::list_deleted_skills`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedSkill {
+    pub id: String,
+    /// 删除时间（ISO）；标记内容读不出时为空串
+    pub deleted_at: String,
+}
+
 pub struct LocalRegistry {
+    group_runs: std::sync::Arc<parking_lot::Mutex<HashMap<String, usize>>>,
     dir: PathBuf,
     groups: RwLock<HashMap<String, GroupData>>,
     active: RwLock<String>,
@@ -111,6 +181,7 @@ impl LocalRegistry {
         let dir = agents_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(dir.join("agents"))?;
         let reg = LocalRegistry {
+            group_runs: Default::default(),
             dir,
             groups: RwLock::new(HashMap::new()),
             active: RwLock::new("exmachina".to_string()),
@@ -123,6 +194,13 @@ impl LocalRegistry {
     }
 
     pub fn reload(&self) -> anyhow::Result<()> {
+        let coordination = self.learning_mutation_lock()?;
+        let _mutation = coordination.lock();
+        let running = self.group_runs.lock();
+        anyhow::ensure!(
+            running.values().all(|count| *count == 0),
+            "组任务运行中不能重载编成或转换类型"
+        );
         let mut groups = HashMap::new();
 
         // 组统一放 agents/groups/<gid>/；内置默认组 = groups/default（builtin=true，定义受保护）
@@ -135,12 +213,14 @@ impl LocalRegistry {
                 .context("解析 groups/default/group.json 失败")?
         } else {
             let meta = GroupMeta {
+                group_type: Default::default(),
                 id: "exmachina".into(),
                 name: "default".into(),
                 description: "内置默认组（连结体）：指挥体 + 子个体集群（定义受保护）".into(),
                 primary: Some("orchestrator".into()),
                 workspace: None,
                 model: None,
+                model_routing: None,
                 capabilities: None,
                 self_optimize: None,
                 builtin: true,
@@ -230,7 +310,20 @@ impl LocalRegistry {
                 }
             }
         }
-        *self.singles.write() = singles;
+        {
+            let mut previous = self.singles.write();
+            for (id, definition) in previous.iter() {
+                if singles
+                    .get(id)
+                    .map(crate::context_pruning::digest)
+                    .transpose()?
+                    != Some(crate::context_pruning::digest(definition)?)
+                {
+                    self.retire_learning_registration_locked(&format!("single:{id}"), None, id)?;
+                }
+            }
+            *previous = singles;
+        }
         let active_single =
             std::fs::read_to_string(self.dir.join("active_single")).unwrap_or_default();
         let active_single = active_single.trim();
@@ -260,7 +353,30 @@ impl LocalRegistry {
             "exmachina".to_string()
         };
 
-        *self.groups.write() = groups;
+        {
+            let mut previous = self.groups.write();
+            for (gid, group) in previous.iter() {
+                for (id, definition) in &group.defs {
+                    let same_owner = groups.get(gid).filter(|next| {
+                        next.meta.created_at == group.meta.created_at
+                            && next.meta.group_type == group.meta.group_type
+                    });
+                    if same_owner
+                        .and_then(|next| next.defs.get(id))
+                        .map(crate::context_pruning::digest)
+                        .transpose()?
+                        != Some(crate::context_pruning::digest(definition)?)
+                    {
+                        self.retire_learning_registration_locked(
+                            gid,
+                            Some(&group.meta.created_at),
+                            id,
+                        )?;
+                    }
+                }
+            }
+            *previous = groups;
+        }
         *self.active.write() = active;
         Ok(())
     }
@@ -289,11 +405,13 @@ impl LocalRegistry {
                 defs.insert(def.identifier.clone(), def);
             }
         }
+        meta.validate_members(&defs.values().cloned().collect::<Vec<_>>())?;
         Ok(GroupData { meta, defs, dir })
     }
 
     #[allow(dead_code)]
     fn save_meta(&self, gid: &str) -> anyhow::Result<()> {
+        let _admission = self.group_mutation_guard(gid)?;
         let groups = self.groups.read();
         let g = groups.get(gid).context("组不存在")?;
         let path = g.dir.join("group.json");
@@ -308,4 +426,9 @@ impl LocalRegistry {
 // 本文件保留 struct 定义与装载/持久化内核（new/reload/load_group/save_meta）。
 mod agents;
 mod groups;
+mod learning_scope;
+mod peer;
+mod skill_commit;
 mod skills;
+pub use skill_commit::SkillCommitUnconfirmed;
+pub(crate) use skills::render_skill_md;

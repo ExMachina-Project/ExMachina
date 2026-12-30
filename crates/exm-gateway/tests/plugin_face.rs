@@ -18,6 +18,8 @@ async fn 插件面_video注册与能力枚举() {
     let core = mock_core();
     let core = Arc::new(core);
     exm_gateway::plugins::spawn_all(core.clone());
+    // 重建/重复装配不得启动第二套 watcher 或产生第二份注册面。
+    exm_gateway::plugins::spawn_all(core.clone());
     let pm = core.plugins();
     let v = pm.get("video").expect("video 应已注册");
     assert_eq!(v.form, "builtin");

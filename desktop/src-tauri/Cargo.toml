@@ -1,6 +1,6 @@
 [package]
 name = "exmachina-desktop"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "EXMACHINA 桌面端：自带本地网关（单端口交付），亦可直连远程网关"
 
@@ -32,6 +32,8 @@ indexmap = { version = "1", features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "native-tls"] }
 futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+uuid = { version = "1", features = ["v4"] }
 
 [profile.release]
 lto = "fat"

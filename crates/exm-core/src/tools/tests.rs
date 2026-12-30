@@ -32,6 +32,7 @@ mod knowledge_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],
@@ -39,6 +40,7 @@ mod knowledge_tool_tests {
                 output_schema: Default::default(),
                 prompt_file: String::new(),
                 model_hint: None,
+                model_routing: None,
             },
             None,
         );
@@ -46,17 +48,54 @@ mod knowledge_tool_tests {
         registry.set_active_group("t").unwrap();
         let (events, _rx) = tokio::sync::broadcast::channel(64);
         let knowledge = Arc::new(crate::knowledge::KnowledgeStore::open(dir.join("data")).unwrap());
-        let gw = ToolGateway::new(&dir, store.clone(), registry.clone(), events.clone(), SecurityConfig::default())
-            .with_knowledge(knowledge);
-        // 未装配对照组：恒下发但知识库未注入时应明确报错而非静默失败
-        let no_knowledge_gw = ToolGateway::new(
+        let gw = ToolGateway::new(
             &dir,
-            store,
-            registry,
-            events,
+            store.clone(),
+            registry.clone(),
+            events.clone(),
             SecurityConfig::default(),
+        )
+        .with_knowledge(knowledge);
+        // 未装配对照组：恒下发但知识库未注入时应明确报错而非静默失败
+        let no_knowledge_gw =
+            ToolGateway::new(&dir, store, registry, events, SecurityConfig::default());
+        TestRig {
+            gw,
+            no_knowledge_gw,
+        }
+    }
+
+    #[test]
+    fn 模型用量耐久写入失败返回错误_不静默继续为已结算() {
+        let rig = rig();
+        let session = rig.gw.store.create_session("usage fixture", "t").unwrap();
+        rig.gw
+            .record_usage(&session.id, 3, 2, "fixture/model")
+            .unwrap();
+        assert_eq!(
+            rig.gw.store.usage_total_checked(&session.id).unwrap(),
+            (3, 2, 1)
         );
-        TestRig { gw, no_knowledge_gw }
+        rig.gw
+            .record_usage(&session.id, 4, 1, "fixture/other")
+            .unwrap();
+        let reopened = Store::open(rig.gw.store.root()).unwrap();
+        assert_eq!(
+            reopened.usage_total_checked(&session.id).unwrap(),
+            (7, 3, 2)
+        );
+        let blocked = rig.gw.store.create_session("blocked usage", "t").unwrap();
+        let path = std::path::PathBuf::from(rig.gw.store.root())
+            .join("usage")
+            .join(format!("{}.jsonl", blocked.id));
+        std::fs::create_dir_all(&path).unwrap();
+        let error = rig
+            .gw
+            .record_usage(&blocked.id, 3, 2, "fixture/model")
+            .unwrap_err();
+        assert!(error.to_string().contains("耐久提交待核验"));
+        assert!(path.is_dir(), "不得删除未知证据目录或重建为零用量");
+        assert!(rig.gw.store.usage_total_checked(&blocked.id).is_err());
     }
 
     async fn k_write(gw: &ToolGateway, title: &str, body: &str, tags: &[&str]) -> ToolResult {
@@ -138,11 +177,7 @@ mod knowledge_tool_tests {
             "重复写入回显去重提升：{}",
             w2.output
         );
-        assert!(
-            w2.output.contains(&id),
-            "去重回显原条目 id：{}",
-            w2.output
-        );
+        assert!(w2.output.contains(&id), "去重回显原条目 id：{}", w2.output);
         // 来源标注：写入个体与会话
         let g2 = k_read(&rig.gw, serde_json::json!({ "op": "get", "id": id })).await;
         assert!(g2.output.contains("来源: t"), "来源标注写入个体");
@@ -229,6 +264,7 @@ mod image_gen_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],
@@ -236,13 +272,20 @@ mod image_gen_tool_tests {
                 output_schema: Default::default(),
                 prompt_file: String::new(),
                 model_hint: None,
+                model_routing: None,
             },
             None,
         );
         registry.set_primary("t", "orch-1").unwrap();
         registry.set_active_group("t").unwrap();
         let (events, _rx) = tokio::sync::broadcast::channel(64);
-        let gw = ToolGateway::new(&dir, store.clone(), registry, events, SecurityConfig::default());
+        let gw = ToolGateway::new(
+            &dir,
+            store.clone(),
+            registry,
+            events,
+            SecurityConfig::default(),
+        );
         TestRig { gw, store }
     }
 
@@ -357,6 +400,7 @@ mod chart_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],
@@ -364,13 +408,20 @@ mod chart_tool_tests {
                 output_schema: Default::default(),
                 prompt_file: String::new(),
                 model_hint: None,
+                model_routing: None,
             },
             None,
         );
         registry.set_primary("t", "orch-1").unwrap();
         registry.set_active_group("t").unwrap();
         let (events, _rx) = tokio::sync::broadcast::channel(64);
-        let gw = ToolGateway::new(&dir, store.clone(), registry, events, SecurityConfig::default());
+        let gw = ToolGateway::new(
+            &dir,
+            store.clone(),
+            registry,
+            events,
+            SecurityConfig::default(),
+        );
         TestRig { gw, store }
     }
 
@@ -482,9 +533,9 @@ mod chart_tool_tests {
 }
 mod memory_tool_tests {
     use super::*;
-    use std::sync::Arc;
     use crate::store::Store;
     use crate::types::{AgentDefinition, GroupMeta, Tier};
+    use std::sync::Arc;
 
     struct TestRig {
         gw: ToolGateway,
@@ -512,6 +563,7 @@ mod memory_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],
@@ -519,16 +571,129 @@ mod memory_tool_tests {
                 output_schema: Default::default(),
                 prompt_file: String::new(),
                 model_hint: None,
+                model_routing: None,
             },
             None,
         );
         registry.set_primary("t", "orch-1").unwrap();
         registry.set_active_group("t").unwrap();
+        let mut unit = registry
+            .agents_in_group("t")
+            .into_iter()
+            .find(|agent| agent.identifier == "orch-1")
+            .unwrap();
+        unit.identifier = "unit-1".into();
+        unit.name = "unit-1".into();
+        unit.tier = Tier::Unit;
+        registry.upsert_agent("t", unit, None).unwrap();
+        // 旧工具用例也使用真实的冻结会话；不存在的session不再借激活组读取或写入。
+        let mut session = store.create_session("工具夹具会话", "t").unwrap();
+        session.id = "test-session".into();
+        crate::fsdb::FsDb::open(dir.join("data"))
+            .unwrap()
+            .put("sessions", &session.id, &session)
+            .unwrap();
         let (events, _rx) = tokio::sync::broadcast::channel(64);
         let memory = Arc::new(crate::memory::MemoryStore::open(dir.join("data")).unwrap());
         let gw = ToolGateway::new(&dir, store, registry, events, SecurityConfig::default())
             .with_memory(memory);
         TestRig { gw, dir }
+    }
+
+    /// 只编写不运行：缺独立owner时不需要Summary路由，更不能把一次工具来源
+    /// 写入再当作模型活动重复扣根工具预算。派生会话仍用原根桶。
+    #[tokio::test]
+    async fn 图外发owner缺失时仅登记待处理且派生工具只计一次根预算() {
+        use crate::memory::graph::*;
+        let mut r = rig();
+        r.gw.security.tool_call_budget = crate::config::ToolCallBudget {
+            per_turn: 4,
+            per_session: 8,
+            per_window: 0,
+            window_secs: 0,
+        };
+        assert!(r.gw.memory_graph_egress.read().is_none());
+        let root = r.gw.store.create_session("根会话", "t").unwrap();
+        let child = r.gw.store.create_session("派生证据会话", "t").unwrap();
+        let _binding = r.gw.bind_child_budget(&root.id, &child.id);
+        let args =
+            serde_json::json!({"kind":"fact","title":"批准数据库来源","body":"项目A使用数据库B"});
+        let write =
+            r.gw.execute(
+                "orch-1",
+                &child.id,
+                &[ToolName::MemoryWrite],
+                ToolName::MemoryWrite,
+                &args,
+            )
+            .await;
+        assert!(write.ok, "{:?}", write.error);
+        assert!(
+            write
+                .output
+                .contains("缺少独立材料外发/硬费用预算owner，未选择或调用模型"),
+            "{}",
+            write.output
+        );
+        let budget = r.gw.tool_budget_snapshot(&root.id);
+        assert_eq!(budget["turnUsed"], 1);
+        assert_eq!(budget["sessionUsed"], 1);
+        assert_eq!(
+            r.gw.tool_budget_snapshot(&child.id),
+            budget,
+            "没有新开子预算桶"
+        );
+        struct Scope;
+        impl GraphManagementAuthority for Scope {
+            fn can_read_domain(&self, _: &GraphDomain) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+        }
+        let memory = r.gw.memory.as_ref().unwrap();
+        assert_eq!(
+            memory.graph_processing_counts(&Scope).unwrap(),
+            GraphProcessingCounts {
+                pending: 1,
+                running: 0,
+                complete: 0,
+                failed: 0
+            }
+        );
+        let context = GraphAgentContext::for_session(&child, Some("orch-1")).unwrap();
+        let graph = memory
+            .graph_query_agent(
+                &context,
+                &GraphQuery {
+                    seeds: vec![],
+                    seed_scores: Default::default(),
+                    search: Some("项目A".into()),
+                    include_inactive: false,
+                    at_ms: 100,
+                    limits: GraphQueryLimits::default(),
+                },
+            )
+            .unwrap();
+        assert!(
+            graph.entities.is_empty() && graph.assertions.is_empty(),
+            "pending不伪造事实"
+        );
+        let read =
+            r.gw.execute(
+                "orch-1",
+                &child.id,
+                &[ToolName::MemoryRead],
+                ToolName::MemoryRead,
+                &serde_json::json!({"query":"数据库"}),
+            )
+            .await;
+        assert!(read.ok);
+        assert_eq!(r.gw.tool_budget_snapshot(&root.id)["turnUsed"], 2);
+        assert_eq!(
+            memory.graph_processing_counts(&Scope).unwrap().pending,
+            1,
+            "读取不触发抽取或改变状态"
+        );
+        assert_eq!(r.gw.store.usage_total(&child.id), (0, 0, 0));
     }
 
     /// send_file（文件投递）：工作区文件 → outbox 登记（收束时投递）；
@@ -614,7 +779,8 @@ mod memory_tool_tests {
     /// 通道记忆隔离（memory_isolation）：memory_write/read 必须跟随会话分区，
     /// 否则隔离平台的会话会把知识写进共享组、或读到共享组的记忆——隔离形同虚设。
     #[test]
-    fn 记忆隔离_工具读写跟随会话分区() {        let r = rig();
+    fn 记忆隔离_工具读写跟随会话分区() {
+        let r = rig();
         let mk = |title: &str, body: &str| serde_json::json!({ "kind": "fact", "title": title, "body": body });
         // 两个会话同组：shared 共享记忆；iso 开了隔离（模拟通道写入分区键）
         let shared = r.gw.store.create_session("共享会话", "t").unwrap();
@@ -673,6 +839,7 @@ mod memory_tool_tests {
             description: "测试个体".into(),
             capabilities: vec![],
             link: None,
+            link_mode: Default::default(),
             max_steps: None,
             tools: tools.to_vec(),
             when_to_call: String::new(),
@@ -682,17 +849,20 @@ mod memory_tool_tests {
             output_schema: Default::default(),
             prompt_file: String::new(),
             model_hint: None,
+            model_routing: None,
         }
     }
 
     fn group_meta(primary: &str, builtin: bool) -> GroupMeta {
         GroupMeta {
+            group_type: Default::default(),
             id: "exmachina".into(),
             name: "测试组".into(),
             description: String::new(),
             primary: Some(primary.into()),
             workspace: None,
             model: None,
+            model_routing: None,
             capabilities: None,
             self_optimize: None,
             builtin,
@@ -735,6 +905,10 @@ mod memory_tool_tests {
             "未授权个体不应看到记忆写入"
         );
         assert!(!allow.contains(&ToolName::MemoryLink));
+        assert!(
+            allow.contains(&ToolName::SkillRead),
+            "所有可调工具个体都应获得只读技能发现"
+        );
 
         // 编成 JSON 显式授权：仅授权的工具可见（memory_write 授权但 memory_read 未授权）
         let granted = def(
@@ -748,6 +922,49 @@ mod memory_tool_tests {
             !allow2.contains(&ToolName::MemoryRead),
             "逐工具授权，不整组放行"
         );
+        assert!(
+            allow2.contains(&ToolName::SkillRead),
+            "只读技能发现不应依赖 skill_manage 写权限"
+        );
+        assert!(!allow2.contains(&ToolName::SkillManage));
+    }
+
+    #[test]
+    fn 共享权限解析_仅为_machina和交互专家开放浏览器并保留通道收窄() {
+        let read_definition = |relative: &str| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(relative);
+            serde_json::from_slice::<AgentDefinition>(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let machina = read_definition("entities/agents/machina/agent.json");
+        let interaction =
+            read_definition("entities/groups/exmachina/agents/interaction-agent.json");
+        let coding = read_definition("entities/groups/exmachina/agents/coding-agent.json");
+
+        let machina_tools =
+            ToolGateway::scoped_runtime_allowlist(&machina, None, crate::types::ToolScope::Tools);
+        assert!(machina_tools.contains(&ToolName::Browser));
+        assert!(machina_tools.contains(&ToolName::SkillRead));
+        assert!(!ToolGateway::scoped_runtime_allowlist(
+            &machina,
+            None,
+            crate::types::ToolScope::Chat,
+        )
+        .contains(&ToolName::Browser));
+
+        let interaction_tools = ToolGateway::scoped_runtime_allowlist(
+            &interaction,
+            None,
+            crate::types::ToolScope::Tools,
+        );
+        assert!(interaction_tools.contains(&ToolName::Browser));
+        assert!(!ToolGateway::scoped_runtime_allowlist(
+            &coding,
+            None,
+            crate::types::ToolScope::Tools,
+        )
+        .contains(&ToolName::Browser));
     }
 
     #[test]
@@ -778,6 +995,94 @@ mod memory_tool_tests {
             false,
         );
         assert!(specs2.iter().all(|s| !s.name.starts_with("memory_")));
+        assert!(specs2.iter().any(|s| s.name == "skill_read"));
+        assert!(!specs2.iter().any(|s| s.name == "skill_manage"));
+    }
+
+    #[test]
+    fn 浏览器schema_暴露观察定位和有限等待参数() {
+        let specs = ToolGateway::tool_specs(
+            &[ToolName::Browser],
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+        let browser = specs.iter().find(|spec| spec.name == "browser").unwrap();
+        let properties = browser.parameters["properties"].as_object().unwrap();
+        for key in [
+            "op",
+            "action",
+            "role",
+            "name",
+            "text",
+            "selector",
+            "frameId",
+            "condition",
+            "expectedUrl",
+            "state",
+            "timeoutMs",
+            "ref",
+            "tabId",
+            "promptText",
+            "path",
+            "downloadId",
+            "value",
+            "option",
+            "optionIndex",
+            "checked",
+            "key",
+            "combo",
+            "modifiers",
+            "dx",
+            "dy",
+        ] {
+            assert!(properties.contains_key(key), "browser schema 缺少 {key}");
+        }
+        assert_eq!(properties["timeoutMs"]["minimum"], 1);
+        assert_eq!(properties["timeoutMs"]["maximum"], 30000);
+        assert_eq!(properties["promptText"]["maxLength"], 4096);
+        assert_eq!(properties["path"]["maxLength"], 4096);
+        assert_eq!(properties["downloadId"]["maxLength"], 64);
+        assert_eq!(properties["name"]["maxLength"], 4096);
+        assert_eq!(properties["ref"]["maxLength"], 64);
+        assert_eq!(properties["value"]["maxLength"], 16384);
+        let operations = properties["op"]["enum"].as_array().unwrap();
+        for operation in [
+            "observe",
+            "locate",
+            "click",
+            "fill",
+            "select",
+            "check",
+            "key",
+            "scroll",
+            "tabs",
+            "tab_open",
+            "tab_select",
+            "tab_close",
+            "dialog",
+            "upload",
+            "download",
+            "wait",
+            "stop",
+        ] {
+            assert!(operations.iter().any(|value| value == operation));
+        }
+        let actions = properties["action"]["enum"].as_array().unwrap();
+        for action in ["list", "accept", "dismiss", "prepare", "wait", "cancel"] {
+            assert!(actions.iter().any(|value| value == action));
+        }
+        assert_eq!(properties["key"]["maxLength"], 32);
+        assert_eq!(properties["dx"]["minimum"], -100000);
+        assert_eq!(properties["dy"]["maximum"], 100000);
+        assert_eq!(
+            properties.keys().filter(|key| *key == "selector").count(),
+            1
+        );
+        assert_eq!(properties.keys().filter(|key| *key == "name").count(), 1);
     }
 
     #[test]
@@ -829,18 +1134,14 @@ mod memory_tool_tests {
             &mk("redis 持久化教训", "redis 未开 AOF 重启丢数据"),
         );
         // 群体共享条目（无个体归属）：来源应标 "组:t"
-        r.gw.memory
-            .as_ref()
-            .unwrap()
-            .remember(
-                &crate::memory::MemoryDraft::new(
-                    crate::memory::MemoryKind::Fact,
-                    "redis 端口约定",
-                    "统一用 6379",
-                )
-                .group("t"),
-            )
-            .unwrap();
+        let mut shared = crate::memory::MemoryDraft::new(
+            crate::memory::MemoryKind::Fact,
+            "redis 端口约定",
+            "统一用 6379",
+        )
+        .group("t");
+        shared.scope = "global".into();
+        r.gw.memory.as_ref().unwrap().remember(&shared).unwrap();
 
         let out = r.gw.tool_memory_read(
             "orch-1",
@@ -849,16 +1150,12 @@ mod memory_tool_tests {
         );
         assert!(out.ok, "{}", out.error.unwrap_or_default());
         let text = out.output;
-        assert!(
-            text.contains("2 条命中") || text.contains("3 条命中"),
-            "应含全部 redis 条目：{text}"
-        );
         assert!(text.contains("redis 部署手册"), "标题命中应排前：{text}");
         assert!(
-            text.contains("个体:unit-1"),
-            "主智能体可见个体私有层并标注来源：{text}"
+            !text.contains("redis 持久化教训"),
+            "主智能体不是管理投影，不读取另一个体的私有来源：{text}"
         );
-        assert!(text.contains("组:t"), "群体条目标注来源：{text}");
+        assert!(text.contains("redis 端口约定"), "共享来源可见：{text}");
         // 个体视角：只见自己私有 + 群体，不见他体私有
         let unit_view = r.gw.tool_memory_read(
             "unit-1",
@@ -884,9 +1181,17 @@ mod memory_tool_tests {
             .create_group(Some("other".into()), "他组", "")
             .is_ok());
         r.gw.registry.set_active_group("other").unwrap();
+        let agent =
+            r.gw.registry
+                .agents_in_group("t")
+                .into_iter()
+                .find(|agent| agent.identifier == "orch-1")
+                .unwrap();
+        r.gw.registry.upsert_agent("other", agent, None).unwrap();
+        let other = r.gw.store.create_session("其他组会话", "other").unwrap();
         let out = r.gw.tool_memory_read(
             "orch-1",
-            "test-session",
+            &other.id,
             &serde_json::json!({ "query": "机密暗号 xyzzy" }),
         );
         assert!(
@@ -894,10 +1199,17 @@ mod memory_tool_tests {
             "越组检索不得返回他组条目：{}",
             out.output
         );
-        // 写入归属切换后的组：不串组
-        let w2 = r.gw.tool_memory_write(
+        // 即使激活组已切换，旧会话仍读取自己的来源。
+        let frozen = r.gw.tool_memory_read(
             "orch-1",
             "test-session",
+            &serde_json::json!({"query":"机密暗号 xyzzy"}),
+        );
+        assert!(frozen.ok && frozen.output.contains("机密暗号"));
+        // 新组写入只能使用其自己的会话，不能借侧栏改旧会话归属。
+        let w2 = r.gw.tool_memory_write(
+            "orch-1",
+            &other.id,
             &serde_json::json!({ "kind": "fact", "title": "他组约定", "body": "other 组的约定" }),
         );
         assert!(w2.ok);
@@ -975,8 +1287,21 @@ mod memory_tool_tests {
             .create_group(Some("elsewhere".into()), "他组", "")
             .is_ok());
         r.gw.registry.set_active_group("elsewhere").unwrap();
+        let agent =
+            r.gw.registry
+                .agents_in_group("t")
+                .into_iter()
+                .find(|agent| agent.identifier == "orch-1")
+                .unwrap();
+        r.gw.registry
+            .upsert_agent("elsewhere", agent, None)
+            .unwrap();
+        let elsewhere =
+            r.gw.store
+                .create_session("其他组会话", "elsewhere")
+                .unwrap();
         let c =
-            r.gw.tool_memory_write("orch-1", "test-session", &mk("他组条目", "other 组的决策"));
+            r.gw.tool_memory_write("orch-1", &elsewhere.id, &mk("他组条目", "other 组的决策"));
         r.gw.registry.set_active_group("exmachina").unwrap();
         assert!(c.ok);
         let id_c = id_of(&c);
@@ -986,7 +1311,7 @@ mod memory_tool_tests {
             &serde_json::json!({ "op": "link", "from": id_a, "to": id_c, "relation": "related" }),
         );
         assert!(!denied.ok, "越组关联应被拒绝");
-        assert!(denied.error.unwrap_or_default().contains("越组隔离"));
+        assert!(denied.error.unwrap_or_default().contains("当前执行范围"));
 
         let _ = std::fs::remove_dir_all(&r.dir);
     }
@@ -1100,11 +1425,13 @@ mod memory_tool_tests {
         let primary = def("orch-1", Tier::Orchestrator, &[ToolName::Read]);
         let allow = ToolGateway::runtime_allowlist(&primary, Some(&group_meta("orch-1", true)));
         // 深层开启：三工具照常下发（兼容口径不变）
-        let deep = ToolGateway::tool_specs_gated(&allow, false, false, false, false, false, false, true);
+        let deep =
+            ToolGateway::tool_specs_gated(&allow, false, false, false, false, false, false, true);
         assert!(deep.iter().any(|s| s.name == "memory_write"));
         assert!(deep.iter().any(|s| s.name == "memory_link"));
         // 文件模式：write/link 不承诺（必然失败的工具不下发），read 保留（读 md 有意义）
-        let file = ToolGateway::tool_specs_gated(&allow, false, false, false, false, false, false, false);
+        let file =
+            ToolGateway::tool_specs_gated(&allow, false, false, false, false, false, false, false);
         assert!(
             file.iter().any(|s| s.name == "memory_read"),
             "memory_read 保留"
@@ -1329,7 +1656,12 @@ mod terminal_gate_tests {
 
     /// 测试执行器闭包形态（spawn 白名单断言用；长类型起别名避免 clippy type_complexity）
     type SpawnExec = Arc<
-        dyn Fn(&str, &str, &str, Vec<ToolName>) -> futures_util::future::BoxFuture<'static, anyhow::Result<String>>
+        dyn Fn(
+                &str,
+                &str,
+                &str,
+                SpawnToolSelection,
+            ) -> futures_util::future::BoxFuture<'static, anyhow::Result<String>>
             + Send
             + Sync,
     >;
@@ -1695,7 +2027,9 @@ mod terminal_gate_tests {
         // 引号内的管道不参与分段
         assert!(chain_allowed("echo \"a | b\" | cat"));
         // `2>&1`：stderr 合并只读惯用法放行（部署实测：子个体查错被拒后乱绕行白耗步数）
-        assert!(!contains_shell_chain("git status --porcelain 2>&1 | head -20"));
+        assert!(!contains_shell_chain(
+            "git status --porcelain 2>&1 | head -20"
+        ));
         assert!(chain_allowed("python3 -c \"print(1)\" 2>&1 | tail -2"));
         // 但写重定向仍拒：`2>&1` 摘除后裸 `>` 仍在
         assert!(contains_shell_chain("echo x > out.txt 2>&1"));
@@ -1728,15 +2062,120 @@ mod terminal_gate_tests {
         ToolGateway::new(&dir, store, registry, events, sec)
     }
 
+    fn spawn_parent(gateway: &ToolGateway, title: &str) -> String {
+        gateway
+            .store_for_test()
+            .create_session(title, "exmachina")
+            .unwrap()
+            .id
+    }
+
+    #[tokio::test]
+    async fn spawn进行中收束_持久化为未完成且工具返回失败态() {
+        let gateway = gw_with_approval("off", 0);
+        let parent = spawn_parent(&gateway, "spawn incomplete completion");
+        gateway.set_spawn_outcome_executor(Arc::new(|_, _, _, _| {
+            Box::pin(async move {
+                Ok(crate::runtime::SpawnExecutionOutput {
+                    text: "预算耗尽后形成的摘要".into(),
+                    completion_reason: crate::types::CompletionReason::InProgress,
+                })
+            })
+        }));
+        let result = gateway
+            .execute(
+                "agent",
+                &parent,
+                &[ToolName::Spawn, ToolName::Read],
+                ToolName::Spawn,
+                &serde_json::json!({ "task": "执行并保留未完成状态", "tools": ["read"] }),
+            )
+            .await;
+        assert!(!result.ok, "InProgress 不得作为 spawn 成功返回");
+        let records = gateway
+            .store_for_test()
+            .list_spawn_executions(&parent)
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, "in_progress");
+        assert!(records[0].result.is_none());
+        assert!(records[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("未标记为完成"));
+        assert_eq!(
+            records[0].completion_reason,
+            Some(crate::types::CompletionReason::InProgress)
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn所有终态_完成受阻裁决取消超时失败保持可区分() {
+        use crate::types::CompletionReason as Reason;
+
+        let gateway = gw_with_approval("off", 0);
+        let parent = spawn_parent(&gateway, "spawn completion reason matrix");
+        let cases = [
+            (Reason::Completed, "done", true),
+            (Reason::InProgress, "in_progress", false),
+            (Reason::Blocked, "blocked", false),
+            (Reason::AwaitingDecision, "awaiting_decision", false),
+            (Reason::Cancelled, "cancelled", false),
+            (Reason::TimedOut, "timeout", false),
+            (Reason::Failed, "failed", false),
+        ];
+
+        for (reason, status, should_succeed) in cases {
+            gateway.set_spawn_outcome_executor(Arc::new(move |_, _, _, _| {
+                Box::pin(async move {
+                    Ok(crate::runtime::SpawnExecutionOutput {
+                        text: format!("outcome {}", reason.key()),
+                        completion_reason: reason,
+                    })
+                })
+            }));
+            let result = gateway
+                .execute(
+                    "agent",
+                    &parent,
+                    &[ToolName::Spawn, ToolName::Read],
+                    ToolName::Spawn,
+                    &serde_json::json!({ "task": "保留精确终态", "tools": ["read"] }),
+                )
+                .await;
+            assert_eq!(result.ok, should_succeed, "reason={}", reason.key());
+            let returned = result.error.as_deref().unwrap_or(&result.output);
+            assert!(
+                returned.contains(reason.key()),
+                "spawn response should expose reason={} in {returned:?}",
+                reason.key()
+            );
+            let record = gateway
+                .store_for_test()
+                .list_spawn_executions(&parent)
+                .unwrap()
+                .into_iter()
+                .find(|record| record.status == status)
+                .unwrap_or_else(|| panic!("缺少 spawn status={status}"));
+            assert_eq!(record.completion_reason, Some(reason));
+            assert_eq!(record.result.is_some(), should_succeed);
+        }
+    }
+
     /// spawn 白名单剔除：子级请求 spawn/agent_manage 被过滤；全剔除报错
     #[tokio::test]
     async fn spawn工具_白名单强制剔除spawn与agent_manage() {
         let gw = gw_with_approval("off", 0);
+        let parent = spawn_parent(&gw, "spawn allowlist");
         // 未装配执行器时先到"未装配"错误（白名单校验在其之前）——装个空执行器测过滤
         let exec: SpawnExec = Arc::new(|_a, _s, _t, tools| {
             Box::pin(async move {
                 assert!(
-                    !tools.contains(&ToolName::Spawn) && !tools.contains(&ToolName::AgentManage),
+                    !tools.builtins.contains(&ToolName::Spawn)
+                        && !tools.builtins.contains(&ToolName::AgentManage)
+                        && !tools.builtins.contains(&ToolName::Terminal)
+                        && !tools.builtins.contains(&ToolName::Edit),
                     "子级白名单不应含 spawn/agent_manage"
                 );
                 Ok("结论".into())
@@ -1746,8 +2185,8 @@ mod terminal_gate_tests {
         let r = gw
             .execute(
                 "a1",
-                "s1",
-                &[ToolName::Spawn],
+                &parent,
+                &[ToolName::Spawn, ToolName::Read, ToolName::Grep],
                 ToolName::Spawn,
                 &serde_json::json!({
                     "task": "检索测试",
@@ -1760,19 +2199,369 @@ mod terminal_gate_tests {
         let r2 = gw
             .execute(
                 "a1",
-                "s1",
-                &[ToolName::Spawn],
+                &parent,
+                &[ToolName::Spawn, ToolName::Read],
                 ToolName::Spawn,
                 &serde_json::json!({ "task": "x", "tools": ["spawn", "agent_manage"] }),
             )
             .await;
         assert!(!r2.ok, "全剔除的白名单应报错");
+        // 子任务不得扩权（capability-parity 5.5）：请求超出父授权面的工具被裁剪
+        let r3 = gw
+            .execute(
+                "a1",
+                &parent,
+                &[ToolName::Spawn, ToolName::Read],
+                ToolName::Spawn,
+                &serde_json::json!({ "task": "x", "tools": ["read", "terminal", "edit"] }),
+            )
+            .await;
+        assert!(r3.ok, "收窄后仍应执行（read 保留）：{:?}", r3.error);
+        let browser_outside_parent = gw
+            .execute(
+                "a1",
+                &parent,
+                &[ToolName::Spawn, ToolName::Read],
+                ToolName::Spawn,
+                &serde_json::json!({"task":"browser is not parent-authorized", "tools":["browser"]}),
+            )
+            .await;
+        assert!(!browser_outside_parent.ok);
+        assert!(browser_outside_parent
+            .error
+            .unwrap_or_default()
+            .contains("白名单为空"));
+    }
+
+    #[tokio::test]
+    async fn spawn工具_父级可见扩展按精确名称授权且其他扩展不可调用() {
+        let gw = Arc::new(gw_with_approval("off", 0));
+        let parent = spawn_parent(&gw, "spawn extension selection");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_exec = calls.clone();
+        let spec = crate::config::CustomTool {
+            name: "fixture__approved".into(),
+            description: "spawn extension fixture".into(),
+            kind: "builtin".into(),
+            method: "POST".into(),
+            target: String::new(),
+            headers: Default::default(),
+            parameters: serde_json::json!({"type":"object"}),
+            agents: Vec::new(),
+            response_max_chars: None,
+            response_select: None,
+        };
+        gw.register_dynamic_tool(
+            spec,
+            dynamic_exec(move |_, _, _| {
+                let calls = calls_for_exec.clone();
+                async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok("approved-extension-result".into())
+                }
+            }),
+        );
+        let child_gateway = gw.clone();
+        gw.set_spawn_executor(Arc::new(move |agent, child, _task, selection| {
+            let gateway = child_gateway.clone();
+            let agent = agent.to_string();
+            let child = child.to_string();
+            Box::pin(async move {
+                assert_eq!(selection.extensions, vec!["fixture__approved".to_string()]);
+                assert!(gateway.delegated_tool_allowed(&child, "fixture__approved"));
+                assert!(!gateway.delegated_tool_allowed(&child, "fixture__other"));
+                let approved = gateway
+                    .execute_named(
+                        &agent,
+                        &child,
+                        &selection.builtins,
+                        "fixture__approved",
+                        &serde_json::json!({}),
+                    )
+                    .await;
+                assert!(approved.ok, "{:?}", approved.error);
+                let denied = gateway
+                    .execute_named(
+                        &agent,
+                        &child,
+                        &selection.builtins,
+                        "fixture__other",
+                        &serde_json::json!({}),
+                    )
+                    .await;
+                assert!(!denied.ok);
+                assert!(denied.error.unwrap_or_default().contains("未获授权"));
+                Ok(approved.output)
+            })
+        }));
+
+        let result = gw
+            .execute(
+                "agent",
+                &parent,
+                &[ToolName::Spawn, ToolName::Read],
+                ToolName::Spawn,
+                &serde_json::json!({
+                    "task": "call only the explicitly selected extension",
+                    "tools": ["fixture__approved"]
+                }),
+            )
+            .await;
+        assert!(result.ok, "{:?}", result.error);
+        assert!(result.output.contains("approved-extension-result"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let unexposed = gw
+            .execute(
+                "agent",
+                &parent,
+                &[ToolName::Spawn, ToolName::Read],
+                ToolName::Spawn,
+                &serde_json::json!({"task":"cannot request an extension hidden from parent", "tools":["mcp:private:mutate"]}),
+            )
+            .await;
+        assert!(!unexposed.ok);
+        assert!(unexposed
+            .error
+            .unwrap_or_default()
+            .contains("未对父个体开放"));
+    }
+
+    #[tokio::test]
+    async fn spawn工具_缺省请求仍然只得到父级允许的只读工具() {
+        let gw = gw_with_approval("off", 0);
+        let parent = spawn_parent(&gw, "spawn default read-only selection");
+        gw.set_spawn_executor(Arc::new(|_, _, _, selection| {
+            Box::pin(async move {
+                assert!(selection.builtins.contains(&ToolName::Read));
+                assert!(selection.builtins.contains(&ToolName::Grep));
+                assert!(selection.builtins.contains(&ToolName::Glob));
+                assert!(selection.builtins.contains(&ToolName::WebFetch));
+                assert!(selection.extensions.is_empty());
+                assert!(!selection.builtins.contains(&ToolName::Browser));
+                assert!(!selection.builtins.contains(&ToolName::Terminal));
+                Ok("readonly-default".into())
+            })
+        }));
+        let result = gw
+            .execute(
+                "agent",
+                &parent,
+                &[
+                    ToolName::Spawn,
+                    ToolName::Read,
+                    ToolName::Grep,
+                    ToolName::Glob,
+                    ToolName::WebFetch,
+                ],
+                ToolName::Spawn,
+                &serde_json::json!({"task":"use the existing read-only default"}),
+            )
+            .await;
+        assert!(result.ok, "{:?}", result.error);
+        assert!(result.output.contains("readonly-default"));
+
+        let empty_parent = gw
+            .tool_spawn(
+                &[],
+                "agent",
+                &parent,
+                &serde_json::json!({"task":"empty parent surface is not full authorization", "tools":["terminal"]}),
+            )
+            .await;
+        assert!(!empty_parent.ok);
+        assert!(empty_parent
+            .error
+            .unwrap_or_default()
+            .contains("白名单为空"));
+    }
+
+    #[tokio::test]
+    async fn spawn_authorized_browser_runs_in_child_session_and_keeps_other_tools_denied() {
+        let Some(executable) = crate::browser::find_browser("") else {
+            eprintln!("skipping browser delegation acceptance: browser executable unavailable");
+            return;
+        };
+        let gateway = Arc::new(gw_with_approval("off", 0).with_browser(
+            crate::config::BrowserConfig {
+                executable: executable.to_string_lossy().into_owned(),
+                sandbox: "unsafe-no-sandbox".into(),
+                ..Default::default()
+            },
+        ));
+        assert!(gateway.browser_ready());
+        let parent = spawn_parent(&gateway, "authorized browser delegation");
+        let child_gateway = gateway.clone();
+        gateway.set_spawn_executor(Arc::new(move |agent, child, _task, selection| {
+            let gateway = child_gateway.clone();
+            let agent = agent.to_string();
+            let child = child.to_string();
+            Box::pin(async move {
+                assert_eq!(selection.builtins, vec![ToolName::Browser]);
+                let opened = gateway
+                    .execute(
+                        &agent,
+                        &child,
+                        &selection.builtins,
+                        ToolName::Browser,
+                        &serde_json::json!({"op":"tab_open", "url":"about:blank"}),
+                    )
+                    .await;
+                if !opened.ok {
+                    anyhow::bail!("delegated browser call failed: {:?}", opened.error);
+                }
+                assert!(opened.output.contains("about:blank"));
+
+                let denied = gateway
+                    .execute(
+                        &agent,
+                        &child,
+                        &[ToolName::Terminal],
+                        ToolName::Terminal,
+                        &serde_json::json!({"command":"true"}),
+                    )
+                    .await;
+                assert!(!denied.ok, "non-delegated terminal must remain denied");
+                Ok(opened.output)
+            })
+        }));
+
+        let result = gateway
+            .execute(
+                "machina",
+                &parent,
+                &[ToolName::Spawn, ToolName::Browser],
+                ToolName::Spawn,
+                &serde_json::json!({
+                    "task":"Open an isolated blank browser tab and report its URL.",
+                    "tools":["browser"]
+                }),
+            )
+            .await;
+        assert!(
+            result.ok,
+            "authorized browser delegation failed: {:?}",
+            result.error
+        );
+        assert!(result.output.contains("about:blank"));
+        let records = gateway
+            .store_for_test()
+            .list_spawn_executions(&parent)
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, "done");
+        let profiles = gateway.effective_root().join(".exmachina/browser");
+        assert_eq!(std::fs::read_dir(profiles).unwrap().count(), 0);
+        let _ = gateway.close_browser_session(&records[0].child_session_id);
+    }
+
+    #[tokio::test]
+    async fn 子执行网关_绕过schema也拒绝未授权内建_mcp插件和递归派发() {
+        let gw = gw_with_approval("off", 0);
+        let parent = spawn_parent(&gw, "delegated tool boundary");
+        let child = gw
+            .store_for_test()
+            .create_child_session(&parent, "delegated guard")
+            .unwrap()
+            .id;
+        let selection = SpawnToolSelection {
+            builtins: vec![ToolName::Read],
+            extensions: Vec::new(),
+        };
+        let _guard = gw.install_delegated_tool_policy(&child, &selection);
+
+        let builtin = gw
+            .execute_named(
+                "agent",
+                &child,
+                &[ToolName::Edit],
+                "edit",
+                &serde_json::json!({"path":"blocked.txt","old_string":"a","new_string":"b"}),
+            )
+            .await;
+        let mcp = gw
+            .execute_mcp(
+                "agent",
+                &child,
+                "mcp:private:mutate",
+                &serde_json::json!({}),
+            )
+            .await;
+        let plugin = gw
+            .execute_named(
+                "agent",
+                &child,
+                &[],
+                "private__mutate",
+                &serde_json::json!({}),
+            )
+            .await;
+        let recursive = gw
+            .execute_named(
+                "agent",
+                &child,
+                &[ToolName::Spawn],
+                "spawn",
+                &serde_json::json!({"task":"recursive"}),
+            )
+            .await;
+        for result in [builtin, mcp, plugin, recursive] {
+            assert!(!result.ok);
+            assert!(result.error.unwrap_or_default().contains("未获授权"));
+        }
+        let recursive_direct = gw
+            .tool_spawn(
+                &[ToolName::Spawn, ToolName::Read],
+                "agent",
+                &child,
+                &serde_json::json!({"task":"recursive"}),
+            )
+            .await;
+        assert!(!recursive_direct.ok);
+        assert!(recursive_direct
+            .error
+            .unwrap_or_default()
+            .contains("禁止再次派生"));
+    }
+
+    #[test]
+    fn 子执行工具_schema_只保留精确授权的内建和扩展名称() {
+        let gw = gw_with_approval("off", 0);
+        let selection = SpawnToolSelection {
+            builtins: vec![ToolName::Browser],
+            extensions: vec!["mcp:public:lookup".into(), "fixture__approved".into()],
+        };
+        let _guard = gw.install_delegated_tool_policy("child-schema", &selection);
+        let spec = |name: &str| crate::provider::ToolSpec {
+            name: name.into(),
+            description: String::new(),
+            parameters: serde_json::json!({"type":"object"}),
+        };
+        let mut specs = vec![
+            spec("browser"),
+            spec("edit"),
+            spec("mcp:public:lookup"),
+            spec("mcp:public:mutate"),
+            spec("fixture__approved"),
+            spec("fixture__hidden"),
+            spec("spawn"),
+        ];
+        gw.filter_delegated_tool_specs("child-schema", &mut specs);
+        assert_eq!(
+            specs.into_iter().map(|spec| spec.name).collect::<Vec<_>>(),
+            vec![
+                "browser".to_string(),
+                "mcp:public:lookup".to_string(),
+                "fixture__approved".to_string(),
+            ]
+        );
     }
 
     /// 超时：执行器睡眠超过 timeoutSecs → 超时终止说明
     #[tokio::test]
     async fn spawn工具_子任务超时终止() {
         let gw = gw_with_approval("off", 0);
+        let parent = spawn_parent(&gw, "spawn timeout");
         let exec: SpawnExec = Arc::new(|_, _, _, _| {
             Box::pin(async {
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
@@ -1783,14 +2572,198 @@ mod terminal_gate_tests {
         let r = gw
             .execute(
                 "a1",
-                "s1",
-                &[ToolName::Spawn],
+                &parent,
+                &[ToolName::Spawn, ToolName::Read],
                 ToolName::Spawn,
                 &serde_json::json!({ "task": "慢任务", "timeoutSecs": 10 }),
             )
             .await;
         assert!(!r.ok);
         assert!(r.error.unwrap_or_default().contains("超时"), "应报超时说明");
+        let records = gw.store_for_test().list_spawn_executions(&parent).unwrap();
+        assert_eq!(records.len(), 1, "超时子任务必须保留一条归属记录");
+        assert_eq!(records[0].parent_session_id, parent);
+        assert_eq!(records[0].status, "timeout");
+        assert_eq!(
+            records[0].completion_reason,
+            Some(crate::types::CompletionReason::TimedOut)
+        );
+        assert!(records[0].result.is_none());
+        assert!(
+            gw.store_for_test()
+                .get_session(&records[0].child_session_id)
+                .unwrap()
+                .is_some(),
+            "超时子任务的证据会话仍应可回读"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn后台任务_父轮次结束不取消_显式cancel收敛子执行() {
+        let gw = Arc::new(gw_with_approval("off", 0));
+        let parent = spawn_parent(&gw, "background spawn cancellation");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = Arc::new(parking_lot::Mutex::new(Some(entered_tx)));
+        gw.set_spawn_executor(Arc::new(move |_, _, _, _| {
+            let entered_tx = entered_tx.clone();
+            Box::pin(async move {
+                if let Some(tx) = entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<anyhow::Result<String>>().await
+            })
+        }));
+        let started = gw
+            .tool_spawn(
+                &[ToolName::Spawn, ToolName::Read],
+                "agent",
+                &parent,
+                &serde_json::json!({
+                    "task": "等待显式停止",
+                    "tools": ["read"],
+                    "background": true,
+                    "timeoutSecs": 5
+                }),
+            )
+            .await;
+        assert!(started.ok, "后台启动失败：{:?}", started.error);
+        let spawn_id = started
+            .output
+            .split("spawnId=")
+            .nth(1)
+            .and_then(|tail| tail.split_whitespace().next())
+            .expect("后台回执必须包含 spawnId")
+            .to_string();
+        let record = gw
+            .store_for_test()
+            .get_spawn_execution(&spawn_id)
+            .unwrap()
+            .expect("后台记录必须持久化");
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered_rx)
+            .await
+            .expect("子任务应进入等待")
+            .expect("进入通知应成功");
+
+        // Finishing the parent's chat round is not an explicit stop.
+        crate::round_trace::begin(&parent);
+        crate::round_trace::end(&parent);
+        assert_eq!(
+            gw.store_for_test()
+                .get_spawn_execution(&spawn_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "running"
+        );
+
+        let cancel = gw.spawn_bg_cancel(&parent, &spawn_id);
+        assert!(cancel.ok, "显式取消应被接受：{:?}", cancel.error);
+        let final_record = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let record = gw
+                    .store_for_test()
+                    .get_spawn_execution(&spawn_id)
+                    .unwrap()
+                    .unwrap();
+                if record.status != "running" {
+                    break record;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("显式取消必须有界收束");
+        assert_eq!(final_record.status, "cancelled");
+        assert_eq!(final_record.parent_session_id, parent);
+        assert_eq!(
+            final_record.completion_reason,
+            Some(crate::types::CompletionReason::Cancelled)
+        );
+        assert!(final_record
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("不得自动重放"));
+        assert!(!crate::round_trace::is_running(&record.child_session_id));
+        let status = gw.spawn_bg_status(&parent, &spawn_id);
+        assert!(status.ok);
+        assert!(status.output.contains("已取消"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn全流程截止时间_覆盖子任务审批等待并取消迟到动作() {
+        let gateway = Arc::new(gw_with_approval("always", 30));
+        let parent = spawn_parent(&gateway, "spawn approval timeout");
+        let cancelled_approvals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancelled_approvals_for_hook = cancelled_approvals.clone();
+        gateway.set_pending_approval_canceller(Arc::new(move |_| {
+            cancelled_approvals_for_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            1
+        }));
+        let child_gateway = gateway.clone();
+        gateway.set_spawn_executor(Arc::new(move |agent, child, _, _| {
+            let gateway = child_gateway.clone();
+            let agent = agent.to_string();
+            let child = child.to_string();
+            Box::pin(async move {
+                let result = gateway
+                    .execute_named(
+                        &agent,
+                        &child,
+                        &[ToolName::Terminal],
+                        ToolName::Terminal.key(),
+                        &serde_json::json!({
+                            "command": "rm -f spawn-approval-timeout-sentinel",
+                            "background": false
+                        }),
+                    )
+                    .await;
+                anyhow::ensure!(!result.ok, "破坏性命令应停在审批等待，不得直接执行");
+                Ok("unexpected approval completion".into())
+            })
+        }));
+
+        let started_at = std::time::Instant::now();
+        let result = gateway
+            .tool_spawn(
+                &[ToolName::Spawn, ToolName::Terminal],
+                "agent",
+                &parent,
+                &serde_json::json!({
+                    "task": "等待审批但必须被子任务总时限终止",
+                    "tools": ["terminal"],
+                    "timeoutSecs": 5
+                }),
+            )
+            .await;
+        let elapsed = started_at.elapsed();
+        assert!(!result.ok);
+        assert!(result.error.unwrap_or_default().contains("超时"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(8),
+            "审批等待不能越过子任务总时限：{elapsed:?}"
+        );
+        assert_eq!(
+            cancelled_approvals.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "子任务超时必须触发待审批动作失效"
+        );
+        let records = gateway
+            .store_for_test()
+            .list_spawn_executions(&parent)
+            .unwrap();
+        assert_eq!(records.len(), 1, "审批等待超时必须保留归属记录");
+        assert_eq!(records[0].parent_session_id, parent);
+        assert_eq!(records[0].status, "timeout");
+        assert_eq!(
+            records[0].completion_reason,
+            Some(crate::types::CompletionReason::TimedOut)
+        );
+        assert!(records[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("超时"));
     }
 
     /// 并发上限：占满信号量后再派生 → 明确拒绝
@@ -1799,6 +2772,7 @@ mod terminal_gate_tests {
         // 信号量是进程级 OnceLock：并发测试与其他测试互相干扰，用独立子进程语义不可行；
         // 此处改为验证「上限拒绝路径」——直接耗尽后触发。先并发占满（4 张许可）：
         let gw = Arc::new(gw_with_approval("off", 0));
+        let parent = spawn_parent(&gw, "spawn concurrency");
         let exec: SpawnExec = Arc::new(|_, _, _, _| {
             Box::pin(async {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -1809,11 +2783,12 @@ mod terminal_gate_tests {
         let mut handles = Vec::new();
         for _ in 0..4 {
             let gw2 = gw.clone();
+            let parent = parent.clone();
             handles.push(tokio::spawn(async move {
                 gw2.execute(
                     "a1",
-                    "s1",
-                    &[ToolName::Spawn],
+                    &parent,
+                    &[ToolName::Spawn, ToolName::Read],
                     ToolName::Spawn,
                     &serde_json::json!({ "task": "占位", "timeoutSecs": 60 }),
                 )
@@ -1824,8 +2799,8 @@ mod terminal_gate_tests {
         let r = gw
             .execute(
                 "a1",
-                "s1",
-                &[ToolName::Spawn],
+                &parent,
+                &[ToolName::Spawn, ToolName::Read],
                 ToolName::Spawn,
                 &serde_json::json!({ "task": "第五个" }),
             )
@@ -1839,6 +2814,165 @@ mod terminal_gate_tests {
         for h in handles {
             let _ = h.await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn工具_并行执行各自持久化轨迹并可重开查询() {
+        let gw = Arc::new(gw_with_approval("off", 0));
+        let parent = spawn_parent(&gw, "parallel spawn evidence");
+        crate::round_trace::begin(&parent);
+        let parent_execution = crate::round_trace::execution_id(&parent).unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        gw.set_spawn_executor(Arc::new(move |_, child, task, _| {
+            let child = child.to_string();
+            let task = task.to_string();
+            let barrier = barrier.clone();
+            Box::pin(async move {
+                barrier.wait().await;
+                crate::round_trace::push_thinking(&child, &format!("thought-{task}"));
+                crate::round_trace::push_tool(
+                    &child,
+                    crate::round_trace::ToolCallRecord {
+                        call_id: format!("call-{task}"),
+                        agent_id: "spawn-test".into(),
+                        tool: "read".into(),
+                        args: serde_json::json!({"task": task}),
+                        ok: true,
+                        duration_ms: 1,
+                        summary: format!("evidence-{task}"),
+                    },
+                );
+                Ok(format!("result-{task}"))
+            })
+        }));
+
+        let parent_for_calls = parent.clone();
+        let call = move |gateway: Arc<ToolGateway>, task: &'static str| {
+            let parent = parent_for_calls.clone();
+            async move {
+                gateway
+                    .execute(
+                        "agent",
+                        &parent,
+                        &[ToolName::Spawn, ToolName::Read],
+                        ToolName::Spawn,
+                        &serde_json::json!({"task": task, "tools": ["read"]}),
+                    )
+                    .await
+            }
+        };
+        let (first, second) = tokio::join!(call(gw.clone(), "alpha"), call(gw.clone(), "beta"));
+        assert!(first.ok, "{:?}", first.error);
+        assert!(second.ok, "{:?}", second.error);
+        assert!(first.output.contains("result-alpha"));
+        assert!(second.output.contains("result-beta"));
+
+        let records = gw.store_for_test().list_spawn_executions(&parent).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_ne!(records[0].child_session_id, records[1].child_session_id);
+        assert!(records.iter().all(|record| record.status == "done"));
+        assert!(records.iter().all(|record| {
+            record.parent_execution_id.as_deref() == Some(parent_execution.as_str())
+        }));
+        for record in &records {
+            let messages = gw
+                .store_for_test()
+                .list_messages(&record.child_session_id, 0)
+                .unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].tool_calls.len(), 1);
+            assert!(messages[0].tool_calls[0].summary.contains(
+                if record.result.as_deref() == Some("result-alpha") {
+                    "evidence-alpha"
+                } else {
+                    "evidence-beta"
+                }
+            ));
+            assert!(!crate::round_trace::is_running(&record.child_session_id));
+        }
+        assert!(crate::round_trace::is_running(&parent));
+
+        let data_root = gw.store_for_test().root();
+        let reopened = Store::open(&data_root).unwrap();
+        for record in &records {
+            let loaded = reopened
+                .get_spawn_execution(&record.spawn_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(loaded.child_session_id, record.child_session_id);
+            assert_eq!(loaded.result, record.result);
+            assert_eq!(loaded.status, "done");
+            let child = reopened
+                .get_session(&loaded.child_session_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(child.parent_session.as_deref(), Some(parent.as_str()));
+            assert_eq!(
+                child.workspace.as_deref(),
+                Some(
+                    gw.effective_root()
+                        .canonicalize()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                )
+            );
+        }
+
+        let root = std::path::Path::new(&data_root)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let reopened = Arc::new(reopened);
+        let registry = Arc::new(LocalRegistry::new(root.join("agents-reopened")).unwrap());
+        let (events, _receiver) = tokio::sync::broadcast::channel(32);
+        let reopened_gateway = ToolGateway::new(
+            &root,
+            reopened.clone(),
+            registry,
+            events,
+            SecurityConfig::default(),
+        );
+        for record in &records {
+            let status = reopened_gateway.spawn_bg_status(&parent, &record.spawn_id);
+            assert!(status.ok);
+            assert!(status.output.contains(record.result.as_deref().unwrap()));
+            assert!(status.output.contains(&record.child_session_id));
+        }
+        assert!(
+            !reopened_gateway
+                .spawn_bg_status("other-session", &records[0].spawn_id)
+                .ok
+        );
+        let listing = reopened_gateway.spawn_bg_list(&parent);
+        assert!(listing.ok);
+        assert!(listing.output.contains(&records[0].spawn_id));
+        assert!(listing.output.contains(&records[1].child_session_id));
+
+        let mut abandoned = records[0].clone();
+        abandoned.spawn_id = format!("sp-abandoned-{}", crate::types::new_id());
+        abandoned.child_session_id = reopened
+            .create_child_session(&parent, "spawn:abandoned")
+            .unwrap()
+            .id;
+        abandoned.background = true;
+        abandoned.status = "running".into();
+        abandoned.finished_at = None;
+        abandoned.result = None;
+        abandoned.error = None;
+        reopened.put_spawn_execution(&abandoned).unwrap();
+        let interrupted = reopened_gateway.spawn_bg_status(&parent, &abandoned.spawn_id);
+        assert!(interrupted.ok && interrupted.output.contains("中断"));
+        assert_eq!(
+            reopened
+                .get_spawn_execution(&abandoned.spawn_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "interrupted"
+        );
+        crate::round_trace::end(&parent);
+        assert!(!crate::round_trace::is_running(&parent));
     }
 
     /// 计划模式：写操作拦截转计划条目，读操作放行
@@ -2197,112 +3331,50 @@ mod terminal_gate_tests {
     #[test]
     fn 实验开关_动态压缩关闭时schema剔除context_compact() {
         let allow = [ToolName::Terminal, ToolName::ContextCompact];
-        let specs = ToolGateway::tool_specs_gated(&allow, false, false, false, false, false, false, true);
-        let specs = ToolGateway::tool_specs_experiments(specs, false, false, false);
+        let specs =
+            ToolGateway::tool_specs_gated(&allow, false, false, false, false, false, false, true);
+        let specs = ToolGateway::tool_specs_experiments(specs, false, false, false, false);
         assert!(
             specs.iter().all(|s| s.name != "context_compact"),
             "开关关闭时 context_compact 不应下发"
         );
         // 开启时保留
-        let specs = ToolGateway::tool_specs_gated(&allow, false, false, false, false, false, false, true);
-        let specs = ToolGateway::tool_specs_experiments(specs, true, false, false);
+        let specs =
+            ToolGateway::tool_specs_gated(&allow, false, false, false, false, false, false, true);
+        let specs = ToolGateway::tool_specs_experiments(specs, true, false, false, false);
         assert!(specs.iter().any(|s| s.name == "context_compact"));
         // 滑动窗口互斥：dynamic=true + sliding=true 仍不下发
-        let specs = ToolGateway::tool_specs_gated(&allow, false, false, false, false, false, false, true);
-        let specs = ToolGateway::tool_specs_experiments(specs, true, true, false);
+        let specs =
+            ToolGateway::tool_specs_gated(&allow, false, false, false, false, false, false, true);
+        let specs = ToolGateway::tool_specs_experiments(specs, true, true, false, false);
         assert!(
             specs.iter().all(|s| s.name != "context_compact"),
             "滑动窗口开启时 context_compact 不应下发（互斥）"
         );
     }
 
-    /// 动态压缩执行：装配压缩器后调用成功落库摘要；未装配时明确报错
     #[tokio::test]
-    async fn 动态压缩_装配后执行并落库() {
-        use crate::provider::{ChatRequest, LlmProvider};
-        struct OkCompacter;
-        #[async_trait::async_trait]
-        impl LlmProvider for OkCompacter {
-            fn name(&self) -> &'static str {
-                "test-compacter"
-            }
-            async fn chat(
-                &self,
-                _req: ChatRequest,
-            ) -> anyhow::Result<crate::provider::ChatResponse> {
-                Ok(crate::provider::ChatResponse {
-                    content: "目标 X 已完成；结论 Y；未决 Z".into(),
-                    reasoning: String::new(),
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    tool_calls: Vec::new(),
-                })
-            }
-            async fn stream(
-                &self,
-                _req: ChatRequest,
-                _tx: tokio::sync::mpsc::UnboundedSender<crate::provider::StreamDelta>,
-            ) -> anyhow::Result<crate::provider::ChatResponse> {
-                anyhow::bail!("测试替身不支持流式")
-            }
-        }
-
+    async fn 动态压缩_只有工具授权而无实验路由时拒绝() {
         let gw = gw_with_approval("off", 0);
-        // 造 6 条历史，keep=2 → 压 4 条
         let sid = gw.store.create_session("压缩测试", "g1").unwrap().id;
-        for i in 0..6 {
-            gw.store
-                .add_message(
-                    &sid,
-                    crate::types::MessageRole::User,
-                    None,
-                    vec![crate::types::Statement::new(
-                        crate::types::SpeechTag::要求,
-                        format!("第 {i} 条"),
-                    )],
-                )
-                .unwrap();
-        }
-        // 未装配：明确报错（不是静默失败）
-        let r = gw
+        let result = gw
             .execute(
                 "a1",
                 &sid,
-                &[],
+                &[ToolName::ContextCompact],
                 ToolName::ContextCompact,
-                &serde_json::json!({ "keepRecent": 2 }),
+                &serde_json::json!({"keepRecent": 2}),
             )
             .await;
-        assert!(!r.ok);
-
-        // 装配后：压缩成功 + 会话滚动摘要落库
-        gw.set_compactor(Arc::new(OkCompacter), "test-model".into());
-        let r = gw
-            .execute(
-                "a1",
-                &sid,
-                &[],
-                ToolName::ContextCompact,
-                &serde_json::json!({ "keepRecent": 2, "note": "进入长任务阶段" }),
-            )
-            .await;
-        assert!(r.ok, "压缩应成功: {:?}", r.error);
-        let s = gw.store.get_session(&sid).unwrap().unwrap();
-        assert_eq!(s.summary_upto, Some(4), "摘要应覆盖前 4 条");
-        assert!(s.rolling_summary.is_some());
-
-        // 幂等：窗口外已全部压过 → 无可压缩说明
-        let r2 = gw
-            .execute(
-                "a1",
-                &sid,
-                &[],
-                ToolName::ContextCompact,
-                &serde_json::json!({ "keepRecent": 2 }),
-            )
-            .await;
-        assert!(r2.ok);
-        assert!(r2.output.contains("无需压缩"), "二次压缩应报无可压缩");
+        assert!(!result.ok);
+        assert!(result.error.unwrap().contains("动态压缩"));
+        assert!(gw
+            .store
+            .get_session(&sid)
+            .unwrap()
+            .unwrap()
+            .rolling_summary
+            .is_none());
     }
 
     // ---------------- 插件声明式工具（T1：命名空间接入 custom 执行链）
@@ -2463,6 +3535,123 @@ mod terminal_gate_tests {
             .execute_named("a1", &sid, &[], "fakep__hello", &serde_json::json!({}))
             .await;
         assert!(!r3.ok, "摘除后执行应失败");
+    }
+
+    struct RestrictedProcessTools;
+
+    impl crate::plugin::ToolProvider for RestrictedProcessTools {
+        fn tool_specs(&self) -> Vec<crate::config::CustomTool> {
+            vec![crate::config::CustomTool {
+                name: "restricted__hello".into(),
+                description: "仅授权个体可见".into(),
+                kind: "process".into(),
+                agents: vec!["allowed".into()],
+                parameters: serde_json::json!({ "type": "object" }),
+                ..Default::default()
+            }]
+        }
+
+        fn call_tool(&self, name: &str, _args: &serde_json::Value) -> anyhow::Result<String> {
+            anyhow::ensure!(name == "restricted__hello", "未知工具");
+            Ok("restricted-ok".into())
+        }
+    }
+
+    /// T2 的 schema 可见性、执行时 agents 校验和计划模式必须使用同一
+    /// 有效工具面；不能凭旧模型工具名绕过其中任一闸门。
+    #[tokio::test]
+    async fn 扩展工具_残留调用不绕过授权与计划模式() {
+        let gw = gw_with_approval("off", 0);
+        gw.register_plugin_runtime_tools("restricted", Arc::new(RestrictedProcessTools));
+        assert!(gw
+            .custom_specs_for("allowed")
+            .iter()
+            .any(|s| s.name == "restricted__hello"));
+        assert!(!gw
+            .custom_specs_for("other")
+            .iter()
+            .any(|s| s.name == "restricted__hello"));
+
+        let allowed_sid = gw.store.create_session("allowed", "allowed").unwrap().id;
+        let denied = gw
+            .execute_named(
+                "other",
+                &allowed_sid,
+                &[],
+                "restricted__hello",
+                &serde_json::json!({}),
+            )
+            .await;
+        assert!(!denied.ok, "残留工具调用不得绕过 agents 授权");
+        let ok = gw
+            .execute_named(
+                "allowed",
+                &allowed_sid,
+                &[],
+                "restricted__hello",
+                &serde_json::json!({}),
+            )
+            .await;
+        assert!(ok.ok, "授权个体仍应能调用：{:?}", ok.error);
+
+        let plan_sid = gw.store.create_session("plan", "allowed").unwrap().id;
+        crate::plan::set_plan_mode(&plan_sid, true);
+        let blocked = gw
+            .execute_named(
+                "allowed",
+                &plan_sid,
+                &[],
+                "restricted__hello",
+                &serde_json::json!({}),
+            )
+            .await;
+        assert!(!blocked.ok, "未知效果的进程插件工具不得绕过计划模式");
+        assert!(blocked.error.unwrap_or_default().contains("计划模式"));
+        crate::plan::set_plan_mode(&plan_sid, false);
+    }
+
+    /// MCP 不经 execute_named，仍必须执行通道作用域、计划模式和统一预算
+    /// 前置检查；预算耗尽时不得触发服务器调用。
+    #[tokio::test]
+    async fn mcp工具_共享取消计划与预算前置检查() {
+        let mut gw = gw_with_approval("off", 0);
+        gw.security.tool_call_budget = crate::config::ToolCallBudget {
+            per_turn: 1,
+            per_session: 0,
+            per_window: 0,
+            window_secs: 0,
+        };
+
+        let plan_sid = gw.store.create_session("mcp-plan", "a1").unwrap().id;
+        crate::plan::set_plan_mode(&plan_sid, true);
+        let planned = gw
+            .execute_mcp("a1", &plan_sid, "mcp:missing:write", &serde_json::json!({}))
+            .await;
+        assert!(!planned.ok);
+        assert!(planned.error.unwrap_or_default().contains("计划模式"));
+        crate::plan::set_plan_mode(&plan_sid, false);
+
+        let budget_sid = gw.store.create_session("mcp-budget", "a1").unwrap().id;
+        let first = gw
+            .execute_named(
+                "a1",
+                &budget_sid,
+                &[ToolName::Read],
+                "read",
+                &serde_json::json!({ "path": "." }),
+            )
+            .await;
+        assert!(first.ok, "预算夹具的首个调用应放行：{:?}", first.error);
+        let second = gw
+            .execute_mcp(
+                "a1",
+                &budget_sid,
+                "mcp:missing:write",
+                &serde_json::json!({}),
+            )
+            .await;
+        assert!(!second.ok);
+        assert!(second.error.unwrap_or_default().contains("预算"));
     }
 
     /// 响应治理（插件生态扩展 1.1）：两级裁剪纯函数面。
@@ -2679,7 +3868,7 @@ mod session_tool_tests {
         assert_eq!(specs[0].name, "video__summary");
         assert!(gw.session_tool_specs("s-other").is_empty());
 
-        // 执行面同样收窄：非注入会话调不到（未知工具）
+        // 执行面同样收窄：非注入会话调不到，也不能回落执行另一会话的工具。
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -2694,9 +3883,12 @@ mod session_tool_tests {
                     &serde_json::json!({ "q": "测试" }),
                 )
                 .await;
-            // 会话工具执行：ok 或业务错误均可，但不应是「未知工具」
-            let text = r.output.clone();
-            assert!(!text.contains("未知工具"), "会话注入会话应命中工具：{text}");
+            assert!(
+                r.ok && r.output == "看到了：测试",
+                "应命中会话工具：{} {:?}",
+                r.output,
+                r.error
+            );
 
             let r2 = gw
                 .execute_named(
@@ -2709,7 +3901,20 @@ mod session_tool_tests {
                 .await;
             assert!(!r2.ok, "普通会话不可见应失败");
             let t2 = r2.error.clone().unwrap_or_default();
-            assert!(t2.contains("未知工具"), "普通会话不可见应报未知工具：{t2}");
+            assert!(
+                t2.contains("视频通道") && t2.contains("不可用"),
+                "普通会话应报告视频工具不可用：{t2}"
+            );
+            let unknown = gw
+                .execute_named(
+                    "a1",
+                    "s-other",
+                    &[],
+                    "video__not_a_tool",
+                    &serde_json::json!({}),
+                )
+                .await;
+            assert!(!unknown.ok && unknown.error.unwrap_or_default().contains("未知工具"));
         });
 
         // 清理后再不可见
@@ -2839,6 +4044,204 @@ mod tool_budget_tests {
         assert_eq!(chat.window_secs, 60);
     }
 
+    #[test]
+    fn 小额正数档位预算_缩放后仍至少允许一次() {
+        let full = ToolCallBudget {
+            per_turn: 1,
+            per_session: 1,
+            per_window: 1,
+            window_secs: 60,
+        };
+        let chat = crate::tools::scope_budget(&full, crate::types::ToolScope::Chat);
+        let tools = crate::tools::scope_budget(&full, crate::types::ToolScope::Tools);
+        assert_eq!(chat.per_turn, 1);
+        assert_eq!(chat.per_session, 1);
+        assert_eq!(chat.per_window, 1);
+        assert_eq!(tools.per_turn, 1);
+        assert_eq!(tools.per_session, 1);
+        assert_eq!(tools.per_window, 1);
+    }
+
+    #[tokio::test]
+    async fn 子会话与父会话共享根预算并为预算拒绝配对结果事件() {
+        let gw = gw_with(ToolCallBudget {
+            per_turn: 3,
+            per_session: 0,
+            per_window: 0,
+            window_secs: 0,
+        });
+        let parent = gw.store.create_session("budget-root", "agent").unwrap().id;
+        let child_one = gw
+            .store
+            .create_child_session(&parent, "budget-child-one")
+            .unwrap()
+            .id;
+        let child_two = gw
+            .store
+            .create_child_session(&parent, "budget-child-two")
+            .unwrap()
+            .id;
+        let _budget_one = gw.bind_child_budget(&parent, &child_one);
+        let _budget_two = gw.bind_child_budget(&parent, &child_two);
+
+        // Parent + two different child evidence sessions consume one shared
+        // root turn. The third call is MCP to prove extensions use the same
+        // counter rather than a separate execution path.
+        let _ = gw
+            .execute_named(
+                "agent",
+                &parent,
+                &[ToolName::Read],
+                ToolName::Read.key(),
+                &serde_json::json!({"path":"."}),
+            )
+            .await;
+        let _ = gw
+            .execute_named(
+                "agent",
+                &child_one,
+                &[ToolName::Read],
+                ToolName::Read.key(),
+                &serde_json::json!({"path":"."}),
+            )
+            .await;
+        let mcp = gw
+            .execute_mcp(
+                "agent",
+                &child_two,
+                "mcp:missing:budget-probe",
+                &serde_json::json!({}),
+            )
+            .await;
+        assert!(!mcp.ok, "缺失 MCP 本身失败，但应已计入根预算");
+        assert_eq!(gw.tool_budget_snapshot(&child_two)["turnUsed"], 3);
+
+        // A child chat loop must not reset the root turn budget.
+        gw.reset_turn_tool_budget(&child_one);
+        assert_eq!(gw.tool_budget_snapshot(&parent)["turnUsed"], 3);
+        let denied = gw
+            .execute_named(
+                "agent",
+                &child_two,
+                &[ToolName::Read],
+                ToolName::Read.key(),
+                &serde_json::json!({"path":"."}),
+            )
+            .await;
+        assert!(!denied.ok);
+        assert!(denied.error.unwrap_or_default().contains("预算受限"));
+
+        // Only the root caller starts the next user turn.
+        gw.reset_turn_tool_budget(&parent);
+        assert_eq!(gw.tool_budget_snapshot(&child_two)["turnUsed"], 0);
+        let next_turn = gw
+            .execute_named(
+                "agent",
+                &child_two,
+                &[ToolName::Read],
+                ToolName::Read.key(),
+                &serde_json::json!({"path":"."}),
+            )
+            .await;
+        assert!(gw.tool_budget_snapshot(&parent)["turnUsed"] == 1);
+        assert!(!next_turn
+            .error
+            .clone()
+            .unwrap_or_default()
+            .contains("预算受限"));
+
+        let events = gw.store.list_events(&child_two).unwrap();
+        let kinds: Vec<&str> = events
+            .iter()
+            .filter_map(|event| event["payload"]["type"].as_str())
+            .collect();
+        assert!(kinds.contains(&"tool.call"), "预算拒绝必须保留 tool.call");
+        assert!(kinds.contains(&"tool.budget"), "预算拒绝必须保留预算事件");
+        assert!(
+            kinds.contains(&"tool.result"),
+            "预算拒绝必须配对 tool.result"
+        );
+    }
+
+    #[tokio::test]
+    async fn 实际spawn的两个子任务共享父级根预算而非各自重置() {
+        let gateway = gw_with(ToolCallBudget {
+            per_turn: 4,
+            per_session: 0,
+            per_window: 0,
+            window_secs: 0,
+        });
+        let parent = gateway
+            .store
+            .create_session("actual spawn budget root", "agent")
+            .unwrap()
+            .id;
+        let gateway = Arc::new(gateway);
+        let weak = Arc::downgrade(&gateway);
+        gateway.set_spawn_executor(Arc::new(move |agent, child, _task, selection| {
+            let weak = weak.clone();
+            let agent = agent.to_string();
+            let child = child.to_string();
+            Box::pin(async move {
+                let gateway = weak
+                    .upgrade()
+                    .ok_or_else(|| anyhow::anyhow!("预算验收网关已释放"))?;
+                let result = gateway
+                    .execute_named(
+                        &agent,
+                        &child,
+                        &selection.builtins,
+                        ToolName::Read.key(),
+                        &serde_json::json!({"path":"."}),
+                    )
+                    .await;
+                anyhow::ensure!(
+                    !result
+                        .error
+                        .clone()
+                        .unwrap_or_default()
+                        .contains("预算受限"),
+                    "第一个子工具调用不应提前耗尽根预算: {:?}",
+                    result.error
+                );
+                Ok("child consumed one root-budget call".into())
+            })
+        }));
+
+        for task in ["first child", "second child"] {
+            let result = gateway
+                .execute(
+                    "agent",
+                    &parent,
+                    &[ToolName::Spawn, ToolName::Read],
+                    ToolName::Spawn,
+                    &serde_json::json!({
+                        "task": task,
+                        "tools": ["read"]
+                    }),
+                )
+                .await;
+            assert!(
+                result.ok,
+                "实际子任务不应被根预算提前拒绝: {:?}",
+                result.error
+            );
+        }
+        assert_eq!(gateway.tool_budget_snapshot(&parent)["turnUsed"], 4);
+
+        let denied = gateway
+            .execute_named(
+                "agent",
+                &parent,
+                &[ToolName::Read],
+                ToolName::Read.key(),
+                &serde_json::json!({"path":"."}),
+            )
+            .await;
+        assert!(!denied.ok);
+        assert!(denied.error.unwrap_or_default().contains("预算受限"));
+    }
+
     #[tokio::test]
     async fn 执行面_超限受限结果回灌() {
         let gw = gw_with(ToolCallBudget {
@@ -2848,7 +4251,13 @@ mod tool_budget_tests {
         let dir = gw.workspace_root.clone();
         // 第 1 次：放行（工具本身可能因参数缺失失败,但不是预算受限）
         let r1 = gw
-            .execute_named("a1", "s-b", &[], "fs_read", &serde_json::json!({ "path": "x" }))
+            .execute_named(
+                "a1",
+                "s-b",
+                &[],
+                "fs_read",
+                &serde_json::json!({ "path": "x" }),
+            )
             .await;
         assert!(
             !r1.error.clone().unwrap_or_default().contains("预算受限"),
@@ -2857,7 +4266,13 @@ mod tool_budget_tests {
         );
         // 第 2 次：预算受限（不执行工具本体）
         let r2 = gw
-            .execute_named("a1", "s-b", &[], "fs_read", &serde_json::json!({ "path": "x" }))
+            .execute_named(
+                "a1",
+                "s-b",
+                &[],
+                "fs_read",
+                &serde_json::json!({ "path": "x" }),
+            )
             .await;
         assert!(!r2.ok);
         assert!(r2.error.unwrap_or_default().contains("【预算受限】"));
@@ -2921,9 +4336,14 @@ mod tier_gate_tests {
         // 审批单已落库且带红线标记
         let pending = gw.store.list_approvals(Some("pending"), 10).unwrap();
         assert!(
-            pending.iter().any(|a| a.command.contains("[红线]") && a.command.contains("rm -rf")),
+            pending
+                .iter()
+                .any(|a| a.command.contains("[红线]") && a.command.contains("rm -rf")),
             "应落 [红线] 审批单: {:?}",
-            pending.iter().map(|a| a.command.clone()).collect::<Vec<_>>()
+            pending
+                .iter()
+                .map(|a| a.command.clone())
+                .collect::<Vec<_>>()
         );
     }
 
@@ -2990,18 +4410,26 @@ mod search_discipline_tests {
             "未配置后端时浏览器可用即注入（浏览器搜索通路）"
         );
         // proactive 默认 true（serde 兼容旧配置）
-        let legacy: crate::config::SearchConfig =
-            serde_json::from_str(r#"{"provider":"tavily","endpoint":"","apiKey":"k","maxResults":5}"#).unwrap();
+        let legacy: crate::config::SearchConfig = serde_json::from_str(
+            r#"{"provider":"tavily","endpoint":"","apiKey":"k","maxResults":5}"#,
+        )
+        .unwrap();
         assert!(legacy.proactive, "旧配置缺字段默认开");
         // 浏览器搜索引擎缺省 bing（serde 兼容旧配置）
-        let legacy_browser: crate::config::BrowserConfig =
-            serde_json::from_str(r#"{"executable":"","headless":true,"timeoutSecs":30,"maxChars":8000}"#).unwrap();
-        assert_eq!(legacy_browser.search_engine, "bing", "旧 browser 配置缺字段默认 bing");
+        let legacy_browser: crate::config::BrowserConfig = serde_json::from_str(
+            r#"{"executable":"","headless":true,"timeoutSecs":30,"maxChars":8000}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_browser.search_engine, "bing",
+            "旧 browser 配置缺字段默认 bing"
+        );
     }
 }
 
 /// 浏览器搜索（browser-search）：真实拉起浏览器导航搜索页。
-/// 环境无浏览器时跳过（find_browser 探测）——CI 与本机均可跑。
+/// 该测试显式配置 Chromium 与联网策略；缺少浏览器是验收失败，不以
+/// `browser_ready() == false` 的提前返回冒充执行成功。
 #[cfg(test)]
 mod browser_search_tests {
     use super::*;
@@ -3013,11 +4441,20 @@ mod browser_search_tests {
         let store = Arc::new(crate::store::Store::open(dir.join("data")).unwrap());
         let registry = Arc::new(crate::registry::LocalRegistry::new(dir.join("agents")).unwrap());
         let (events, _rx) = tokio::sync::broadcast::channel(64);
-        let gw = ToolGateway::new(&dir, store, registry, events, Default::default());
-        if !gw.browser_ready() {
-            eprintln!("    [skip] 环境无浏览器，跳过浏览器搜索实测");
-            return;
-        }
+        let executable = crate::browser::find_browser("").expect("浏览器搜索验收需要 Chromium");
+        let gw = ToolGateway::new(&dir, store, registry, events, Default::default())
+            .with_browser(crate::config::BrowserConfig {
+                executable: executable.display().to_string(),
+                headless: true,
+                timeout_secs: 10,
+                sandbox: "unsafe-no-sandbox".into(),
+                ..Default::default()
+            })
+            .with_sandbox(crate::config::SandboxConfig {
+                allow_network: true,
+                ..Default::default()
+            });
+        assert!(gw.browser_ready(), "显式 Chromium 配置后浏览器必须可用");
         let r = gw
             .execute_named(
                 "a1",
@@ -3046,6 +4483,16 @@ mod browser_search_tests {
             assert!(!err.is_empty(), "失败也要有原因");
             println!("    [browser-search] 网络不可达: {err}");
         }
+        let _ = gw
+            .execute_named(
+                "a1",
+                "s-browser-search",
+                &[ToolName::Browser],
+                "browser",
+                &serde_json::json!({ "op": "close" }),
+            )
+            .await;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -3068,7 +4515,9 @@ mod schedule_tool_tests {
         std::fs::create_dir_all(dir.join("data")).unwrap();
         let store = Arc::new(Store::open(dir.join("data")).unwrap());
         let registry = Arc::new(LocalRegistry::new(dir.join("agents")).unwrap());
-        registry.create_group(Some("t".into()), "测试组", "").unwrap();
+        registry
+            .create_group(Some("t".into()), "测试组", "")
+            .unwrap();
         let _ = registry.upsert_agent(
             "t",
             AgentDefinition {
@@ -3081,6 +4530,7 @@ mod schedule_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],
@@ -3088,6 +4538,7 @@ mod schedule_tool_tests {
                 output_schema: Default::default(),
                 prompt_file: String::new(),
                 model_hint: None,
+                model_routing: None,
             },
             None,
         );
@@ -3137,7 +4588,10 @@ mod schedule_tool_tests {
         assert!(out.contains("推送通道=qq:12345,tg:77"), "{out}");
         // 落库校验
         let job = rig.cron.list().unwrap().into_iter().next().unwrap();
-        assert_eq!(job.notify_channels, vec!["qq:12345".to_string(), "tg:77".to_string()]);
+        assert_eq!(
+            job.notify_channels,
+            vec!["qq:12345".to_string(), "tg:77".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&rig.dir);
     }
 
@@ -3157,7 +4611,10 @@ mod schedule_tool_tests {
         .await;
         assert!(out.contains("已排程"), "{out}");
         assert!(out.contains("下次执行="), "回显缺下次执行：{out}");
-        assert!(out.contains("08:00"), "上海 8 点任务应渲染本地 08:00：{out}");
+        assert!(
+            out.contains("08:00"),
+            "上海 8 点任务应渲染本地 08:00：{out}"
+        );
         assert!(!out.contains("T08:00"), "不应是 UTC RFC3339 形态：{out}");
         let _ = std::fs::remove_dir_all(&rig.dir);
     }
@@ -3204,7 +4661,9 @@ mod speech_tool_tests {
         std::fs::create_dir_all(dir.join("data")).unwrap();
         let store = Arc::new(Store::open(dir.join("data")).unwrap());
         let registry = Arc::new(LocalRegistry::new(dir.join("agents")).unwrap());
-        registry.create_group(Some("t".into()), "测试组", "").unwrap();
+        registry
+            .create_group(Some("t".into()), "测试组", "")
+            .unwrap();
         let _ = registry.upsert_agent(
             "t",
             AgentDefinition {
@@ -3217,6 +4676,7 @@ mod speech_tool_tests {
                 tools: vec![],
                 when_to_call: String::new(),
                 link: None,
+                link_mode: Default::default(),
                 max_steps: None,
                 dependencies: vec![],
                 composable_with: vec![],
@@ -3224,13 +4684,20 @@ mod speech_tool_tests {
                 output_schema: Default::default(),
                 prompt_file: String::new(),
                 model_hint: None,
+                model_routing: None,
             },
             None,
         );
         registry.set_primary("t", "orch-1").unwrap();
         registry.set_active_group("t").unwrap();
         let (events, _rx) = tokio::sync::broadcast::channel(64);
-        let gw = ToolGateway::new(&dir, store.clone(), registry, events, SecurityConfig::default());
+        let gw = ToolGateway::new(
+            &dir,
+            store.clone(),
+            registry,
+            events,
+            SecurityConfig::default(),
+        );
         if let Some(bytes) = synth {
             let b = bytes.to_vec();
             gw.set_speech_synth(Arc::new(move |_text| {
@@ -3317,13 +4784,110 @@ mod speech_tool_tests {
         let registry = Arc::new(LocalRegistry::new(&dir).unwrap());
         let gw = ToolGateway::new(&dir, store, registry, events, SecurityConfig::default());
         assert!(!gw.speech_ready(), "未注入合成器不算就绪");
-        let off = ToolGateway::tool_specs(&[ToolName::Speech], false, false, false, false, false, false);
+        let off = ToolGateway::tool_specs(
+            &[ToolName::Speech],
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
         assert!(off.is_empty(), "未装配不下发 speech_reply");
         gw.set_speech_synth(Arc::new(|_t| Box::pin(async { Ok(vec![1u8]) })));
         assert!(gw.speech_ready());
-        let on = ToolGateway::tool_specs(&[ToolName::Speech], false, false, false, true, false, false);
+        let on =
+            ToolGateway::tool_specs(&[ToolName::Speech], false, false, false, true, false, false);
         assert_eq!(on.len(), 1);
         assert_eq!(on[0].name, "speech_reply");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// fs 圈禁校验（agent-exec-confinement 1.3）：execUser 开启时 filesystem-ops
+/// 的路径必须落在 execHome 内。数字 uid + 显式 execHome 构造，不依赖真实用户。
+/// 覆盖：界内放行 / 界外拒绝（含穿越） / 约束关闭放行 / 符号链接绕出拒绝。
+mod exec_confinement_fs_tests {
+    use super::*;
+    use crate::store::Store;
+    use std::sync::Arc;
+
+    /// 约束开启：数字 uid 911 + execHome = workspace 目录（界内 = workspace 内相对路径）
+    fn rig_constrained() -> (ToolGateway, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("exm-confine-{}", crate::types::new_id()));
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let store = Arc::new(Store::open(dir.join("data")).unwrap());
+        let registry = Arc::new(LocalRegistry::new(dir.join("agents")).unwrap());
+        let (events, _rx) = tokio::sync::broadcast::channel(64);
+        let security = SecurityConfig {
+            exec_user: "911".into(),
+            exec_home: dir.display().to_string(),
+            ..SecurityConfig::default()
+        };
+        let gw = ToolGateway::new(&dir, store, registry, events, security);
+        (gw, dir)
+    }
+
+    /// 约束关闭：execUser 空 = 旧行为
+    fn rig_free() -> (ToolGateway, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("exm-free-{}", crate::types::new_id()));
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let store = Arc::new(Store::open(dir.join("data")).unwrap());
+        let registry = Arc::new(LocalRegistry::new(dir.join("agents")).unwrap());
+        let (events, _rx) = tokio::sync::broadcast::channel(64);
+        let gw = ToolGateway::new(&dir, store, registry, events, SecurityConfig::default());
+        (gw, dir)
+    }
+
+    #[test]
+    fn fs圈禁_界内路径放行() {
+        let (gw, dir) = rig_constrained();
+        // workspace 内相对路径（即 execHome 内）正常解析
+        let p = gw.editor_path("notes/a.md").expect("界内应放行");
+        assert!(p.ends_with("notes/a.md"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fs圈禁_界外路径拒绝() {
+        // execHome 指向 workspace，请求的绝对路径在界外 → 拒绝
+        let (gw, dir) = rig_constrained();
+        let err = gw
+            .resolve_safe("/etc/passwd")
+            .expect_err("界外绝对路径应拒绝");
+        assert!(err.to_string().contains("越界"), "实际: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fs圈禁_穿越拒绝() {
+        let (gw, dir) = rig_constrained();
+        let err = gw
+            .editor_path("../../../etc/passwd")
+            .expect_err("穿越应拒绝");
+        assert!(err.to_string().contains("越界"), "实际: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fs圈禁_约束关闭放行() {
+        let (gw, dir) = rig_free();
+        let p = gw.editor_path("free/a.md").expect("约束关闭应放行");
+        assert!(p.ends_with("free/a.md"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fs圈禁_符号链接绕出拒绝() {
+        let (gw, dir) = rig_constrained();
+        // 界内建符号链接指向界外目录 → 解析时拒绝（不读取或写入符号链接）
+        let outside = std::env::temp_dir().join(format!("exm-out-{}", crate::types::new_id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("escape")).unwrap();
+        let err = gw.editor_path("escape/x").expect_err("符号链接应拒绝");
+        assert!(err.to_string().contains("符号链接"), "实际: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

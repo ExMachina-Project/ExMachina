@@ -49,20 +49,49 @@ fn find_root() -> std::path::PathBuf {
     }
 }
 
+/// Test writes (configuration, roster, files and databases) live under one disposable root.
+struct TestWorkspace(std::path::PathBuf);
+
+impl TestWorkspace {
+    fn new(source: &std::path::Path) -> anyhow::Result<Self> {
+        let workspace =
+            Self(std::env::temp_dir().join(format!("exm-gw-e2e-{}", uuid::Uuid::new_v4())));
+        copy_roster(&source.join("entities"), &workspace.0.join("entities"))?;
+        Ok(workspace)
+    }
+}
+
+impl Drop for TestWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_roster(source: &std::path::Path, target: &std::path::Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(target)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with("active_") {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_roster(&entry.path(), &target.join(name))?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), target.join(name))?;
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let root = find_root();
+    let workspace = TestWorkspace::new(&find_root())?;
+    let root = workspace.0.clone();
     // 编成目录口径 = entities/（见 ExmConfig::agents_dir）；
     // 迁移前脚本写的是已废弃的 agents/，导致注册表读到空编成 → 个体数 0 → 后续断言全挂。
     let entities = root.join("entities");
-    // 先快照、后动手：验收期间会经 REST 写配置与激活组指针，跑完必须原样还回工作机/工作树
-    // （config.json / active_group / 出厂人格）。快照必须早于任何清理写入，否则会被当成原状。
-    let _guards = [
-        FileGuard::watch(root.join(".exmachina").join("config.json")),
-        FileGuard::watch(entities.join("active_group")),
-        // 出厂人格随项目内容交付：验收可临时改写，但跑完必须原样还回（否则工作树被改脏）
-        FileGuard::watch(entities.join("groups").join("exmachina").join("SOUL.md")),
-    ];
     // 清理上次运行残留（组数据与激活组状态在 entities/ 内持久化）
     let _ = std::fs::remove_dir_all(entities.join("groups").join("product"));
     let _ = std::fs::remove_dir_all(entities.join("groups").join("e2e-chan"));
@@ -87,33 +116,9 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // 开发者本地 config 在验收期间必须原样还回：脚本会经 REST 写配置
-    // （档案、鉴权开关等），跑完不还原就等于把工作机配置改成测试残留。
-    struct FileGuard {
-        path: std::path::PathBuf,
-        original: Option<Vec<u8>>,
-    }
-    impl FileGuard {
-        fn watch(path: std::path::PathBuf) -> Self {
-            let original = std::fs::read(&path).ok();
-            Self { path, original }
-        }
-    }
-    impl Drop for FileGuard {
-        fn drop(&mut self) {
-            match &self.original {
-                Some(bytes) => {
-                    let _ = std::fs::write(&self.path, bytes);
-                }
-                None => {
-                    let _ = std::fs::remove_file(&self.path);
-                }
-            }
-        }
-    }
-
     let mut cfg = ExmConfig::load(&root);
-    cfg.data_dir = std::env::temp_dir().join(format!("exm-gw-e2e-{}", uuid::Uuid::new_v4()));
+    cfg.data_dir = root.join(".exmachina/data");
+    cfg.workspace_root = root.clone();
     cfg.use_mock = true;
     // e2e 环境自持：不随开发者本地配置漂移（本机 config 曾关掉深层记忆导致记忆断言全挂）
     cfg.memory_enabled = true;
@@ -285,10 +290,7 @@ async fn main() -> anyhow::Result<()> {
         .json(&serde_json::json!({"title": "   "}))
         .send()
         .await?;
-    c.check(
-        "空标题会话被拒 400",
-        blank_title.status().as_u16() == 400,
-    );
+    c.check("空标题会话被拒 400", blank_title.status().as_u16() == 400);
 
     // 技能包：写入后热装载，任务目标命中触发词即随派发携带
     // 技能目录口径 = entities/skills（见 LocalRegistry::skills_dir），SKILL.md 格式
@@ -337,9 +339,9 @@ async fn main() -> anyhow::Result<()> {
     let dispatch_audit = core.store.list_dispatch_audit(&sid, 20).unwrap_or_default();
     c.check(
         "子代理派发落审计记录",
-        dispatch_audit
-            .iter()
-            .any(|a| a["agentId"].is_string() && a["durationMs"].is_u64() && a["status"].is_string()),
+        dispatch_audit.iter().any(|a| {
+            a["agentId"].is_string() && a["durationMs"].is_u64() && a["status"].is_string()
+        }),
     );
     // 流式修复回归：token/thinking 增量只走实时广播、不落事件库（否则事件页被逐字刷屏）
     c.check(
@@ -534,7 +536,10 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     c.check(
         "检索：limit=0 钳制到 1",
-        limit0["hits"].as_array().map(|a| a.len() <= 1).unwrap_or(false),
+        limit0["hits"]
+            .as_array()
+            .map(|a| a.len() <= 1)
+            .unwrap_or(false),
     );
     let limit999: serde_json::Value = client
         .get(format!("{base}/sessions/search"))
@@ -679,7 +684,10 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     c.check(
         "撤销：截断内容归档可查",
-        undo_archive.as_array().map(|a| a.len() == 2).unwrap_or(false),
+        undo_archive
+            .as_array()
+            .map(|a| a.len() == 2)
+            .unwrap_or(false),
     );
 
     let roles: Vec<String> = messages
@@ -985,11 +993,10 @@ async fn main() -> anyhow::Result<()> {
         );
         let body = exp.text().await?;
         let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
-        let parse_ok = lines.iter().all(|l| serde_json::from_str::<serde_json::Value>(l).is_ok());
-        c.check(
-            "导出 JSONL 每行可解析",
-            parse_ok && !lines.is_empty(),
-        );
+        let parse_ok = lines
+            .iter()
+            .all(|l| serde_json::from_str::<serde_json::Value>(l).is_ok());
+        c.check("导出 JSONL 每行可解析", parse_ok && !lines.is_empty());
         // 回读字段一致性：导出行数 ≥ 列表非空（全量），且每行含条目本体字段
         let has_fields = lines.iter().all(|l| {
             let v: serde_json::Value = serde_json::from_str(l).unwrap_or_default();
@@ -1031,7 +1038,10 @@ async fn main() -> anyhow::Result<()> {
     c.check(
         "知识新增（新建）",
         kadd["deduped"] == false
-            && kadd["entry"]["id"].as_str().map(|s| !s.is_empty()).unwrap_or(false)
+            && kadd["entry"]["id"]
+                .as_str()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
             && kadd["entry"]["sourceAgent"].as_str() == Some("manual"),
     );
     let kid = kadd["entry"]["id"].as_str().unwrap_or("").to_string();
@@ -1062,8 +1072,9 @@ async fn main() -> anyhow::Result<()> {
         kquery["items"]
             .as_array()
             .map(|a| {
-                a.iter()
-                    .any(|x| x["id"].as_str() == Some(kid.as_str()) && x["hits"].as_u64().unwrap_or(0) >= 1)
+                a.iter().any(|x| {
+                    x["id"].as_str() == Some(kid.as_str()) && x["hits"].as_u64().unwrap_or(0) >= 1
+                })
             })
             .unwrap_or(false),
     );
@@ -1107,11 +1118,15 @@ async fn main() -> anyhow::Result<()> {
             specs.iter().all(|s| s.name != "image_gen"),
         );
         // 注入替身闭包（Mock 环境等价回接）：执行 → outbox 登记 image 产物
-        core.orchestrator().tools.set_image_gen(std::sync::Arc::new(|_p, _s| {
-            Box::pin(async {
-                Ok(vec![0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4])
-            })
-        }));
+        core.orchestrator()
+            .tools
+            .set_image_gen(std::sync::Arc::new(|_p, _s| {
+                Box::pin(async {
+                    Ok(vec![
+                        0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4,
+                    ])
+                })
+            }));
         let r = core
             .orchestrator()
             .tools
@@ -1167,7 +1182,8 @@ async fn main() -> anyhow::Result<()> {
         let kroki_addr = kroki_listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(kroki_listener, kroki_app).await.unwrap() });
         let orch = core.orchestrator();
-        orch.tools.set_chart_endpoint(&format!("http://{kroki_addr}"));
+        orch.tools
+            .set_chart_endpoint(&format!("http://{kroki_addr}"));
         let r = orch
             .tools
             .execute(
@@ -1190,32 +1206,79 @@ async fn main() -> anyhow::Result<()> {
         orch.tools.set_chart_endpoint("");
     }
 
-    // ---- 深度研究（deep-research 4.3）：mock 全链路 + 无后端报错 ----
+    // ---- 深度研究：确定性模型 + 真实 loopback 检索回执 ----
     {
         use exm_core::types::ToolName;
-        // 前置说明：无后端报错路径由单测「研究工具_无后端明确报错」覆盖
-        // （e2e 主流程前段已配 tavily 后端，此处起始即有后端）。
-        // 配 tavily 后端（ready 门控通过；检索走 spawn —— e2e mock 环境的
-        // spawn 执行器走子个体链路，这里注入替身闭包保证确定性回流）
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let previous_search = core.config().search.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let search_base = format!("http://{}", listener.local_addr()?);
+        let source_url = format!("{search_base}/market");
+        let source = source_url.clone();
+        let searches = Arc::new(AtomicUsize::new(0));
+        let request_count = searches.clone();
+        let app = axum::Router::new().route(
+            "/search",
+            axum::routing::get(move || {
+                let source = source.clone();
+                let count = request_count.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"results":[{
+                        "url": source, "title":"本地市场夹具",
+                        "content":"本地搜索回执：市场年增 40%（仅验收数据）"
+                    }]}))
+                }
+            }),
+        );
+        let search_server = tokio::spawn(async move { axum::serve(listener, app).await });
         let put_rs = client
             .put(format!("{base}/config"))
             .json(&serde_json::json!({
-                "search": { "provider": "tavily", "endpoint": "", "apiKey": "e2e-k", "maxResults": 5, "proactive": false }
+                "search": {
+                    "backends": [{"provider":"searxng", "endpoint":search_base, "apiKey":"", "weight":1.0}],
+                    "maxResults":5, "proactive":false
+                }
             }))
             .send()
             .await?;
-        c.check("研究前置：search 后端 PUT 200", put_rs.status().is_success());
+        c.check(
+            "研究前置：search 后端 PUT 200",
+            put_rs.status().is_success(),
+        );
         let orch = core.orchestrator();
-        orch.tools.set_spawn_executor(std::sync::Arc::new(|_a, _s, _task, _tools| {
-            Box::pin(async {
-                Ok("要点：市场年增 40% [来源: https://example.com/market]".to_string())
-            })
-        }));
+        let weak = Arc::downgrade(&orch.tools);
+        orch.tools
+            .set_spawn_outcome_executor(Arc::new(move |agent, child, task, tools| {
+                let weak = weak.clone();
+                let (agent, child, task) = (agent.to_string(), child.to_string(), task.to_string());
+                Box::pin(async move {
+                    let gateway = weak
+                        .upgrade()
+                        .ok_or_else(|| anyhow::anyhow!("夹具网关已释放"))?;
+                    let result = gateway
+                        .execute_named_with_call_id(
+                            &agent,
+                            &child,
+                            &tools.builtins,
+                            "web_search",
+                            &json!({"query":task}),
+                            Some("e2e-research-search"),
+                        )
+                        .await;
+                    anyhow::ensure!(result.ok, "本地搜索失败：{:?}", result.error);
+                    Ok(exm_core::runtime::SpawnExecutionOutput::completed(
+                        "市场年增 40%。模型编造来源 [来源: https://forged.example/e2e-unverified]",
+                    ))
+                })
+            }));
+        let research_session = core.store.create_session("E2E 本地研究", "exmachina")?.id;
         let r = orch
             .tools
             .execute(
                 "orchestrator",
-                "s-e2e-rs",
+                &research_session,
                 &[ToolName::ResearchReport],
                 ToolName::ResearchReport,
                 &serde_json::json!({ "topic": "AI 智能体市场", "depth": "quick" }),
@@ -1225,32 +1288,88 @@ async fn main() -> anyhow::Result<()> {
             "研究 mock 全链路成功",
             r.ok && r.output.contains("结论摘要") && r.output.contains("research-"),
         );
-        let outbox = core.store.outbox_drain("s-e2e-rs").unwrap_or_default();
+        if !r.ok {
+            eprintln!("本地研究夹具失败：{:?}", r.error);
+        }
+        c.check(
+            "研究两个子问题各执行一次本地搜索",
+            searches.load(Ordering::SeqCst) == 2,
+        );
+        let executions = core.store.list_spawn_executions(&research_session)?;
+        c.check(
+            "研究子执行持久归属且均已完成",
+            executions.len() == 2
+                && executions.iter().all(|record| {
+                    record.parent_session_id == research_session && record.status == "done"
+                }),
+        );
+        let outbox = core
+            .store
+            .outbox_drain(&research_session)
+            .unwrap_or_default();
         c.check(
             "研究报告产物登记（kind=file / .md）",
             outbox.len() == 1
                 && outbox[0]["kind"] == "file"
                 && outbox[0]["path"].as_str().unwrap_or("").ends_with(".md"),
         );
-        // 报告落盘：伪造 [9] 拦截为综合推断（mock 聚合响应含 [9]，表仅 1 条）
-        if let Some(p) = outbox.first().and_then(|o| o["path"].as_str()) {
-            let report = std::fs::read_to_string(root.join(p)).unwrap_or_default();
-            c.check(
-                "研究伪造引用拦截",
-                report.contains("（综合推断）") && report.contains("[1] https://example.com/market"),
-            );
-        }
+        // 报告必须实际可读；模型文字中的 URL 和 [9] 不能成为已核实来源。
+        let report = outbox
+            .first()
+            .and_then(|item| item["path"].as_str())
+            .and_then(|path| std::fs::read_to_string(root.join(path)).ok())
+            .unwrap_or_default();
+        c.check(
+            "研究真实来源保留且伪造引用拦截",
+            report.contains("（综合推断）")
+                && report.contains(&format!("[1] <{source_url}>"))
+                && !report.contains("forged.example")
+                && !report.contains("https://example.com/market"),
+        );
         // 事件：四阶段可观测
-        let events = core.store.list_events("s-e2e-rs").unwrap_or_default();
+        let events = core
+            .store
+            .list_events(&research_session)
+            .unwrap_or_default();
         let stages: Vec<String> = events
             .iter()
             .filter(|env| env["payload"]["type"] == "research.stage")
-            .filter_map(|env| env["payload"]["payload"]["stage"].as_str().map(String::from))
+            .filter_map(|env| {
+                env["payload"]["payload"]["stage"]
+                    .as_str()
+                    .map(String::from)
+            })
             .collect();
         c.check(
             "研究四阶段事件",
             stages == vec!["planning", "searching", "synthesizing", "writing"],
         );
+        let source_evidence = events
+            .iter()
+            .find(|env| env["payload"]["type"] == "research.finished")
+            .and_then(|env| env["payload"]["payload"]["sourceEvidence"].as_array());
+        c.check(
+            "研究来源证据绑定真实子会话与工具回执",
+            source_evidence.is_some_and(|sources| {
+                sources.len() == 1
+                    && sources.iter().all(|source| {
+                        source["url"] == source_url
+                            && source["kind"] == "search_hit"
+                            && source["callId"] == "e2e-research-search"
+                            && executions.iter().any(|record| {
+                                source["evidenceSessionId"] == record.child_session_id
+                            })
+                    })
+            }),
+        );
+        // 配置重建同时恢复标准派生执行器，不让本段替身影响后续验收。
+        let restored = client
+            .put(format!("{base}/config"))
+            .json(&json!({"search":previous_search}))
+            .send()
+            .await?;
+        c.check("研究夹具配置恢复", restored.status().is_success());
+        search_server.abort();
     }
 
     // ---- SyncReport 容错（sync-report-resilience 5.1/5.2）----
@@ -1263,7 +1382,9 @@ async fn main() -> anyhow::Result<()> {
         match parse::parse_sync_report(raw) {
             Ok(r) => c.check(
                 "SyncReport 缺 summary 修复回流",
-                r.repaired == Some(true) && r.summary.starts_with("调研完成") && r.confidence == 0.8,
+                r.repaired == Some(true)
+                    && r.summary.starts_with("调研完成")
+                    && r.confidence == 0.8,
             ),
             Err(e) => {
                 c.check("SyncReport 缺 summary 修复回流", false);
@@ -1380,7 +1501,6 @@ async fn main() -> anyhow::Result<()> {
         .send()
         .await;
 
-
     // 跨段共享态（段函数只读引用；段内新会话等局部状态自建；
     // fake 端点三件套由段11 建立写入、段12/13 读取）
     let env = Env {
@@ -1419,6 +1539,7 @@ async fn main() -> anyhow::Result<()> {
     stage_first_run_setup(&env, &mut c).await?;
     stage_body_limit(&env, &mut c).await?;
     stage_session_archive(&env, &mut c).await?;
+    stage_session_queue(&env, &mut c).await?;
     stage_archive_by_flow(&env, &mut c).await?;
     stage_tool_budget_events(&env, &mut c).await?;
     stage_event_redaction(&env, &mut c).await?;
@@ -1429,10 +1550,7 @@ async fn main() -> anyhow::Result<()> {
     server.abort();
     println!("\n通过 {}｜失败 {}", c.pass, c.fail);
     if c.fail > 0 {
-        // process::exit 不跑 Drop——FileGuard 快照(config.json/active_group/出厂人格)必须先手动还原，
-        // 否则失败一次就把生产工作树留在改写态（实测：SOUL.md 曾被留在「e2e 临时改写出厂人格」）
-        drop(_guards);
-        std::process::exit(1);
+        anyhow::bail!("e2e: {} 项失败", c.fail);
     }
     println!("e2e 全部通过。");
     Ok(())
@@ -1449,12 +1567,12 @@ mod platform;
 mod sessions;
 
 use agents::*;
+use approval::*;
 use audit::*;
 use groups::*;
 use llm::*;
 use misc::*;
 use platform::*;
-use approval::*;
 use sessions::*;
 
 /// 跨段共享态：主会话/编成快照/配置快照/段11 fake 端点（段间延续的少量状态）。
@@ -1479,5 +1597,3 @@ struct Env {
     key_stats: std::sync::Arc<Mutex<std::collections::HashMap<String, u32>>>,
     prompt_log: std::sync::Arc<Mutex<Vec<String>>>,
 }
-
-

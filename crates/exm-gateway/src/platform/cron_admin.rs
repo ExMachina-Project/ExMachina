@@ -1,7 +1,6 @@
-//! gateway/platform/cron_admin —— 自 platform.rs 按资源域拆出（纯搬移，零行为变更）
+//! HTTP endpoints for scheduled-job administration.
 
 // ---------------------------------------------------------------- 定时任务与调度器
-
 
 use super::*;
 #[derive(Deserialize)]
@@ -35,7 +34,15 @@ pub struct CronBody {
     pub notify_channels: Vec<String>,
 }
 
-pub async fn list_cron(State(st): State<AppState>) -> impl IntoResponse {
+pub async fn list_cron(
+    State(st): State<AppState>,
+    Query(q): Query<crate::operation_scope::TargetQuery>,
+) -> impl IntoResponse {
+    if let Some(target) = q.target.as_deref() {
+        if let Err(error) = crate::operation_scope::validate(&st.core, target) {
+            return error.into_response();
+        }
+    }
     // 内部心跳条目不外露：心跳由 automation 配置驱动（调度器自持 last_run_minute 防重），
     // 非用户任务；外露会导致用户禁用/删除被下一个调度周期静默推翻
     let now = chrono::Utc::now();
@@ -46,6 +53,11 @@ pub async fn list_cron(State(st): State<AppState>) -> impl IntoResponse {
         .unwrap_or_default()
         .into_iter()
         .filter(|j| j.id != "__heartbeat__")
+        .filter(|job| {
+            q.target
+                .as_deref()
+                .is_none_or(|target| crate::operation_scope::cron_binding(&st.core, job) == target)
+        })
         .map(|j| {
             // 下次执行时间（integration-ux）：启用且 cron 命中的任务向前扫描最近命中
             // （按 automation.timezone 解释；回显带偏移的 RFC3339，前端按本地渲染）
@@ -74,6 +86,7 @@ pub async fn list_cron(State(st): State<AppState>) -> impl IntoResponse {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CronRunsQuery {
+    pub target: Option<String>,
     #[serde(default)]
     pub job: Option<String>,
     #[serde(default)]
@@ -84,8 +97,33 @@ pub async fn list_cron_runs(
     State(st): State<AppState>,
     Query(q): Query<CronRunsQuery>,
 ) -> impl IntoResponse {
-    match st.core.cron.runs(q.job.as_deref(), q.limit.unwrap_or(20)) {
-        Ok(runs) => Json(serde_json::to_value(runs).unwrap_or(Value::Null)).into_response(),
+    if let Some(target) = q.target.as_deref() {
+        if let Err(error) = crate::operation_scope::validate(&st.core, target) {
+            return error.into_response();
+        }
+    }
+    match st.core.cron.runs(
+        q.job.as_deref(),
+        if q.target.is_some() {
+            usize::MAX
+        } else {
+            q.limit.unwrap_or(20)
+        },
+    ) {
+        Ok(mut runs) => {
+            if let Some(target) = q.target.as_deref() {
+                runs.retain(|run| {
+                    st.core
+                        .store
+                        .get_session(&run.session_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|session| session.group_id == target)
+                });
+                runs.truncate(q.limit.unwrap_or(20));
+            }
+            Json(json!(runs)).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
@@ -95,6 +133,49 @@ pub async fn list_cron_runs(
 }
 
 pub async fn create_cron(State(st): State<AppState>, Json(b): Json<CronBody>) -> impl IntoResponse {
+    let mut b = b;
+    // 显式资源绑定优先于进程默认；UI 选择不能令预约任务投递到另一组。
+    if let Some(id) = b.target_session.as_deref() {
+        let session = match st.core.store.get_session(id) {
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": "目标会话不存在" })),
+                )
+                    .into_response()
+            }
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": error.to_string() })),
+                )
+                    .into_response()
+            }
+        };
+        if session.archived_at.is_some()
+            || b.group
+                .as_deref()
+                .is_some_and(|group| group != session.group_id)
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "目标会话已归档或不属于指定组" })),
+            )
+                .into_response();
+        }
+        b.group = Some(session.group_id);
+    }
+    if b.group
+        .as_deref()
+        .is_some_and(|group| !st.core.registry().group_exists(group))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "执行组不存在；定时任务需要明确的智能体组" })),
+        )
+            .into_response();
+    }
     if b.name.trim().is_empty() || b.prompt.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,

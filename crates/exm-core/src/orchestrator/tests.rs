@@ -6,6 +6,228 @@
 use super::*;
 
 #[cfg(test)]
+mod execution_completion_tests {
+    use super::*;
+
+    #[test]
+    fn turn_snapshot_usage_is_exact_for_three_cumulative_rounds_including_failure() {
+        let snapshot = |turn, prompt_tokens, completion_tokens, status: &str| TurnSnapshot {
+            id: format!("usage:{turn}"),
+            session_id: "usage".into(),
+            turn,
+            message_count: turn,
+            checkpoint_ids: vec![],
+            prompt_tokens,
+            completion_tokens,
+            status: status.into(),
+            created_at: format!("2026-01-01T00:00:0{turn}Z"),
+        };
+
+        let first = snapshot(1, 13, 5, "done");
+        assert_eq!(Store::turn_usage_delta((13, 5), &[]).unwrap(), (13, 5));
+        assert!(Store::turn_usage_delta((12, 5), std::slice::from_ref(&first)).is_err());
+
+        let second = snapshot(2, 25, 7, "done");
+        assert_eq!(
+            Store::turn_usage_delta((38, 12), std::slice::from_ref(&first)).unwrap(),
+            (25, 7)
+        );
+
+        let failed_third = snapshot(3, 32, 8, "failed");
+        assert_eq!(
+            Store::turn_usage_delta((70, 20), &[first, second]).unwrap(),
+            (32, 8),
+            "失败轮已确认的模型用量仍须精确进入该轮快照"
+        );
+        assert_eq!(
+            (
+                13 + 25 + failed_third.prompt_tokens,
+                5 + 7 + failed_third.completion_tokens
+            ),
+            (70, 20)
+        );
+    }
+
+    #[test]
+    fn persisted_turn_usage_keeps_exact_three_round_deltas_and_failed_round() {
+        let root = std::env::temp_dir().join(format!("exm-turn-usage-{}", crate::types::new_id()));
+        let store = crate::store::Store::open(&root).unwrap();
+        let session = "three-persisted-usage-rounds";
+        let rounds = [(13, 5, "done"), (25, 7, "done"), (32, 8, "failed")];
+
+        for (index, (prompt, completion, status)) in rounds.into_iter().enumerate() {
+            store
+                .add_usage(session, prompt, completion, "fixed-fixture")
+                .unwrap();
+            let previous = store.list_turn_snapshots(session).unwrap();
+            let cumulative = store.usage_total(session);
+            let delta = Store::turn_usage_delta((cumulative.0, cumulative.1), &previous).unwrap();
+            let turn = index + 1;
+            store
+                .put_turn_snapshot(&TurnSnapshot {
+                    id: format!("{session}:{turn}"),
+                    session_id: session.into(),
+                    turn,
+                    message_count: turn,
+                    checkpoint_ids: vec![],
+                    prompt_tokens: delta.0,
+                    completion_tokens: delta.1,
+                    status: status.into(),
+                    created_at: format!("2026-01-01T00:00:0{turn}Z"),
+                })
+                .unwrap();
+        }
+        drop(store);
+
+        let reopened = crate::store::Store::open(&root).unwrap();
+        let snapshots = reopened.list_turn_snapshots(session).unwrap();
+        assert_eq!(
+            snapshots
+                .iter()
+                .map(|snapshot| (
+                    snapshot.prompt_tokens,
+                    snapshot.completion_tokens,
+                    snapshot.status.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![(13, 5, "done"), (25, 7, "done"), (32, 8, "failed")]
+        );
+        assert_eq!(reopened.usage_total(session), (70, 20, 3));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn 图执行结束原因_区分完成受阻裁决取消和失败() {
+        let mut graph = TaskGraphModel::new("completion-reason");
+        graph.add_node(
+            NewNode {
+                agent_identifier: "agent".into(),
+                title: "node".into(),
+                objective: "objective".into(),
+                acceptance: vec![],
+                priority: crate::types::Priority::P1,
+            },
+            Some("T1".into()),
+            &[],
+        );
+        let mut reasons = std::collections::HashMap::new();
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::InProgress
+        );
+        graph.set_status("T1", TaskStatus::Done);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::Completed
+        );
+        graph.set_status("T1", TaskStatus::Blocked);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::Blocked
+        );
+        assert_eq!(graph.to_graph().status, GraphStatus::Aborted);
+        graph.set_status("T1", TaskStatus::Arbitrating);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::AwaitingDecision
+        );
+        graph.set_status("T1", TaskStatus::Cancelled);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::Cancelled
+        );
+        assert_eq!(graph.to_graph().status, GraphStatus::Aborted);
+        graph.set_status("T1", TaskStatus::Failed);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::Failed
+        );
+        reasons.insert("T1".into(), CompletionReason::TimedOut);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::TimedOut
+        );
+        graph.set_status("T1", TaskStatus::Blocked);
+        reasons.insert("T1".into(), CompletionReason::InProgress);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::InProgress
+        );
+        reasons.insert("T1".into(), CompletionReason::Blocked);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::Blocked
+        );
+        graph.set_status("T1", TaskStatus::Done);
+        reasons.insert("T1".into(), CompletionReason::AwaitingDecision);
+        assert_eq!(
+            graph_completion_reason(&graph, false, &reasons),
+            CompletionReason::AwaitingDecision
+        );
+        reasons.clear();
+        graph.set_status("T1", TaskStatus::Done);
+        assert_eq!(
+            graph_completion_reason(&graph, true, &reasons),
+            CompletionReason::Cancelled
+        );
+    }
+
+    #[test]
+    fn adversarial_convergence_cannot_hide_persisted_acceptance_failure() {
+        let mut graph = TaskGraphModel::new("truthful-convergence");
+        graph.add_node(
+            NewNode {
+                agent_identifier: "coding-agent".into(),
+                title: "运行必需测试".into(),
+                objective: "验证构建和测试".into(),
+                acceptance: vec!["cargo test must pass".into()],
+                priority: crate::types::Priority::P1,
+            },
+            Some("T1".into()),
+            &[],
+        );
+        graph.set_status("T1", TaskStatus::Blocked);
+        let mut report = SyncReport {
+            source_agent: "coding-agent".into(),
+            task_node_id: "T1".into(),
+            status: SyncStatus::Blocked,
+            statements: vec![],
+            summary: "The required cargo test exited with status 1".into(),
+            evidence: vec![crate::types::EvidenceItem {
+                level: crate::types::EvidenceLevel::A,
+                kind: crate::types::EvidenceKind::Test,
+                reference: "session:child/tool:test-failure".into(),
+                note: "cargo test exitCode=1".into(),
+            }],
+            artifacts: vec![],
+            risks: vec![],
+            blockers: vec![crate::types::BlockerItem {
+                reason: "必需的测试验收未通过：cargo test（回执 test-failure；退出码非零）".into(),
+                unblock_condition: "修复问题并提供本次执行的成功测试回执".into(),
+            }],
+            conflicts: None,
+            next_suggestion: Default::default(),
+            confidence: 1.0,
+            repaired: None,
+        };
+        report.status = SyncStatus::Blocked;
+        let reports = Reports::from([("T1".into(), report)]);
+        let output = append_authoritative_completion_notice(
+            "Everything passed; the task is complete.".into(),
+            CompletionReason::Blocked,
+            &graph,
+            &reports,
+        );
+
+        assert!(output.contains("Everything passed; the task is complete."));
+        assert!(output.contains("【执行状态：blocked】"));
+        assert!(output.contains("必需的测试验收未通过：cargo test"));
+        assert!(output.contains("退出码非零"));
+        assert!(output.contains("成功测试回执"));
+    }
+}
+
+#[cfg(test)]
 mod protocol_inject_tests {
     use super::*;
 
@@ -159,59 +381,6 @@ mod statement_parse_tests {
         assert_eq!(stmts[0].text, "通道受限。");
     }
 
-    /// 探活短路词表：命中形态（裸词/带语气标点/大小写）与不命中形态（有任务
-    /// 语义、超长、模糊碎片）——规则刻意保守，模糊输入照常走完整轮次。
-    #[test]
-    fn 探活判定_词表边界() {
-        // 命中：裸词
-        assert!(is_probing_message("在吗"));
-        assert!(is_probing_message("在"));
-        // 命中：语气标点修饰
-        assert!(is_probing_message("在吗？"));
-        assert!(is_probing_message("你好！"));
-        assert!(is_probing_message("  hi~  "));
-        // 命中：大小写归一
-        assert!(is_probing_message("Hello"));
-        assert!(is_probing_message("OK"));
-        // 不命中：有任务语义
-        assert!(!is_probing_message("你好，帮我查下明天的天气"));
-        assert!(!is_probing_message("测试一下发送消息功能"));
-        // 不命中：超长（>10 字符，问候不会这么长）
-        assert!(!is_probing_message("在吗在吗在吗在吗在吗在吗在吗"));
-        // 不命中：模糊碎片（交规划器 L0 澄清，不武断短路）
-        assert!(!is_probing_message("对应"));
-        assert!(!is_probing_message("？？？"));
-    }
-
-    /// 探活直答按语义分类：晚安不回「在」、致谢回「不客气」、确认回最短。
-    #[test]
-    fn 探活直答_按语义分类() {
-        assert_eq!(probe_reply("在吗？"), Some("在。有什么需要直接说。"));
-        assert_eq!(probe_reply("你好"), Some("你好，在的。有事直接说。"));
-        // 晚安是收尾语义——回「在」是错位
-        assert_eq!(probe_reply("晚安"), Some("晚安。"));
-        assert_eq!(probe_reply("谢谢！"), Some("不客气。"));
-        assert_eq!(probe_reply("ok"), Some("好。"));
-        assert_eq!(probe_reply("test"), Some("收到，链路正常。"));
-        // 非探活
-        assert_eq!(probe_reply("对应"), None);
-    }
-
-    /// @ 前缀剥离（im-probe-at-prefix）：群聊唤醒必带 @机器人 前缀，不剥就
-    /// 撑过 10 字符上限，短路在群聊失效（部署实测「@id 摸摸」跑了 46 步工具循环）。
-    #[test]
-    fn 探活直答_群聊at前缀剥离() {
-        assert_eq!(probe_reply("@2511705734 在吗"), Some("在。有什么需要直接说。"));
-        assert_eq!(probe_reply("@黑星 晚安～"), Some("晚安。"));
-        assert_eq!(probe_reply("@2511705734"), Some("在。有什么需要直接说。"));
-        // 连 @（@甲 @乙 问候）
-        assert_eq!(probe_reply("@甲 @乙 早"), Some("你好，在的。有事直接说。"));
-        // 带任务语义的 @ 消息不短路（探活只认裸探活词；「摸摸」等聊天语
-        // 走规划 L0，不在此武断短路）
-        assert!(probe_reply("@黑星 帮我查下明天的天气").is_none());
-        assert!(probe_reply("@2511705734 摸摸").is_none());
-    }
-
     #[test]
     fn 陈述解析_空输出兜底() {
         assert_eq!(text_to_statements("").len(), 1);
@@ -239,6 +408,7 @@ mod fallback_converge_tests {
             statements: vec![Statement::report(summary)],
             summary: summary.into(),
             evidence: vec![],
+            artifacts: vec![],
             risks: vec![],
             blockers,
             conflicts: None,
@@ -291,16 +461,25 @@ mod fallback_converge_tests {
         graph.set_status("T2", TaskStatus::Blocked);
 
         let mut reports = Reports::new();
-        reports.insert(
-            "T1".into(),
-            report(
-                "T1",
-                "scout-agent",
-                "背景事实已补齐：存储层共 3 个入口",
-                SyncStatus::Done,
-                vec![],
-            ),
+        let mut scout_report = report(
+            "T1",
+            "scout-agent",
+            "背景事实已补齐：存储层共 3 个入口",
+            SyncStatus::Done,
+            vec![],
         );
+        scout_report.evidence.push(crate::types::EvidenceItem {
+            level: crate::types::EvidenceLevel::B,
+            kind: crate::types::EvidenceKind::Test,
+            reference: "session:child-1/tool:check-7".into(),
+            note: "测试命令 exitCode=0".into(),
+        });
+        scout_report.artifacts.push(crate::types::ArtifactItem {
+            kind: "file".into(),
+            reference: "output/result.csv".into(),
+            caption: "真实登记的结果文件".into(),
+        });
+        reports.insert("T1".into(), scout_report);
         reports.insert(
             "T2".into(),
             report(
@@ -319,6 +498,8 @@ mod fallback_converge_tests {
         for needle in [
             "审计存储层一致性",
             "背景事实已补齐",
+            "session:child-1/tool:check-7",
+            "output/result.csv",
             "写入路径校验缺失",
             "上游事实不足",
             "先完成 T1",
@@ -513,21 +694,14 @@ mod pending_inputs_tests {
             goal.contains("[群聊·李四] 对，我也想知道"),
             "李四署名丢失：{goal}"
         );
-        assert_ne!(
-            goal.lines().count(),
-            1,
-            "多人都应保留独立行，不是拼成一段"
-        );
+        assert_ne!(goal.lines().count(), 1, "多人都应保留独立行，不是拼成一段");
     }
 }
 
-// ---------------------------------------------------------------- 五阶段提取冒烟（5.2）
-// 行为零变更验证：探活短路 / 排队合并 / steer 中断三路径经提取后的
-// handle_user_message_scoped 编排（ingest→probe→merge→dispatch→finalize）。
+// ---------------------------------------------------------------- 轮次编排冒烟
 
 mod five_stage_smoke {
     use super::*;
-    use crate::orchestrator::mark_im_session;
 
     fn core() -> crate::Core {
         let dir = std::env::temp_dir().join(format!("exm-5st-{}", uuid::Uuid::new_v4()));
@@ -538,42 +712,7 @@ mod five_stage_smoke {
         crate::Core::with_config(cfg).expect("创建 Core 失败")
     }
 
-    /// 探活短路：IM 会话纯问候零 LLM 直答——run.finished 带 shortCircuit=probe，
-    /// 不进 merge 的台账 goal 改写（goal 保持上轮值/空）。
-    #[tokio::test]
-    async fn 探活短路_直答收束不进规划() {
-        let core = core();
-        let sid = core.create_session("smoke-probe").unwrap().id;
-        mark_im_session(&sid);
-        // 订阅事件验证收束
-        let mut rx = core.subscribe();
-        core.chat(&sid, "在吗").await.unwrap();
-        let mut saw_probe = false;
-        // 事件已在广播环里，drain 验证
-        while let Ok(evt) = rx.try_recv() {
-            if evt.kind == "run.finished"
-                && evt
-                    .payload
-                    .get("shortCircuit")
-                    .and_then(|v| v.as_str())
-                    == Some("probe")
-            {
-                saw_probe = true;
-            }
-        }
-        assert!(saw_probe, "探活短路应发 shortCircuit=probe 的 run.finished");
-        // 直答已落库（orchestrator 角色）
-        let msgs = core.store.list_messages(&sid, 10).unwrap();
-        assert!(
-            msgs.iter()
-                .any(|m| m.role == crate::types::MessageRole::Orchestrator),
-            "短路直答应落库"
-        );
-        let ws = core.config().workspace_root.clone();
-        let _ = std::fs::remove_dir_all(&ws);
-    }
-
-    /// 排队窗口合并：非 IM 探活路径下，连续两条用户输入合并为一轮目标
+    /// 排队窗口合并：连续两条用户输入合并为一轮目标
     ///（collect_pending_inputs 尾部连续 user 扫描）。
     #[tokio::test]
     async fn 排队窗口_连续输入合并单轮() {
@@ -637,5 +776,464 @@ mod five_stage_smoke {
         assert!(!crate::round_trace::is_cancelled(&sid));
         let ws = core_arc.config().workspace_root.clone();
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// capability-parity 6.3 验收：`/context disable <来源>` 必须**真的改变发往模型的
+    /// 提示词**，而不只是翻一个标志位、回一句「下轮生效」。走真实轮次（`Core::chat`），
+    /// 用内容探测器观察模型实际收到的请求。三条注入代码路径各有各的闸，都要验证：
+    ///
+    /// | 路径 | 何时走 | 注入点 |
+    /// |---|---|---|
+    /// | 规划（`Orchestrator::plan`） | 组模式 | 技能简表、滚动摘要、记忆召回 |
+    /// | 派发（dispatch inputs） | 组模式，有执行个体 | 技能指令、记忆、共享上下文里的摘要 |
+    /// | 智能体直连（`single_direct_round`） | 智能体模式 | 系统提示里的滚动摘要 |
+    ///
+    /// 断言只依赖闸直接控制的**注入结构**（块标题、输入前缀），不依赖召回排序之类
+    /// 闸管不了的结果——见各测试的说明。
+    mod context_source_gates {
+        use super::*;
+        use crate::provider::mock_probe_scope;
+
+        /// 唯一标记：并行测试各用各的，探测器互不干扰。用带连字符的 uuid——
+        /// 不用 32 位连续十六进制：其中的长数字子串会被敏感内容检测当成卡号
+        /// （技能写入经同一校验），随机命中时夹具自己就把测试弄挂了。
+        fn marker(tag: &str) -> String {
+            format!("{tag}-{}", uuid::Uuid::new_v4())
+        }
+
+        /// 探测作用域：本测试独有、且会出现在它**每个**模型请求里的片段（进智能体
+        /// 名称/提示词 → 系统提示）。Mock 是全进程共用的，没有它，邻居测试的请求会
+        /// 给本测试的探针计数（见 `provider::mock` 的说明）。
+        fn scope() -> String {
+            format!("csg-{}", uuid::Uuid::new_v4())
+        }
+
+        fn core_with_memory(scope: &str) -> crate::Core {
+            let dir = std::env::temp_dir().join(format!("exm-csg-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut cfg = crate::config::ExmConfig::load(&dir);
+            cfg.use_mock = true;
+            cfg.memory_enabled = true;
+            core_from_config(cfg, scope)
+        }
+
+        /// 组模式 Core（带主智能体与执行个体，名称都含 `scope`——探测作用域）。
+        /// 规划路径以组主智能体的职责提示词为基底；默认空目录落的是智能体模式
+        /// （无主智能体），所以这里建一个带主智能体的组并激活。
+        fn core_from_config(cfg: crate::config::ExmConfig, scope: &str) -> crate::Core {
+            let orch = format!("orch-{scope}");
+            let worker = format!("worker-{scope}");
+            let core = crate::Core::with_config(cfg).expect("创建 Core 失败");
+            let reg = core.registry();
+            reg.create_group(Some("csg".into()), "来源闸测试组", "")
+                .unwrap();
+            reg.upsert_agent(
+                "csg",
+                AgentDefinition {
+                    name: orch.clone(),
+                    identifier: orch,
+                    domain: "测试".into(),
+                    tier: Tier::Orchestrator,
+                    description: "测试主智能体".into(),
+                    capabilities: vec![],
+                    tools: vec![],
+                    when_to_call: String::new(),
+                    link: None,
+                    link_mode: Default::default(),
+                    max_steps: None,
+                    dependencies: vec![],
+                    composable_with: vec![],
+                    input_schema: Default::default(),
+                    output_schema: Default::default(),
+                    prompt_file: String::new(),
+                    model_hint: None,
+                    model_routing: None,
+                },
+                None,
+            )
+            .unwrap();
+            reg.set_primary("csg", &format!("orch-{scope}")).unwrap();
+            // 一个执行个体：Mock 规划据此产出 L1 派发（只有主智能体时走 L0 直答，
+            // 派发路径——技能/记忆/共享上下文的注入点——不会执行）
+            reg.upsert_agent(
+                "csg",
+                AgentDefinition {
+                    name: worker.clone(),
+                    identifier: worker,
+                    domain: "测试".into(),
+                    tier: Tier::Unit,
+                    description: "测试执行个体".into(),
+                    capabilities: vec![],
+                    tools: vec![],
+                    when_to_call: String::new(),
+                    link: None,
+                    link_mode: Default::default(),
+                    max_steps: None,
+                    dependencies: vec![],
+                    composable_with: vec![],
+                    input_schema: Default::default(),
+                    output_schema: Default::default(),
+                    prompt_file: String::new(),
+                    model_hint: None,
+                    model_routing: None,
+                },
+                None,
+            )
+            .unwrap();
+            reg.set_active_group("csg").unwrap();
+            core
+        }
+
+        fn skill(id: &str, name: &str, body_mark: &str) -> crate::types::SkillDef {
+            crate::types::SkillDef {
+                id: id.into(),
+                name: name.into(),
+                description: String::new(),
+                triggers: vec!["触发".into()],
+                // 指令正文带独立标记：派发路径注入的是 instructions（不是 name）
+                instructions: format!("指令正文 {body_mark}"),
+                agents: vec![],
+                required_tools: vec![],
+                dependencies: vec![],
+                created_at: String::new(),
+                use_count: 0,
+                success_count: 0,
+                last_used_at: String::new(),
+                source: String::new(),
+                version: 0,
+                updated_at: String::new(),
+                visibility: None,
+            }
+        }
+
+        /// 跑**完整一轮**（规划 + 派发，或智能体直连），返回各标记是否出现在发往
+        /// 模型的任一请求里。第二个返回值是各标记命中的消息数——断言失败时连同
+        /// 打出，便于区分「没注入」与「注入了多次」。
+        ///
+        /// `scope` 是探测作用域：只有含它的请求才计数（见 [`scope`]）。
+        ///
+        /// 轮次 future 在**构造点就地装箱**：`core.chat` 的 future 约 40KB，若按值传给
+        /// `mock_probe_scope`，它就整份嵌进本函数的状态机，再嵌进测试体（同一测试体
+        /// 顺序跑三轮）——三层叠起来超过 2MB 线程栈（实测溢出，且余量本来就只有几十
+        /// 字节：被测代码任何一点增长都会把它推过去）。装箱后栈上只剩一个指针。
+        async fn round_and_probe(
+            core: &std::sync::Arc<crate::Core>,
+            scope: &str,
+            sid: &str,
+            text: &str,
+            marks: &[&str],
+        ) -> (Vec<bool>, Vec<u32>) {
+            let round: std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>>>> = {
+                let core = core.clone();
+                let sid = sid.to_string();
+                let text = text.to_string();
+                Box::pin(async move { core.chat(&sid, &text).await })
+            };
+            let (table, out) = mock_probe_scope(scope, marks, round).await;
+            out.expect("完整一轮应成功（禁用来源不是故障）");
+            let hits: Vec<u32> = marks
+                .iter()
+                .map(|m| table.get(*m).copied().unwrap_or(0))
+                .collect();
+            let present: Vec<bool> = hits.iter().map(|n| *n > 0).collect();
+            (present, hits)
+        }
+
+        /// (Core, 会话 id, 探测作用域)
+        fn setup() -> (std::sync::Arc<crate::Core>, String, String) {
+            let scope = scope();
+            let core = std::sync::Arc::new(core_with_memory(&scope));
+            let sid = core.create_session("csg").unwrap().id;
+            (core, sid, scope)
+        }
+
+        /// 技能闸与记忆闸，覆盖规划与派发两条路径的注入点：
+        ///
+        /// | 来源 | 规划路径 | 派发路径 |
+        /// |---|---|---|
+        /// | skills | 技能简表里的技能 name | `[来源：技能 <id> vN]` 指令注入 |
+        /// | memory | `## 历史记忆（群体记忆库召回…` 块 | `[群体记忆|…]` / `[个体记忆|…]` 输入 |
+        ///
+        /// 探针一律用**注入结构自带的标记**，不用「我写的那条内容」：每轮结束
+        /// write_memories 会把执行回流写成记忆（个体 evidence 归属 worker、标题与派发
+        /// 查询完全重合），下一轮派发召回窗口里占位的就是它而非任意一条群体教训——
+        /// 那是召回排序的结果，不是闸能负责的不变量。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn 禁用技能与记忆_规划与派发提示词里都消失() {
+            let (core, sid, scope) = setup();
+            // 短历史：用户输入即 goal，派发路径按 goal 命中技能触发词
+            let text = "触发一下 做一个东西";
+            let skill_name = marker("技能目录");
+            core.add_skill(skill("csg-skill", &skill_name, "指令正文"))
+                .unwrap();
+            core.memory_remember(
+                crate::memory::MemoryDraft::new(
+                    crate::memory::MemoryKind::Lesson,
+                    format!("{text}：一条教训"),
+                    "教训正文",
+                )
+                .importance(1.0),
+            )
+            .expect("写入记忆");
+
+            // [技能简表, 技能指令注入, 规划记忆块, 派发记忆输入]
+            const PLAN_MEM: &str = "## 历史记忆（群体记忆库召回";
+            const DISPATCH_MEM_A: &str = "[群体记忆|";
+            const DISPATCH_MEM_B: &str = "[个体记忆|";
+            const SKILL_INJECT: &str = "[来源：技能 csg-skill v";
+            let marks = [
+                skill_name.as_str(),
+                SKILL_INJECT,
+                PLAN_MEM,
+                DISPATCH_MEM_A,
+                DISPATCH_MEM_B,
+            ];
+            fn show(v: &[bool], hits: &[u32]) -> String {
+                ["技能简表", "技能指令注入", "规划记忆块", "派发记忆输入"]
+                    .iter()
+                    .zip([v[0], v[1], v[2], v[3] || v[4]])
+                    .zip([hits[0], hits[1], hits[2], hits[3] + hits[4]])
+                    .map(|((n, b), h)| format!("{n}={b}×{h}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+
+            let (base, base_hits) = round_and_probe(&core, &scope, &sid, text, &marks).await;
+            assert_eq!(
+                [base[0], base[1], base[2], base[3] || base[4]],
+                [true; 4],
+                "基线：四处注入都应在场 —— {}",
+                show(&base, &base_hits)
+            );
+
+            // ① 只禁用 skills → 技能简表（规划）与技能指令注入（派发）消失；记忆两处照常
+            core.context_source_set(&sid, "skills", true).unwrap();
+            let (v, v_hits) = round_and_probe(&core, &scope, &sid, text, &marks).await;
+            assert!(!v[0], "禁用 skills：规划提示词不得再出现技能简表");
+            assert!(!v[1], "禁用 skills：派发不得再注入技能指令");
+            assert!(
+                v[2],
+                "禁用 skills 不得波及规划路径的记忆召回 —— {}",
+                show(&v, &v_hits)
+            );
+            assert!(
+                v[3] || v[4],
+                "禁用 skills 不得波及派发路径的记忆输入 —— {}",
+                show(&v, &v_hits)
+            );
+
+            // ② 再禁用 memory → 记忆两处消失（技能仍关闭）
+            core.context_source_set(&sid, "memory", true).unwrap();
+            let (v, v_hits) = round_and_probe(&core, &scope, &sid, text, &marks).await;
+            assert!(!v[2], "禁用 memory：规划提示词不得再出现记忆块");
+            assert!(
+                !v[3] && !v[4],
+                "禁用 memory：派发不得再带记忆输入 —— {}",
+                show(&v, &v_hits)
+            );
+            assert!(
+                !v[0] && !v[1],
+                "memory 的开关不得波及 skills —— {}",
+                show(&v, &v_hits)
+            );
+
+            // ③ 只重新启用 skills → 技能两处回来；记忆仍关闭（启用只影响自己）
+            core.context_source_set(&sid, "skills", false).unwrap();
+            let (v, v_hits) = round_and_probe(&core, &scope, &sid, text, &marks).await;
+            assert_eq!(
+                (v[0], v[1]),
+                (true, true),
+                "启用 skills 只恢复 skills —— {}",
+                show(&v, &v_hits)
+            );
+            assert!(
+                !v[2],
+                "启用 skills 不得顺带恢复 memory —— {}",
+                show(&v, &v_hits)
+            );
+            assert!(!v[3] && !v[4]);
+
+            // ④ 再启用 memory → 全部回来
+            core.context_source_set(&sid, "memory", false).unwrap();
+            let (v, v_hits) = round_and_probe(&core, &scope, &sid, text, &marks).await;
+            assert_eq!(
+                [v[0], v[1], v[2], v[3] || v[4]],
+                [true; 4],
+                "全部恢复 —— {}",
+                show(&v, &v_hits)
+            );
+
+            let ws = core.config().workspace_root.clone();
+            let _ = std::fs::remove_dir_all(&ws);
+        }
+
+        /// 检索闸：滚动摘要属于「会话检索」来源。规划路径（plan.rs 会话上下文块）与
+        /// 派发路径（groupSharedContext 的共享上下文输入）都要被闸住；最近对话窗口
+        /// 是会话历史本身，不是独立来源，始终在场。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn 禁用检索_滚动摘要不再注入_最近窗口仍在() {
+            let dir = std::env::temp_dir().join(format!("exm-csg-r-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut cfg = crate::config::ExmConfig::load(&dir);
+            cfg.use_mock = true;
+            cfg.memory_enabled = false;
+            cfg.experiments.group_shared_context = true; // 派发侧共享上下文（实验开关）
+            let scope = scope();
+            let core = std::sync::Arc::new(core_from_config(cfg, &scope));
+            let sid = core.create_session("csg-retrieval").unwrap().id;
+
+            // 长历史：超过条数阈值（COMPACT_TRIGGER=20）→ 本轮触发压缩，Mock 压缩器
+            // 产出固定摘要（「目标与进展：…」）——以此作为滚动摘要的探针，两条路径同源。
+            const SUMMARY_MARK: &str = "目标与进展：用户持续在推进当前任务";
+            // 最近窗口 = 尾部 keep=12 条原文：其中一条带标记。它是会话历史本身，
+            // 不是独立来源——禁用 retrieval 也必须在场。
+            let recent_mark = marker("最近窗口");
+            for i in 0..30 {
+                let text = if i == 25 {
+                    recent_mark.clone()
+                } else {
+                    format!("早期消息 {i}")
+                };
+                core.store
+                    .add_message(
+                        &sid,
+                        crate::types::MessageRole::User,
+                        None,
+                        vec![Statement::new(SpeechTag::要求, text)],
+                    )
+                    .unwrap();
+            }
+            let marks = [SUMMARY_MARK, recent_mark.as_str()];
+            let show = |v: &[bool], hits: &[u32]| {
+                format!(
+                    "滚动摘要={}×{} 最近窗口={}×{}",
+                    v[0], hits[0], v[1], hits[1]
+                )
+            };
+            let text = "做一个东西";
+
+            let (base, base_hits) = round_and_probe(&core, &scope, &sid, text, &marks).await;
+            assert_eq!(
+                base,
+                [true, true],
+                "基线：滚动摘要与最近窗口都应注入 —— {}",
+                show(&base, &base_hits)
+            );
+
+            // 禁用 retrieval → 摘要消失；最近窗口仍在（不是独立来源）
+            core.context_source_set(&sid, "retrieval", true).unwrap();
+            let (v, v_hits) = round_and_probe(&core, &scope, &sid, text, &marks).await;
+            assert_eq!(v, [false, true], "禁用 retrieval —— {}", show(&v, &v_hits));
+
+            // 重新启用 → 摘要回来
+            core.context_source_set(&sid, "retrieval", false).unwrap();
+            let (v, v_hits) = round_and_probe(&core, &scope, &sid, text, &marks).await;
+            assert_eq!(
+                v,
+                [true, true],
+                "启用 retrieval 恢复摘要 —— {}",
+                show(&v, &v_hits)
+            );
+
+            let ws = core.config().workspace_root.clone();
+            let _ = std::fs::remove_dir_all(&ws);
+        }
+
+        /// 智能体模式的轮次走 `single_direct_round`，与组模式的规划/派发是不同的注入
+        /// 代码路径——滚动摘要的闸在这里也要成立。这条路径没有技能/记忆的自动注入，
+        /// 所以只需验证 retrieval。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn 智能体模式_禁用检索_滚动摘要不再注入() {
+            let dir = std::env::temp_dir().join(format!("exm-csg-s-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut cfg = crate::config::ExmConfig::load(&dir);
+            cfg.use_mock = true;
+            cfg.memory_enabled = false;
+            let core = std::sync::Arc::new(crate::Core::with_config(cfg).expect("创建 Core 失败"));
+            // 智能体模式：一个单智能体并激活（`exm agent create` 后的形态）。
+            // 提示词里放探测作用域：这条路径的请求只有一条系统提示，作用域必须在其中
+            let scope = scope();
+            let reg = core.registry();
+            let single = reg
+                .upsert_single(
+                    AgentDefinition {
+                        name: "csg-single".into(),
+                        identifier: "csg-single".into(),
+                        domain: "测试".into(),
+                        tier: Tier::Orchestrator,
+                        description: "测试单智能体".into(),
+                        capabilities: vec![],
+                        tools: vec![],
+                        when_to_call: String::new(),
+                        link: None,
+                        link_mode: Default::default(),
+                        max_steps: None,
+                        dependencies: vec![],
+                        composable_with: vec![],
+                        input_schema: Default::default(),
+                        output_schema: Default::default(),
+                        prompt_file: String::new(),
+                        model_hint: None,
+                        model_routing: None,
+                    },
+                    Some(format!("你是测试单智能体。探测域 {scope}")),
+                )
+                .unwrap();
+            reg.set_active_single(Some(&single.identifier)).unwrap();
+            assert!(reg.single_mode(), "前置：处于智能体模式");
+            let sid = core.create_session("csg-single").unwrap().id;
+
+            const SUMMARY_MARK: &str = "目标与进展：用户持续在推进当前任务";
+            let recent_mark = marker("最近窗口");
+            // 智能体模式的压缩阈值比组模式宽（trigger=40 / keep=20，见 single_direct_round）：
+            // 历史必须超过 40 条才会真正发生压缩、产生滚动摘要。标记消息放在尾部窗口内。
+            for i in 0..50 {
+                let text = if i == 48 {
+                    recent_mark.clone()
+                } else {
+                    format!("早期消息 {i}")
+                };
+                core.store
+                    .add_message(
+                        &sid,
+                        crate::types::MessageRole::User,
+                        None,
+                        vec![Statement::new(SpeechTag::要求, text)],
+                    )
+                    .unwrap();
+            }
+            let marks = [SUMMARY_MARK, recent_mark.as_str()];
+            let show = |v: &[bool], hits: &[u32]| {
+                format!(
+                    "滚动摘要={}×{} 最近窗口={}×{}",
+                    v[0], hits[0], v[1], hits[1]
+                )
+            };
+            let text = "做一个东西";
+
+            let (base, base_hits) = round_and_probe(&core, &scope, &sid, text, &marks).await;
+            assert_eq!(base, [true, true], "基线 —— {}", show(&base, &base_hits));
+
+            core.context_source_set(&sid, "retrieval", true).unwrap();
+            let (v, v_hits) = round_and_probe(&core, &scope, &sid, text, &marks).await;
+            assert_eq!(
+                v,
+                [false, true],
+                "禁用 retrieval（智能体模式）—— {}",
+                show(&v, &v_hits)
+            );
+
+            core.context_source_set(&sid, "retrieval", false).unwrap();
+            let (v, v_hits) = round_and_probe(&core, &scope, &sid, text, &marks).await;
+            assert_eq!(
+                v,
+                [true, true],
+                "启用 retrieval 恢复 —— {}",
+                show(&v, &v_hits)
+            );
+
+            let ws = core.config().workspace_root.clone();
+            let _ = std::fs::remove_dir_all(&ws);
+        }
     }
 }

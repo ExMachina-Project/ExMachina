@@ -31,7 +31,12 @@ mod im_discipline_tests {
             .collect();
         assert!(!group_ids.contains(&a.id), "归档态不进组内主列表");
         assert!(group_ids.contains(&b.id));
-        let all_ids: Vec<String> = core.list_sessions().unwrap().into_iter().map(|s| s.id).collect();
+        let all_ids: Vec<String> = core
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
         assert!(!all_ids.contains(&a.id), "归档态不进全量主列表");
         // 归档区：a 可见且带 archived_at 时间戳
         let archived = core.list_archived_sessions().unwrap();
@@ -47,7 +52,10 @@ mod im_discipline_tests {
             .map(|s| s.id)
             .collect();
         assert!(group_ids.contains(&a.id), "恢复后回主列表");
-        assert!(core.list_archived_sessions().unwrap().is_empty(), "归档区清空");
+        assert!(
+            core.list_archived_sessions().unwrap().is_empty(),
+            "归档区清空"
+        );
         // 不存在的会话：报错不 panic
         assert!(core.set_session_archived("no-such", true).is_err());
     }
@@ -80,10 +88,16 @@ mod im_discipline_tests {
             "无名建流保持空"
         );
         core.ensure_flow_named("ch1", "67890", "终夜", false);
-        assert_eq!(core.channel_flow("ch1", "67890").unwrap().display_name, "终夜");
+        assert_eq!(
+            core.channel_flow("ch1", "67890").unwrap().display_name,
+            "终夜"
+        );
         // 空串补名是 no-op（解析失败的适配器不该写入空名）
         core.ensure_flow_named("ch1", "67890", "", false);
-        assert_eq!(core.channel_flow("ch1", "67890").unwrap().display_name, "终夜");
+        assert_eq!(
+            core.channel_flow("ch1", "67890").unwrap().display_name,
+            "终夜"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -156,6 +170,7 @@ mod history_tests {
             tools: vec![],
             when_to_call: String::new(),
             link: None,
+            link_mode: Default::default(),
             max_steps: None,
             dependencies: vec![],
             composable_with: vec![],
@@ -163,6 +178,7 @@ mod history_tests {
             output_schema: Default::default(),
             prompt_file: String::new(),
             model_hint: None,
+            model_routing: None,
         };
         core.registry().upsert_agent("t", def, None).unwrap();
         core.registry().set_primary("t", "hist-orch").unwrap();
@@ -261,6 +277,11 @@ mod history_tests {
         let guard = lock.lock().await;
         let err = core.undo_session(&s.id, 1, false).await.unwrap_err();
         assert!(err.to_string().contains("处理中"), "应拒绝：{err}");
+        let err = core.fork_session(&s.id, 1).unwrap_err();
+        assert!(
+            err.to_string().contains("处理中"),
+            "分支也须锁定同一轮：{err}"
+        );
         drop(guard);
         // 空闲后可撤销
         assert!(core.undo_session(&s.id, 1, false).await.is_ok());
@@ -469,7 +490,9 @@ mod plan_tests {
     #[tokio::test]
     async fn 计划审批_批准经approvals通道回放落地() {
         let core = plan_core();
-        let s = core.create_session("计划").unwrap();
+        let s = core
+            .create_channel_session("计划", &core.registry.active_scope())
+            .unwrap();
         core.set_plan_mode(&s.id, true);
         assert!(crate::plan::is_plan_mode(&s.id));
         // 拦截一次写（filesystem write）→ 1 条计划 + 关联审批单
@@ -556,6 +579,216 @@ mod plan_tests {
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
 
+    #[tokio::test]
+    async fn 计划回放逐项复核原输入_未开始条目保留且批准事件不是成功回执() {
+        let core = plan_core();
+        let session = core
+            .create_channel_session("guarded replay", &core.registry.active_scope())
+            .unwrap();
+        core.set_plan_mode(&session.id, true);
+        for path in ["first.txt", "unstarted.txt"] {
+            crate::plan::push_item(
+                &session.id,
+                crate::plan::to_plan_item(
+                    crate::types::ToolName::Filesystem,
+                    &serde_json::json!({"op":"write","path":path,"content":"fixture"}),
+                ),
+            );
+        }
+        let result = core
+            .plan_approve_guarded(&session.id, &|| {
+                anyhow::ensure!(
+                    !core.config().workspace_root.join("first.txt").exists(),
+                    "原输入已换绑"
+                );
+                Ok(())
+            })
+            .await;
+        assert!(result
+            .err()
+            .expect("应拒绝已换绑的输入")
+            .to_string()
+            .contains("换绑"));
+        assert!(core.config().workspace_root.join("first.txt").is_file());
+        assert!(!core.config().workspace_root.join("unstarted.txt").exists());
+        let remaining = core.plan_list(&session.id);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].target, "unstarted.txt");
+        assert!(crate::plan::is_plan_mode(&session.id));
+        crate::plan::approve(&session.id);
+        let _ = std::fs::remove_dir_all(&core.config().workspace_root);
+    }
+
+    #[tokio::test]
+    async fn 审批等待另一决定时原输入失效_不返回旧单据或执行新决定() {
+        let core = plan_core();
+        let session = core.create_session("approval fence").unwrap();
+        let request = crate::types::ApprovalRequest {
+            id: crate::types::new_id(),
+            session_id: session.id.clone(),
+            node_id: None,
+            agent_id: "fixture".into(),
+            command: "must-not-execute".into(),
+            status: "pending".into(),
+            result: None,
+            created_at: crate::types::now_iso(),
+            decided_at: None,
+            origin_user: Some("fixture".into()),
+            origin_role: None,
+            meta_json: None,
+        };
+        core.store.add_approval(&request).unwrap();
+        let valid = std::sync::atomic::AtomicBool::new(true);
+        let check = || {
+            anyhow::ensure!(
+                valid.load(std::sync::atomic::Ordering::SeqCst),
+                "原输入已换绑"
+            );
+            Ok(())
+        };
+        assert!(core
+            .approval_decide_scoped_guarded(
+                &request.id,
+                ApprovalScope::Once { approve: false },
+                "other-session",
+                &check
+            )
+            .await
+            .is_err());
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        core.approval_locks
+            .lock()
+            .insert(request.id.clone(), lock.clone());
+        let held = lock.lock().await;
+        let decision = core.approval_decide_scoped_guarded(
+            &request.id,
+            ApprovalScope::Once { approve: false },
+            &session.id,
+            &check,
+        );
+        tokio::pin!(decision);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(decision.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        valid.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(held);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), decision)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("换绑"));
+        assert_eq!(
+            core.approval_get(&request.id).unwrap().unwrap().status,
+            "pending"
+        );
+        let _ = std::fs::remove_dir_all(&core.config().workspace_root);
+    }
+
+    #[tokio::test]
+    async fn 队列批次等会话锁后复核原输入_失效不消费队首() {
+        let core = plan_core();
+        let session = core.create_session("frozen queue lock").unwrap();
+        crate::task_queue::enqueue(&session.id, "must remain queued", "queued", "").unwrap();
+        let lock = core.run_lock(&session.id);
+        let held = lock.lock().await;
+        let valid = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = valid.clone();
+        let mut events = core.events.subscribe();
+        core.start_task_queue_batch_guarded(
+            &session.id,
+            ToolScope::Chat,
+            "fixture",
+            Arc::new(move || {
+                anyhow::ensure!(
+                    flag.load(std::sync::atomic::Ordering::SeqCst),
+                    "原输入流已换绑"
+                );
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap();
+        valid.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while crate::task_queue::batch(&session.id)
+                .is_none_or(|batch| batch.status != "blocked")
+            {
+                events.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(crate::task_queue::list(&session.id)[0].status, "queued");
+        assert!(core.store.list_messages(&session.id, 0).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&core.config().workspace_root);
+    }
+
+    #[tokio::test]
+    async fn 队列后台任务显式继承原作用域和模型调用者_下一项前再次复核() {
+        let core = plan_core();
+        let session = core.create_session("frozen queue scope").unwrap();
+        for text in ["只需简短回复收到", "不得在原绑定失效后继续"] {
+            crate::task_queue::enqueue(&session.id, text, "queued", "").unwrap();
+        }
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = checks.clone();
+        let sid = session.id.clone();
+        let registry = core.registry.clone();
+        let group = session.group_id.clone();
+        let mut events = core.events.subscribe();
+        core.start_task_queue_batch_guarded(
+            &session.id,
+            ToolScope::Chat,
+            "fixture",
+            Arc::new(move || {
+                let count = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if count >= 2 {
+                    anyhow::ensure!(registry.active_scope() == group, "后台runner未继承原对象");
+                    anyhow::ensure!(
+                        crate::registry::round_scope_decl::ROUND_SCOPE
+                            .try_with(|scope| scope.is_some())
+                            .unwrap_or(false),
+                        "后台runner缺少显式对象作用域"
+                    );
+                    anyhow::ensure!(
+                        crate::model_routing::caller()
+                            .is_some_and(|caller| caller.session_id == sid),
+                        "后台runner缺少原模型调用者"
+                    );
+                }
+                anyhow::ensure!(count < 3, "原输入在第一项结束后失效");
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while crate::task_queue::batch(&session.id)
+                .is_none_or(|batch| batch.status != "blocked")
+            {
+                events.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let tasks = crate::task_queue::list(&session.id);
+        assert_eq!(tasks[0].status, "done");
+        assert_eq!(tasks[1].status, "queued");
+        assert_eq!(
+            core.store
+                .list_messages(&session.id, 0)
+                .unwrap()
+                .iter()
+                .filter(|message| message.agent_id.as_deref() == Some("queue:auto"))
+                .count(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&core.config().workspace_root);
+    }
+
     /// 视频动作审批往返（[video] 前缀）：批准 = 回调代发执行器；拒绝 = 记录跳过
     #[tokio::test]
     async fn 视频动作审批_批准回调与拒绝跳过() {
@@ -584,7 +817,7 @@ mod plan_tests {
             decided_at: None,
             origin_user: None,
             origin_role: None,
-        
+
             meta_json: None,
         };
         core.store.add_approval(&req).unwrap();
@@ -604,6 +837,82 @@ mod plan_tests {
         assert_eq!(denied.status, "denied");
         assert_eq!(called.lock().len(), 1, "拒绝不应触代发");
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
+    }
+}
+
+// ---------------- 后台子任务/审批取消（subagent-spawn 5.5） ----------------
+
+#[cfg(test)]
+mod spawn_cancellation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn 显式停止子执行后迟到审批不能回放() {
+        let dir = std::env::temp_dir().join(format!("exm-spawn-cancel-{}", crate::types::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = ExmConfig::load(&dir);
+        cfg.use_mock = true;
+        cfg.memory_enabled = false;
+        cfg.security.exec_approval = "always".into();
+        cfg.security.approval_wait_secs = 30;
+        let core = Arc::new(Core::with_config(cfg).expect("创建 Core 失败"));
+        core.attach_session_grant_probe();
+        let session = core.create_session("spawn approval cancellation").unwrap();
+        let session_id = session.id.clone();
+        crate::round_trace::begin(&session_id);
+
+        let running_core = core.clone();
+        let running_session = session_id.clone();
+        let pending_call = tokio::spawn(async move {
+            running_core
+                .orchestrator()
+                .tools
+                .execute(
+                    "agent",
+                    &running_session,
+                    &[ToolName::Terminal],
+                    ToolName::Terminal,
+                    &serde_json::json!({
+                        "command": "rm -f approval-cancelled-sentinel",
+                        "background": false
+                    }),
+                )
+                .await
+        });
+
+        let approval = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some(request) = core
+                    .approval_list(Some("pending"), 20)?
+                    .into_iter()
+                    .find(|request| request.session_id == session_id)
+                {
+                    break Ok::<_, anyhow::Error>(request);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("审批应在停止前落库")
+        .unwrap();
+
+        let count = core.stop_session(&session_id).expect("停止运行中的父会话");
+        assert_eq!(count, 0, "停止前不应执行被审批拦截的工具");
+        let blocked = pending_call.await.unwrap();
+        assert!(!blocked.ok);
+        assert!(blocked.error.unwrap_or_default().contains("未执行"));
+
+        let late = core.approval_decide(&approval.id, true).await;
+        assert!(late.is_err(), "已取消审批不应接受迟到批准");
+        let stored = core.approval_get(&approval.id).unwrap().unwrap();
+        assert_eq!(stored.status, "cancelled");
+        assert!(!core
+            .config()
+            .workspace_root
+            .join("approval-cancelled-sentinel")
+            .exists());
+        crate::round_trace::end(&session_id);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -687,14 +996,17 @@ mod root_approval_tests {
             decided_at: None,
             origin_user: None,
             origin_role: None,
-        
+
             meta_json: None,
         };
         core.store.add_approval(&ap).unwrap();
         // 批准 → 剥 sudo 壳以 root 执行 id
         let decided = core.approval_decide(&ap.id, true).await.unwrap();
         assert_eq!(decided.status, "executed");
-        assert!(decided.result.as_deref().unwrap_or("").contains("uid="), "应执行 id 并带输出");
+        assert!(
+            decided.result.as_deref().unwrap_or("").contains("uid="),
+            "应执行 id 并带输出"
+        );
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
 
@@ -714,7 +1026,7 @@ mod root_approval_tests {
             decided_at: None,
             origin_user: None,
             origin_role: None,
-        
+
             meta_json: None,
         };
         core.store.add_approval(&ap).unwrap();
@@ -740,14 +1052,17 @@ mod root_approval_tests {
             decided_at: None,
             origin_user: None,
             origin_role: None,
-        
+
             meta_json: None,
         };
         core.store.add_approval(&ap).unwrap();
         let decided = core.approval_decide(&ap.id, true).await.unwrap();
         // su 原样执行:用户不存在 → failed(但结果里应见 [root 执行] su 原文,证明未剥壳)
         let text = decided.result.as_deref().unwrap_or("");
-        assert!(text.contains("[root 执行] su - nonexistentuser"), "su 语义保留: {text}");
+        assert!(
+            text.contains("[root 执行] su - nonexistentuser"),
+            "su 语义保留: {text}"
+        );
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
 
@@ -763,7 +1078,11 @@ mod root_approval_tests {
         cfg.memory_enabled = false;
         let core = Core::with_config(cfg).expect("创建 Core 失败");
         let ws = core.config().workspace_root.clone();
-        std::process::Command::new("git").arg("init").current_dir(&ws).output().unwrap();
+        std::process::Command::new("git")
+            .arg("init")
+            .current_dir(&ws)
+            .output()
+            .unwrap();
         // 直通参照
         let orch = core.orchestrator.read().clone();
         let eff = orch.tools.effective_root();
@@ -780,7 +1099,7 @@ mod root_approval_tests {
             decided_at: None,
             origin_user: None,
             origin_role: None,
-        
+
             meta_json: None,
         };
         core.store.add_approval(&ap).unwrap();
@@ -806,7 +1125,7 @@ mod root_approval_tests {
             decided_at: None,
             origin_user: None,
             origin_role: None,
-        
+
             meta_json: None,
         };
         core.store.add_approval(&ap).unwrap();
@@ -880,7 +1199,10 @@ mod session_grant_tests {
         core.approval_decide_scoped(&ap.id, ApprovalScope::Once { approve: true })
             .await
             .unwrap();
-        assert!(core.session_granted(&sid, "mkdir /tmp/y").is_none(), "once 档不建授权");
+        assert!(
+            core.session_granted(&sid, "mkdir /tmp/y").is_none(),
+            "once 档不建授权"
+        );
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
 
@@ -895,8 +1217,15 @@ mod session_grant_tests {
             .unwrap();
         assert_eq!(decided.status, "executed");
         // 红线：[root] 单不允许升档——结果无 [会话授权] 注记（有 [红线] 降级说明）,也不建授权
-        assert!(!decided.result.as_deref().unwrap_or("").contains("[会话授权]"));
-        assert!(decided.result.as_deref().unwrap_or("").contains("[红线]"), "应注明降级");
+        assert!(!decided
+            .result
+            .as_deref()
+            .unwrap_or("")
+            .contains("[会话授权]"));
+        assert!(
+            decided.result.as_deref().unwrap_or("").contains("[红线]"),
+            "应注明降级"
+        );
         assert!(core.session_granted(&sid, "id").is_none());
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
@@ -911,7 +1240,11 @@ mod session_grant_tests {
             .await
             .unwrap();
         // 执行本身按 once 发生(可能失败——force push 无远端;关键是档位被降)
-        assert!(!decided.result.as_deref().unwrap_or("").contains("[会话授权]"));
+        assert!(!decided
+            .result
+            .as_deref()
+            .unwrap_or("")
+            .contains("[会话授权]"));
         assert!(core.session_granted(&sid, "git push").is_none());
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
@@ -927,12 +1260,14 @@ mod session_grant_tests {
             .unwrap();
         assert!(decided.result.as_deref().unwrap_or("").contains("白名单"));
         // 前缀口径 = 命令名 + 首 token（echo allowlist-test）,与 command_head 一致
-        assert!(core
-            .config()
-            .security
-            .exec_allowlist
-            .iter()
-            .any(|p| p == "echo allowlist-test"), "前缀应写入 execAllowlist");
+        assert!(
+            core.config()
+                .security
+                .exec_allowlist
+                .iter()
+                .any(|p| p == "echo allowlist-test"),
+            "前缀应写入 execAllowlist"
+        );
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
 
@@ -941,9 +1276,13 @@ mod session_grant_tests {
         let core = grant_core();
         let sid = core.create_session("删除").unwrap().id;
         core.grant_session(&sid, "cargo build");
-        assert!(core.session_granted(&sid, "cargo build --release").is_some());
+        assert!(core
+            .session_granted(&sid, "cargo build --release")
+            .is_some());
         core.delete_session(&sid).unwrap();
-        assert!(core.session_granted(&sid, "cargo build --release").is_none());
+        assert!(core
+            .session_granted(&sid, "cargo build --release")
+            .is_none());
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
 
@@ -1003,7 +1342,9 @@ mod meta_approval_tests {
                     output_schema: crate::types::AgentIoSchema::default(),
                     prompt_file: String::new(),
                     model_hint: None,
+                    model_routing: None,
                     link: None,
+                    link_mode: Default::default(),
                     max_steps: None,
                 },
                 Some("# worker\n\n测试提示词。".into()),
@@ -1113,7 +1454,8 @@ mod meta_approval_tests {
     #[tokio::test]
     async fn meta提议_内置组保护() {
         let core = meta_core();
-        core.orchestrator.read()
+        core.orchestrator
+            .read()
             .registry
             .set_active_group("exmachina")
             .unwrap();
@@ -1129,11 +1471,7 @@ mod meta_approval_tests {
         core.store.add_approval(&ap).unwrap();
         let decided = core.approval_decide(&ap.id, true).await.unwrap();
         assert_eq!(decided.status, "failed");
-        assert!(decided
-            .result
-            .as_deref()
-            .unwrap_or("")
-            .contains("内置组"));
+        assert!(decided.result.as_deref().unwrap_or("").contains("内置组"));
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
 
@@ -1157,11 +1495,10 @@ mod meta_approval_tests {
         core.store.add_approval(&ap).unwrap();
         let decided = core.approval_decide(&ap.id, true).await.unwrap();
         assert_eq!(decided.status, "executed");
-        assert!(core
-            .orchestrator()
-            .registry
-            .get("builder")
-            .is_some(), "新个体应注册进激活组");
+        assert!(
+            core.orchestrator().registry.get("builder").is_some(),
+            "新个体应注册进激活组"
+        );
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
 
@@ -1186,10 +1523,12 @@ mod meta_approval_tests {
         assert_eq!(decided.status, "executed");
         let reg = &core.orchestrator().registry;
         assert!(reg.get("scout").is_some(), "scout 应被加入");
-        assert!(reg
-            .get("worker")
-            .map(|d| d.description.contains("数据整理"))
-            .unwrap_or(false), "worker 描述应被更新");
+        assert!(
+            reg.get("worker")
+                .map(|d| d.description.contains("数据整理"))
+                .unwrap_or(false),
+            "worker 描述应被更新"
+        );
         let _ = std::fs::remove_dir_all(&core.config().workspace_root);
     }
 }
@@ -1245,7 +1584,11 @@ mod session_origin_tests {
         assert_eq!(labeled.origin_label.as_deref(), Some("技术群·20251101"));
 
         let orphan = &by_title["channel:c-qq:g9"];
-        assert_eq!(orphan.origin_label.as_deref(), Some("g9"), "无流记录回落 chat_key");
+        assert_eq!(
+            orphan.origin_label.as_deref(),
+            Some("g9"),
+            "无流记录回落 chat_key"
+        );
 
         let console = &by_title["控制台随手记"];
         assert_eq!(console.origin.as_deref(), Some("console"));
@@ -1287,7 +1630,7 @@ mod flow_archive_tests {
     fn age(c: &Core, id: &str, days: i64) {
         let iso = (Utc.with_ymd_and_hms(2026, 11, 4, 4, 0, 0).unwrap()
             - chrono::Duration::days(days))
-            .to_rfc3339();
+        .to_rfc3339();
         c.store.set_session_active_at(id, &iso).unwrap();
     }
 
@@ -1311,8 +1654,20 @@ mod flow_archive_tests {
         assert_eq!(archived_list.len(), 1);
         assert_eq!(archived_list[0].id, s_old.id);
         // 新鲜流会话与控制台会话不受影响
-        assert!(c.store.get_session(&s_fresh.id).unwrap().unwrap().archived_at.is_none());
-        assert!(c.store.get_session(&s_console.id).unwrap().unwrap().archived_at.is_none());
+        assert!(c
+            .store
+            .get_session(&s_fresh.id)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_none());
+        assert!(c
+            .store
+            .get_session(&s_console.id)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_none());
         let _ = std::fs::remove_dir_all(&c.config().workspace_root);
     }
 
@@ -1323,7 +1678,13 @@ mod flow_archive_tests {
         age(&c, &s.id, 365);
         let (archived, _) = c.archive_idle_flow_sessions(0, at(0)).unwrap();
         assert_eq!(archived, 0, "0 = 关闭零行为");
-        assert!(c.store.get_session(&s.id).unwrap().unwrap().archived_at.is_none());
+        assert!(c
+            .store
+            .get_session(&s.id)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_none());
         let _ = std::fs::remove_dir_all(&c.config().workspace_root);
     }
 
@@ -1343,11 +1704,35 @@ mod flow_archive_tests {
             })
             .unwrap();
         assert_eq!((archived, skipped), (1, 1), "流内旧会话归档、绑定豁免");
-        assert!(c.store.get_session(&f1_old.id).unwrap().unwrap().archived_at.is_some());
-        assert!(c.store.get_session(&f1_active.id).unwrap().unwrap().archived_at.is_none());
+        assert!(c
+            .store
+            .get_session(&f1_old.id)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_some());
+        assert!(c
+            .store
+            .get_session(&f1_active.id)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_none());
         // 范围外不受影响
-        assert!(c.store.get_session(&f2.id).unwrap().unwrap().archived_at.is_none());
-        assert!(c.store.get_session(&other.id).unwrap().unwrap().archived_at.is_none());
+        assert!(c
+            .store
+            .get_session(&f2.id)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_none());
+        assert!(c
+            .store
+            .get_session(&other.id)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_none());
         let _ = std::fs::remove_dir_all(&c.config().workspace_root);
     }
 
@@ -1366,10 +1751,34 @@ mod flow_archive_tests {
             })
             .unwrap();
         assert_eq!((archived, skipped), (2, 1));
-        assert!(c.store.get_session(&a1.id).unwrap().unwrap().archived_at.is_some());
-        assert!(c.store.get_session(&a2.id).unwrap().unwrap().archived_at.is_some());
-        assert!(c.store.get_session(&bound.id).unwrap().unwrap().archived_at.is_none());
-        assert!(c.store.get_session(&b.id).unwrap().unwrap().archived_at.is_none());
+        assert!(c
+            .store
+            .get_session(&a1.id)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_some());
+        assert!(c
+            .store
+            .get_session(&a2.id)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_some());
+        assert!(c
+            .store
+            .get_session(&bound.id)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_none());
+        assert!(c
+            .store
+            .get_session(&b.id)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_none());
         let _ = std::fs::remove_dir_all(&c.config().workspace_root);
     }
 }
@@ -1388,7 +1797,10 @@ mod once_flag_tests {
         assert!(c.consume_once_flag(key), "首次返回 true");
         assert!(!c.consume_once_flag(key), "后续返回 false");
         assert!(!c.consume_once_flag(key));
-        assert!(c.consume_once_flag("budget-notified:s2"), "不同 key 互不影响");
+        assert!(
+            c.consume_once_flag("budget-notified:s2"),
+            "不同 key 互不影响"
+        );
         let _ = std::fs::remove_dir_all(&c.config().workspace_root);
     }
 }

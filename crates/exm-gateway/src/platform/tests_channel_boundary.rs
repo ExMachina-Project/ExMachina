@@ -52,10 +52,34 @@ mod channel_boundary_tests {
             .get_session(&run.session_id)
             .unwrap()
             .unwrap();
-        let gid = run.core.active_group();
+        use sha2::{Digest, Sha256};
+        let requested = c.memory_partition(&s.group_id).unwrap();
+        let project = s.workspace.as_deref().expect("新通道会话须冻结项目");
+        let expected = format!(
+            "project-channel-{:x}",
+            Sha256::digest(serde_json::to_vec(&(&s.group_id, project, &requested)).unwrap())
+        );
+        assert_eq!(s.memory_partition.as_deref(), Some(expected.as_str()));
+        run.core
+            .store
+            .set_session_memory_partition(&s.id, None)
+            .unwrap();
+        let project_only = run.core.store.get_session(&s.id).unwrap().unwrap();
         assert_eq!(
-            s.memory_partition.as_deref(),
-            Some(format!("{gid}::channel:c-webhook").as_str())
+            project_only.workspace, s.workspace,
+            "关闭通道细分不清除项目绑定"
+        );
+        let group_project_hash = s
+            .group_id
+            .bytes()
+            .chain([0])
+            .chain(project.bytes())
+            .fold(0xcbf29ce484222325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+            });
+        assert_eq!(
+            project_only.memory_partition.as_deref(),
+            Some(format!("project-{group_project_hash:016x}").as_str())
         );
     }
 
@@ -85,6 +109,32 @@ mod channel_boundary_tests {
             ch("telegram", "chat", true).memory_partition("g"),
             ch("telegram", "chat", true).memory_partition("h")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn 长任务准备事件只向显式用户输入简短播报() {
+        let core = std::sync::Arc::new(core());
+        let channel = ch("webhook", "tools", false);
+        let (run, _) = ChannelRun::begin(&core, &channel, "progress-chat")
+            .await
+            .expect("创建会话");
+        let event = exm_core::types::CoreEvent {
+            kind: "run.progress".into(),
+            session_id: run.session_id.clone(),
+            payload: serde_json::json!({
+                "stage": "preparing",
+                "announce": true,
+                "message": "准备检查项目约束，再执行并验证。",
+            }),
+        };
+        assert_eq!(
+            run.take_reply(&event, 200).as_deref(),
+            Some("准备检查项目约束，再执行并验证。")
+        );
+        let automatic = run.clone().with_origin("auto:cron");
+        assert!(automatic.take_reply(&event, 200).is_none());
+        let proactive = run.with_proactive(true);
+        assert!(proactive.take_reply(&event, 200).is_none());
     }
 
     // ---------------- 计划模式跨端审批（spec plan-mode 通道面） ----------------
@@ -168,17 +218,14 @@ mod channel_boundary_tests {
     /// 部署实测「【警告】【报告】…」双层前缀的回归锚点
     #[test]
     fn 回帖_前缀不双层() {
-        let core = exm_core::Core::create(std::env::temp_dir().join(format!(
-            "exm-prefix-{}",
-            uuid::Uuid::new_v4()
-        )))
+        let core = exm_core::Core::create(
+            std::env::temp_dir().join(format!("exm-prefix-{}", uuid::Uuid::new_v4())),
+        )
         .expect("创建 Core 失败");
         let run = ChannelRun {
+            frozen_session: None,
             core: std::sync::Arc::new(core),
             session_id: "s".into(),
-            prev_group: String::new(),
-            prev_single: None,
-            switched: false,
             kind: "webhook".into(),
             scope: exm_core::types::ToolScope::Tools,
             origin: None,
@@ -186,6 +233,7 @@ mod channel_boundary_tests {
             proactive: false,
             flow: None,
             round_done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            steering_only: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         // 已含【报告】：原样透传
         let evt = exm_core::types::CoreEvent {
@@ -219,17 +267,14 @@ mod channel_boundary_tests {
     /// 独立成行 / 与少量文字混行 / 全半角变体都识别；正常回复不受影响。
     #[test]
     fn 回帖_沉默约定整轮丢弃() {
-        let core = exm_core::Core::create(std::env::temp_dir().join(format!(
-            "exm-silence-{}",
-            uuid::Uuid::new_v4()
-        )))
+        let core = exm_core::Core::create(
+            std::env::temp_dir().join(format!("exm-silence-{}", uuid::Uuid::new_v4())),
+        )
         .expect("创建 Core 失败");
         let run = ChannelRun {
+            frozen_session: None,
             core: std::sync::Arc::new(core),
             session_id: "s".into(),
-            prev_group: String::new(),
-            prev_single: None,
-            switched: false,
             kind: "webhook".into(),
             scope: exm_core::types::ToolScope::Tools,
             origin: None,
@@ -237,6 +282,7 @@ mod channel_boundary_tests {
             proactive: false,
             flow: None,
             round_done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            steering_only: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let evt = |text: &str| exm_core::types::CoreEvent {
             kind: "run.finished".into(),
@@ -253,12 +299,14 @@ mod channel_boundary_tests {
         assert!(run.take_reply(&evt("＜沉默/＞"), 500).is_none());
         // 正常回复：原样投递，不加强制句式前缀（前缀由模型自己决定）
         assert_eq!(
-            run.take_reply(&evt("已把任务跑完，结果见文件。"), 500).unwrap(),
+            run.take_reply(&evt("已把任务跑完，结果见文件。"), 500)
+                .unwrap(),
             "已把任务跑完，结果见文件。"
         );
         // 模型自己写了前缀：保留，且投递层不再叠加第二层
         assert_eq!(
-            run.take_reply(&evt("【报告】本机已完成推演。"), 500).unwrap(),
+            run.take_reply(&evt("【报告】本机已完成推演。"), 500)
+                .unwrap(),
             "【报告】本机已完成推演。"
         );
         // 文本里偶然提到「沉默」二字（非标记形态）：不误杀
@@ -277,17 +325,14 @@ mod channel_boundary_tests {
             session_id: "s".into(),
             payload: serde_json::json!({ "statements": [{ "tag": "报告", "text": long }] }),
         };
-        let core = exm_core::Core::create(std::env::temp_dir().join(format!(
-            "exm-longreply-{}",
-            uuid::Uuid::new_v4()
-        )))
+        let core = exm_core::Core::create(
+            std::env::temp_dir().join(format!("exm-longreply-{}", uuid::Uuid::new_v4())),
+        )
         .expect("创建 Core 失败");
         let run = ChannelRun {
+            frozen_session: None,
             core: std::sync::Arc::new(core),
             session_id: "s".into(),
-            prev_group: String::new(),
-            prev_single: None,
-            switched: false,
             kind: "webhook".into(),
             scope: exm_core::types::ToolScope::Tools,
             origin: None,
@@ -295,6 +340,7 @@ mod channel_boundary_tests {
             proactive: false,
             flow: None,
             round_done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            steering_only: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let text = run.take_reply(&evt, 650).expect("应有文本回复");
         assert!(

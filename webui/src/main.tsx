@@ -5,7 +5,13 @@ import zhCN from "antd/locale/zh_CN";
 import App from "./App";
 import { accentColor, themeOf, useTheme, type ThemeKey } from "./theme";
 import { installViewportFix } from "./viewport";
+import { api, assetUrl, downloadUrl } from "./api";
+import { useT } from "./i18n/core";
+import { ClientServices } from "../../client/src/services";
+import "../../client/src/chat.css";
 import "./styles.css";
+import "./settings.css";
+import "./console.css";
 
 // 移动端键盘遮挡兜底：iOS Safari 键盘弹出时 100dvh 不缩，需 visualViewport 实时高
 installViewportFix();
@@ -62,6 +68,7 @@ function Root(): React.ReactElement {
   const mode = themeOf(preset).mode;
   const color = accentColor(preset, accent);
   const tokens = ANTD_TOKENS[preset];
+  const t = useT();
   return (
     <ConfigProvider
       locale={zhCN}
@@ -72,6 +79,10 @@ function Root(): React.ReactElement {
           colorPrimary: color,
           colorInfo: color,
           colorLink: color,
+          fontSize: 13,
+          fontSizeSM: 12,
+          controlHeight: 28,
+          controlHeightSM: 24,
           ...tokens,
           // 圆角纪律：智械直角风——结构圆角全部归零（LED/头像等圆形走组件内定制）
           borderRadius: 0,
@@ -90,7 +101,9 @@ function Root(): React.ReactElement {
         },
       }}
     >
-      <App />
+      <ClientServices.Provider value={{ api, assetUrl, downloadUrl, t, dark: mode === "dark" }}>
+        <App />
+      </ClientServices.Provider>
     </ConfigProvider>
   );
 }
